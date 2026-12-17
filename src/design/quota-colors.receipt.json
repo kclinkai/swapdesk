@@ -1,0 +1,12 @@
+{
+  "quota-low": {
+    "hue": "ember",
+    "role": "accent-text",
+    "resolutionDigest": "sha256:0c86ec24c0939caa6d55552a0e9b8c2d3ec5b7e72f0586b4fa7849aab7b28917"
+  },
+  "quota-full": {
+    "hue": "cobalt",
+    "role": "accent-text",
+    "resolutionDigest": "sha256:41135f666832098eb480fd4c95e16e28c7dcf06cc89850401340c9667e3c46bf"
+  }
+}

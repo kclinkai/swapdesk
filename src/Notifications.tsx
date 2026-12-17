@@ -1,0 +1,126 @@
+import { formatShortDateTime, t, displayMessage, useLocale } from './i18n';
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { accountLabels } from '../shared/account-label';
+import type { AccountNotification, Command, Snapshot } from '../shared/types';
+import { Icon } from './icons';
+
+function preventRepeatedClick(event: React.MouseEvent) {
+  if (event.detail > 1 && event.target instanceof Element && event.target.closest('button')) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}
+
+type BulkAction = 'notifications.read' | 'notifications.dismiss';
+const titles = { access: '사용 한도 확인', auth: '로그인 확인', usage: '사용량 조회 확인', schedule: '자동 개시 확인' };
+export const Notifications = memo(function Notifications({ state, busy, act, details }: {
+  state: Snapshot; busy: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>; details: (id: string) => void;
+}) {
+  useLocale();
+  const panel = useRef<HTMLDivElement>(null), generation = useRef(0);
+  const close = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  const pressed = useRef<{ type: BulkAction; pointer: boolean; items: AccountNotification[] } | null>(null);
+  const cursor = useRef<{ element: HTMLElement; row: HTMLElement | null; limit: number; checking?: boolean } | null>(null);
+  const [open, setOpen] = useState(false), [error, setError] = useState('');
+  const [visible, setVisible] = useState(24);
+  const all = state.notifications ?? [];
+  const count = all.reduce((total, item) => total + Number(!item.read && !item.dismissed), 0);
+  const items = useMemo(() => open ? all.filter(item => !item.dismissed) : [], [open, all]);
+  const labels = useMemo(() => open ? accountLabels(state.accounts) : null, [open, state.accounts]);
+  const currentLabels = useRef(labels);
+  useLayoutEffect(() => { currentLabels.current = labels; }, [labels]);
+  useLayoutEffect(() => {
+    const saved = cursor.current;
+    if (!saved || saved.checking || !list.current) return;
+    const expanded = !saved.row && saved.limit < visible;
+    if (!expanded && saved.element.isConnected) return;
+    cursor.current = null;
+    if (!panel.current?.matches(':popover-open')) return;
+    if (document.activeElement !== saved.element && document.activeElement !== document.body) return;
+    // A readback can reorder the list before removing a focused alert.
+    const index = Math.min(Number(saved.row?.dataset.index ?? saved.limit), visible - 1, items.length - 1);
+    const heading = list.current.children[index]?.querySelector('strong');
+    (heading ?? close.current)?.focus({ preventScroll: !expanded });
+  }, [open, visible, items]);
+  const submit = async (command: Command, row?: Element | null) => {
+    // An in-flight command disables the action buttons. Keep keyboard focus in the list.
+    (row?.querySelector('strong') ?? close.current)?.focus();
+    // The pending account check owns focus if its alert resolves before the reply.
+    const check = command.type === 'notifications.read' && cursor.current;
+    if (check) check.checking = true;
+    const opened = generation.current;
+    const current = () => opened === generation.current && panel.current?.matches(':popover-open');
+    setError('');
+    try { await act(command, undefined, true); return current(); }
+    catch { if (current()) setError(t("알림 변경을 저장하지 못했습니다. 다시 시도하세요.")); return false; }
+    finally { if (check) check.checking = false; }
+  };
+  async function checkAccount(item: AccountNotification, button: HTMLButtonElement) {
+    if (!item.read) {
+      const row = button.closest('article');
+      if (!await submit({ type: 'notifications.read', ids: [item.id] }, row)) return;
+      if (document.activeElement !== document.body && !row?.contains(document.activeElement)) return;
+      if (!currentLabels.current?.has(item.accountId)) {
+        setError(t("계정을 찾을 수 없습니다."));
+        close.current?.focus();
+        return;
+      }
+    }
+    panel.current?.hidePopover();
+    details(item.accountId);
+  }
+  function bulkButton(type: BulkAction, label: string, disabled: boolean) {
+    // An alert arriving between press and release belongs to the next action.
+    return <button className="text-button" disabled={busy || disabled}
+      onPointerDown={event => { if (event.button === 0) pressed.current = { type, pointer: true, items }; }}
+      onPointerCancel={() => { pressed.current = null; }}
+      onKeyDown={event => { if (event.key === ' ' && !event.repeat) pressed.current = { type, pointer: false, items }; }}
+      // Temporarily disabling the button takes focus but can still allow a click on mouseup.
+      onBlur={() => { if (pressed.current?.type === type && !pressed.current.pointer) pressed.current = null; }}
+      onClick={event => {
+        const start = pressed.current;
+        pressed.current = null;
+        const selected = start?.type === type && start.pointer === (event.detail > 0) ? start.items : items;
+        const previous = selected === items ? null : new Set(selected.map(item => item.id));
+        const ids: string[] = [];
+        for (const item of items) {
+          if (previous && !previous.has(item.id)) continue;
+          if (type === 'notifications.dismiss' || !item.read) ids.push(item.id);
+        }
+        if (ids.length) void submit({ type, ids });
+      }}>{label}</button>;
+  }
+  return <div className="notifications" onMouseDownCapture={preventRepeatedClick} onClickCapture={preventRepeatedClick}
+    onKeyDown={event => { if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault(); }}>
+    <button className="icon-button notification-trigger" aria-label={count ? t("알림 · 읽지 않음 {0}개", [count]) : t("알림")} aria-expanded={open} aria-controls="notifications-panel" popoverTarget="notifications-panel" title={count ? t("알림 · 읽지 않음 {0}개", [count]) : t("알림")}>
+      <Icon name="bell"/>{count > 0 && <span className="notification-badge" aria-hidden="true">{count > 99 ? '99+' : count}</span>}
+    </button>
+    <div ref={panel} id="notifications-panel" className="notification-panel" popover="auto" role="region" aria-label={t("알림 목록")} onBeforeToggle={() => { generation.current++; cursor.current = null; pressed.current = null; }} onToggle={event => { setOpen(event.newState === 'open'); if (event.newState === 'closed') { setError(''); setVisible(24); } }}>
+      <div className="notification-heading"><h2>{t("알림")}</h2><button ref={close} className="icon-button" aria-label={t("알림 목록 닫기")} title={t("알림 목록 닫기")} popoverTarget="notifications-panel" popoverTargetAction="hide"><Icon name="close"/></button></div>
+      <div className="notification-actions">
+        {bulkButton('notifications.read', t("모두 읽음"), !count)}
+        {bulkButton('notifications.dismiss', t("전체 삭제"), !items.length)}
+      </div>
+      {error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}
+      <div ref={list} className="notification-list" onFocus={event => {
+        cursor.current = { element: event.target, row: event.target.closest('article'), limit: visible };
+      }} onBlur={event => { if (event.relatedTarget || event.target.isConnected) cursor.current = null; }}>
+        {items.length ? items.slice(0, visible).map((item, index) => {
+          const dismissLabel = t("{0} {1} 알림 삭제", [labels?.get(item.accountId) ?? t("계정"), t(titles[item.kind])]);
+          return <article data-index={index} className={`notification-item ${item.read ? '' : 'unread'}`} key={item.id}>
+          <div className="notification-item-heading"><strong tabIndex={-1}>{!item.read && <span className="timeline-dot" aria-hidden="true" style={{ display: 'inline-block', verticalAlign: 'middle', marginInlineEnd: 'var(--dos-space-3)' }}/>}{labels?.get(item.accountId) ?? t("계정")} · {t(titles[item.kind])}</strong><button className="icon-button" disabled={busy} aria-label={dismissLabel} title={dismissLabel} onClick={event => {
+            const row = event.currentTarget.closest('article');
+            void submit({ type: 'notifications.dismiss', ids: [item.id] }, row?.nextElementSibling ?? row?.previousElementSibling);
+          }}><Icon name="close"/></button></div>
+          <p>{displayMessage(item.message)}</p>
+          <div className="notification-item-actions"><span>{item.read ? t("읽음") : t("읽지 않음")}</span><time dateTime={new Date(item.at).toISOString()}>{formatShortDateTime(item.at)}</time><button className="text-button" disabled={busy} aria-haspopup="dialog"
+            aria-label={[t("계정 확인"), labels?.get(item.accountId), t(titles[item.kind])].join(' · ')}
+            onClick={event => void checkAccount(item, event.currentTarget)}>{t("계정 확인")}</button></div>
+        </article>;
+        }) : <p className="notification-empty">{t("알림이 없습니다.")}</p>}
+        {visible < items.length && <button className="button small" style={{ marginTop: 'var(--dos-space-4)' }} onClick={() => setVisible(n => n + 24)}>{t("더 보기 ({0}/{1})", [visible, items.length])}</button>}
+      </div>
+    </div>
+  </div>;
+});

@@ -1,0 +1,278 @@
+{
+  "$schema": "dev-os-design.tokens.v1",
+  "$description": "Invariant-core token asset (DTCG-structured JSON). Machine truth for the shared slots every variation inherits: the 4.1 accent slot table, the focus recipe, the accent hue registry, the status triad constants and per-hue pairings, the four standing rules' machine-relevant parameters, the IC-8 spacing scale authored as formulas over the base unit u, and the profile schema's closed lists and DN-7 defaults. Color values are OKLCH lightness (L) and chroma (C) pairs per mode (IC-13 paired values; IC-14 OKLCH authoring); hue binds at resolve time ('accent' rotates with the accent-hue axis, 'status' is fixed per status, 'none' is achromatic). Transcribed from the approved decision record 'Shipped Visual Design System And Style Skeleton' (2026-07-25, amended), sha256 8c4437fd7ebfb0d8b21126c1d1a4e1d9bf0be09930ed45f67bb66321ae54448c. The decision is the only value authority; edits here without a decision record are drift and red the identity-pin suite.",
+  "accent": {
+    "$description": "Decision 4.1 accent slots, shared by all four variations; these rotate with the accent hue.",
+    "accent-text": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.45, "C": 0.13 }, "dark": { "L": 0.78, "C": 0.11 }, "hue": "accent" },
+      "$description": "4.5:1 or better against every fill of the variation"
+    },
+    "accent-solid": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.5, "C": 0.11 }, "dark": { "L": 0.75, "C": 0.13 }, "hue": "accent" },
+      "$description": "carrier for on-accent"
+    },
+    "on-accent": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.99, "C": 0 }, "dark": { "L": 0.16, "C": 0 }, "hue": "none" },
+      "$description": "4.5:1 or better against accent-solid and its hover/active states"
+    },
+    "accent-solid-hover": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.46, "C": 0.11 }, "dark": { "L": 0.79, "C": 0.13 }, "hue": "accent" },
+      "$description": "same floor as accent-solid"
+    },
+    "accent-solid-active": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.43, "C": 0.11 }, "dark": { "L": 0.72, "C": 0.13 }, "hue": "accent" },
+      "$description": "same floor as accent-solid"
+    },
+    "accent-subtle-bg": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.95, "C": 0.03 }, "dark": { "L": 0.28, "C": 0.05 }, "hue": "accent" },
+      "$description": "variation text-primary at 4.5:1 or better on it"
+    },
+    "accent-border": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.55, "C": 0.1 }, "dark": { "L": 0.6, "C": 0.1 }, "hue": "accent" },
+      "$description": "3:1 or better against every elevation fill of the variation and against accent-subtle-bg (adjacency rule)"
+    },
+    "focus-ring": {
+      "$type": "color",
+      "$value": { "light": { "L": 0.55, "C": 0.15 }, "dark": { "L": 0.72, "C": 0.13 }, "hue": "accent" },
+      "$description": "IC-2, via the pinned double-ring recipe"
+    }
+  },
+  "focus-recipe": {
+    "$type": "shadow",
+    "$value": {
+      "layers": [
+        { "spreadPx": 2, "colorRole": "fill-0" },
+        { "spreadPx": 4, "colorRole": "focus-ring" }
+      ]
+    },
+    "$description": "IC-2 pinned double ring: 0 0 0 2px fill-0, 0 0 0 4px focus-ring. The inner ring in the page fill supplies the 2px offset; the outer 2px ring carries the focus-ring slot color."
+  },
+  "accent-hue-registry": {
+    "$type": "number",
+    "$value": {
+      "ember": 45,
+      "teal": 180,
+      "azure": 205,
+      "cobalt": 230,
+      "indigo": 260,
+      "violet": 285,
+      "magenta": 315,
+      "rose": 345
+    },
+    "$description": "The 8 pinned accent hues (OKLCH hue degrees). Named by hue, never by brand or domain."
+  },
+  "status": {
+    "$description": "Decision 4.1 status triad: fixed constants, not a rotating axis.",
+    "centers": {
+      "$type": "number",
+      "$value": { "success": 150, "warning": 85, "danger": 25 }
+    },
+    "band-half-width-deg": {
+      "$type": "number",
+      "$value": 12,
+      "$description": "A status hue band is its center plus or minus 12 degrees; the accent may never resolve inside a band."
+    },
+    "min-accent-distance-deg": {
+      "$type": "number",
+      "$value": 20,
+      "$description": "A custom accent hue is valid if and only if its circular distance from every status hue center is at least 20 degrees."
+    },
+    "slots": {
+      "status-text": {
+        "$type": "color",
+        "$value": { "light": { "L": 0.45, "C": 0.13 }, "dark": { "L": 0.75, "C": 0.12 }, "hue": "status" }
+      },
+      "status-solid": {
+        "$type": "color",
+        "$value": {
+          "default": { "light": { "L": 0.48, "C": 0.14 }, "dark": { "L": 0.7, "C": 0.14 } },
+          "warning": { "light": { "L": 0.72, "C": 0.14 }, "dark": { "L": 0.7, "C": 0.14 } },
+          "hue": "status"
+        },
+        "$description": "Per-hue pairing: amber cannot carry light text at any usable lightness, so warning pins its own solid lightness."
+      },
+      "on-status": {
+        "$type": "color",
+        "$value": {
+          "default": { "light": { "L": 0.99, "C": 0 }, "dark": { "L": 0.16, "C": 0 } },
+          "warning": { "light": { "L": 0.18, "C": 0 }, "dark": { "L": 0.16, "C": 0 } },
+          "hue": "none"
+        }
+      },
+      "status-subtle-bg": {
+        "$type": "color",
+        "$value": { "light": { "L": 0.94, "C": 0.05 }, "dark": { "L": 0.27, "C": 0.06 }, "hue": "status" }
+      },
+      "status-border": {
+        "$type": "color",
+        "$value": { "light": { "L": 0.54, "C": 0.12 }, "dark": { "L": 0.6, "C": 0.12 }, "hue": "status" },
+        "$description": "Meaning-carrying boundary: 3:1 or better against every elevation fill and against status-subtle-bg, at the worst status hue, margin rule applied."
+      }
+    }
+  },
+  "standing-rules": {
+    "$type": "other",
+    "$value": {
+      "margin-rule": {
+        "minRatioAboveFloor": 0.2,
+        "designTargetNonText": 3.2,
+        "statement": "every pinned pair is chosen at least 0.2 contrast-ratio above its floor at the worst registry hue; measurement itself is the composition-safety validator's duty, not the resolver's"
+      },
+      "gamut-rule": {
+        "mapping": "reduce-chroma-only",
+        "statement": "a registry hue outside the sRGB gamut at a pinned L and C is gamut-mapped by reducing C only, never L, so no mapping can move a contrast pair"
+      },
+      "adjacency-rule": {
+        "adjacentFills": "every-elevation-fill-plus-own-subtle-bg",
+        "statement": "adjacent fills for a border slot are read fail-closed: every elevation fill the resolved variation defines plus the slot's own subtle background"
+      },
+      "border-meaning-rule": {
+        "meaningCarrying": ["accent-border", "status-border", "border-strong"],
+        "separationOnly": ["border-hairline"],
+        "nonTextFloor": 3,
+        "statement": "meaning-carrying borders owe the IC-1 non-text 3:1 floor; border-hairline is separation-only and may never be the sole carrier of a control boundary or a status meaning"
+      }
+    }
+  },
+  "spacing": {
+    "$description": "IC-8 layout rhythm: one spacing base unit per project, default 4px. The scale is an enumerated set, not an open multiplier grammar. Steps are authored as formulas over u, never fixed px.",
+    "base-unit-default-px": { "$type": "number", "$value": 4 },
+    "steps": {
+      "$type": "dimension",
+      "$value": [
+        { "token": "space-0", "multiplier": 0 },
+        { "token": "space-1", "multiplier": 0.5 },
+        { "token": "space-2", "multiplier": 1 },
+        { "token": "space-3", "multiplier": 1.5 },
+        { "token": "space-4", "multiplier": 2 },
+        { "token": "space-5", "multiplier": 3 },
+        { "token": "space-6", "multiplier": 4 },
+        { "token": "space-7", "multiplier": 5 },
+        { "token": "space-8", "multiplier": 6 },
+        { "token": "space-9", "multiplier": 8 },
+        { "token": "space-10", "multiplier": 10 },
+        { "token": "space-11", "multiplier": 12 },
+        { "token": "space-12", "multiplier": 16 },
+        { "token": "space-13", "multiplier": 20 },
+        { "token": "space-14", "multiplier": 24 },
+        { "token": "space-15", "multiplier": 32 }
+      ]
+    },
+    "panel-padding-rederives": {
+      "$type": "other",
+      "$value": true,
+      "$description": "Panel paddings resolve as scale steps (3u/4u/5u/6u); the px values in the density clamp rows are the u = 4 resolution of those steps, not independent constants."
+    },
+    "row-control-heights-pinned-px": {
+      "$type": "other",
+      "$value": true,
+      "$description": "Row and control heights are density geometry, not spacing: pinned px at every u; IC-3 and IC-11 floors are absolute px."
+    }
+  },
+  "profile-schema": {
+    "$description": "DN-3 closed list: a project design profile may do exactly six things. An unknown seventh declaration key fails closed.",
+    "declarations": {
+      "$type": "other",
+      "$value": ["variation", "axes", "flags", "overlay", "namespaces", "spacing-base-unit-px"]
+    },
+    "axes": {
+      "$type": "other",
+      "$value": {
+        "mode": ["light", "dark", "system"],
+        "density": ["compact", "comfortable", "spacious"],
+        "accent-hue": "registry-name-or-custom-degrees",
+        "radius-scale": ["sharp", "as-designed", "soft"],
+        "contrast-boost": ["off", "high"],
+        "type-base-nudge": [-1, 0, 1],
+        "motion-scale": ["x0.75", "x1.0", "x1.25"],
+        "neutral-tint": ["none", "subtle"]
+      },
+      "$description": "The eight 6.1 exclusive axes. Precision locks neutral-tint to none (monochrome is its character)."
+    },
+    "flags": {
+      "$type": "other",
+      "$value": [
+        "reduce-motion-always",
+        "reduce-transparency",
+        "tabular-numerals",
+        "underline-links-always",
+        "focus-always-visible",
+        "accessible-text-face",
+        "high-contrast-borders"
+      ],
+      "$description": "The seven 6.2 monotone multi-select checkboxes; any combination is valid."
+    },
+    "defaults": {
+      "$type": "other",
+      "$value": {
+        "variation": "console",
+        "axes": {
+          "mode": "system",
+          "density": "comfortable",
+          "accent-hue": "cobalt",
+          "radius-scale": "as-designed",
+          "contrast-boost": "off",
+          "type-base-nudge": 0,
+          "motion-scale": "x1.0",
+          "neutral-tint": "subtle"
+        },
+        "flags": [],
+        "overlay": {},
+        "namespaces": [],
+        "spacing-base-unit-px": 4
+      },
+      "$description": "DN-7 neutral defaults: the exact values every adopting project inherits until it declares otherwise. Console comfortable resolves row 32px, control 32px, panel padding 16px."
+    },
+    "overlay-clamps": {
+      "$type": "other",
+      "$value": {
+        "color": { "maxDeltaL": 0.04, "maxDeltaC": 0.03 },
+        "font": { "genericLast": true, "retainCjkFallback": true }
+      },
+      "$description": "6.3 bounded-overlay structural clamps. Structural admission only; measured revalidation (CS-5) is the composition-safety validator's duty."
+    },
+    "radius-scale-factors": {
+      "$type": "other",
+      "$value": { "sharp": 0.5, "as-designed": 1, "soft": 1.5 }
+    },
+    "type-ramp-floors": {
+      "$type": "other",
+      "$value": { "minStepPx": 10, "minBodyEffectivePx": 12 },
+      "$description": "IC-11: a nudge may never push any ramp step below 10px or body below 12px effective; a violating nudge fails closed."
+    },
+    "motion-scale-factors": {
+      "$type": "other",
+      "$value": { "x0.75": 0.75, "x1.0": 1, "x1.25": 1.25 }
+    },
+    "cjk-capable-families": {
+      "$type": "other",
+      "$value": [
+        "Pretendard Variable",
+        "Apple SD Gothic Neo",
+        "Noto Sans CJK",
+        "Noto Sans KR",
+        "Noto Serif CJK",
+        "Malgun Gothic",
+        "Hiragino Sans",
+        "Yu Gothic",
+        "Microsoft YaHei",
+        "PingFang SC",
+        "PingFang TC",
+        "Source Han Sans",
+        "Source Han Serif"
+      ],
+      "$description": "Structural CJK-retention check set for font overlays: a swapped stack must keep at least one of these when the shipped stack carried one."
+    },
+    "generic-families": {
+      "$type": "other",
+      "$value": ["sans-serif", "serif", "monospace", "system-ui", "ui-sans-serif", "ui-serif", "ui-monospace"]
+    }
+  }
+}

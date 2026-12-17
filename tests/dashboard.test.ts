@@ -1,0 +1,566 @@
+import type { ManagedSession } from '../shared/types';
+import { accountSearch, recentAccountWork, dashboardAvailability, nextAccountUpdate, scheduleNeedsReview, upcomingStarts } from '../src/dashboard-model';
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { CREDIT_REMINDER_WINDOW, resetCredits } from '../shared/reset-credits';
+import { USAGE_MAX_AGE } from '../shared/usage-status';
+
+test('the account clock stops without deadlines and wakes at expiry, retry, stale and reminder boundaries', t => {
+  const a = account(temporary(t), { provider: 'codex' }), now = Date.now();
+  a.schedule.enabled = false;
+  a.usage.updatedAt = null;
+  assert.equal(nextAccountUpdate([a], now), Infinity);
+  a.usage.updatedAt = now - USAGE_MAX_AGE + 1_000;
+  a.usage.retryAt = now + 750;
+  a.usage.windows = [{ key: 'codex:primary:60', label: '1시간', usedPercent: 1, resetsAt: now + 300 }];
+  a.manualCredits = [{ id: 'm', source: 'manual', status: 'available', title: '', expiresAt: now + CREDIT_REMINDER_WINDOW + 500 }];
+  a.usage.credits = [{ id: 's', source: 'server', resetType: 'codexRateLimits', status: 'available', title: '', expiresAt: now + 900 }];
+  a.schedule.enabled = true;
+  a.schedule.nextRunAt = now + 1234;
+  const boundaries = [0, 300, 500, 750, 900, 1001, 1234];
+  for (const [index, start] of boundaries.entries()) {
+    const time = now + start;
+    assert.equal(nextAccountUpdate([a], time), now + (boundaries[index + 1] ?? CREDIT_REMINDER_WINDOW + 500));
+  }
+  a.manualCredits[0].status = 'used';
+  assert.equal(nextAccountUpdate([a], now + 1500), Infinity);
+  a.schedule.nextRunAt = now + 1_000_000;
+  assert.equal(nextAccountUpdate([a], now + 1500), now + 61_500);
+});
+
+function creditCounts(a: Parameters<typeof resetCredits>[0], now: number) {
+  const { manualCount, serverCount } = resetCredits(a, now);
+  return { manualCount, serverCount };
+}
+
+test('automation shortcuts use the dashboard schedule order and keep paused or uncertain accounts in review', t => {
+  const root = temporary(t);
+  const [paused, later, uncertain, retry, off] = Array.from({ length: 5 }, (_, i) => account(root, { provider: i ? 'codex' : 'claude' }));
+  paused.schedule.nextRunAt = 100;
+  later.schedule.nextRunAt = 300;
+  Object.assign(uncertain.schedule, { state: 'uncertain', enabled: false, nextRunAt: null });
+  Object.assign(retry.schedule, { error: 'Retry after cooldown', nextRunAt: 200 });
+  Object.assign(off.schedule, { state: 'off', enabled: false, nextRunAt: null });
+  const all = [later, paused, uncertain, retry, off];
+  assert.deepEqual(upcomingStarts(all, false), [retry, later]);
+  assert.deepEqual(upcomingStarts(all, true), [paused, retry, later]);
+  assert.deepEqual(all.filter(a => scheduleNeedsReview(a, false)), [paused, uncertain, retry]);
+  assert.deepEqual(all.filter(a => scheduleNeedsReview(a, true)), [uncertain, retry]);
+  assert.deepEqual(all, [later, paused, uncertain, retry, off]);
+});
+
+test('local reset summaries exclude stale, failed, limited and invalid server counts while retaining manual credits', t => {
+  const a = account(temporary(t), { provider: 'codex' }), now = Date.now();
+  a.usage.resetCount = 3; a.usage.updatedAt = now - 7 * 60_000;
+  a.manualCredits = [{ id: 'manual', source: 'manual', title: 'manual', status: 'available', expiresAt: null }];
+  assert.deepEqual(creditCounts(a, now), { manualCount: 1, serverCount: null });
+  a.usage.updatedAt = now; a.usage.error = 'failed';
+  assert.deepEqual(creditCounts(a, now), { manualCount: 1, serverCount: null });
+  delete a.usage.error; a.usage.retryAt = now + 10000;
+  assert.equal(creditCounts(a, now).serverCount, null);
+  delete a.usage.retryAt;
+  for (const value of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) { a.usage.resetCount = value; assert.equal(creditCounts(a, now).serverCount, null); }
+  a.usage.resetCount = null; a.usage.credits = [{ id: 'detail', source: 'server', title: '', status: 'available', expiresAt: null }];
+  assert.deepEqual(creditCounts(a, now), { manualCount: 1, serverCount: null });
+});
+import { account, temporary } from './helpers';
+test('work overview preserves the pending profile and separates sign-in, CLI and provider restrictions', t => {
+  const root = temporary(t);
+  const cli = { claude: { available: true, path: 'claude' }, codex: { available: true, path: 'codex' } };
+  const first = account(root, { provider: 'claude', identity: 'first' });
+  const preferred = account(root, { provider: 'codex', identity: 'preferred' });
+  const unavailable = account(root, { provider: 'codex', identity: 'blocked', pendingRedemption: { idempotencyKey: 'original' } });
+  unavailable.usage.codexAccess = { accountId: null, ordinaryUsageAllowed: false, rateLimitReachedType: null, spendControlReached: false };
+  const data = () => dashboardAvailability([first, unavailable, preferred], cli, { codex: preferred.id });
+  assert.equal(data().ready, 2);
+  assert.equal(data().first?.id, preferred.id);
+  assert.equal(data().firstPending?.id, unavailable.id);
+  assert.equal(data().pending, 1);
+  assert.equal(data().blocked?.kind, 'access');
+  unavailable.identity = null;
+  assert.equal(data().blocked?.kind, 'identity');
+  unavailable.subscription = false;
+  assert.equal(data().blocked?.kind, 'subscription');
+  unavailable.auth = 'signed-out';
+  assert.equal(data().blocked?.kind, 'login');
+  cli.codex.available = false;
+  assert.equal(data().blocked?.kind, 'cli');
+  assert.equal(data().ready, 1);
+  assert.equal(data().first, first);
+});
+import { dashboardGroups, defaultFilters, terminalAccountSelection } from '../src/dashboard-model';
+import type { TerminalIntegrationStatus } from '../shared/types';
+import { visibleUsageWindows, usageStatus } from '../shared/usage-status';
+import { groupDeviceAccounts } from '../shared/device-usage';
+import type { DeviceView } from '../shared/devices';
+import { localDeviceData } from '../electron/device-local';
+import { Store } from '../electron/store';
+import { randomUUID } from 'node:crypto';
+import { deviceCreditSummary, deviceDashboardGroups, deviceProfileGroups, localDeviceAccount } from '../src/device-dashboard-model';
+import { normalizeCodexUsage, nextSchedule } from '../electron/domain';
+import { quotaWindow, quotaWindows } from '../shared/usage-windows';
+import { accountQuotas, Meter, quotaLevel } from '../src/AccountUsage';
+import { DashboardAccounts, Quota, sortGroupsByShort } from '../src/DashboardAccounts';
+import { cachedCollator, cachedDateFormat, setLocale } from '../src/i18n';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { codexAccessBlockReason } from '../shared/codex-access';
+const context = (now: number) => ({ now, claudeUsageEnabled: true });
+
+test('saved terminal account choices are applied only for their managed provider', () => {
+  const claude = { id: 'claude-account', provider: 'claude' as const }, codex = { id: 'codex-account', provider: 'codex' as const };
+  const active = { claude: claude.id, codex: codex.id };
+  const integration: TerminalIntegrationStatus = { installed: true, shells: ['zsh'], defaultShell: 'zsh', bin: '/owned/bin', routing: 'mixed', routingByProvider: { claude: 'native', codex: 'managed' } };
+  assert.equal(terminalAccountSelection(claude, active, integration), 'inactive');
+  assert.equal(terminalAccountSelection(codex, active, integration), 'selected');
+  assert.equal(terminalAccountSelection({ ...codex, id: 'another-account' }, active, integration), 'unselected');
+  assert.equal(terminalAccountSelection(codex, active, { ...integration, installed: false }), 'inactive');
+  assert.equal(terminalAccountSelection(codex, active, { ...integration, installed: false, checking: true }), 'saved');
+  assert.equal(terminalAccountSelection(codex, active, { ...integration, recoveryRequired: true }), 'inactive');
+});
+
+test('legacy terminal status does not infer a provider selection from mixed or unknown routing', () => {
+  const account = { id: 'account', provider: 'claude' as const }, active = { claude: account.id };
+  const integration: TerminalIntegrationStatus = { installed: true, shells: ['zsh'], defaultShell: 'zsh', bin: '/owned/bin' };
+  assert.equal(terminalAccountSelection(account, active), 'saved');
+  assert.equal(terminalAccountSelection(account, active, integration), 'saved');
+  assert.equal(terminalAccountSelection(account, active, { ...integration, routing: 'mixed' }), 'saved');
+  assert.equal(terminalAccountSelection(account, active, { ...integration, routing: 'native' }), 'inactive');
+  assert.equal(terminalAccountSelection(account, active, { ...integration, routing: 'managed' }), 'selected');
+});
+
+test('Codex quota readback and backend usage permission remain separate in local and remote presentation', t => {
+  const root = temporary(t), now = Date.now(), a = account(root, { provider: 'codex' }), store = new Store(root);
+  a.usage = normalizeCodexUsage({ rateLimits: { primary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: Math.floor(now / 1000) + 3600 } }, ordinaryUsageAllowed: false });
+  assert.equal(usageStatus(a, now), 'ready'); assert.match(codexAccessBlockReason(a)!, /일반 사용/);
+  store.state.accounts.push(a); const wire = localDeviceData(store.state, [], randomUUID(), 'Owned');
+  assert.equal(wire.accounts[0].usageStatus, 'ready'); assert.equal(Object.hasOwn(wire.accounts[0], 'codexAccess'), false);
+  assert.equal(a.usage.windows[0].usedPercent, 0); assert.equal(codexAccessBlockReason({ ...a, provider: 'claude' }), undefined);
+  a.usage = normalizeCodexUsage({ rateLimits: { spendControlReached: false, rateLimitReachedType: 'workspace_member_usage_limit_reached' }, ordinaryUsageAllowed: true });
+  assert.equal(codexAccessBlockReason(a), undefined);
+  a.usage = normalizeCodexUsage({ rateLimits: { spendControlReached: true }, ordinaryUsageAllowed: true });
+  assert.match(codexAccessBlockReason(a)!, /지출 한도/);
+});
+
+test('disabled Claude readback agrees with quota filters and ordering without erasing its cache', t => {
+  const root = temporary(t), now = Date.now(), a = account(root, { provider: 'claude', name: 'A' }), b = account(root, { provider: 'codex', name: 'B' });
+  a.usage.updatedAt = now; a.usage.windows = [
+    { key: 'five_hour', label: '5시간', usedPercent: 90, resetsAt: now + 1000 },
+    { key: 'seven_day', label: '주간', usedPercent: 90, resetsAt: now + 1000 },
+    { key: 'seven_day_fable', label: 'Fable', usedPercent: 90, resetsAt: now + 1000 },
+  ];
+  b.usage.updatedAt = now; b.usage.windows = [{ key: 'codex:secondary:10080', label: '주간', usedPercent: 50, resetsAt: now + 5000 }];
+  const off = { now, claudeUsageEnabled: false }, on = { now, claudeUsageEnabled: true }, before = JSON.stringify([a, b]);
+  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, off).length, 0);
+  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'unknown' }, off).length, 1);
+  for (const sort of ['reset', 'weekly']) assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, sort }, off).map(g => g.key), ['b', 'a']);
+  for (const kind of ['short', 'weekly', 'fable'] as const) assert.equal(accountQuotas(a, off)[kind], undefined);
+  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, on).length, 1);
+  assert.equal(accountQuotas(a, on).weekly?.usedPercent, 90);
+  assert.equal(accountQuotas(a, { ...on, now: now + 1001 }).weekly, undefined);
+  a.usage.error = 'HTTP 429'; assert.equal(accountQuotas(a, on).weekly, undefined); delete a.usage.error;
+  assert.equal(JSON.stringify([a, b]), before);
+  b.name = 'a'; b.usage.windows[0].usedPercent = 90;
+  assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, usage: 'low' }, off)[0].accounts.map(a => a.id), [b.id]);
+  assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, usage: 'unknown' }, off)[0].accounts.map(a => a.id), [a.id]);
+});
+
+test('mixed bucket readback keeps the same basic quotas locally and over device transport', t => {
+  const root = temporary(t), store = new Store(root), a = account(root, { provider: 'codex' }), now = Date.now();
+  const rate = (usedPercent: number, windowDurationMins: number) => ({ usedPercent, windowDurationMins, resetsAt: Math.floor(now / 1000) + 3600 });
+  for (const order of [true, false]) {
+    const review = { primary: rate(99, 300), secondary: rate(98, 10080) }, codex = { primary: rate(12, 300), secondary: rate(34, 10080) };
+    a.usage = normalizeCodexUsage({ rateLimits: codex, rateLimitsByLimitId: order ? { review, codex } : { codex, review } }); store.state.accounts = [a];
+    assert.equal(accountQuotas(a, context(now)).short?.usedPercent, 12); assert.equal(accountQuotas(a, context(now)).weekly?.usedPercent, 34);
+    const data = localDeviceData(store.state, [], randomUUID(), 'Owned');
+    const device = { id: data.id, name: data.name, online: true, local: true, fetchedAt: now, data };
+    const group = groupDeviceAccounts([device], now)[0];
+    assert.equal(quotaWindow(group.account.provider, group.windows, 'short')?.usedPercent, 12);
+    assert.equal(quotaWindow(group.account.provider, group.windows, 'weekly')?.usedPercent, 34);
+    assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, context(now)).length, 0);
+  }
+  a.usage.windows = a.usage.windows.filter(w => !w.key.startsWith('codex:'));
+  assert.equal(accountQuotas(a, context(now)).short, undefined); assert.equal(accountQuotas(a, context(now)).weekly, undefined);
+  assert.equal(quotaWindow('codex', [{ key: 'seven_day_fable', label: '', usedPercent: 100, resetsAt: null }], 'fable'), undefined);
+});
+
+test('Codex provider-defined periods remain visible locally and over devices without changing weekly automation', t => {
+  const root = temporary(t), store = new Store(root), a = account(root, { provider: 'codex' });
+  const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+  a.usage = normalizeCodexUsage({ rateLimits: {
+    primary: { usedPercent: 42, windowDurationMins: 60, resetsAt },
+    secondary: { usedPercent: 85, windowDurationMins: 1440, resetsAt },
+  } });
+  const now = Date.now(); store.state.accounts = [a];
+  assert.equal(usageStatus(a, now), 'ready');
+  assert.deepEqual((['short', 'weekly'] as const).map(kind => accountQuotas(a, context(now))[kind]?.label), ['1시간', '24시간']);
+  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'unknown' }, context(now)).length, 0);
+  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, context(now)).length, 1);
+  const data = localDeviceData(store.state, [], randomUUID(), 'Owned');
+  const remote = groupDeviceAccounts([{ id: data.id, name: data.name, local: false, online: true, fetchedAt: now, data }], now)[0];
+  assert.deepEqual(quotaWindows('codex', remote.windows), a.usage.windows);
+  assert.equal(nextSchedule(a, now), null);
+  a.usage.windows[1] = { ...a.usage.windows[1], key: 'codex:secondary:10080', label: '주간' };
+  assert.equal(nextSchedule(a, now), resetsAt * 1000 + 3000);
+});
+
+test('Codex quota slots preserve known periods, missing durations and unrelated model isolation', () => {
+  const rate = (usedPercent: number, windowDurationMins: number | null) => ({ usedPercent, windowDurationMins, resetsAt: null });
+  for (const [primary, secondary, short, weekly] of [
+    [rate(10, 10080), null, undefined, 10],
+    [null, rate(20, 300), 20, undefined],
+    [rate(30, null), rate(40, 10080), 30, 40],
+    [rate(50, 60), rate(60, null), 50, 60],
+    [rate(10, 10080), rate(20, 60), 20, 10],
+    [rate(30, 1440), rate(40, 300), 40, 30],
+    [rate(50, 10080), rate(60, null), 60, 50],
+    [null, rate(70, 60), undefined, 70],
+  ] as const) {
+    const usage = normalizeCodexUsage({ rateLimits: { primary, secondary } });
+    assert.equal(quotaWindow('codex', usage.windows, 'short')?.usedPercent, short);
+    assert.equal(quotaWindow('codex', usage.windows, 'weekly')?.usedPercent, weekly);
+    assert.equal(new Set(quotaWindows('codex', usage.windows).map(w => w.key)).size, quotaWindows('codex', usage.windows).length);
+  }
+  for (const id of ['codex_other', 'codex:primary', 'codex:secondary']) {
+    const other = normalizeCodexUsage({ rateLimits: {}, rateLimitsByLimitId: { [id]: { primary: rate(99, 60), secondary: rate(98, 1440) } } });
+    assert.deepEqual(quotaWindows('codex', other.windows), []);
+  }
+});
+
+test('duration-only device readings fill missing meters without authorizing a scheduled send', t => {
+  const a = account(temporary(t), { provider: 'codex' });
+  const now = Date.now(), resetsAt = now + 60_000;
+  const short = { key: 'codex:300', label: '5h', usedPercent: 11, resetsAt };
+  const week = { key: 'codex:10080', label: '7d', usedPercent: 23, resetsAt };
+  const main = { ...week, key: 'codex:primary:10080', usedPercent: 97 };
+  const feature = { ...week, key: 'codex:review:secondary:10080' };
+  a.usage.windows = [feature, week, short];
+  assert.deepEqual(quotaWindows('codex', a.usage.windows), [short, week]);
+  assert.equal(nextSchedule(a, now), null);
+  for (const windows of [[week, main], [main, week]]) {
+    assert.equal(quotaWindow('codex', windows, 'weekly'), main);
+  }
+  assert.deepEqual(quotaWindows('codex', [feature]), []);
+});
+
+test('reset sorting uses the displayed Codex bucket rather than an unrelated feature reset', t => {
+  const root = temporary(t), now = Date.now(), a = account(root, { provider: 'codex', name: 'A' }), b = account(root, { provider: 'codex', name: 'B' });
+  for (const item of [a, b]) item.usage.updatedAt = now;
+  a.usage.windows = [{ key: 'review:primary:300', label: '', usedPercent: 99, resetsAt: now + 1000 }, { key: 'codex:secondary:10080', label: '', usedPercent: 10, resetsAt: now + 10000 }];
+  b.usage.windows = [{ key: 'codex:secondary:10080', label: '', usedPercent: 20, resetsAt: now + 5000 }];
+  assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, sort: 'reset' }, context(now)).map(g => g.key), ['b', 'a']);
+});
+
+test('weekly reset order uses quota that resets soonest first, per account and ignoring the 5-hour reset', t => {
+  const root = temporary(t), now = Date.now();
+  const profile = (name: string, provider: 'claude' | 'codex', weekly?: { used: number; resetIn: number }) => {
+    const a = account(root, { name, identity: `${name}-${provider}`, provider });
+    a.usage.updatedAt = now;
+    const [short, week] = provider === 'claude' ? ['five_hour', 'seven_day'] : ['codex:primary:300', 'codex:secondary:10080'];
+    a.usage.windows = [{ key: short, label: '5시간', usedPercent: 10, resetsAt: now + 60_000 },
+      ...weekly ? [{ key: week, label: '주간', usedPercent: weekly.used, resetsAt: now + weekly.resetIn }] : []];
+    return a;
+  };
+  const later = profile('Later', 'codex', { used: 10, resetIn: 3 * 86_400_000 });
+  const soon = profile('Soon', 'claude', { used: 60, resetIn: 86_400_000 });
+  const spent = profile('Spent', 'codex', { used: 100, resetIn: 3_600_000 });
+  const unread = profile('Unread', 'codex');
+  const peerLater = profile('Pair', 'codex', { used: 10, resetIn: 5 * 86_400_000 });
+  const peerSoon = profile('Pair', 'claude', { used: 10, resetIn: 2 * 86_400_000 });
+  const groups = dashboardGroups([unread, peerLater, spent, later, peerSoon, soon], { ...defaultFilters, sort: 'reset' }, context(now));
+  assert.deepEqual(groups.map(g => g.accounts.map(a => a.name)), [['Soon'], ['Pair', 'Pair'], ['Later'], ['Spent'], ['Unread']]);
+  assert.deepEqual(groups[1].accounts.map(a => a.id), [peerSoon.id, peerLater.id]);
+});
+
+test('ready filter matches the work overview, independent of quota, and both weekly sorts leave missing readings last', t => {
+  const root = temporary(t), now = Date.now();
+  const cli = { claude: { available: true, path: 'claude' }, codex: { available: true, path: 'codex' } };
+  const profile = (name: string, used: number) => {
+    const a = account(root, { name, identity: name, provider: 'codex' });
+    a.usage.updatedAt = now;
+    a.usage.windows = [{ key: 'codex:secondary:10080', label: '주간', usedPercent: used, resetsAt: now + 60_000 }];
+    return a;
+  };
+  const unknown = profile('A', 0), failed = profile('B', 0), expired = profile('C', 0);
+  unknown.usage.updatedAt = null; failed.usage.error = 'offline'; expired.usage.windows[0].resetsAt = now;
+  const low = profile('D', 100), high = profile('E', 0), peer = profile('E', 50);
+  const blocked = profile('F', 0); blocked.subscription = false;
+  const profiles = [peer, low, blocked, high, failed, expired, unknown];
+  const results = (sort: string) => dashboardGroups(profiles, { ...defaultFilters, auth: 'ready', sort },
+    { ...context(now), cli }).flatMap(group => group.accounts.map(a => a.id));
+  assert.equal(results('name').length, dashboardAvailability(profiles, cli, {}).ready);
+  assert.deepEqual(results('weekly-most'), [high, peer, low, unknown, failed, expired].map(a => a.id));
+  assert.deepEqual(results('weekly'), [low, peer, high, unknown, failed, expired].map(a => a.id));
+  cli.codex.available = false;
+  assert.deepEqual(results('name'), []);
+  assert.equal(dashboardAvailability(profiles, cli, {}).ready, 0);
+});
+
+test('dashboard filters compose, preserve account identity and keep matching names adjacent', t => {
+  const root = temporary(t);
+  const a = account(root, { name: 'Personal', provider: 'claude' });
+  const b = account(root, { name: 'personal', provider: 'codex' });
+  const c = account(root, { name: 'Studio', provider: 'codex' });
+  c.schedule.enabled = false;
+  const now = Date.now(); b.usage.updatedAt = now; c.usage.updatedAt = now;
+  b.usage.windows = [{ key: 'codex:secondary:10080', label: '주간', usedPercent: 30, resetsAt: now + 2000 }];
+  c.usage.windows = [{ key: 'codex:secondary:10080', label: '주간', usedPercent: 90, resetsAt: now + 1000 }];
+  const accounts = [c, b, a];
+  assert.deepEqual(dashboardGroups(accounts, defaultFilters, context(now)).map(g => g.accounts.map(a => a.id)), [[a.id, b.id], [c.id]]);
+  assert.deepEqual(dashboardGroups(accounts, { ...defaultFilters, sort: 'reset' }, context(now)).map(g => g.accounts.map(a => a.id)), [[c.id], [b.id, a.id]]);
+  assert.deepEqual(dashboardGroups(accounts, { ...defaultFilters, provider: 'codex', automation: 'off', usage: 'low' }, context(now)).flatMap(g => g.accounts.map(a => a.id)), [c.id]);
+  assert.deepEqual(dashboardGroups(accounts, { ...defaultFilters, usage: 'unknown' }, context(now)).flatMap(g => g.accounts.map(a => a.id)), [a.id]);
+  assert.equal(dashboardGroups(accounts, { ...defaultFilters, query: 'nothing matches' }, context(now)).length, 0);
+});
+
+test('device view preserves per-device profiles, puts Codex first and keeps a running former selection above unused profiles', t => {
+  const root = temporary(t), store = new Store(root), now = Date.now();
+  const claude = account(root, { name: 'A Claude', provider: 'claude' }), codex = account(root, { name: 'Z Codex', provider: 'codex' });
+  const working = account(root, { name: 'Earlier Codex', provider: 'codex' }), spare = account(root, { name: 'Spare', provider: 'codex' });
+  for (const a of [claude, codex, working, spare]) { a.usage.updatedAt = now; a.usage.windows = [{ key: 'codex:10080', label: '주간', usedPercent: 20, resetsAt: now + 86400000 }]; }
+  store.state.accounts.push(claude, codex, working, spare); store.state.active = { codex: codex.id, claude: claude.id };
+  const work = [{ id: 'cli', accountId: working.id, provider: working.provider, email: working.email, identity: working.identity, name: working.name, project: 'project', startedAt: now, state: 'running' as const }];
+  const wire = localDeviceData(store.state, work, randomUUID(), 'Mac');
+  const first: DeviceView = { id: wire.id, name: 'Mac', local: true, online: true, fetchedAt: now, data: wire };
+  const second: DeviceView = { ...first, id: randomUUID(), name: 'Other', local: false, data: { ...wire, id: randomUUID(), accounts: [{ ...wire.accounts.find(a => a.id === codex.id)!, id: 'remote-profile', selected: false }], work: [] } };
+  const empty: DeviceView = { id: randomUUID(), name: 'Empty', local: false, online: false, fetchedAt: null };
+  const devices = [first, second, empty], groups = groupDeviceAccounts(devices, now), before = JSON.stringify({ devices, groups });
+  const profiles = deviceProfileGroups(devices, groups, now);
+  assert.deepEqual(profiles[0].active.map(r => r.member.account.id), [codex.id, working.id, claude.id]);
+  assert.deepEqual(profiles[0].unselected.map(r => r.member.account.id), [spare.id]);
+  assert.deepEqual(profiles[1].active, []); assert.equal(profiles[1].unselected[0].member.account.id, 'remote-profile');
+  assert.deepEqual(profiles[2].active, []); assert.deepEqual(profiles[2].unselected, []);
+  assert.equal(JSON.stringify({ devices, groups }), before, 'view grouping does not alter selections or shared data');
+  const offline = deviceProfileGroups([{ ...first, online: false }], groupDeviceAccounts([{ ...first, online: false }], now), now)[0];
+  assert.deepEqual(offline.active.map(r => r.member.account.id), [codex.id, claude.id]);
+  assert.deepEqual(offline.unselected.map(r => r.member.account.id), [working.id, spare.id]);
+});
+
+test('device selection resolves only the exact current local profile and rejects detached or reauthenticated records', t => {
+  const root = temporary(t), store = new Store(root), now = Date.now();
+  const a = account(root, { provider: 'codex', name: 'Shared', email: 'shared@example.test', identity: 'provider-account' });
+  store.state.accounts.push(a);
+  const wire = localDeviceData(store.state, [], randomUUID(), 'Local');
+  const device: DeviceView = { id: wire.id, name: wire.name, local: true, online: true, fetchedAt: now, data: wire };
+  const member = groupDeviceAccounts([device], now)[0].members[0];
+  assert.equal(localDeviceAccount(member, store.state.accounts), a);
+  a.name = 'Renamed';
+  assert.equal(localDeviceAccount(member, store.state.accounts), a, 'display names do not establish profile identity');
+  for (const invalid of [
+    { ...member, device: { ...device, local: false } },
+    { ...member, account: { ...member.account, id: 'another-profile' } },
+    { ...member, account: { ...member.account, provider: 'claude' as const } },
+    { ...member, account: { ...member.account, identity: 'earlier-provider-account' } },
+    { ...member, account: { ...member.account, email: 'earlier@example.test' } },
+    { ...member, account: { ...member.account, id: `launch:${a.id}` } },
+  ]) assert.equal(localDeviceAccount(invalid, store.state.accounts), undefined);
+  const detached = { ...member, account: { ...member.account, id: `launch:${a.id}` } };
+  assert.equal(localDeviceAccount(detached, [{ ...a, id: detached.account.id }]), undefined);
+  assert.equal(localDeviceAccount(member, []), undefined);
+  a.identity = 'reauthenticated-provider-account';
+  const stale = deviceDashboardGroups([device], now, store.state.accounts, { codex: a.id })[0];
+  assert.equal(stale.localRegistered, false);
+  assert.equal(stale.members[0].account.selected, false);
+});
+
+test('local device filters and active profile placement use saved selection while remote selection remains readback', t => {
+  const root = temporary(t), store = new Store(root), now = Date.now();
+  const before = account(root, { provider: 'codex', name: 'Before' }), after = account(root, { provider: 'codex', name: 'After' });
+  const claude = account(root, { provider: 'claude', name: 'Claude' });
+  store.state.accounts.push(before, after, claude); store.state.active = { codex: before.id, claude: claude.id };
+  const wire = localDeviceData(store.state, [], randomUUID(), 'Local');
+  const local: DeviceView = { id: wire.id, name: wire.name, local: true, online: true, fetchedAt: now, data: wire };
+  const remote: DeviceView = { ...local, local: false, id: randomUUID(), name: 'Remote' };
+  store.state.active = { codex: after.id };
+  const unchanged = JSON.stringify([local, remote]);
+  const groups = deviceDashboardGroups([local, remote], now, store.state.accounts, store.state.active);
+  assert.deepEqual(groups.flatMap(group => group.members.filter(member => member.device.local && member.account.selected).map(member => member.account.id)), [after.id]);
+  assert.deepEqual(new Set(groups.flatMap(group => group.members.filter(member => !member.device.local && member.account.selected).map(member => member.account.id))), new Set([before.id, claude.id]));
+  const profiles = deviceProfileGroups([local, remote], groups, now);
+  assert.deepEqual(profiles[0].active.map(row => row.member.account.id), [after.id]);
+  assert.deepEqual(new Set(profiles[0].unselected.map(row => row.member.account.id)), new Set([before.id, claude.id]));
+  assert.equal(JSON.stringify([local, remote]), unchanged, 'local presentation leaves the exported snapshots intact');
+});
+
+test('device coupons retain unknown counts, local manual counts and stale/offline readback without summing duplicate logins', () => {
+  const now = Date.now(), id = randomUUID();
+  const device: DeviceView = { id, name: 'Mac', local: true, online: true, fetchedAt: now };
+  const member = { device, work: [], account: { id: 'profile', provider: 'codex' as 'codex' | 'claude', name: 'profile', email: null, identity: null, auth: 'connected' as const, selected: true, usageAt: now, usageStatus: 'ready' as 'ready' | 'rate-limited', windows: [], resetCredits: { serverCount: 3 as number | null, manualCount: 2 } } };
+  assert.deepEqual(deviceCreditSummary(member, now), { serverCount: 3, manualCount: 2 });
+  member.account.resetCredits.serverCount = null;
+  assert.deepEqual(deviceCreditSummary(member, now), { serverCount: null, manualCount: 2 });
+  member.account.resetCredits.serverCount = 3; member.account.usageStatus = 'rate-limited';
+  assert.deepEqual(deviceCreditSummary(member, now), { serverCount: null, manualCount: 2 });
+  member.account.usageStatus = 'ready'; member.account.usageAt = now - 7 * 60_000;
+  assert.deepEqual(deviceCreditSummary(member, now), { serverCount: null, manualCount: 2 });
+  member.device.online = false; assert.equal(deviceCreditSummary(member, now), null);
+  member.device.online = true; assert.equal(deviceCreditSummary(member, now + 30_001), null);
+  member.account.provider = 'claude';
+  assert.deepEqual(deviceCreditSummary(member, now), { serverCount: 0, manualCount: 2 });
+  assert.equal(deviceCreditSummary({ ...member, account: { ...member.account, resetCredits: undefined } }, now), null);
+});
+
+test('usage read failures and stale/reset-past snapshots are unknown to the dashboard and recover on success', t => {
+  const a = account(temporary(t), { provider: 'codex' }), now = Date.now();
+  a.usage.updatedAt = now; a.usage.windows = [{ key: 'codex:10080', label: '주간', usedPercent: 100, resetsAt: now + 86400000 }];
+  assert.equal(visibleUsageWindows(a, now).length, 1);
+  a.usage.error = 'HTTP 429 Too many requests'; assert.equal(usageStatus(a, now), 'rate-limited');
+  assert.equal(visibleUsageWindows(a, now).length, 0);
+  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, context(now)).length, 0);
+  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'unknown' }, context(now)).length, 1);
+  a.usage.error = 'network error'; assert.equal(usageStatus(a, now), 'failed');
+  delete a.usage.error; assert.equal(visibleUsageWindows(a, now).length, 1);
+  assert.equal(visibleUsageWindows(a, now + 7 * 60_000).length, 0);
+  a.usage.windows[0].resetsAt = now; assert.equal(visibleUsageWindows(a, now).length, 0);
+});
+test('dashboard separates manual credits from server counts and hides unconfirmed balances', t => {
+  const a = account(temporary(t)), now = 1000;
+  a.manualCredits = [
+    { id: 'future', title: '', status: 'available', expiresAt: now + 1, source: 'manual' },
+    { id: 'no-expiry', title: '', status: 'available', expiresAt: null, source: 'manual' },
+    { id: 'used', title: '', status: 'used', expiresAt: null, source: 'manual' },
+    { id: 'expired', title: '', status: 'expired', expiresAt: now + 1, source: 'manual' },
+    { id: 'boundary', title: '', status: 'available', expiresAt: now, source: 'manual' },
+    { id: 'past', title: '', status: 'available', expiresAt: 0, source: 'manual' },
+  ];
+  assert.deepEqual(creditCounts(a, now), { manualCount: 2, serverCount: 0 });
+  a.provider = 'codex';
+  assert.deepEqual(creditCounts(a, now), { manualCount: 2, serverCount: null });
+  a.usage.resetCount = 3;
+  a.usage.updatedAt = now;
+  a.usage.credits = [{ id: 'server-detail', title: '', status: 'available', expiresAt: null, source: 'server' }];
+  assert.deepEqual(creditCounts(a, now), { manualCount: 2, serverCount: 3 });
+  a.pendingRedemption = { idempotencyKey: 'pending-credit' };
+  assert.deepEqual(creditCounts(a, now), { manualCount: 2, serverCount: null });
+  delete a.pendingRedemption;
+  a.usage.resetCount = 0;
+  assert.deepEqual(creditCounts(a, now), { manualCount: 2, serverCount: 0 });
+  a.manualCredits = []; a.usage.resetCount = null;
+  assert.deepEqual(creditCounts(a, now), { manualCount: 0, serverCount: null });
+});
+
+test('dashboard and account search normalize pasted names and email addresses alike', t => {
+  const a = account(temporary(t), { name: 'Alpha', email: 'Study@example.invalid' });
+  for (const query of [' Alpha ', 'Ａｌｐｈａ', ' ＳＴＵＤＹ@', '  ', 'other']) {
+    const expected = query !== 'other';
+    assert.equal(accountSearch(query)(a), expected);
+    assert.equal(dashboardGroups([a], { ...defaultFilters, query }, context(Date.now())).length, Number(expected));
+  }
+});
+
+test('resume follows latest start per account across restarts, ignores archived and login sessions', () => {
+  const first: ManagedSession = { id: 'one', kind: 'work', name: 'One', accountId: 'a', provider: 'claude', state: 'idle', startedAt: 3, cwd: '/workspace', nativeId: null, transcript: null };
+  const second = { ...first, id: 'two', state: 'stopped' as const, startedAt: 2 };
+  const other = { ...second, id: 'other', accountId: 'b' };
+  const work = recentAccountWork([first, second, other, { ...first, id: 'archived', archivedAt: 5, startedAt: 4 }, { ...first, id: 'login', kind: 'login', startedAt: 6 }]);
+  assert.deepEqual([...work.values()], [first, other]);
+  assert.equal(recentAccountWork([first, { ...second, startedAt: first.startedAt }]).get('a')?.id, 'two');
+});
+
+test('5-hour sorting orders remaining short quota while leaving missing and disabled readings last', t => {
+  const root = temporary(t), now = Date.now();
+  const make = (name: string, used: number | null, provider: 'claude' | 'codex' = 'codex') => {
+    const a = account(root, { name, identity: name, provider });
+    if (used !== null) {
+      a.usage.updatedAt = now;
+      a.usage.windows = [{
+        key: provider === 'claude' ? 'five_hour' : 'codex:primary:300',
+        label: '5시간',
+        usedPercent: used,
+        resetsAt: now + 60_000,
+      }];
+    }
+    return a;
+  };
+  const missing = make('A', null), low = make('B', 90), mid = make('C', 50), high = make('D', 10), claude = make('E', 5, 'claude');
+  const base = dashboardGroups([missing, low, mid, high, claude], defaultFilters, { now, claudeUsageEnabled: true });
+  assert.deepEqual(
+    sortGroupsByShort(base, 'short-most', { now, claudeUsageEnabled: true }).flatMap(g => g.accounts.map(a => a.id)),
+    [claude, high, mid, low, missing].map(a => a.id),
+  );
+  assert.deepEqual(
+    sortGroupsByShort(base, 'short', { now, claudeUsageEnabled: true }).flatMap(g => g.accounts.map(a => a.id)),
+    [low, mid, high, claude, missing].map(a => a.id),
+  );
+  // Disabled Claude readback falls to the end like missing readings.
+  assert.deepEqual(
+    sortGroupsByShort(base, 'short-most', { now, claudeUsageEnabled: false }).flatMap(g => g.accounts.map(a => a.id)),
+    [high, mid, low, missing, claude].map(a => a.id),
+  );
+});
+
+test('dashboard quota cells surface failure reasons and reset urgency icons while Meter matches 5-level quota classes', t => {
+  const root = temporary(t), now = Date.now();
+  setLocale('ko');
+  t.after(() => setLocale('en'));
+  const failed = account(root, { name: 'Failed', provider: 'codex' });
+  failed.usage.error = 'HTTP 429 Too Many Requests';
+  const soon = account(root, { name: 'Soon', provider: 'codex' });
+  soon.usage.updatedAt = now;
+  soon.usage.windows = [{ key: 'codex:primary:300', label: '5시간', usedPercent: 30, resetsAt: now + 20 * 60_000 }];
+  const table = renderToStaticMarkup(createElement(DashboardAccounts, {
+    accounts: [failed, soon], active: {}, now, busy: false, claudeUsageEnabled: true, sessions: [],
+    select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {},
+  }));
+  assert.match(table, /5시간 열 정렬/);
+  assert.match(table, /title="HTTP 429 Too Many Requests"/);
+  assert.match(table, /class="reset-soon"[^>]*><svg/);
+  assert.match(renderToStaticMarkup(createElement(Quota, {
+    window: { key: 'five_hour', label: '5시간', usedPercent: 50, resetsAt: now + 5 * 60_000 }, now,
+  })), /class="reset-imminent"[^>]*><svg/);
+  for (const [used, level] of [[95, 'empty'], [70, 'low'], [50, 'half'], [30, 'good'], [5, 'full']] as const) {
+    assert.equal(quotaLevel(100 - used), level);
+    const html = renderToStaticMarkup(createElement(Meter, {
+      window: { key: 'five_hour', label: '5시간', usedPercent: used, resetsAt: now + 3600_000 },
+      label: '5시간', now,
+    }));
+    assert.ok(html.includes(`class="quota-${level}"`), `expected quota-${level} in ${html}`);
+    if (level === 'half') assert.ok(html.includes('quota-mid quota-half'));
+  }
+});
+
+test('cachedDateFormat and cachedCollator cache instances by locale and options', () => {
+  try {
+    setLocale('en');
+    const a = cachedDateFormat({ month: 'short', day: 'numeric' });
+    const b = cachedDateFormat({ month: 'short', day: 'numeric' });
+    const c = cachedDateFormat({ hour: '2-digit', minute: '2-digit' });
+    assert.equal(a, b);
+    assert.notEqual(a, c);
+    const colA = cachedCollator({ numeric: true });
+    const colB = cachedCollator({ numeric: true });
+    assert.equal(colA, colB);
+    setLocale('ko');
+    const d = cachedDateFormat({ month: 'short', day: 'numeric' });
+    assert.notEqual(a, d);
+    const colC = cachedCollator({ numeric: true });
+    assert.notEqual(colA, colC);
+  } finally {
+    setLocale('en');
+  }
+});
+
+test('dashboard puts timezone outside summary, explains Fable, uses urgency icon class, and puts running resume first', t => {
+  const root = temporary(t), now = Date.now();
+  setLocale('ko');
+  t.after(() => setLocale('en'));
+  const runningAccount = account(root, { name: 'Alpha', provider: 'claude' });
+  runningAccount.usage.updatedAt = now;
+  runningAccount.usage.windows = [{ key: 'five_hour', label: '5시간', usedPercent: 30, resetsAt: now + 5 * 60_000 }];
+  const stoppedAccount = account(root, { name: 'Beta', provider: 'codex' });
+  const runningSession: ManagedSession = { id: 'run-1', kind: 'work', name: 'Live', accountId: runningAccount.id, provider: 'claude', state: 'idle', startedAt: now, cwd: root, nativeId: null, transcript: null };
+  const stoppedSession: ManagedSession = { id: 'stop-1', kind: 'work', name: 'Old', accountId: stoppedAccount.id, provider: 'codex', state: 'stopped', startedAt: now, cwd: root, nativeId: null, transcript: null };
+  const html = renderToStaticMarkup(createElement(DashboardAccounts, {
+    accounts: [runningAccount, stoppedAccount], active: {}, now, busy: false, claudeUsageEnabled: true,
+    sessions: [runningSession, stoppedSession],
+    select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {},
+  }));
+  assert.ok(!/<summary[^>]*>[^]*?quota-timezone[^]*?<\/summary>/.test(html), 'timezone should be outside <summary>');
+  assert.match(html, /class="quota-timezone"/);
+  assert.match(html, /<th scope="col" title="[^"]*추가 한도[^"]*">[^]*?Fable[^]*?<\/th>/);
+  assert.match(html, /class="icon quota-urgency-icon"/);
+  const rows = html.split('<tr role="row"').slice(1);
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0].indexOf('이어가기') < rows[0].indexOf('새 작업'), 'running session should place 이어가기 before 새 작업');
+  assert.ok(rows[1].indexOf('새 작업') < rows[1].indexOf('이어가기'), 'stopped session should keep 새 작업 before 이어가기');
+});

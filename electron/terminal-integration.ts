@@ -1,0 +1,700 @@
+import { shellQuote } from '../shared/shell-quote';
+import { constants, accessSync, existsSync, mkdirSync, statSync, realpathSync, openSync, readSync, closeSync, fstatSync, lstatSync } from 'node:fs';
+import { dirname, join, basename, resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { createHash } from 'node:crypto';
+import * as z from 'zod';
+import { entry, managedContent, editIntegrationFiles, assertTerminalRecoveryReady, recoverIntegrationTransactions, inspectIntegrationRecovery, integrationRecoveryRecord, verifyIntegrationRecoverySources, markIntegrationRecoveryResolved, bindLegacyIntegrationVolumes, integrationConfigIdentity, integrationFileBytes, integrationProfileBytes, terminalFilesBinary, TerminalFileNative, type FileEdit, type IntegrationFileReceipt, type TerminalFileCheckpoint, type TerminalFileStamp } from './integration-files';
+import type { Account, Provider, TerminalIntegrationStatus, TerminalShell } from '../shared/types';
+import { StateFileWriter, StatePublicationError } from './state-file';
+import { directoryIdentity } from './file-publication';
+import { filesystemIdentityMatches, stableDirectoryIdentity, volumeIdentitySchema } from './volume-identity';
+import type { Stats } from 'node:fs';
+import { terminalRecoveryMessage } from './integration-files';
+import { ReadonlyStatus } from './readonly-status';
+import { TerminalRouting, RoutePublicationError, type RouteRevisions, terminalRoutingFile, terminalRoutingSelection, launcherEntryFile, nativeCliExecutor } from './terminal-routing';
+
+const start = '# >>> SwapDesk terminal integration >>>';
+const end = '# <<< SwapDesk terminal integration <<<';
+const unreadableConfig = '터미널 연동 설정을 읽을 수 없습니다. 원본 파일을 보존하고 확인하세요.';
+const marker = '# SwapDesk managed CLI launcher';
+const shells: TerminalShell[] = ['zsh', 'bash', 'fish'];
+const launcherFilesystem = (process.getBuiltinModule?.('original-fs') as typeof import('node:fs') | undefined) ?? { accessSync, statSync, lstatSync };
+export { shellQuote } from '../shared/shell-quote';
+const profileSchema = z.object({
+  shell: z.enum(shells), path: z.string().min(1), block: z.string().min(1), eol: z.enum(['\n', '\r\n']).optional(), trailingEol: z.boolean().optional(),
+  separator: z.object({ prefixLength: z.number().int().nonnegative(), prefixDigest: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional(),
+  createdIdentity: z.object({ dev: z.string().regex(/^\d+$/), ino: z.string().regex(/^\d+$/), volume: volumeIdentitySchema.optional() }).strict().optional(),
+}).strict();
+const configSchema = z.object({ version: z.literal(1), home: z.string(), stateFile: z.string(), runtime: z.string(), entry: z.string(),
+  providers: z.partialRecord(z.enum(['claude', 'codex']), z.string()), profiles: z.array(profileSchema),
+  launchers: z.partialRecord(z.enum(['claude', 'codex']), z.string()), warning: z.string().optional(), transactionId: z.string().uuid().optional(),
+  launcherIdentities: z.partialRecord(z.enum(['claude', 'codex']), z.object({ dev: z.string().regex(/^\d+$/), ino: z.string().regex(/^\d+$/), volume: volumeIdentitySchema.optional() }).strict()).optional(),
+}).strict();
+type Profile = z.infer<typeof profileSchema>;
+type Config = z.infer<typeof configSchema>;
+type InstallCheck = () => Promise<{ providers: Partial<Record<Provider, string>>; automatic: readonly Provider[]; enabled: readonly Provider[] }>;
+const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
+const sameStamp = (a: TerminalFileStamp | null, b: TerminalFileStamp | null) => a === null ? b === null : !!b && filesystemIdentityMatches(a, b) && a.digest === b.digest && a.metadata === b.metadata && a.mode === b.mode && a.ctimeNs === b.ctimeNs && a.nlink === b.nlink;
+const blockChanged = () => new Error('직접 변경한 터미널 연동 설정이 있어 자동 수정하지 않았습니다.');
+function ownedRange(bytes: Buffer, profile?: Profile) {
+  const starts: number[] = [], ends: number[] = [];
+  for (let offset = 0; offset < bytes.length;) {
+    const newline = bytes.indexOf(10, offset), limit = newline < 0 ? bytes.length : newline;
+    const begin = offset === 0 && bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? 3 : offset;
+    const contentEnd = limit > begin && bytes[limit - 1] === 13 ? limit - 1 : limit, line = bytes.subarray(begin, contentEnd);
+    if (line.equals(Buffer.from(start))) starts.push(begin);
+    if (line.equals(Buffer.from(end))) ends.push(contentEnd);
+    offset = newline < 0 ? bytes.length : newline + 1;
+  }
+  if (!starts.length && !ends.length) return;
+  if (starts.length !== 1 || ends.length !== 1 || starts[0] >= ends[0] || !profile || !bytes.subarray(starts[0], ends[0]).equals(Buffer.from(profile.block))) throw blockChanged();
+  return { start: starts[0], end: ends[0] };
+}
+function laterPathEdit(bytes: Buffer, offset: number) {
+  const suffix = bytes.subarray(offset).toString('utf8');
+  // Only flag recognizable shell statements. A plain append leaves the
+  // current search order intact and needs no change to the user's file.
+  const assignment = /(?:^|[;&|])\s*(?:(?:then|do)\s+)?(?:(?:export|declare|typeset)\s+(?:-\w+\s+)*)?(?:PATH=(?!"?\$(?:PATH|\{PATH\})"?(?::|\s|$))|path=\()/;
+  const fish = /(?:^|[;&|])\s*(?:set(?:env)?\s+(?:-\w+\s+)*PATH\b|fish_add_path\b)/;
+  return suffix.split('\n').some(line => !/^\s*#/.test(line) && (assignment.test(line) || fish.test(line)));
+}
+function activationBlock(activation: string) {
+  return [start, activation, end].join('\n');
+}
+function removeBlock(bytes: Buffer, profile: Profile) {
+  const range = ownedRange(bytes, profile);
+  if (!range) return bytes;
+  const eol = Buffer.from(profile.eol ?? '\n');
+  const finish = range.end + (profile.trailingEol && bytes.subarray(range.end, range.end + eol.length).equals(eol) ? eol.length : 0);
+  let begin = range.start;
+  if (profile.separator && !bytes.subarray(finish).length && begin === profile.separator.prefixLength + eol.length
+    && bytes.subarray(begin - eol.length, begin).equals(eol) && hash(bytes.subarray(0, profile.separator.prefixLength)) === profile.separator.prefixDigest) begin -= eol.length;
+  return Buffer.concat([bytes.subarray(0, begin), bytes.subarray(finish)]);
+}
+class TerminalClosingError extends Error { constructor() { super('앱 종료 중에는 터미널 연동을 변경할 수 없습니다.'); } }
+
+const pathConflict = '셸 설정에서 연동 뒤에 실행 경로가 바뀝니다. 해당 셸에 연동을 다시 적용하고 새 터미널에서 실행 경로를 확인하세요.';
+const helperUnavailable = '터미널 연동 실행 파일을 확인하지 못했습니다. 원본 CLI 경로로 실행하고 터미널 연동 파일을 확인하세요.';
+
+export class TerminalIntegration {
+  private readonly writer: StateFileWriter;
+  private storageError?: string;
+  readonly bin: string;
+  readonly configFile: string;
+  private readonly native: TerminalFileNative;
+  private closing = false;
+  private syncing = false;
+  private tail: Promise<void> = Promise.resolve();
+  private readonly pending = new Set<Promise<unknown>>();
+  private readonly statusCache: ReadonlyStatus<TerminalIntegrationStatus>;
+  private confirmedStatus?: TerminalIntegrationStatus;
+  private statusPaths: string[] = [];
+  private retainedPaths: string[] = [];
+  private readonly routing: TerminalRouting;
+  private readonly routingEpoch = { claude: 0, codex: 0 };
+  private preparedHelper?: string | false;
+  private firstHelper?: AbortController;
+  private cachedRouting: 'managed' | 'native' | 'mixed' = 'native';
+  private cachedRoutingByProvider: Record<Provider, 'managed' | 'native'> = { claude: 'native', codex: 'native' };
+  private routingFingerprint?: string;
+  constructor(readonly home: string, readonly directory: string, readonly runtime: string, readonly entry: string, private readonly operations: { native?: TerminalFileNative; checkpoint?: TerminalFileCheckpoint; changed?: () => void } = {}, changed = operations.changed) {
+    this.bin = join(directory, 'bin'); this.configFile = join(directory, 'terminal.json');
+    mkdirSync(directory, { recursive: true, mode: 0o700 }); this.writer = new StateFileWriter(this.configFile);
+    this.routing = new TerminalRouting(directory, operations.native ? join(dirname(operations.native.binary), 'cli-exec') : nativeCliExecutor(entry));
+    this.native = operations.native ?? new TerminalFileNative(terminalFilesBinary(entry));
+    this.statusCache = new ReadonlyStatus(this.directory,
+      () => [this.configFile, this.bin, this.routing.command, ...(['claude', 'codex'] as const).flatMap(provider => [join(this.bin, provider), terminalRoutingFile(this.directory, provider)]), ...shells.flatMap(shell => this.targets(shell)), ...this.statusPaths],
+      [join(this.directory, 'terminal-recovery')], () => this.confirmedStatus = this.inspectStatus(),
+      () => ({ installed: false, registered: this.confirmedStatus?.registered ?? false, shells: [], defaultShell: this.confirmedStatus?.defaultShell ?? 'zsh', bin: this.bin, checking: true }), changed, () => this.retainedPaths, 'adaptive');
+  }
+  private parseConfig(bytes: Buffer): Config {
+    try {
+      const config = configSchema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)));
+      if (config.home !== this.home || config.stateFile !== join(this.directory, 'state.json')) throw new Error();
+      return config;
+    } catch (cause) { throw new Error(unreadableConfig, { cause }); }
+  }
+  private read(): Config {
+    try {
+      if (this.storageError) throw new Error(this.storageError);
+      assertTerminalRecoveryReady(this.directory, this.native.binary, paths => { this.retainedPaths = paths; });
+      const bytes = this.writer.read();
+      if (!bytes) return { version: 1, home: this.home, stateFile: join(this.directory, 'state.json'), runtime: this.runtime, entry: this.entry, providers: {}, profiles: [], launchers: {} };
+      const config = this.parseConfig(bytes);
+      this.statusPaths = config.profiles.map(profile => profile.path);
+      const recovery = join(this.directory, 'terminal-recovery');
+      for (const provider of ['claude', 'codex'] as const) { const identity = config.launcherIdentities?.[provider]; if (identity) config.launcherIdentities![provider] = integrationConfigIdentity(join(this.bin, provider), identity, recovery, this.native.binary); }
+      for (const profile of config.profiles) if (profile.createdIdentity) profile.createdIdentity = integrationConfigIdentity(profile.path, profile.createdIdentity, recovery, this.native.binary);
+      return config;
+    } catch (cause) { throw new Error(unreadableConfig, { cause }); }
+  }
+  private async save(value: Config, expected: Buffer | null, verifyFiles?: () => Promise<void>) {
+    try {
+      const bytes = JSON.stringify(configSchema.parse(value));
+      if (!verifyFiles) this.writer.write(bytes, expected);
+      else await this.writer.writeAsync(bytes, expected, {
+        afterFileSync: verifyFiles,
+        beforeReplace: () => {
+          if (!value.profiles.length) return;
+          for (const provider of ['claude', 'codex'] as const) {
+            if (!this.launcherContent(value, provider)) throw new Error('터미널 실행 파일을 확인하지 못했습니다.');
+            accessSync(join(this.bin, provider), constants.X_OK);
+          }
+        },
+      });
+    }
+    catch (error) { if (error instanceof StatePublicationError && error.publication === 'publication-unknown') this.storageError = error.message; throw error; }
+  }
+  private launcherContent(config: Config, provider: Provider) {
+    const path = join(this.bin, provider), bytes = managedContent(path, config.launchers[provider]), current = entry(path), identity = config.launcherIdentities?.[provider];
+    if (identity && current && !this.ownedIdentity(path, current, identity)) throw new Error('터미널 실행 파일이 교체되었습니다. 사용자 파일을 보존하고 연동 설정을 확인하세요.');
+    return bytes;
+  }
+  private ownedIdentity(path: string, current: Stats, saved: { dev: string; ino: string; volume?: string }) {
+    return filesystemIdentityMatches({ dev: String(current.dev), ino: String(current.ino), ...(saved.volume ? { volume: stableDirectoryIdentity(dirname(path), this.native.binary).volume } : {}) }, saved);
+  }
+  private operation<T>(task: () => Promise<T>) {
+    if (this.closing) return Promise.reject<T>(new TerminalClosingError());
+    const result = this.tail.then(() => { if (this.closing) throw new TerminalClosingError(); return task().finally(() => this.refreshStatus().then(() => {})); });
+    this.tail = result.then(() => {}, () => {}); this.pending.add(result); void result.then(() => this.pending.delete(result), () => this.pending.delete(result)); return result;
+  }
+  async shutdown() { this.closing = true; const routing = this.suspendRouting(); const results = await Promise.allSettled([routing, ...this.pending]); await this.statusCache.close(); await this.native.close(); const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected' && !(result.reason instanceof TerminalClosingError)); if (failures.length) throw new AggregateError(failures.map(result => result.reason), '터미널 연동 저장을 종료하며 복구 상태를 보존했습니다.'); }
+  terminateOwned() { this.closing = true; void this.suspendRouting().catch(() => {}); void this.statusCache.close(); this.native.terminateOwned(); }
+  status(): TerminalIntegrationStatus {
+    this.refreshRouting();
+    const status = this.syncing ? this.statusCache.checking() : this.statusCache.get();
+    const available = typeof this.preparedHelper === 'string' && this.preparedHelper === this.routing.helperStamp();
+    return {
+      ...status, routing: this.cachedRouting, routingByProvider: { ...this.cachedRoutingByProvider },
+      ...(available ? {
+        nativeCommands: { claude: this.nativeCommand('claude'), codex: this.nativeCommand('codex') },
+        nativeDisableCommand: `${shellQuote(this.routing.command)} --disable`,
+      } : this.preparedHelper !== undefined ? { installed: false, error: status.error ?? helperUnavailable } : {}),
+    };
+  }
+  private launcherAvailable() {
+    try { launcherFilesystem.accessSync(this.runtime, constants.X_OK); return launcherFilesystem.statSync(launcherEntryFile(this.entry)).isFile(); } catch { return false; }
+  }
+  private inspectRouting(): { routing: 'managed' | 'native' | 'mixed'; routingByProvider: Record<Provider, 'managed' | 'native'> } {
+    const available = this.launcherAvailable() && this.routing.ownerAlive(), routingByProvider = Object.fromEntries((['claude', 'codex'] as const).map(provider => [provider, terminalRoutingSelection(this.directory, provider) !== 'managed' || !available ? 'native' : 'managed'])) as Record<Provider, 'managed' | 'native'>;
+    const modes = Object.values(routingByProvider);
+    return { routing: modes.every(mode => mode === 'native') ? 'native' : modes.every(mode => mode === 'managed') ? 'managed' : 'mixed', routingByProvider };
+  }
+  routingMode() { return this.inspectRouting().routing; }
+  private refreshRouting() {
+    const fingerprint = [...(['claude', 'codex'] as const).map(provider => terminalRoutingFile(this.directory, provider)), this.runtime, launcherEntryFile(this.entry), join(this.directory, 'terminal-owner')].map(path => {
+      try { const own = launcherFilesystem.lstatSync(path, { throwIfNoEntry: false }); if (!own) return 'missing'; const file = own.isSymbolicLink() ? launcherFilesystem.statSync(path) : own; return `${own.dev}:${own.ino}:${file.dev}:${file.ino}:${file.size}:${file.mode}:${file.mtimeMs}:${file.ctimeMs}`; } catch { return 'unavailable'; }
+    }).join('|');
+    if (fingerprint !== this.routingFingerprint) { const state = this.inspectRouting(); this.cachedRouting = state.routing; this.cachedRoutingByProvider = state.routingByProvider; this.routingFingerprint = fingerprint; }
+  }
+  nativeCommand(provider: Provider) { return `${shellQuote(this.routing.command)} ${provider}`; }
+  activeRuns() { return this.routing.activeRuns(); }
+  pruneRuns() { return this.routing.pruneRuns(); }
+  inspectRuns() { return this.routing.inspectRuns(); }
+  holdManagedLaunches() { return this.routing.holdManagedLaunches(); }
+  prepareNative(providers: Partial<Record<Provider, string>> = {}, automatic?: readonly Provider[], selected?: readonly Provider[], revisions?: RouteRevisions) {
+    try {
+      this.binGuard()();
+      this.preparedHelper = this.routing.prepare(providers, undefined, automatic, selected, revisions);
+      this.refreshRouting();
+    } catch (cause) {
+      this.preparedHelper = false;
+      if (cause instanceof SyntaxError || cause instanceof z.ZodError) throw new Error(helperUnavailable, { cause });
+      throw cause;
+    }
+  }
+  private supersede(providers: readonly Provider[] = ['claude', 'codex']) {
+    for (const provider of providers) this.routingEpoch[provider]++;
+  }
+  private async suspendRouting() { this.firstHelper?.abort(new TerminalClosingError()); this.supersede(); this.routing.suspend(); this.refreshRouting(); this.statusCache.invalidate(); }
+  async nativeRouting(providers?: Provider[]) { this.supersede(providers); this.routing.setMode('native', providers); this.refreshRouting(); this.statusCache.invalidate(); }
+  select(provider: Provider, persistSelection: () => void, validateCli?: () => Promise<void>) {
+    const epoch = ++this.routingEpoch[provider], previousRoute = this.routing.revision(provider);
+    const assertCurrent = () => {
+      if (this.closing) throw new TerminalClosingError();
+      if (epoch !== this.routingEpoch[provider]) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+    };
+    return this.operation(async () => {
+      assertCurrent();
+      const config = this.read(), installed = config.profiles.length > 0;
+      if (installed) {
+        const checkBin = this.binGuard();
+        const checkInstallation = (current: Config) => {
+          checkBin();
+          if (!this.launcherAvailable()) throw new Error('앱의 CLI 실행 도구를 찾지 못했습니다. 앱을 다시 설치하세요.');
+          const overridden = new Set<TerminalShell>();
+          const available = this.installedShells(current, overridden);
+          if (overridden.size) throw new Error(pathConflict);
+          if (!available.length || !this.launcherContent(current, provider)) throw blockChanged();
+          accessSync(join(this.bin, provider), constants.X_OK);
+        };
+        checkInstallation(config);
+        if (validateCli) await validateCli();
+        assertCurrent();
+        if (this.routing.revision(provider) !== previousRoute) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+        if (validateCli) checkInstallation(this.read());
+        this.prepareNative({}, undefined, []); this.routing.claimOwner();
+      }
+      assertCurrent(); persistSelection(); assertCurrent();
+      if (installed) {
+        if (this.routing.revision(provider) !== previousRoute) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+        this.routing.setMode('managed', [provider], { [provider]: previousRoute }); this.refreshRouting();
+      }
+    }).then(() => { assertCurrent(); });
+  }
+  assertReadyForUpdate() {
+    if (this.storageError) throw new Error(this.storageError);
+    try { assertTerminalRecoveryReady(this.directory, this.native.binary); }
+    catch (error) {
+      void this.refreshStatus().catch(() => {});
+      throw error;
+    }
+  }
+  async refreshStatus(): Promise<TerminalIntegrationStatus> {
+    if (this.syncing) return this.statusCache.checking();
+    // A draining transaction still needs its final readback, even if it never had a subscriber.
+    const status = await this.statusCache.refresh(true, { subscribe: !this.closing });
+    return this.syncing ? this.statusCache.checking() : status;
+  }
+  private installedShells(config: Config, overridden = new Set<TerminalShell>()) {
+    return shells.filter(shell => config.profiles.some(p => p.shell === shell) && this.targets(shell).every(path => {
+      const profile = config.profiles.find(p => p.shell === shell && p.path === path);
+      if (!profile) return false;
+      const bytes = integrationProfileBytes(path);
+      const range = bytes && ownedRange(bytes, profile);
+      if (!bytes || !range) return false;
+      if (laterPathEdit(bytes, range.end)) { overridden.add(shell); return false; }
+      return true;
+    }));
+  }
+  private inspectStatus(): TerminalIntegrationStatus {
+    this.refreshRouting();
+    const defaultShell = basename(process.env.SHELL ?? 'zsh');
+    let registered = false;
+    try {
+      const config = this.read();
+      registered = config.profiles.length > 0;
+      this.binGuard()();
+      const overridden = new Set<TerminalShell>();
+      const installedShells = this.installedShells(config, overridden);
+      const ready = config.profiles.length > 0 && (['claude', 'codex'] as const).every(p => { const path = join(this.bin, p); if (!this.launcherContent(config, p)) return false; try { accessSync(path, constants.X_OK); return true; } catch { return false; } });
+      const installed = ready && installedShells.length > 0 && !overridden.size;
+      const error = overridden.size ? pathConflict : registered && !installed ? '연동 파일이 변경됐습니다. 원본을 확인한 뒤 다시 적용하거나 연동을 끄세요.' : config.warning;
+      return { installed, registered, shells: installedShells, ...(overridden.size ? { pathConflicts: [...overridden] } : {}), defaultShell: shells.includes(defaultShell as TerminalShell) ? defaultShell as TerminalShell : 'zsh', bin: this.bin, ...(error ? { error } : {}) };
+    } catch (error) {
+      let recoveryRequired = false;
+      try { assertTerminalRecoveryReady(this.directory, this.native.binary); } catch { recoveryRequired = true; }
+      if (!registered) { try { const bytes = this.writer.read(); if (bytes) registered = configSchema.parse(JSON.parse(bytes.toString('utf8'))).profiles.length > 0; } catch {} }
+      return { installed: false, registered, shells: [], defaultShell: 'zsh', bin: this.bin, error: recoveryRequired ? terminalRecoveryMessage : (error as Error).message, ...(recoveryRequired ? { recoveryRequired } : {}) };
+    }
+  }
+  sync(providers: Partial<Record<Provider, string>>, automatic?: readonly Provider[]) {
+    return this.operation(async () => {
+      // A live journal is not a recovery request. operation() forces a readback on either outcome.
+      this.syncing = true;
+      try { await this.performSync(providers, automatic); }
+      finally { this.syncing = false; }
+    });
+  }
+  private async performSync(providers: Partial<Record<Provider, string>>, automatic?: readonly Provider[]) {
+    if (!entry(this.bin) && !entry(this.configFile) && !this.routing.revision('claude') && !this.routing.revision('codex')) {
+      // Only the first setup can pause between the helper and each route.
+      // A newer selection or a replacement owns its revision across turns.
+      const epoch = { ...this.routingEpoch }, revisions = { claude: '', codex: '' };
+      const check = this.binGuard();
+      if (entry(this.routing.receipt)) this.prepareNative({}, undefined, []);
+      else {
+        const first = this.firstHelper = new AbortController();
+        try {
+          check();
+          // The helper has no account or routing choice. A new selection
+          // still wins the revision check before either route can change.
+          const prepared = await this.routing.prepareFirstHelper(() => {
+            if (this.closing) throw new TerminalClosingError();
+            check();
+            if (entry(this.configFile)) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+          }, first.signal);
+          if (prepared !== this.routing.helperStamp()) throw new Error(helperUnavailable);
+          this.preparedHelper = prepared;
+          this.refreshRouting();
+        } catch (cause) {
+          if (cause instanceof StatePublicationError && cause.publication === 'not-published' && cause.cause instanceof TerminalClosingError) throw cause.cause;
+          if (!this.preparedHelper || this.preparedHelper !== this.routing.helperStamp()) this.preparedHelper = false;
+          if (cause instanceof SyntaxError || cause instanceof z.ZodError) throw new Error(helperUnavailable, { cause });
+          throw cause;
+        } finally { this.firstHelper = undefined; }
+      }
+      check();
+      const stamp = this.preparedHelper;
+      let failure: RoutePublicationError | undefined;
+      for (const provider of ['claude', 'codex'] as const) {
+        if (!failure) {
+          await nextTurn(); await nextTurn();
+          if (this.closing) throw new TerminalClosingError();
+          check();
+          if (!stamp || stamp !== this.routing.helperStamp()) throw new Error(helperUnavailable);
+          if (entry(this.configFile) || epoch.claude !== this.routingEpoch.claude || epoch.codex !== this.routingEpoch.codex ||
+              revisions.claude !== this.routing.revision('claude') || revisions.codex !== this.routing.revision('codex')) {
+            throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+          }
+        }
+        try { this.prepareNative(providers, automatic, [provider], revisions); }
+        catch (error) {
+          // As in a normal refresh, a provider failure must not skip its peer.
+          if (!(error instanceof RoutePublicationError)) throw error;
+          if (failure) throw new RoutePublicationError(failure.message + '\n' + error.message);
+          failure = error;
+        }
+      }
+      if (failure) { this.preparedHelper = false; throw failure; }
+    } else this.prepareNative(providers, automatic);
+    await this.routing.pruneRuns(true);
+    await recoverIntegrationTransactions(join(this.directory, 'terminal-recovery'), this.native);
+    this.storageError = undefined;
+    if (!existsSync(this.configFile)) return;
+    const config = this.read();
+    let changed = config.runtime !== this.runtime || config.entry !== this.entry
+      || (['claude', 'codex'] as const).some(provider => config.providers[provider] !== providers[provider]);
+    config.providers = providers; config.runtime = this.runtime; config.entry = this.entry;
+    const edits: FileEdit[] = [];
+    this.binGuard()();
+    for (const provider of ['claude', 'codex'] as const) {
+      const path = join(this.bin, provider);
+      const content = this.launcherContent(config, provider);
+      if (!config.launchers[provider]) continue;
+      const expected = config.launchers[provider];
+      if (!content) throw new Error('터미널 실행 파일이 변경되었습니다. 연동 설정을 확인하세요.');
+      config.launchers[provider] = this.launcher(provider);
+      changed ||= expected !== config.launchers[provider] || (statSync(path).mode & 0o777) !== 0o700;
+      edits.push({ path, content: config.launchers[provider]!, mode: 0o700, managed: true, expected, expectedIdentity: config.launcherIdentities?.[provider] });
+    }
+    for (const profile of config.profiles) {
+      const legacy = profile.shell === 'fish' ? `fish_add_path --path --prepend --move ${shellQuote(this.bin)}` : `export PATH=${shellQuote(this.bin)}:"$PATH"\nhash -r`;
+      const block = activationBlock(this.activation(profile.shell));
+      if (profile.block === block) continue;
+      const saved = profile.block.replaceAll('\r\n', '\n');
+      if (saved !== activationBlock(legacy) && saved !== activationBlock(this.activation(profile.shell, true)) && saved !== block) continue;
+      const current = entry(profile.path);
+      if (!current && !this.targets(profile.shell).includes(profile.path)) continue;
+      const ownedCreated = !!profile.createdIdentity && !!current?.isFile() && this.ownedIdentity(profile.path, current, profile.createdIdentity);
+      changed = true;
+      const prior = { ...profile };
+      edits.push({ path: profile.path, ownedCreated, transform: bytes => {
+        const range = bytes && ownedRange(bytes, prior);
+        if (!range || !bytes) throw blockChanged();
+        profile.block = block;
+        return Buffer.concat([bytes.subarray(0, range.start), Buffer.from(profile.block), bytes.subarray(range.end)]);
+      } });
+    }
+    if (!changed) { for (const edit of edits) accessSync(edit.path, constants.X_OK); }
+    else await this.editFiles(edits, config, files => this.recordCreatedProfiles(config, files));
+    if (this.closing) throw new TerminalClosingError();
+    if (config.profiles.length && this.launcherAvailable() && this.installedShells(config).length) this.routing.claimOwner();
+    const suspended = this.routing.suspendedProviders();
+    if (suspended.length && config.profiles.length && this.launcherAvailable()) {
+      if (!this.installedShells(config).length) throw blockChanged();
+      this.routing.restore(suspended.filter(provider => !!config.launchers[provider])); this.refreshRouting();
+    }
+  }
+  private invocationArgs(provider: Provider) {
+    return `${shellQuote(this.runtime)} ${shellQuote(this.entry)} ${shellQuote(this.configFile)} ${provider}`;
+  }
+  private invocation(provider: Provider) {
+    return `ELECTRON_RUN_AS_NODE=1 ${this.invocationArgs(provider)}`;
+  }
+  private hasVerifiedDispatcher(): boolean {
+    if (typeof this.preparedHelper !== 'string') return false;
+    try {
+      if (this.preparedHelper !== this.routing.helperStamp()) return false;
+      accessSync(this.routing.command, constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  private dispatchInvocation(provider: Provider) {
+    if (this.hasVerifiedDispatcher()) {
+      return `${shellQuote(this.routing.command)} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(this.entry)} ${shellQuote(this.configFile)}`;
+    }
+    return this.invocation(provider);
+  }
+  private launcher(provider: Provider) {
+    const escape = shellQuote(this.routing.command);
+    return `#!/bin/sh\n${marker}
+if [ "\${SWAPDESK_NATIVE_PID:-}" = "$$" ]; then printf '%s\\n' 'SwapDesk: recursive native CLI shim refused.' >&2; exit 126; fi
+if [ ! -x ${escape} ]; then printf '%s\\n' 'SwapDesk: native helper unavailable. Use the original CLI path in terminal settings.' >&2; exit 126; fi
+exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(this.entry)} ${shellQuote(this.configFile)} "$@"
+`;
+  }
+  activation(shell: TerminalShell, previous = false) {
+    const command = shellQuote(this.routing.command), bin = shellQuote(this.bin), necessary = `${command} --path-needed`, clean = `${command} --clean-path ${bin}`;
+    if (!previous) {
+      const path = `${command} --activation-path ${bin}`;
+      return shell === 'fish'
+        ? `if test -x ${command}\n  set -l _swapdesk_path (${path}); and set -gx PATH (string split -- : "$_swapdesk_path")\nend`
+        : `if [ -x ${command} ] && _swapdesk_path="$(${path})"; then\n  export PATH="$_swapdesk_path"\n  unset _swapdesk_path\nfi\nhash -r`;
+    }
+    return shell === 'fish'
+      ? `if ${necessary} 2>/dev/null\n  fish_add_path --path --prepend --move ${bin}\nelse if test -x ${command}\n  set -l _swapdesk_clean (${clean}); and set -gx PATH (string split -- : "$_swapdesk_clean")\nend`
+      : `if ${necessary} 2>/dev/null; then\n  export PATH=${bin}:"$PATH"\nelif [ -x ${command} ] && _swapdesk_clean="$(${clean})"; then\n  export PATH="$_swapdesk_clean"\n  unset _swapdesk_clean\nfi\nhash -r`;
+  }
+  private targets(shell: TerminalShell) {
+    if (shell === 'fish') return [join(this.home === homedir() ? process.env.XDG_CONFIG_HOME || join(this.home, '.config') : join(this.home, '.config'), 'fish/conf.d/swapdesk.fish')];
+    if (shell === 'bash') return [join(this.home, '.bashrc'), ['.bash_profile', '.bash_login', '.profile'].map(name => join(this.home, name)).find(path => entry(path)) ?? join(this.home, '.bash_profile')];
+    return [join(this.home === homedir() ? process.env.ZDOTDIR || this.home : this.home, '.zshrc')];
+  }
+  private binGuard(create = false) {
+    if (create) mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    if (!entry(this.directory)) return () => { if (entry(this.directory)) throw new Error('터미널 연동 폴더가 변경되었습니다.'); };
+    const root = realpathSync(this.directory), rootIdentity = statSync(this.directory), initial = entry(this.bin);
+    if (initial && (!initial.isDirectory() || initial.isSymbolicLink() || realpathSync(this.bin) !== join(root, 'bin'))) throw new Error('터미널 실행 파일 폴더가 변경되었습니다. 연동 설정을 확인하세요.');
+    let identity = initial;
+    return () => {
+      const currentRoot = statSync(this.directory);
+      if (realpathSync(this.directory) !== root || currentRoot.dev !== rootIdentity.dev || currentRoot.ino !== rootIdentity.ino) throw new Error('터미널 연동 폴더가 변경되었습니다.');
+      const current = entry(this.bin);
+      if (current && (!current.isDirectory() || current.isSymbolicLink() || realpathSync(this.bin) !== join(root, 'bin'))) throw new Error('터미널 실행 파일 폴더가 변경되었습니다.');
+      if (identity && (!current || current.dev !== identity.dev || current.ino !== identity.ino)) throw new Error('터미널 실행 파일 폴더가 변경되었습니다.');
+      identity ??= current;
+    };
+  }
+  private async editFiles(edits: FileEdit[], config: Config, prepare?: (files: IntegrationFileReceipt[]) => void, resolution?: { id: string; revision: string; action: 'restore-original' | 'keep-current'; sources: Array<{ path: string; file: TerminalFileStamp }> }, verifySources?: () => Promise<void>, configSelection?: { bytes: Buffer | null; file: TerminalFileStamp | null }) {
+    const oldConfig = configSelection ? configSelection.bytes : this.writer.read(), configParent = directoryIdentity(dirname(this.configFile));
+    const verifyConfig = async () => { if (configSelection && !sameStamp(await this.native.inspect(configParent, this.configFile), configSelection.file)) throw new Error('검사 후 터미널 연동 설정이 변경되었습니다. 다시 검사하세요.'); };
+    await editIntegrationFiles(edits, this.binGuard(true), () => {}, join(this.directory, 'terminal-recovery'), {
+      configFile: this.configFile, oldConfig, native: this.native, checkpoint: this.operations.checkpoint, resolution, verifySources: async () => { await verifyConfig(); await verifySources?.(); },
+      prepare: (files, id) => { prepare?.(files); config.transactionId = id; config.launcherIdentities = {}; for (const provider of ['claude', 'codex'] as const) { const file = files.find(file => file.aliases.includes(join(this.bin, provider))); if (file) config.launcherIdentities[provider] = { dev: file.dev, ino: file.ino, volume: file.volume }; } return Buffer.from(JSON.stringify(configSchema.parse(config))); },
+      publish: (bytes, verifyFiles) => this.save(configSchema.parse(JSON.parse(bytes.toString('utf8'))), oldConfig, verifyFiles),
+    });
+  }
+  install(shell: TerminalShell, providers: Partial<Record<Provider, string>> | InstallCheck, automatic?: readonly Provider[], enabled: readonly Provider[] = ['claude', 'codex']) {
+    const services = ['claude', 'codex'] as const;
+    this.supersede();
+    const epoch = { ...this.routingEpoch };
+    const superseded = (provider: Provider) => epoch[provider] !== this.routingEpoch[provider];
+    const revisions = { claude: this.routing.revision('claude'), codex: this.routing.revision('codex') };
+    const assertCurrent = () => {
+      if (this.closing) throw new TerminalClosingError();
+      if (services.every(superseded)) throw new Error('터미널 실행 방식이 변경되어 연동을 켜지 못했습니다. 터미널 연동을 다시 적용하세요.');
+    };
+    return this.operation(async () => {
+      assertCurrent();
+      const checked = typeof providers === 'function' ? await providers() : { providers, automatic, enabled };
+      assertCurrent();
+      this.prepareNative(checked.providers, checked.automatic, undefined, revisions);
+      const first = await this.performInstall(shell, checked.providers); assertCurrent();
+      this.routing.claimOwner();
+      if (first) {
+        for (const provider of services) {
+          if (superseded(provider) || this.routing.revision(provider) !== revisions[provider]) continue;
+          this.routing.setMode(checked.enabled.includes(provider) ? 'managed' : 'native', [provider], revisions);
+        }
+      } else {
+        const suspended = this.routing.suspendedProviders().filter(provider => !superseded(provider));
+        if (suspended.length) this.routing.restore(suspended);
+      }
+      this.refreshRouting();
+    }).then(() => { assertCurrent(); });
+  }
+  private async performInstall(shell: TerminalShell, providers: Partial<Record<Provider, string>>) {
+    await recoverIntegrationTransactions(join(this.directory, 'terminal-recovery'), this.native);
+    this.storageError = undefined;
+    if (!this.launcherAvailable()) throw new Error('앱의 CLI 실행 도구를 찾지 못했습니다. 앱을 다시 설치하세요.');
+    const config = this.read(), first = config.profiles.length === 0, activation = this.activation(shell);
+    const targets = this.targets(shell);
+    config.profiles = config.profiles.filter(profile => profile.shell !== shell || targets.includes(profile.path) || entry(profile.path));
+    this.binGuard()();
+    const edits: FileEdit[] = targets.map(path => {
+      const previous = config.profiles.find(p => p.path === path);
+      const initial = entry(path), ownedCreated = !!previous?.createdIdentity && !!initial?.isFile() && this.ownedIdentity(path, initial, previous.createdIdentity);
+      return { path, ownedCreated, transform: bytes => {
+        const original = bytes ?? Buffer.alloc(0), range = ownedRange(original, previous);
+        const move = !!range && laterPathEdit(original, range.end);
+        const eol = !move && previous?.eol || '\n';
+        const block = activationBlock(activation), blockBytes = Buffer.from(block), eolBytes = Buffer.from(eol);
+        const current = entry(path), retainedIdentity = previous?.createdIdentity && current?.isFile() && this.ownedIdentity(path, current, previous.createdIdentity) ? previous.createdIdentity : undefined;
+        const profile: Profile = { shell, path, block, eol, trailingEol: true, ...(retainedIdentity ? { createdIdentity: retainedIdentity } : {}) };
+        let result: Buffer;
+        if (range && !move) {
+          const oldEol = Buffer.from(previous!.eol ?? '\n'), ownsTrailing = !!previous!.trailingEol && original.subarray(range.end, range.end + oldEol.length).equals(oldEol);
+          profile.trailingEol = ownsTrailing;
+          if (previous!.separator) profile.separator = previous!.separator;
+          result = Buffer.concat([original.subarray(0, range.start), blockBytes, ...(ownsTrailing ? [eolBytes] : []), original.subarray(range.end + (ownsTrailing ? oldEol.length : 0))]);
+        } else {
+          const prefix = move ? removeBlock(original, previous!) : original;
+          const needsSeparator = prefix.length > 0 && prefix.at(-1) !== 10;
+          if (needsSeparator) profile.separator = { prefixLength: prefix.length, prefixDigest: hash(prefix) };
+          result = Buffer.concat([prefix, ...(needsSeparator ? [eolBytes] : []), blockBytes, eolBytes]);
+        }
+        if (previous) config.profiles[config.profiles.indexOf(previous)] = profile;
+        else config.profiles.push(profile);
+        return result;
+      } };
+    });
+    for (const provider of ['claude', 'codex'] as const) {
+      this.launcherContent(config, provider);
+    }
+    config.providers = providers; config.runtime = this.runtime; config.entry = this.entry;
+    const launcherEdits = (['claude', 'codex'] as const).map(provider => { const expected = config.launchers[provider]; config.launchers[provider] = this.launcher(provider); return { path: join(this.bin, provider), content: config.launchers[provider]!, mode: 0o700, managed: true, expected, expectedIdentity: config.launcherIdentities?.[provider] }; });
+    config.warning = undefined;
+    await this.editFiles([...launcherEdits, ...edits], config, files => this.recordCreatedProfiles(config, files));
+    return first;
+  }
+  private recordCreatedProfiles(config: Config, files: IntegrationFileReceipt[]) {
+    for (const profile of config.profiles) {
+      const file = files.find(file => file.created && file.aliases.includes(profile.path));
+      if (file) profile.createdIdentity = { dev: file.dev, ino: file.ino, volume: file.volume };
+    }
+  }
+  uninstall() { return this.operation(() => this.performUninstall()); }
+  private async performUninstall() {
+    await this.nativeRouting();
+    await recoverIntegrationTransactions(join(this.directory, 'terminal-recovery'), this.native);
+    this.storageError = undefined;
+    const config = this.read();
+    this.binGuard()();
+    const cleanupPaths = new Set(shells.flatMap(shell => this.targets(shell)));
+    const edits: FileEdit[] = config.profiles.map(profile => ({ path: profile.path, transform: bytes => {
+      if (bytes === null) return null;
+      const content = removeBlock(bytes, profile), current = entry(profile.path);
+      return !content.length && cleanupPaths.has(profile.path) && profile.createdIdentity && current?.isFile() && this.ownedIdentity(profile.path, current, profile.createdIdentity) ? null : content;
+    } }));
+    for (const provider of ['claude', 'codex'] as const) {
+      this.launcherContent(config, provider);
+    }
+    const launcherEdits = (['claude', 'codex'] as const).map(provider => ({ path: join(this.bin, provider), content: null, managed: true, expected: config.launchers[provider], expectedIdentity: config.launcherIdentities?.[provider] }));
+    config.warning = config.profiles.some(p => p.eol === undefined) ? '이전 셸 연동의 원래 파일과 구분 줄을 확인할 수 없어 보존했습니다. Bash 시작 파일을 확인하세요.' : undefined;
+    config.profiles = []; config.launchers = {};
+    await this.editFiles([...edits, ...launcherEdits], config);
+  }
+  private inspectRecovery(recovery: string) {
+    return inspectIntegrationRecovery(recovery, this.native, (transaction, config, record) => {
+      let candidate: Config;
+      try { candidate = this.recoveryConfig(config, record); }
+      catch {
+        transaction.error = unreadableConfig;
+        transaction.recoverable = false;
+        transaction.choices = [];
+        return;
+      }
+      // An interrupted uninstall may already have restored a launcher.
+      // Keeping these files cannot satisfy a config that requires its absence.
+      for (const provider of ['claude', 'codex'] as const) {
+        if (candidate.launchers[provider] === undefined && entry(join(this.bin, provider))) {
+          transaction.choices = ['restore-original'];
+          break;
+        }
+      }
+    });
+  }
+  private recoveryConfig(config: Buffer | null, record: ReturnType<typeof integrationRecoveryRecord>) {
+    const previous = record.intent.oldConfig;
+    if (config && !(previous && config.equals(Buffer.from(previous.bytes, 'base64')))) return this.parseConfig(config);
+    return this.parseConfig(Buffer.from(record.prepared!.candidateConfig.bytes, 'base64'));
+  }
+  recoveryInspect() { return this.operation(() => this.inspectRecovery(join(this.directory, 'terminal-recovery'))); }
+  recoveryResolve(id: string, revision: string, action: 'restore-original' | 'keep-current') { return this.operation(() => this.performRecoveryResolve(id, revision, action)); }
+  private async performRecoveryResolve(id: string, revision: string, action: 'restore-original' | 'keep-current') {
+    const recovery = join(this.directory, 'terminal-recovery'), inspection = await this.inspectRecovery(recovery);
+    const selected = inspection.transactions.find(transaction => transaction.id === id);
+    if (inspection.revision !== revision || !selected?.recoverable || !selected.choices.includes(action)) throw new Error('검사 후 연동 파일이 변경되었습니다. 다시 검사하세요.');
+    await bindLegacyIntegrationVolumes(recovery, revision, this.native, this.operations.checkpoint);
+    const activeRevision = (await this.inspectRecovery(recovery)).revision;
+    const selectedConfig = this.writer.read(), selectedConfigFile = await this.native.inspect(directoryIdentity(dirname(this.configFile)), this.configFile);
+    if (selectedConfig === null ? selectedConfigFile !== null : selectedConfigFile?.digest !== hash(selectedConfig)) throw new Error('검사 후 터미널 연동 설정이 변경되었습니다. 다시 검사하세요.');
+    const record = integrationRecoveryRecord(recovery, id, this.native.binary);
+    const historical = configSchema.parse(JSON.parse(Buffer.from(record.prepared!.candidateConfig.bytes, 'base64').toString('utf8')));
+    // A late write can belong to an older shell registration. Keep the current
+    // catalog so later shells, provider paths and launcher versions survive.
+    const candidate = this.recoveryConfig(selectedConfig, record);
+    for (const provider of ['claude', 'codex'] as const) { const identity = candidate.launcherIdentities?.[provider]; if (identity) candidate.launcherIdentities![provider] = integrationConfigIdentity(join(this.bin, provider), identity, recovery, this.native.binary); }
+    for (const profile of candidate.profiles) if (profile.createdIdentity) profile.createdIdentity = integrationConfigIdentity(profile.path, profile.createdIdentity, recovery, this.native.binary);
+    const original = record.intent.oldConfig ? configSchema.parse(JSON.parse(Buffer.from(record.intent.oldConfig.bytes, 'base64').toString('utf8'))) : undefined;
+    const files = record.prepared!.files, edits: FileEdit[] = [];
+    if (action === 'restore-original') {
+      const profiles = [...candidate.profiles, ...historical.profiles, ...(original?.profiles ?? [])].filter((profile, index, values) => values.findIndex(value => value.path === profile.path) === index);
+      for (const profile of profiles) {
+        const file = files.find(file => file.sources.some(source => source.requested === profile.path));
+        let bytes: Buffer | null, metadataSource: FileEdit['metadataSource'];
+        if (file) {
+          const current = await this.native.inspect(file.parent, file.path), retained = await this.native.inspect(file.stageDirectory, join(file.stage, file.stageName));
+          const source = file.previous && current && filesystemIdentityMatches(current, file.previous) ? file.path : file.previous && retained && filesystemIdentityMatches(retained, file.previous) ? join(file.stage, file.stageName) : null;
+          if (file.previous && !source) throw new Error('실제 보존 원본을 확인하지 못했습니다. 파일 위치를 확인한 뒤 다시 검사하세요.');
+          bytes = source ? integrationFileBytes(source) : null;
+          if (source) metadataSource = { path: source, parent: source === file.path ? file.parent : file.stageDirectory, file: (source === file.path ? current : retained)! };
+        } else bytes = entry(profile.path) ? integrationFileBytes(realpathSync(profile.path)) : null;
+        const canonical = file?.path ?? (entry(profile.path) ? realpathSync(profile.path) : join(realpathSync(dirname(profile.path)), basename(profile.path)));
+        const inspectedCurrent = selected.files.find(value => value.path === canonical)?.current;
+        const expectedCurrent = file ? inspectedCurrent ?? null : await this.native.inspect(directoryIdentity(dirname(canonical)), canonical);
+        const sourceDigest = bytes === null ? null : hash(bytes);
+        if (bytes !== null) {
+          const own = [original, historical, candidate].map(config => config?.profiles.find(value => value.path === profile.path)).filter((value): value is Profile => !!value);
+          for (const previous of own) { try { bytes = removeBlock(bytes, previous); break; } catch {} }
+          ownedRange(bytes);
+          const savedProof = file ? original?.profiles.find(value => value.path === profile.path)?.createdIdentity : profile.createdIdentity;
+          const proof = savedProof ? integrationConfigIdentity(profile.path, savedProof, recovery, this.native.binary) : undefined;
+          const source = file ? file.previous : expectedCurrent;
+          if (!bytes.length && proof && source && filesystemIdentityMatches(source, proof) && this.targets(profile.shell).includes(profile.path)) bytes = null;
+        }
+        if (!file && (expectedCurrent?.digest ?? null) !== sourceDigest) throw new Error('검사 후 현재 연동 파일이 변경되었습니다. 다시 검사하세요.');
+        edits.push({ path: profile.path, content: bytes, expectedCurrent, ...(metadataSource ? { mode: metadataSource.file.mode, metadataSource } : {}) });
+      }
+      for (const provider of ['claude', 'codex'] as const) {
+        const path = join(this.bin, provider), canonical = join(realpathSync(this.bin), provider);
+        const inspected = selected.files.find(file => file.path === canonical);
+        const expectedCurrent = inspected ? inspected.current : await this.native.inspect(directoryIdentity(dirname(canonical)), canonical);
+        const expected = [candidate, historical, original].map(config => config?.launchers[provider])
+          .find(value => value !== undefined && hash(Buffer.from(value)) === expectedCurrent?.digest);
+        if (expectedCurrent && expected === undefined) throw blockChanged();
+        edits.push({ path, content: null, expectedCurrent, managed: true, expected });
+      }
+      candidate.profiles = []; candidate.launchers = {}; candidate.warning = undefined;
+    } else {
+      for (const profile of candidate.profiles) { const path = realpathSync(profile.path), bytes = integrationFileBytes(path); if (!bytes || !ownedRange(bytes, profile)) throw blockChanged(); const inspected = selected.files.find(file => file.path === path), expectedCurrent = inspected ? inspected.current : await this.native.inspect(directoryIdentity(dirname(path)), path); if (!expectedCurrent || hash(bytes) !== expectedCurrent.digest) throw new Error('검사 후 현재 연동 파일이 변경되었습니다. 다시 검사하세요.'); edits.push({ path: profile.path, content: bytes, expectedCurrent, ownedCreated: !!profile.createdIdentity && this.ownedIdentity(profile.path, statSync(profile.path), profile.createdIdentity) }); }
+      if (!candidate.profiles.length) for (const file of files.filter(file => !file.sources.some(source => dirname(source.requested) === this.bin))) { const bytes = integrationFileBytes(file.path); if (bytes && ownedRange(bytes)) throw blockChanged(); edits.push({ path: file.sources[0].requested, content: bytes, expectedCurrent: selected.files.find(value => value.path === file.path)!.current }); }
+      for (const provider of ['claude', 'codex'] as const) { const path = join(this.bin, provider), expected = candidate.launchers[provider], inspected = selected.files.find(file => file.path === join(realpathSync(this.bin), provider)); const expectedCurrent = inspected ? inspected.current : await this.native.inspect(directoryIdentity(realpathSync(this.bin)), path); if (expected === undefined) { if (entry(path)) throw blockChanged(); edits.push({ path, content: null, managed: true, expectedCurrent }); } else { if (!managedContent(path, expected)) throw blockChanged(); accessSync(path, constants.X_OK); edits.push({ path, content: expected, mode: 0o700, managed: true, expected, expectedCurrent }); } }
+    }
+    const again = await this.inspectRecovery(recovery); if (again.revision !== activeRevision) throw new Error('검사 후 연동 파일이 변경되었습니다. 다시 검사하세요.');
+    const expectedRetained = selected.files.filter(file => file.retainedState).map(file => ({ path: file.retained!, state: file.retainedState! }));
+    const verifySources = async () => { verifyIntegrationRecoverySources(recovery, id, this.native.binary); for (const expected of expectedRetained) { const source = files.find(file => join(file.stage, file.stageName) === expected.path)!; const actual = await this.native.inspect(source.stageDirectory, expected.path); if (!sameStamp(actual, expected.state)) throw new Error('검사 후 보존 원본이 변경되었습니다. 다시 검사하세요.'); } };
+    const sources = expectedRetained.map(source => ({ path: source.path, file: source.state }));
+    await this.operations.checkpoint?.('before-recovery-transaction', { id });
+    await this.editFiles(edits, candidate, receipts => { for (const profile of candidate.profiles) { const file = receipts.find(file => file.created && file.aliases.includes(profile.path)); if (file) profile.createdIdentity = { dev: file.dev, ino: file.ino, volume: file.volume }; } }, { id, revision, action, sources }, verifySources, { bytes: selectedConfig, file: selectedConfigFile });
+    await verifySources();
+    await markIntegrationRecoveryResolved(recovery, id, candidate.transactionId!, this.native, sources);
+    // Only a legacy volume migration intentionally applies to other records.
+    // Ordinary conflicts stay visible for independent review.
+    if (record.bound) await recoverIntegrationTransactions(recovery, this.native);
+    this.storageError = undefined;
+  }
+  command(account: Account, providers: Partial<Record<Provider, string>>, resume = false, descriptor?: { sourceId: string; nativeId: string }) {
+    return this.operation(async () => {
+      if (descriptor && (!resume || !z.string().uuid().safeParse(descriptor.sourceId).success || !z.string().uuid().safeParse(descriptor.nativeId).success)) throw new Error('원본 계정과 명시적인 대화 ID를 확인하세요.');
+      const expected = this.writer.read(), config = this.read(); config.providers = providers; config.runtime = this.runtime; config.entry = this.entry;
+      const serialized = Buffer.from(JSON.stringify(configSchema.parse(config)));
+      if (!expected?.equals(serialized)) await this.save(config, expected);
+      return `${this.dispatchInvocation(account.provider)} --swapdesk-once --swapdesk-account ${shellQuote(account.id)}${descriptor ? ` --swapdesk-source-account ${shellQuote(descriptor.sourceId)}` : ''}${resume ? account.provider === 'claude' ? ' --resume' : ' resume' : ''}${descriptor ? ` ${shellQuote(descriptor.nativeId)}` : ''}`;
+    });
+  }
+}
+
+export function isManagedLauncherDirectory(path: string, home: string) {
+  const directory = join(home, '.swapdesk/bin');
+  if (resolve(path) === resolve(directory)) return true;
+  try { return realpathSync(path) === realpathSync(directory); } catch { return false; }
+}
+export function isManagedLauncher(path: string, home: string) {
+  if (isManagedLauncherDirectory(dirname(path), home)) return true;
+  let fd: number | undefined;
+  try {
+    if (isManagedLauncherDirectory(dirname(realpathSync(path)), home)) return true;
+    const canonical = realpathSync(path), initial = entry(canonical); if (!initial?.isFile()) return false;
+    fd = openSync(canonical, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const current = fstatSync(fd); if (!current.isFile() || current.dev !== initial.dev || current.ino !== initial.ino) return false;
+    const header = Buffer.alloc(4096), size = readSync(fd, header, 0, header.length, 0);
+    return header.toString('utf8', 0, size).split(/\r?\n/).some(line => line.trim() === marker);
+  } catch { return false; }
+  finally { if (fd !== undefined) closeSync(fd); }
+}

@@ -1,0 +1,472 @@
+import { constants, openSync, closeSync, readSync, fstatSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { createHash, hash, type Hash } from 'node:crypto';
+import { join, basename, dirname, relative, sep } from 'node:path';
+import * as z from 'zod';
+import { UsageLedger, usageKey } from './usage-ledger';
+import { parseUsage, nativeKey, skipUsage, type RecordedUsage } from './usage-parser';
+import { verifyDirectory, type DirectoryIdentity } from './file-publication';
+import type { UsageEvent } from '../shared/analytics';
+import type { Provider } from '../shared/types';
+
+export type UsageSource = { id: string; name: string; provider: Provider; root: DirectoryIdentity };
+const parserSchema=z.object({nativeId:z.string().max(200).optional(),parentNativeId:z.string().max(200).optional(),inheritedBefore:z.number().int().nonnegative().safe().optional(),model:z.string().max(200).optional(),cwd:z.string().max(4096).optional(),totals:z.array(z.number().int().nonnegative().safe()).min(3).max(4).optional(),checkpointAt:z.number().int().nonnegative().safe().optional(),partial:z.boolean().optional(),loss:z.boolean().optional(),gap:z.array(z.number().int().nonnegative().safe()).length(4).optional(),gapAt:z.number().int().nonnegative().safe().optional(),inheritedTotals:z.array(z.number().int().nonnegative().safe()).length(4).optional(),inheritedAt:z.number().int().nonnegative().safe().optional(),inheritedRequest:z.string().max(200).optional(),inheritedFrom:z.string().max(200).optional()}).strict();
+const counterSchema=z.object({totals:z.array(z.number().int().nonnegative().safe()).min(3).max(4),checkpointAt:z.number().int().nonnegative().safe(),partial:z.boolean()}).strict();
+const cursorSchema=z.object({dev:z.string(),ino:z.string(),offset:z.number().int().nonnegative().safe(),skip:z.boolean(),waitingSize:z.number().int().nonnegative().optional(),modified:z.number().nonnegative().optional(),size:z.number().int().nonnegative().optional(),audit:z.object({start:z.number().int().nonnegative(),stop:z.number().int().positive(),next:z.number().int().nonnegative().optional()}).optional(),state:parserSchema}).strict();
+type Cursor=z.infer<typeof cursorSchema>;
+type Coverage=z.infer<typeof counterSchema>;
+const coverageKey=(id:string)=>`coverage:${usageKey(id)}`;
+function readCoverage(ledger:UsageLedger,id:string) {
+  const raw=ledger.metadata(coverageKey(id));return raw?counterSchema.parse(JSON.parse(raw)):undefined;
+}
+function recoverGap(ledger:UsageLedger,cursor:Cursor){
+  const state=cursor.state;
+  if(!state.nativeId)return;
+  if(!state.gap&&!state.inheritedRequest){if(state.loss)state.partial=true;return;}
+  if(state.gap&&state.gapAt!==undefined) {
+    const coverage=readCoverage(ledger,state.nativeId);
+    if(coverage&&coverage.checkpointAt>=state.gapAt&&state.gap.every((v,i)=>v<=(coverage.totals[i]??0))){
+      delete state.gap;delete state.gapAt;
+    }
+  }
+  const from=state.inheritedFrom??state.parentNativeId;
+  if(state.inheritedRequest&&from){
+    const parent=usageKey(`codex:${from}:${state.inheritedRequest}`);
+    if(ledger.db.prepare('SELECT 1 FROM events WHERE id=? AND remote=0').get(parent))delete state.inheritedRequest;
+  }
+  state.partial=!!(state.loss||state.gap||state.inheritedRequest);
+}
+type Inventory={id:string;source:string;path:string;pending:number;data?:string;checked:number;modified:number;loss:number;error:number};
+function fileAttribution(ledger:UsageLedger,source:UsageSource,path:string) {
+  const folder=dirname(path),parent=basename(dirname(folder));
+  const subagent=source.provider==='claude'&&basename(folder)==='subagents'&&/^[a-f0-9-]{36}$/i.test(parent)?nativeKey(parent):undefined;
+  let last:string|undefined,projectId='',project='';
+  return (record:RecordedUsage):UsageEvent=>{
+    const native=subagent??record.parentNativeId??record.nativeId,key=record.cwd??`unknown:${native}`;
+    if(last!==key) {
+      last=key;projectId=usageKey(`${ledger.origin}:${key}`);
+      project=record.cwd?basename(record.cwd).slice(0,160):'프로젝트 미확인';
+    }
+    return {id:usageKey(`${source.provider}:${record.nativeId}:${record.requestId}`),origin:ledger.origin,provider:source.provider,nativeId:record.nativeId,parentNativeId:native!==record.nativeId?native:null,requestId:record.requestId,at:record.at,model:record.model,accountId:null,accountName:'계정 미확인',projectId,project,workId:null,executionId:null,input:record.input,output:record.output,cacheRead:record.cacheRead,cacheWrite:record.cacheWrite,cacheWrite5m:record.cacheWrite5m,cacheWrite1h:record.cacheWrite1h,cacheWriteUnknown:record.cacheWriteUnknown,contextTokens:record.contextTokens,attribution:'unknown' as const};
+  };
+}
+// Shared checkpoints describe contiguous coverage only. Keep partial and loss
+// flags local to each cursor even when several files describe one conversation.
+function saveCoverage(ledger:UsageLedger,records:RecordedUsage[],state:Cursor['state']) {
+  const counters=new Map<string,Coverage|undefined>(),changed=new Set<string>();
+  function current(id:string){
+    if(!counters.has(id))counters.set(id,readCoverage(ledger,id));
+    return counters.get(id);
+  }
+  if(state.nativeId&&state.inheritedTotals&&state.inheritedAt!==undefined){
+    const saved=current(state.nativeId);
+    if(!saved||saved.totals.every((v,i)=>v<=state.inheritedTotals![i])&&saved.checkpointAt<state.inheritedAt){
+      counters.set(state.nativeId,{totals:state.inheritedTotals,checkpointAt:state.inheritedAt,partial:false});changed.add(state.nativeId);
+    }
+  }
+  for(const {nativeId,checkpoint} of records){
+    if(!checkpoint)continue;
+    const previous=current(nativeId);
+    if(checkpoint.previous.every((v,i)=>v===(previous?.totals[i]??0))){
+      counters.set(nativeId,{totals:checkpoint.totals,checkpointAt:Math.max(previous?.checkpointAt??0,checkpoint.at),partial:false});
+      changed.add(nativeId);
+    }
+  }
+  for(const id of changed)ledger.setMetadata(coverageKey(id),JSON.stringify(counters.get(id)));
+}
+const digest=(bytes:Buffer)=>hash('sha256',bytes);
+const block=64*1024;
+type Proof={start:number;stop:number;digest:string};
+export function collectUsage(target:string|UsageLedger,sources:UsageSource[],budget=8*1024*1024,sourceIncomplete=false,workBackfillPending=false) {
+  const ledger=typeof target==='string'?new UsageLedger(target):target;let bytes=0,processed=0,failed=sourceIncomplete;
+  const statements=new Map<string,ReturnType<typeof ledger.db.prepare>>(),sql=(query:string)=>{let value=statements.get(query);if(!value){value=ledger.db.prepare(query);statements.set(query,value);}return value;};
+  try {
+    // Retain a small working set between pages and let a dense write keep its
+    // dirty indexes until commit, bounded by a separate spill threshold.
+    const pageSize=Number(sql('PRAGMA page_size').get()!.page_size);
+    const cacheKiB=pageSize>=8192?2048:3072;
+    const dirtyPages=Math.ceil(Math.max(cacheKiB,2560)*1024/pageSize);
+    const checkpointPages=Math.ceil(24*1024*1024/pageSize);
+    ledger.db.exec(`PRAGMA cache_size=-${cacheKiB}; PRAGMA cache_spill=${dirtyPages}; PRAGMA wal_autocheckpoint=${checkpointPages}`);
+    ledger.recoverEndings();
+    ledger.correctLegacy();
+    const migration=ledger.metadata('correction-v2');if(migration&&JSON.parse(migration).phase!=='done'){
+      ledger.transaction(()=>{ledger.setMetadata('partial','true');ledger.setMetadata('collection-pending','true');});return {collectedAt:Date.now(),partial:true,pending:true,loss:false,processed,bytes};
+    }
+    const correcting=ledger.correctUnverified()||ledger.normalizeConversations();
+    const decoder=new TextDecoder('utf-8',{fatal:true});
+    const valid=new Map<string,UsageSource>();
+    for(const source of sources){try{verifyDirectory(source.root);valid.set(source.id,source);}catch{failed=true;}}
+    let directoryBudget=256,entryBudget=4096;
+    const ordered=[...valid.values()],sourceIndex=(Number(ledger.metadata('discovery-source-index'))||0)%Math.max(1,ordered.length);
+    // Discovery and inventory progress take effect together with the collection
+    // status. A crash can repeat bounded inspections but cannot skip unseen data.
+    const progress=new Map<string,string>(),completed:Array<()=>void>=[];
+    const generations=new Map(sql("SELECT key,value FROM metadata WHERE key IN (SELECT 'discovery:'||value FROM json_each(?))")
+      .all(JSON.stringify(ordered.map(source=>source.id))).map(row=>[row.key,Number(row.value)]));
+    let nextSource=sourceIndex;
+    for(const source of [...ordered.slice(sourceIndex),...ordered.slice(0,sourceIndex)]) {
+      if(!directoryBudget||!entryBudget)break;
+      nextSource=(nextSource+1)%ordered.length;
+      const generationKey=`discovery:${source.id}`,generation=generations.get(generationKey)||0;
+      const roots=source.provider==='claude'?['projects']:['sessions','archived_sessions'];
+      let register=!generation&&!sql('SELECT 1 FROM scan_directories WHERE source=? LIMIT 1').get(source.id);
+      while(directoryBudget>0&&entryBudget>0){
+        const updates:Array<()=>void>=[],limit=Math.min(32,directoryBudget);
+        const tasks=register?roots.slice(0,limit).map(path=>({path,position:0,signature:''})):
+          sql('SELECT path,position,signature FROM scan_directories WHERE source=? AND generation<=? ORDER BY generation,path LIMIT ?')
+            .all(source.id,generation,limit) as Array<{path:string;position:number;signature:string}>;
+        let complete=register?roots.length<=limit:tasks.length<limit;
+        let unchanged=!register&&generation>0&&tasks.length>0;
+        if(register){
+          updates.push(()=>{for(const path of roots)sql('INSERT OR IGNORE INTO scan_directories(source,path,generation) VALUES(?,?,?)').run(source.id,path,generation);});
+          register=false;
+        }
+        for(const task of tasks){
+          if(entryBudget===0){complete=false;break;}
+          directoryBudget--;const directory=join(source.root.path,task.path);
+          try {
+            const stat=lstatSync(directory);if(!stat.isDirectory()||stat.isSymbolicLink()||realpathSync(directory)!==directory)throw new Error('usage source changed');
+            const signature=`${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}`;
+            if(task.position===0&&task.signature===signature){updates.push(()=>{sql('UPDATE scan_directories SET generation=?,error=0 WHERE source=? AND path=?').run(generation+1,source.id,task.path);});continue;}
+            unchanged=false;
+            const entries=readdirSync(directory).sort();
+            const prior=task.position>0&&task.signature.startsWith('[')?JSON.parse(task.signature) as [string,string,string,boolean]:null;
+            let revisit=prior?.[3]??false;
+            const prefix=(position:number)=>usageKey(entries.slice(0,position).join('\0'));
+            if(prior&&prior[0]!==signature){
+              const resume=entries.findIndex(name=>name>prior[1]);
+              task.position=resume<0?entries.length:resume;
+              revisit ||= prefix(task.position)!==prior[2];
+            }else if(!prior)task.position=0;
+            const page=entries.slice(task.position,task.position+entryBudget);entryBudget-=page.length;
+            const directories:string[]=[],files:Array<{path:string;modified:number;cursor:Cursor|null}>=[];
+            for(const name of page){
+              const path=join(directory,name),rel=relative(source.root.path,path);
+              try{
+                const item=lstatSync(path);
+                if(item.isDirectory())directories.push(rel);
+                else if(item.isFile()&&name.toLowerCase().endsWith('.jsonl')){
+                  const cursor=item.nlink===1&&item.size===0?{dev:String(item.dev),ino:String(item.ino),offset:0,skip:false,modified:item.mtimeMs,state:{}}:null;
+                  files.push({path:rel,modified:item.mtimeMs,cursor});
+                }
+              }catch(error){if((error as NodeJS.ErrnoException).code!=='ENOENT')failed=true;}
+            }
+            if(directories.length||task.position+page.length<entries.length)complete=false;
+            const current=lstatSync(directory);
+            if(!current.isDirectory()||current.dev!==stat.dev||current.ino!==stat.ino||realpathSync(directory)!==directory)throw new Error('usage source changed');
+            verifyDirectory(source.root);
+            revisit ||= current.mtimeMs!==stat.mtimeMs||current.ctimeMs!==stat.ctimeMs;
+            updates.push(()=>{
+              for(const path of directories)sql('INSERT OR IGNORE INTO scan_directories(source,path,generation) VALUES(?,?,?)').run(source.id,path,generation);
+              for(const file of files){
+                const id=usageKey(`${source.id}:${file.path}`);
+                const inserted=sql('INSERT OR IGNORE INTO scan_files(id,source,path,modified,pending) VALUES(?,?,?,?,?)').run(id,source.id,file.path,file.modified,file.cursor?0:1);
+                if(inserted.changes&&file.cursor)ledger.saveSource(id,file.cursor);
+              }
+              const position=task.position+page.length,done=position>=entries.length;
+              sql('UPDATE scan_directories SET position=?,generation=?,signature=?,error=0 WHERE source=? AND path=?').run(done?0:position,done?generation+1:generation,done?(revisit?'revisit':signature):JSON.stringify([signature,page.at(-1),prefix(position),revisit]),source.id,task.path);
+            });
+          }catch(error){
+            const missing=(error as NodeJS.ErrnoException).code==='ENOENT';
+            if(!missing)failed=true;
+            if(!missing||task.signature!=='absent'||task.path.includes(sep))unchanged=false;
+            updates.push(()=>{
+              if(missing){
+                sql('DELETE FROM scan_files WHERE source=? AND path>=? AND path<?').run(source.id,task.path+sep,task.path+'0');
+                if(task.path.includes(sep)){
+                  sql('DELETE FROM scan_directories WHERE source=? AND path=?').run(source.id,task.path);return;
+                }
+              }
+              sql("UPDATE scan_directories SET position=0,generation=?,signature=?,error=? WHERE source=? AND path=?").run(generation+1,missing?'absent':'',missing?0:1,source.id,task.path);
+            });
+          }
+        }
+        verifyDirectory(source.root);
+        // Only nested or paged discoveries need to be visible to the next
+        // scan query. Completed profiles can share one durable write.
+        if(complete){
+          // If the whole profile fits in this unchanged page, leave its
+          // generation in place. Earlier partial pages must still advance.
+          if(unchanged&&!sql('SELECT 1 FROM scan_directories WHERE source=? AND generation>? LIMIT 1').get(source.id,generation))break;
+          completed.push(...updates);
+          progress.set(generationKey,String(generation+1));
+          if(!generation)progress.set(`discovered:${source.id}`,'true');
+          break;
+        }
+        ledger.transaction(()=>{for(const update of updates)update();});
+      }
+    }
+    if(completed.length)ledger.transaction(()=>{for(const update of completed)update();});
+    if(nextSource===sourceIndex&&ordered.length>1&&(!directoryBudget||!entryBudget))nextSource=(sourceIndex+1)%ordered.length;
+    if(nextSource!==sourceIndex)progress.set('discovery-source-index',String(nextSource));
+    const ids=[...valid.keys()],placeholders=ids.map(()=>'?').join(',');
+    if(ids.length){
+      // Stat only a rotating bounded inventory page; persistent pending rows own unread work.
+      const previous=ledger.metadata('inventory-cursor')??'';
+      const rows=sql(`SELECT f.*,s.data FROM scan_files f LEFT JOIN sources s ON s.id=f.id
+        WHERE source IN (${placeholders}) AND f.id>? ORDER BY f.id LIMIT 257`).all(...ids,previous) as Inventory[];
+      const more=rows.length>256;if(more)rows.pop();
+      if(previous||more)progress.set('inventory-cursor',more?rows.at(-1)!.id:'');
+      // Include active conversations at EOF even when the inventory cursor is
+      // visiting other files. The native ID expression is indexed regardless of case.
+      const loadActive=()=>sql(`SELECT f.*,s.data FROM executions e CROSS JOIN scan_files f INDEXED BY scan_native_hint
+        ON lower(substr(f.path,-42,36))=lower(e.native) LEFT JOIN sources s ON s.id=f.id
+        WHERE e.ended IS NULL AND e.verified=1 AND f.source IN (${placeholders})
+        GROUP BY f.id ORDER BY f.id<=?,f.id LIMIT 16`).all(...ids,ledger.metadata('active-cursor')??'') as Inventory[];
+      const complete=!previous&&!more;
+      let active=complete?[]:loadActive();
+      const inspect=complete?rows:new Map([...rows,...active].map(item=>[item.id,item]));
+      const refresh:Array<()=>void>=[];
+      let changed:Inventory|undefined;
+      for(const item of inspect.values()){const source=valid.get(item.source)!;try{
+        const stat=lstatSync(join(source.root.path,item.path)),saved=item.data?cursorSchema.safeParse(JSON.parse(item.data)):null;
+        const cursor=saved?.success?saved.data:null;
+        const waiting=!cursor?.audit&&cursor?.waitingSize===stat.size&&cursor.modified===stat.mtimeMs&&cursor.dev===String(stat.dev)&&cursor.ino===String(stat.ino);
+        const pending=!cursor||cursor.audit||!stat.isFile()||cursor.dev!==String(stat.dev)||cursor.ino!==String(stat.ino)||cursor.offset!==stat.size||cursor.modified!==undefined&&cursor.modified!==stat.mtimeMs;
+        if(stat.isFile()&&stat.nlink===1&&stat.size===0&&realpathSync(dirname(join(source.root.path,item.path)))===dirname(join(source.root.path,item.path))){
+          const clear=pending||cursor?.skip||cursor&&Object.keys(cursor.state).length;
+          if(clear||item.pending||item.modified!==stat.mtimeMs||item.loss||item.error)refresh.push(()=>{
+            if(clear){
+              ledger.saveSource(item.id,{dev:String(stat.dev),ino:String(stat.ino),offset:0,skip:false,modified:stat.mtimeMs,state:{}});
+              sql('DELETE FROM scan_proofs WHERE id=?').run(item.id);
+            }
+            sql('UPDATE scan_files SET pending=0,modified=?,loss=0,error=0 WHERE id=?').run(stat.mtimeMs,item.id);
+          });
+        }else{
+          const next=waiting?2:pending?1:0,loss=()=>cursor?.state.partial||cursor?.state.loss?1:0;
+          const recovery=cursor?.state.gap||cursor?.state.inheritedRequest;
+          if(complete&&!recovery&&next===1&&!item.pending)changed={...item,modified:stat.mtimeMs};
+          if(recovery||next!==item.pending||stat.mtimeMs!==item.modified||loss()!==item.loss||item.error)refresh.push(()=>{
+            if(recovery&&cursor){
+              recoverGap(ledger,cursor);
+              if(JSON.stringify(cursor)!==item.data)ledger.saveSource(item.id,cursor);
+            }
+            if(next!==item.pending||stat.mtimeMs!==item.modified||loss()!==item.loss||item.error)
+              sql('UPDATE scan_files SET pending=?,modified=?,loss=?,error=0 WHERE id=?').run(next,stat.mtimeMs,loss(),item.id);
+          });
+        }
+      }catch(error){
+        const missing=(error as NodeJS.ErrnoException).code==='ENOENT';
+        refresh.push(()=>{sql(missing?'DELETE FROM scan_files WHERE id=?':'UPDATE scan_files SET error=1 WHERE id=?').run(item.id);});
+      }}
+      // With a complete inventory and no backlog, a sole change is always first.
+      // Save its new timestamp and actual pending state with the cursor instead of
+      // enqueueing then dequeuing it. An interruption leaves the old cursor visible
+      // on the next complete scan. Rotating inventories keep their durable queue.
+      let priority:Inventory[],history:Inventory[]=[];
+      const soleChange=refresh.length===1&&changed&&budget>0;
+      if(complete&&(!refresh.length||soleChange)&&!rows.some(item=>item.pending===1)){
+        priority=changed?[changed]:[];
+      }else{
+        if(complete)active=loadActive();
+        if(active.length===16)progress.set('active-cursor',active.at(-1)!.id);
+        if(refresh.length)ledger.transaction(()=>{for(const update of refresh)update();});
+        history=sql(`SELECT * FROM scan_files WHERE source IN (${placeholders}) AND pending=1 ORDER BY checked,id LIMIT 128`).all(...ids) as Inventory[];
+        const recent=sql(`SELECT * FROM scan_files WHERE source IN (${placeholders}) AND pending=1 ORDER BY modified DESC,id LIMIT 16`).all(...ids) as Inventory[];
+        const running=sql('SELECT * FROM scan_files WHERE id IN (SELECT value FROM json_each(?)) AND pending=1 ORDER BY checked,id')
+          .all(JSON.stringify(active.map(item=>item.id))) as Inventory[];
+        priority=[...running,...recent.sort((a,b)=>a.checked-b.checked)];
+      }
+      const ambiguous=new Map<string,Cursor>();
+      let auditBuffer:Buffer|undefined;
+      const visited=new Set<string>(),half=Math.max(1,Math.floor(budget/2));
+      for(const [index,item] of [...priority,...history].entries()){
+        if(bytes>=budget||processed>=128)break;
+        if(visited.has(item.id))continue;
+        const allowance=Math.min(2*1024*1024,(index<priority.length?half:budget)-bytes);
+        if(allowance<=0)continue;
+        visited.add(item.id);
+        const source=valid.get(item.source)!,path=join(source.root.path,item.path);let fd:number|undefined;processed++;
+        try {
+          const parent=realpathSync(dirname(path));if(parent!==dirname(path)||!parent.startsWith(source.root.path+sep))throw new Error('usage source changed');
+          fd=openSync(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);const identity=fstatSync(fd);if(!identity.isFile()||identity.nlink!==1)throw new Error('usage source changed');
+          let raw=ledger.source<unknown>(item.id);
+          if(!raw){
+            const prior=sql(`SELECT DISTINCT s.data FROM scan_files f JOIN sources s ON s.id=f.id WHERE f.path=? AND f.source<>?
+              AND json_extract(s.data,'$.dev')=? AND json_extract(s.data,'$.ino')=? AND json_extract(s.data,'$.modified')=? LIMIT 2`)
+              .all(item.path,item.source,String(identity.dev),String(identity.ino),identity.mtimeMs);
+            if(prior.length===1)raw=JSON.parse(String(prior[0].data));
+          }
+          const saved=raw?cursorSchema.safeParse(raw):null;
+          let cursor:Cursor=saved?.success?saved.data:{dev:String(identity.dev),ino:String(identity.ino),offset:0,skip:false,state:{}};
+          if(cursor.dev!==String(identity.dev)||cursor.ino!==String(identity.ino)||cursor.offset>identity.size||cursor.offset===identity.size&&cursor.modified!==undefined&&cursor.modified!==identity.mtimeMs)cursor={dev:String(identity.dev),ino:String(identity.ino),offset:0,skip:false,state:{}};
+          if(cursor.state.nativeId)cursor.state.nativeId=nativeKey(cursor.state.nativeId);
+          if(cursor.state.parentNativeId)cursor.state.parentNativeId=nativeKey(cursor.state.parentNativeId);
+          // Growth on the same inode is not proof of append. Verify the join
+          // immediately and rotate through older blocks within the byte budget.
+          let remaining=allowance;
+          const modified=cursor.modified!==identity.mtimeMs||cursor.size!==undefined&&cursor.size!==identity.size;
+          if(cursor.offset&&modified){
+            if(cursor.audit)cursor.audit.next=cursor.offset;
+            else cursor.audit={start:0,stop:cursor.offset};
+          }
+          let tail:{start:number;hash:Hash}|undefined;
+          const verify=(proof:Proof)=>{
+            const size=proof.stop-proof.start;
+            if(size<1||size>block||size>remaining)return false;
+            if(!auditBuffer||auditBuffer.length<size)auditBuffer=Buffer.allocUnsafe(Math.min(block,Math.max(size,identity.size)));
+            const count=readSync(fd!,auditBuffer,0,size,proof.start);
+            bytes+=count;remaining-=count;
+            if(count!==size)return false;
+            const data=auditBuffer.subarray(0,size);
+            if(proof.stop!==cursor.offset||size===block||cursor.offset===identity.size)return digest(data)===proof.digest;
+            // Verify a copy so an append can extend the partial block's hash
+            // even after earlier blocks have overwritten the audit buffer.
+            const state=createHash('sha256').update(data);
+            if(state.copy().digest('hex')!==proof.digest)return false;
+            tail={start:proof.start,hash:state};
+            return true;
+          };
+          if(cursor.audit) {
+            const last=sql('SELECT start,stop,digest FROM scan_proofs WHERE id=? ORDER BY start DESC LIMIT 1').get(item.id) as Proof|undefined;
+            if(last&&last.stop-last.start>allowance&&allowance<half)continue;
+            let valid=!!last&&last.stop===cursor.offset&&verify(last);
+            const audit=cursor.audit;
+            if(valid){
+              const proofs=sql('SELECT start,stop,digest FROM scan_proofs WHERE id=? AND start>=? AND start<? ORDER BY start LIMIT 128')
+                .all(item.id,audit.start,audit.stop) as Proof[];
+              if(!proofs.length)valid=false;
+              const reserve=Math.min(identity.size-cursor.offset,1024*1024+1,allowance/2+1);
+              for(const proof of proofs){
+                if(proof.start!==audit.start){valid=false;break;}
+                if(proof.start!==last!.start){
+                  if(remaining-proof.stop+proof.start<reserve)break;
+                  if(!verify(proof)){valid=false;break;}
+                }
+                audit.start=proof.stop;
+              }
+            }
+            if(!valid) {
+              tail=undefined;
+              cursor={dev:String(identity.dev),ino:String(identity.ino),offset:0,skip:false,state:{}};
+            }else if(audit.start>=audit.stop)cursor.audit=audit.next?{start:0,stop:audit.next}:undefined;
+          }
+          const initial=cursor.offset,stop=Math.min(identity.size,initial+remaining);
+          let base=initial,read=0,storage=Buffer.allocUnsafe(Math.min(256*1024,stop-initial));
+          const records:RecordedUsage[]=[],coverage=new Map<string,Coverage|undefined>();
+          const events:UsageEvent[]=[],enrichOnly=new Set<string>();
+          const attributed=fileAttribution(ledger,source,path);
+          let begin=0,committed=initial;
+          const flush=(final:boolean)=>{
+            const after=fstatSync(fd!),current=lstatSync(path);
+            if(after.dev!==identity.dev||after.ino!==identity.ino||after.size<identity.size||current.dev!==identity.dev||current.ino!==identity.ino||!current.isFile()||realpathSync(dirname(path))!==parent)throw new Error('usage source changed');
+            verifyDirectory(source.root);cursor.modified=identity.mtimeMs;cursor.size=identity.size;
+            const proofs:Proof[]=[];
+            if(cursor.offset>committed){
+              const data=storage.subarray(committed-base,cursor.offset-base);
+              let offset=0;
+              if(tail){
+                offset=Math.min(data.length,block-(committed-tail.start));
+                proofs.push({start:tail.start,stop:committed+offset,digest:tail.hash.update(data.subarray(0,offset)).digest('hex')});
+              }
+              for(;offset<data.length;offset+=block){
+                const chunk=data.subarray(offset,offset+block);
+                proofs.push({start:committed+offset,stop:committed+offset+chunk.length,digest:digest(chunk)});
+              }
+            }
+            if(final&&cursor.offset<after.size&&base+read===after.size)cursor.waitingSize=after.size;
+            else delete cursor.waitingSize;
+            ledger.transaction(()=>{
+              if(!committed)sql('DELETE FROM scan_proofs WHERE id=?').run(item.id);
+              for(const proof of proofs)sql('INSERT OR REPLACE INTO scan_proofs VALUES(?,?,?,?)').run(item.id,proof.start,proof.stop,proof.digest);
+              ledger.localEvents(events,undefined,enrichOnly);
+              if(source.provider==='codex')saveCoverage(ledger,records,cursor.state);
+              recoverGap(ledger,cursor);
+              if(cursor.state.inheritedRequest)ambiguous.set(item.id,cursor);
+              if(!final&&committed===initial)ledger.setMetadata('collection-pending','true');
+              ledger.saveSource(item.id,cursor);
+              const pending=cursor.audit?1:cursor.waitingSize!==undefined?2:cursor.offset<after.size?1:0;
+              const loss=cursor.state.partial?1:0;
+              if(!pending&&!item.pending&&committed===initial)
+                sql('UPDATE scan_files SET checked=?,modified=?,loss=?,error=0 WHERE id=?').run(Date.now(),identity.mtimeMs,loss,item.id);
+              else sql('UPDATE scan_files SET checked=?,pending=?,modified=?,loss=?,error=0 WHERE id=?').run(Date.now(),pending,identity.mtimeMs,loss,item.id);
+            });
+            events.length=0;records.length=0;enrichOnly.clear();tail=undefined;committed=cursor.offset;
+          };
+          for(;;){
+            const length=Math.min(storage.length-read,stop-base-read);
+            const count=length?readSync(fd,storage,read,length,base+read):0;
+            bytes+=count;read+=count;
+            const buffer=storage.subarray(0,read),more=count===length&&base+read<stop;
+            for(let end=buffer.indexOf(10,begin);end>=0&&end<read;end=buffer.indexOf(10,begin)){
+              if(!cursor.skip){
+                if(end-begin>1024*1024)skipUsage(source.provider,cursor.state);
+                else {
+                  const native=cursor.state.nativeId;
+                  if(source.provider==='codex'&&native&&!cursor.state.totals&&!coverage.has(native))coverage.set(native,readCoverage(ledger,native));
+                  let record:RecordedUsage|null=null;
+                  try{
+                    record=parseUsage(source.provider,JSON.parse(decoder.decode(buffer.subarray(begin,end))),cursor.state,native?coverage.get(native):undefined);
+                  }catch{skipUsage(source.provider,cursor.state);}
+                  if(record){
+                    const event=attributed(record);events.push(event);
+                    if(source.provider==='codex'){
+                      const saved=coverage.get(record.nativeId);
+                      // Covered requests can clarify an exact charge but must
+                      // never manufacture a new one from a retimestamped copy.
+                      if(record.enrichOnly||saved&&record.checkpoint?.totals.every((v,i)=>v<=(saved.totals[i]??0)))enrichOnly.add(event.id);
+                      if(record.checkpoint)records.push(record);
+                    }
+                  }
+                }
+              }
+              cursor.skip=false;begin=end+1;cursor.offset=base+begin;
+              if(events.length>=1024&&(begin<read||more))flush(false);
+            }
+            if(!more)break;
+            // Keep the unread suffix and any rows awaiting the next durable
+            // checkpoint. Sparse files still get their entire byte allowance.
+            if(committed>base){
+              const done=committed-base;
+              storage.copyWithin(0,done,read);
+              base=committed;begin-=done;read-=done;
+            }else{
+              storage=Buffer.allocUnsafe(stop-base);
+              buffer.copy(storage);
+            }
+          }
+          if(read-begin>1024*1024||cursor.skip){cursor.offset=base+read;cursor.skip=true;skipUsage(source.provider,cursor.state);}
+          flush(true);
+        }catch(error){
+          if((error as NodeJS.ErrnoException).code==='ENOENT')ledger.transaction(()=>{sql('DELETE FROM scan_files WHERE id=?').run(item.id);});
+          else{
+            failed=true;
+            ledger.transaction(()=>{sql('UPDATE scan_files SET error=1,checked=?,pending=1,modified=? WHERE id=?').run(Date.now(),item.modified,item.id);});
+          }
+        }finally{if(fd!==undefined)closeSync(fd);}
+      }
+      if(ambiguous.size)ledger.transaction(()=>{
+        for(const [id,cursor] of ambiguous) {
+          recoverGap(ledger,cursor);
+          if(!cursor.state.inheritedRequest){
+            ledger.saveSource(id,cursor);
+            sql('UPDATE scan_files SET loss=? WHERE id=?').run(cursor.state.partial?1:0,id);
+          }
+        }
+      });
+    }
+    for(const source of valid.values())verifyDirectory(source.root);
+    // A launcher may have encountered this collection's own write lock.
+    const lateStarts=ledger.recoverStarts();
+    if(ledger.hasDeferredEndings())ledger.recoverEndings();
+    ledger.reconcile();
+    let pending=0,waiting=0,loss=0,discovery=false;
+    if(ids.length){
+      const counts=sql(`SELECT SUM(pending=1) AS pending,SUM(pending=2) AS waiting,SUM(loss+error) AS loss FROM scan_files WHERE source IN (${placeholders})`).get(...ids)!;
+      pending=Number(counts.pending)||0;waiting=Number(counts.waiting)||0;
+      loss=(Number(counts.loss)||0)+Number(sql(`SELECT COALESCE(SUM(error),0) AS loss FROM scan_directories WHERE source IN (${placeholders})`).get(...ids)!.loss);
+      const prior=ids.filter(id=>!progress.has(`discovered:${id}`));
+      discovery=prior.length>0&&sql("SELECT count(*) AS n FROM metadata WHERE value='true' AND key IN (SELECT 'discovered:'||value FROM json_each(?))")
+        .get(JSON.stringify(prior))!.n!==prior.length||
+        !!sql(`SELECT 1 FROM scan_directories WHERE (position>0 OR signature='revisit') AND source IN (${placeholders}) LIMIT 1`).get(...ids);
+    }
+    return ledger.transaction(()=>{
+      for(const [key,value] of progress)ledger.setMetadata(key,value);
+      const outstanding=workBackfillPending||pending>0||discovery||correcting||lateStarts.length>0||ledger.hasPendingReconciliation();
+      const collectedAt=Date.now(),partial=failed||outstanding||waiting>0||loss>0;
+      ledger.setMetadata('collected-at',String(collectedAt));ledger.setMetadata('partial',String(partial));
+      ledger.setMetadata('collection-pending',String(outstanding));ledger.setMetadata('collection-loss',String(failed||loss>0));
+      return {collectedAt,partial,pending:outstanding,loss:failed||loss>0,processed,bytes};
+    });
+  }finally{if(typeof target==='string')ledger.close();}
+}

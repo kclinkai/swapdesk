@@ -1,0 +1,127 @@
+import { _electron as electron, expect } from '@playwright/test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
+import { hiddenUI, installOwnedNetwork, ownedUIEnvironment, captureOwnedUIFailure } from './owned-ui-harness.mjs';
+import { cleanupOwnedResources } from './owned-clipboard.mjs';
+
+const root = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-background-ui-'))), output = resolve('artifacts/ui/background');
+mkdirSync(output, { recursive: true });
+const env = ownedUIEnvironment(root), stateFile = join(root, '.swapdesk/state.json'), state = JSON.parse(readFileSync(stateFile, 'utf8'));
+state.settings = { ...state.settings, claudePath: resolve('tests/fixtures/fake-cli.mjs'), codexPath: resolve('tests/fixtures/fake-cli.mjs'), closeToTray: false };
+writeFileSync(stateFile, JSON.stringify(state), { mode: 0o600 });
+if (process.env.SWAPDESK_APP) env.SWAPDESK_DEV_URL = 'http://127.0.0.1:5178';
+let app, page, failure; const errors = [], samples = [];
+try {
+  app = await electron.launch({ executablePath: process.env.SWAPDESK_APP, args: process.env.SWAPDESK_APP ? [] : [resolve('.')], env });
+  await installOwnedNetwork(app); page = await app.firstWindow(); page.setDefaultTimeout(15000); page.on('pageerror', error => errors.push(error.message));
+  await expect(page.getByRole('heading', { name: '대시보드.' })).toBeVisible();
+  const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
+  const directives = Object.fromEntries(policy.split(';').map(item => item.trim().split(/\s+/)).map(([name, ...sources]) => [name, sources]));
+  for (const name of ['frame-src', 'form-action']) assert.deepEqual(directives[name], ["'none'"]);
+  assert.deepEqual(directives['connect-src'], ["'self'"]);
+  await app.evaluate(({ ipcMain, BrowserWindow }, simulated) => {
+    if (!process.env.SWAPDESK_TEST_ROOT) throw new Error('Background probe requires an owned root');
+    // The dashboard has subscribed now. Establish the simulated foreground
+    // before testing its first query, independently of when the document loaded.
+    if (simulated) BrowserWindow.getAllWindows()[0].webContents.send('relay:event', { type: 'visibility', visible: true });
+    const original = ipcMain._invokeHandlers.get('relay:command');
+    globalThis.__backgroundProbe = { active: 0, maximum: 0, requests: 0, slow: true };
+    ipcMain.removeHandler('relay:command');
+    ipcMain.handle('relay:command', async function (...args) {
+      const command = args[1];
+      if (command?.type !== 'analytics.get') return Reflect.apply(original, this, args);
+      const probe = globalThis.__backgroundProbe; probe.requests++; probe.active++; probe.maximum = Math.max(probe.maximum, probe.active);
+      try { if (probe.slow) await new Promise(resolve => setTimeout(resolve, 6500)); return await Reflect.apply(original, this, args); }
+      finally { probe.active--; }
+    });
+  }, hiddenUI);
+  const probe = () => app.evaluate(() => globalThis.__backgroundProbe);
+  await page.getByRole('navigation', { name: '주 메뉴' }).getByRole('button', { name: '사용량·비용', exact: true }).click();
+  await expect.poll(probe).toMatchObject({ active: 1, maximum: 1, requests: 1 });
+  await delay(11000);
+  assert.equal((await probe()).maximum, 1, 'Slow analytics requests must not overlap');
+  const setVisible = visible => app.evaluate(({ BrowserWindow }, { visible, hiddenUI }) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (visible) globalThis.__backgroundProbe.slow = false;
+    if (hiddenUI) win.webContents.send('relay:event', { type: 'visibility', visible });
+    else if (visible) win.show();
+    else win.hide();
+  }, { visible, hiddenUI });
+  await setVisible(false);
+  await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible())).toBe(false);
+  await expect.poll(async () => (await probe()).active).toBe(0);
+  const hiddenRequests = (await probe()).requests;
+  await delay(7000); assert.equal((await probe()).requests, hiddenRequests, 'Hidden windows must stop analytics polling');
+  await setVisible(true);
+  await expect.poll(() => app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isVisible())).toBe(!hiddenUI);
+  await expect.poll(async () => (await probe()).requests).toBeGreaterThan(hiddenRequests);
+  await expect(page.getByText('이 조건에 해당하는 기록이 없습니다.', { exact: true }).first()).toBeVisible();
+  await page.getByRole('button', { name: '대시보드', exact: true }).click();
+  const metrics = () => app.evaluate(({ app }) => app.getAppMetrics().map(({ pid, type, cpu, memory }) => ({ pid, type, cpuPercent: cpu.percentCPUUsage, workingSetKB: memory.workingSetSize })));
+  await metrics();
+  for (let index = 0; index < 4; index++) { await delay(15000); samples.push({ at: Date.now(), processes: await metrics() }); }
+  const invoke = command => page.evaluate(command => window.relay.invoke(command), command);
+  const account = await invoke({ type: 'account.add', provider: 'codex', name: 'Window recovery' });
+  writeFileSync(join(account.directory, '.fixture-auth.json'), '{}');
+  await invoke({ type: 'account.refresh', id: account.id });
+  const session = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Renderer recovery PTY' });
+  const starts = join(account.directory, '.fixture-session-starts.jsonl');
+  await expect.poll(() => existsSync(starts)).toBe(true);
+  const originalStarts = readFileSync(starts, 'utf8'), { pid } = JSON.parse(originalStarts.trim());
+  assert.ok(Number.isInteger(pid) && pid > 1);
+  process.kill(pid, 0);
+  const usageButton = page.getByRole('navigation', { name: '주 메뉴' }).getByRole('button', { name: '사용량·비용', exact: true });
+  await usageButton.focus();
+  const appDocument = page.url(), localHelp = join(root, 'local-help.html');
+  writeFileSync(localHelp, '<!doctype html><title>Local help</title>');
+  const helpUrl = pathToFileURL(localHelp).href;
+  await app.evaluate(({ BrowserWindow }) => {
+    BrowserWindow.getAllWindows()[0].webContents.once('will-frame-navigate', event => {
+      globalThis.__observedDocumentNavigation = { url: event.url, blocked: event.defaultPrevented };
+    });
+  });
+  await page.evaluate(url => { const link = document.createElement('a'); link.href = url; link.click(); }, helpUrl);
+  await expect.poll(() => app.evaluate(() => globalThis.__observedDocumentNavigation)).toEqual({ url: helpUrl, blocked: true });
+  await expect.poll(() => app.evaluate(({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    return { url: contents.getURL(), loading: contents.isLoadingMainFrame() };
+  })).toEqual({ url: appDocument, loading: false });
+  assert.equal(await page.evaluate(() => document.activeElement?.textContent?.trim()), '사용량·비용');
+  // Electron cancels before a document commits. Send the key to the focused menu
+  // without Playwright waiting for the canceled navigation before dispatch.
+  const requestsBeforeKey = (await probe()).requests;
+  await page.keyboard.press('Enter');
+  await expect.poll(() => page.evaluate(() => document.querySelector('.analytics')?.checkVisibility())).toBe(true);
+  await expect.poll(async () => (await probe()).requests).toBeGreaterThan(requestsBeforeKey);
+
+  assert.equal(new URL(appDocument).protocol, 'file:');
+  assert.equal((await invoke({ type: 'snapshot' })).sessions.find(work => work.id === session.id)?.accountId, account.id);
+  await app.evaluate(({ BrowserWindow }) => new Promise(resolve => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    contents.once('render-process-gone', () => resolve(true));
+    contents.forcefullyCrashRenderer();
+  }));
+  await app.evaluate(({ app }) => { app.emit('activate', {}, true); });
+  await expect.poll(() => app.evaluate(async ({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    if (contents.isCrashed() || contents.isLoading()) return false;
+    return contents.executeJavaScript("window.relay?.invoke({ type: 'snapshot' }).then(value => typeof value.appVersion === 'string')").catch(() => false);
+  }), { timeout: 15000 }).toBe(true);
+  const recovered = await app.evaluate(({ BrowserWindow }, id) => BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(
+    `window.relay.invoke({type:'snapshot'}).then(snapshot => snapshot.sessions.find(session => session.id === ${JSON.stringify(id)}))`
+  ), session.id);
+  assert.equal(recovered.accountId, account.id);
+  assert.ok(['starting', 'idle', 'busy'].includes(recovered.state));
+  assert.equal(readFileSync(starts, 'utf8'), originalStarts);
+  process.kill(pid, 0);
+  assert.deepEqual(errors, []);
+  const visibility = hiddenUI ? 'simulated renderer visibility (window always hidden)' : 'native window hide/show';
+  writeFileSync(join(output, 'result.json'), JSON.stringify({ status: 'pass', visibility, probe: await probe(), idleSeconds: 60, samples, activePtySurvivedRendererRecovery: true, providerTurns: 0 }, null, 2));
+  console.log(`PASS: slow analytics requests do not overlap; ${visibility} stops and refreshes polling; 60-second owned idle resource samples saved; provider requests 0.`);
+} catch (error) {
+  failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); throw error;
+} finally { await cleanupOwnedResources([() => app?.close()], () => rmSync(root, { recursive: true, force: true }), failure); }

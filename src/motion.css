@@ -1,0 +1,134 @@
+/* Theme and system preferences can independently turn off decorative motion. */
+.app-shell[data-reduced-motion] *,
+.app-shell[data-reduced-motion] *::before,
+.app-shell[data-reduced-motion] *::after,
+.app-shell[data-reduced-motion] dialog::backdrop,
+.app-shell[data-motion="reduced"] *,
+.app-shell[data-motion="reduced"] *::before,
+.app-shell[data-motion="reduced"] *::after,
+.app-shell[data-motion="reduced"] dialog::backdrop {
+  animation: none !important;
+  transition: none !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell:not([data-reduced-motion]):not([data-motion="reduced"]) {
+    .brand-mark .icon { animation: settle-mark var(--dos-motion-slower) var(--dos-ease-primary); }
+    .brand:hover .brand-mark .icon { animation: tilt-mark var(--dos-motion-slower) var(--dos-ease-primary); }
+    .nav-item.selected::before { animation: select-tab var(--dos-motion-slow) var(--dos-ease-primary); }
+    .session-item.selected::before { transition: scale var(--dos-motion-base) var(--dos-ease-entry); }
+    .settings-index button[aria-current]::before { animation: select-tab var(--dos-motion-base) var(--dos-ease-primary); }
+    .settings-index summary span { animation: enter-section var(--dos-motion-base) var(--dos-ease-entry); }
+    .terminal-return .icon:last-child { transition: transform var(--dos-motion-base) var(--dos-ease-primary); }
+    .terminal-return:is(:hover, :focus-visible) .icon:last-child { transform: translateX(var(--dos-space-2)); }
+    .terminal-shortcut, .terminal-shortcut kbd { transition: background-color var(--dos-motion-base) var(--dos-ease-primary), color var(--dos-motion-base) var(--dos-ease-primary); }
+    .terminal-return .icon:first-child, .nav-item.selected > .icon { animation: settle-mark var(--dos-motion-slow) var(--dos-ease-primary); }
+    .page-heading, .work-overview, .welcome-panel, .feature-banner, .reset-summary,
+    .account-grid, .credits-grid, .automation-list, .dashboard-accounts,
+    .page > div:not([hidden]) > .settings-layout, .activity-row.full:first-child {
+      animation: enter-section var(--dos-motion-slow) var(--dos-ease-entry);
+    }
+    .relay-routes .pulse { animation: relay-pulse calc(3 * var(--dos-motion-slower)) var(--dos-ease-entry) backwards; }
+    .relay-routes .pulse:nth-child(2) { animation-delay: var(--dos-motion-fast); }
+    .relay-routes .pulse:nth-child(3) { animation-delay: var(--dos-motion-base); }
+    .welcome-panel:hover .pulse {
+      animation: relay-return calc(2 * var(--dos-motion-slower)) var(--dos-ease-entry);
+    }
+    .readiness-ring { animation: ring-entry calc(2 * var(--dos-motion-slow)) var(--dos-ease-entry); }
+    .ready-accounts[aria-pressed=true] .readiness-ring .icon,
+    [aria-sort] :is(.short-order, .weekly-order) span {
+      animation: settle-mark var(--dos-motion-slow) var(--dos-ease-primary);
+    }
+    .dashboard-applied button { animation: enter-section var(--dos-motion-base) var(--dos-ease-entry); }
+    .dashboard-applied button .icon, .filter-label .icon, .work-new .icon {
+      transition: transform var(--dos-motion-base) var(--dos-ease-primary);
+    }
+    .work-new:is(:hover, :focus-visible) .icon { transform: rotate(90deg) scale(1.12); }
+    .work-limit { animation: enter-section var(--dos-motion-slower) var(--dos-ease-entry); }
+    .dashboard-filter-options[open] .dashboard-filters { animation: enter-section var(--dos-motion-base) var(--dos-ease-entry); }
+    .dashboard-applied button:hover .icon { transform: rotate(90deg); }
+    .nav-item > svg, .work-open > svg, .work-open .tag.accent .icon, .work-caption .icon, .quick-trigger > svg, .provider-setup > svg, .work-symbol, .text-button > .icon:last-child {
+      transition: transform var(--dos-motion-slow) var(--dos-ease-primary);
+    }
+    .nav-item:hover > svg, .text-button:hover:not(:disabled) > .icon:last-child { transform: translateX(var(--dos-space-1)); }
+    .work-open:is(:hover, :focus-visible) .tag.accent .icon { transform: translateX(var(--dos-space-1)); }
+    .work-open:hover > svg, .work-open:is(:hover, :focus-visible) .work-caption .icon { transform: translateX(var(--dos-space-2)) scale(1.06); }
+    .work-open:hover .work-symbol, .quick-trigger:hover > svg { transform: rotate(-8deg) scale(1.08); }
+    .provider-setup:hover > svg { transform: rotate(90deg) scale(1.12); }
+    .button, .icon-button, .provider-setup, .work-summary button, .quick-trigger {
+      transition: transform var(--dos-motion-base) var(--dos-ease-primary), background-color var(--dos-motion-fast), border-color var(--dos-motion-fast), box-shadow var(--dos-motion-fast);
+    }
+    .segmented button, .service-filter button, .cli-select, .text-button, .settings-index button, .model-chip, .analytics-bar, .help-results button {
+      transition: background-color var(--dos-motion-fast), border-color var(--dos-motion-fast), color var(--dos-motion-fast), box-shadow var(--dos-motion-fast);
+    }
+    .provider-setup:not(:disabled):hover, .heading-actions .primary:not(:disabled):not([aria-disabled="true"]):hover {
+      transform: translateY(calc(-1 * var(--dos-space-1)));
+      box-shadow: var(--dos-shadow-level-2);
+    }
+    .provider-setup:not(:disabled):hover:focus-visible, .heading-actions .primary:not(:disabled):not([aria-disabled="true"]):hover:focus-visible {
+      box-shadow: var(--dos-shadow-level-2), var(--dos-focus-ring-shadow);
+    }
+    :is(.button, .icon-button, .work-summary button, .quick-trigger):not(:disabled):not([aria-disabled="true"]):active { transform: scale(.97); }
+    .button[aria-busy=true] > .icon,
+    .cli-select[aria-busy=true] > .icon,
+    .refresh-button[aria-busy="true"] > .icon,
+    .refresh-button[data-checking] > .icon,
+    .page-loading .icon,
+    .modal-loading .icon,
+    .terminal-loading .icon { animation: progress-turn calc(2 * var(--dos-motion-slower)) linear infinite; }
+    .refresh-button[data-checked] > .icon { animation: settle-mark var(--dos-motion-slow) var(--dos-ease-primary); }
+    .refresh-fill { transition: transform var(--dos-motion-base) var(--dos-ease-primary); }
+    .refresh-badge[data-severity] > .icon { animation: settle-mark var(--dos-motion-slow) var(--dos-ease-primary); }
+    .refresh-row > .icon { transition: transform var(--dos-motion-base) var(--dos-ease-primary); }
+    .refresh-row:is(:hover, :focus-visible) > .icon { transform: translateX(var(--dos-space-2)); }
+    .recent-folders:not([data-restored]) .recent-path[aria-pressed=true] .icon,
+    .launch-rank[aria-pressed=true] .icon, .launch-compare .launch-option[data-selected] .provider-mark {
+      animation: settle-mark var(--dos-motion-base) var(--dos-ease-primary);
+    }
+    .launch-layout[data-launch-return=changed] .provider-mark,
+    dialog:has([data-launch-return=changed]) .launch-folder > .icon,
+    .onboarding-steps [aria-current] strong, .onboarding-steps [data-complete] .icon {
+      animation: settle-mark var(--dos-motion-slow) var(--dos-ease-primary);
+    }
+    .onboarding-steps [data-complete]::after, .onboarding-panel .meter-track > span,
+    .launch-layout:not([data-launch-return]) .launch-form .meter-track > span,
+    .launch-compare:has(.launch-rank[aria-pressed=true]) .launch-option:first-child .meter-track > span {
+      transform-origin: left;
+      animation: reveal-quota var(--dos-motion-slow) var(--dos-ease-entry);
+    }
+    .modal-feedback, .toast, .notification-panel:popover-open { animation: enter-section var(--dos-motion-slow) var(--dos-ease-entry); }
+    dialog[open]:not(:has([data-launch-return])) { animation: present-sheet var(--dos-motion-base) var(--dos-ease-entry); }
+    dialog[open]:not(:has([data-launch-return]))::backdrop { animation: dim-surface var(--dos-motion-base) var(--dos-ease-entry); }
+    .credit-card[data-revealed] { animation: confirm-credit calc(3 * var(--dos-motion-slower)) var(--dos-ease-entry); }
+    .credit-account .icon, .schedule-next > .icon:last-child, .model-chip .icon { transition: transform var(--dos-motion-base) var(--dos-ease-primary); }
+    .credit-account:hover .icon, .schedule-next:hover > .icon:last-child { transform: translateX(var(--dos-space-2)); }
+    .model-chip:hover .icon { transform: translateX(var(--dos-space-1)); }
+    .feature-icon .icon, .reset-summary .icon { animation: settle-mark var(--dos-motion-slower) var(--dos-ease-primary); }
+    .reset-summary > :nth-child(2) .icon { animation-delay: var(--dos-motion-fast); }
+    .reset-summary > :nth-child(3) .icon { animation-delay: var(--dos-motion-base); }
+    .credit-card:focus-within .credit-top > .icon { animation: tilt-mark var(--dos-motion-slower) var(--dos-ease-primary); }
+    .jump-results [role=option][aria-selected=true] > .icon:first-child { animation: settle-mark var(--dos-motion-base) var(--dos-ease-primary); }
+  }
+}
+
+@keyframes enter-section {
+  from { opacity: .45; translate: 0 var(--dos-space-4); }
+  to { opacity: 1; translate: 0 0; }
+}
+@keyframes select-tab { from { scale: 1 .25; opacity: .4; } }
+@keyframes settle-mark { from { transform: scale(.78) rotate(-22deg); } }
+@keyframes tilt-mark { 50% { transform: rotate(-20deg) scale(1.06); } }
+@keyframes progress-turn { to { rotate: 1turn; } }
+@keyframes reveal-quota { from { transform: scaleX(0); } }
+@keyframes relay-pulse { from { stroke-dashoffset: 26; opacity: 0; } }
+@keyframes relay-return { from { stroke-dashoffset: 14; opacity: .5; } }
+@keyframes ring-entry { from { rotate: -.5turn; scale: .8; } }
+@keyframes present-sheet {
+  from { opacity: .35; scale: .978; translate: 0 var(--dos-space-5); }
+  to { opacity: 1; scale: 1; translate: 0 0; }
+}
+@keyframes dim-surface { from { opacity: 0; } }
+@keyframes confirm-credit {
+  15% { background: var(--dos-accent-subtle-bg); box-shadow: var(--dos-focus-ring-shadow); }
+}

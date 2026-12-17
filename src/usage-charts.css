@@ -1,0 +1,62 @@
+.analytics .summary-grid[data-metric="cost"] .summary-card:first-child,
+.analytics .summary-grid[data-metric="tokens"] .summary-card:not(:first-child) {
+  background: linear-gradient(to bottom right, var(--dos-accent-subtle-bg), var(--dos-fill-1));
+  border-color: var(--dos-accent-border);
+}
+.analytics .summary-grid[data-metric="cost"] .summary-card:first-child .summary-value,
+.analytics .summary-grid[data-metric="tokens"] .summary-card:not(:first-child) .summary-value,
+.analytics .analytics-trend .analytics-trend-readout strong {
+  color: var(--dos-accent-text);
+}
+.analytics .summary-value, .analytics .analytics-trend-readout strong {
+  font-family: var(--dos-font-display);
+  letter-spacing: var(--dos-tracking-display);
+  font-variant-numeric: var(--dos-numerals);
+  font-weight: var(--dos-weight-strong);
+  overflow-wrap: break-word;
+}
+.analytics .analytics-plot svg { cursor: crosshair; }
+.analytics .analytics-bar:first-child .analytics-bar-fill { background: var(--dos-accent-solid); }
+
+.analytics-series-dot-stroke {
+  stroke: var(--series-color);
+  stroke-width: 2;
+}
+.analytics .analytics-series[data-highlight="false"] { opacity: 0.8; }
+.analytics .analytics-series[data-highlight="true"] .analytics-series-line { stroke-width: var(--dos-space-2); }
+.analytics .analytics-series[data-highlight="true"] .analytics-series-dot,
+.analytics .analytics-series[data-highlight="true"] .analytics-series-dot-stroke {
+  stroke: var(--series-color);
+  stroke-width: var(--dos-space-2);
+}
+.analytics .analytics-series-legend .analytics-series {
+  padding: var(--dos-space-4);
+  border-radius: var(--dos-radius-xs);
+}
+.analytics .analytics-series-legend .analytics-series[tabindex]:hover {
+  background: var(--dos-fill-2);
+  box-shadow: inset var(--dos-space-1) 0 0 var(--series-color);
+}
+
+.analytics .analytics-series-legend .analytics-series[tabindex]:focus-visible,
+.analytics .analytics-series-legend .analytics-series:focus-visible {
+  background: var(--dos-fill-2);
+  outline: none;
+  box-shadow: inset var(--dos-space-1) 0 0 var(--series-color), var(--dos-focus-ring-shadow);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .app-shell:not([data-reduced-motion]):not([data-motion="reduced"]) .analytics {
+    .summary-grid, .analytics-plot { animation: usage-enter var(--dos-motion-slow) var(--dos-ease-entry); }
+    .analytics-bar-fill {
+      transform-origin: left;
+      animation: usage-bar-enter var(--dos-motion-slow) var(--dos-ease-entry);
+    }
+  }
+}
+@keyframes usage-enter {
+  from { opacity: .45; translate: 0 var(--dos-space-3); }
+}
+@keyframes usage-bar-enter {
+  from { scale: 0 1; }
+}

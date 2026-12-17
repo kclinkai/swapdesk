@@ -1,0 +1,2112 @@
+import { accountRemovalRecords, accountRemovalScope, removalIssues, removalNotice } from '../shared/account-removal';
+import { initialAppUpdate, updateUnavailableMessages, type UpdateBlocker } from '../shared/app-updates';
+import type { AppUpdatesPort } from './app-updates';
+import { randomUUID, createHash } from 'node:crypto';
+import { setTimeout as nextTurn } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
+import { TerminalRouting, nativeCliExecutor } from './terminal-routing';
+import { OperationError, StateValidationError } from '../shared/operation-error';
+import { operationError } from './operation-error';
+import { currentCliStatus, resolveCliCapabilities, type CliCapability, type CliStatus } from './cli-capabilities';
+import { TerminalIntegration, shellQuote } from './terminal-integration';
+import { existsSync, mkdirSync, lstatSync, rmdirSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { spawn } from 'node:child_process';
+import * as z from 'zod';
+import { storageCommands, type StorageCommand } from '../shared/codex-storage';
+import { CodexStorage } from './codex-storage';
+import type { Account, Command, AppEvent, Snapshot, Provider, ManagedSession, RefreshReport, Settings, CliSeparationView, CliSeparationInspection, SkillLink } from '../shared/types';
+import { Store } from './store';
+import { identityCompatible, blankUsage, slugify, assertSubscription, assertNewCodexRedemption, scheduleReadback, mergeUsageReadback, codexAccessBlockReason } from './domain';
+import { Providers, ProviderReadUnavailableError, CLAUDE_USAGE_DISABLED, ClaudeUsageCredentialError, ClaudeIdentityUnavailableError, CodexUsageConflict, loginMismatch, type ProviderAccountRead } from './providers';
+import { Sessions, sessionProjectDirectory } from './sessions';
+import { Scheduler } from './scheduler';
+import { safeError, ChildScope, cliCandidates, cliNodeDirectory, type run } from './runtime';
+import { SharedSkills } from './shared-skills';
+import { AppearanceStore } from './appearance';
+import { DeviceService } from './device-service';
+import { ExternalSessions } from './external-sessions';
+import { inheritClaudeOnboarding } from './claude-onboarding';
+import { UsageRateLimitedError } from './usage-rate-limit';
+import { initialProfileSettings, profilePermissionChange } from './profile-settings';
+import { localDevicePayload } from './device-local';
+import { ProfileRoots, rebindRevision, type ProfileGuard } from './profile-roots';
+import { prepareFilePublication, verifyDirectory, directoryIdentity } from './file-publication';
+import { scheduleMatches, type ScheduleChange } from '../shared/schedule-change';
+import { resetTarget, resetTargetMatches } from '../shared/reset-credits';
+import { timeSchema, parseProviderIdentity, parseProviderUsage } from './state-schema';
+import { StateFileBusyError, StatePublicationError } from './state-file';
+import type { DirectoryIdentity } from './file-publication';
+import type { NativeRunner } from './conversation-jobs';
+import { TERMINAL_MIN_DIMENSION, TERMINAL_MAX_DIMENSION } from '../shared/terminal-size';
+import { ClaudeSettingsOverlays } from './claude-settings';
+import { CliSettings } from './cli-settings';
+import { inspectCliSettings, runCliSettings, workspaceStatus, type SettingsCommand } from './cli-settings-job';
+import { settingAvailable, workspaceReadError } from '../shared/settings-availability';
+import { SharedWorkspace } from './shared-workspace';
+import { cliObservations, type CliSettingsView } from '../shared/cli-settings';
+import { cliValuesSchema } from '../shared/cli-values';
+import { analyticsQuerySchema } from '../shared/analytics-query';
+import { AnalyticsService, markValidatedAnalyticsQuery } from './analytics-service';
+import { analyticsSources } from './analytics-sources';
+import { priceOverridesSchema } from '../shared/pricing';
+import { localeSchema } from '../shared/locale';
+import { DEFAULT_CLAUDE_AUTOMATION_MODEL, DEFAULT_CODEX_AUTOMATION_MODEL } from '../shared/provider-defaults';
+import { LauncherDaemon } from './launcher-daemon';
+import { saveUsageCsv } from './usage-csv-file';
+import { workspaceFolders } from './workspace-folders';
+
+function pathStamp(path: string): string {
+  const st = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return st ? `${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.mode}` : 'missing';
+}
+
+const id = z.string().uuid();
+const sessionCacheId = id.optional();
+const initialCols = z.number().int().min(20).max(500).optional();
+const initialRows = z.number().int().min(5).max(200).optional();
+const chromiumBrowsers: ReadonlyArray<readonly [name: string, relativePath: string]> = [
+  ['Google Chrome', 'Google Chrome.app/Contents/MacOS/Google Chrome'],
+  ['Google Chrome Canary', 'Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary'],
+  ['Brave Browser', 'Brave Browser.app/Contents/MacOS/Brave Browser'],
+  ['Microsoft Edge', 'Microsoft Edge.app/Contents/MacOS/Microsoft Edge'],
+  ['Arc', 'Arc.app/Contents/MacOS/Arc'],
+  ['Chromium', 'Chromium.app/Contents/MacOS/Chromium'],
+  ['Vivaldi', 'Vivaldi.app/Contents/MacOS/Vivaldi'],
+];
+export function findChromiumBrowser(home: string, roots: readonly string[] = [join(home, 'Applications'), '/Applications']) {
+  for (const root of roots) {
+    for (const [browserName, relativePath] of chromiumBrowsers) {
+      const candidate = join(root, relativePath);
+      if (existsSync(candidate)) return { name: browserName, path: candidate };
+    }
+  }
+  return null;
+}
+function storageCommand(command: Command): command is StorageCommand {
+  return command.type.startsWith('codexStorage.');
+}
+const profileCommands = new Set<Command['type']>([
+  'account.add', 'account.remove', 'account.update', 'account.reconnect.apply', 'account.permissions.apply',
+  'account.workspace.resolve', 'account.login', 'separation.apply', 'session.start', 'session.restart',
+  'session.switch.execute', 'session.switch.retry', 'session.switch.recover', 'cli.refresh',
+]);
+const skillLinksInvalidatingCommands = new Set<Command['type']>([
+  'account.add', 'account.remove', 'account.update', 'account.reconnect.apply', 'account.permissions.apply',
+  'account.workspace.resolve', 'account.login',
+  'settings.update',
+  'cliSettings.update', 'cliSettings.account',
+  'separation.apply',
+  'terminal.install', 'terminal.uninstall', 'terminal.native', 'terminal.nativeQuit', 'terminal.recovery.resolve', 'terminal.select',
+  'cli.refresh',
+]);
+const name = z.string().trim().min(1).max(80);
+const timestamp = timeSchema.nullable();
+const model = z.string().regex(/^[a-zA-Z0-9._:-]{1,100}$/);
+const immediateSettings: (keyof Settings)[] = ['language', 'unifiedStatusline', 'accountBanner', 'claudeUsageEnabled', 'closeToTray', 'terminalScreenReaderMode'];
+const settingsPatch = z.object({ automaticUpdateChecks: z.boolean().optional(), autoDownloadUpdates: z.boolean().optional(), language: localeSchema.optional(), unifiedStatusline: z.boolean().optional(), accountBanner: z.boolean().optional(), sharedSkills: z.boolean().optional(), claudePath: z.string().max(4096).optional(), codexPath: z.string().max(4096).optional(), launchAtLogin: z.boolean().optional(), claudeUsageEnabled: z.boolean().optional(), closeToTray: z.boolean().optional(), terminalScreenReaderMode: z.enum(['auto', 'on', 'off']).optional() }).strict();
+const scheduleFields = {
+  expected: z.object({ enabled: z.boolean(), model, state: z.enum(['off', 'scheduled', 'running', 'waiting', 'error', 'uncertain']), nextRunAt: timestamp, lastRunAt: timestamp, lastWindow: z.string().nullable() }).strict(),
+  enabled: z.boolean().optional(), model: model.optional(), acknowledgeUncertain: z.literal(true).optional(),
+};
+export const commandSchema = z.discriminatedUnion('type', [
+  ...storageCommands,
+  z.object({ type: z.literal('analytics.prices.get'), beforeRevision: z.number().int().positive().safe().optional() }).strict(),
+  z.object({type:z.literal('analytics.prices.update'),overrides:priceOverridesSchema,expected:z.number().int().nonnegative()}).strict(),
+  z.object({ type: z.literal('analytics.get'), query: analyticsQuerySchema }).strict(),
+  z.object({ type: z.literal('analytics.collect'), query: analyticsQuerySchema }).strict(),
+  z.object({ type: z.literal('analytics.export'), query: analyticsQuerySchema }).strict(),
+  z.object({ type: z.literal('cliSettings.get') }).strict(),
+  z.object({ type: z.literal('cliSettings.update'), provider: z.enum(['claude', 'codex']), values: cliValuesSchema, expected: z.number().int().nonnegative(), observations: cliObservations.optional(), applyAll: z.boolean().optional() }).strict(),
+  z.object({ type: z.literal('cliSettings.account'), provider: z.enum(['claude', 'codex']), id, values: cliValuesSchema, expected: z.number().int().nonnegative(), observations: cliObservations.optional(), adoptCurrent: z.boolean().optional() }).strict(),
+  z.object({ type: z.literal('snapshot') }).strict(),
+  z.object({ type: z.literal('storage.folder') }).strict(),
+  z.object({ type: z.literal('app.restart') }).strict(),
+  ...(['updates.check', 'updates.download', 'updates.cancel', 'updates.install'] as const).map(type => z.object({ type: z.literal(type) }).strict()),
+  z.object({ type: z.literal('accounts.refresh') }).strict(),
+  z.object({ type: z.literal('cli.refresh') }).strict(),
+  z.object({ type: z.literal('cli.choose'), provider: z.enum(['claude', 'codex']) }).strict(),
+  z.object({ type: z.literal('account.reconnect.preview'), id }).strict(),
+  z.object({ type: z.literal('account.reconnect.apply'), id, revision: z.string().regex(/^[a-f0-9]{64}$/), acceptBackup: z.boolean().optional() }).strict(),
+  ...(['session.archive', 'session.restore', 'session.remove'] as const).map(type => z.object({ type: z.literal(type), id }).strict()),
+  z.object({ type: z.literal('session.rename'), id, name }).strict(),
+  z.object({ type: z.literal('session.archiveMany'), ids: z.array(id).min(1).max(10000).refine(ids => new Set(ids).size === ids.length) }).strict(),
+  z.object({ type: z.literal('session.removeMany'), ids: z.array(id).min(1).max(10000).refine(ids => new Set(ids).size === ids.length) }).strict(),
+  z.object({ type: z.literal('session.folder'), sessionId: id }).strict(),
+  z.object({ type: z.literal('project.recent.remove'), cwd: z.string().min(1).max(4096) }).strict(),
+  z.object({ type: z.literal('session.switch.preview'), targetId: id, sessionIds: z.array(id).max(64).refine(ids => new Set(ids).size === ids.length) }).strict(),
+  z.object({ type: z.literal('session.switch.execute'), previewId: id, revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  z.object({ type: z.literal('session.switch.retry'), operationId: id, sessionIds: z.array(id).min(1).max(64).refine(ids => new Set(ids).size === ids.length), revision: z.number().int().nonnegative() }).strict(),
+  z.object({ type: z.literal('session.switch.recover'), operationId: id, sessionId: id, action: z.enum(['source', 'target']), revision: z.number().int().nonnegative() }).strict(),
+  z.object({ type: z.literal('notifications.read'), ids: z.array(id).min(1).max(32768) }).strict(),
+  z.object({ type: z.literal('notifications.dismiss'), ids: z.array(id).min(1).max(32768) }).strict(),
+  z.object({ type: z.literal('devices.configure'), enabled: z.boolean(), name, address: z.string().max(64), port: z.number().int().min(1024).max(65535) }).strict(),
+  z.object({ type: z.literal('devices.pairing') }).strict(),
+  z.object({ type: z.literal('devices.resumePair') }).strict(),
+  z.object({ type: z.literal('devices.cancelPair'), attempt:id }).strict(),
+  z.object({ type: z.literal('devices.refresh') }).strict(),
+  z.object({ type: z.literal('devices.add'), address: z.string().trim().min(1).max(64), port: z.number().int().min(1024).max(65535), code: z.string().trim().min(1).max(64) }).strict(),
+  z.object({ type: z.literal('devices.remove'), id }).strict(),
+  z.object({ type: z.literal('devices.revoke'), id }).strict(),
+  z.object({ type: z.literal('directory.pick') }).strict(),
+  z.object({ type: z.literal('clipboard.copy'), text: z.string().min(1).max(32768) }).strict(),
+  z.object({ type: z.literal('clipboard.read') }).strict(),
+  z.object({ type: z.literal('terminal.install'), shell: z.enum(['zsh', 'bash', 'fish']) }).strict(),
+  z.object({ type: z.literal('terminal.uninstall') }).strict(),
+  z.object({ type: z.literal('terminal.native'), provider: z.enum(['claude', 'codex']).optional() }).strict(),
+  z.object({ type: z.literal('terminal.nativeQuit') }).strict(),
+  z.object({ type: z.literal('separation.inspect') }).strict(),
+  z.object({ type: z.literal('separation.apply'), revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  z.object({ type: z.literal('separation.copyCommand'), id }).strict(),
+  z.object({ type: z.literal('terminal.recovery.inspect') }).strict(),
+  z.object({ type: z.literal('terminal.recovery.resolve'), id, revision: z.string().regex(/^[a-f0-9]{64}$/), action: z.enum(['restore-original', 'keep-current']) }).strict(),
+  z.object({ type: z.literal('terminal.copyActivation'), shell: z.enum(['zsh', 'bash', 'fish']) }).strict(),
+  z.object({ type: z.literal('terminal.select'), id }).strict(),
+  z.object({ type: z.literal('terminal.copyCommand'), id, resume: z.boolean().optional(), sourceId: id.optional(), nativeId: id.optional() }).strict().refine(value => value.sourceId === undefined && value.nativeId === undefined || value.resume === true && value.sourceId !== undefined && value.nativeId !== undefined),
+  z.object({ type: z.literal('session.loginCode'), id, generation: z.number().int().positive(), code: z.string().trim().min(1).max(4096).regex(/^[^\x00-\x20\x7f]+$/) }).strict(),
+  z.object({ type: z.literal('appearance.update'), appearance: z.object({ mode: z.enum(['dark', 'light', 'system']), density: z.enum(['compact', 'comfortable', 'spacious']), reduceMotion: z.boolean() }).strict() }).strict(),
+  z.object({ type: z.literal('account.remove'), id, revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  ...(['account.refresh', 'account.login', 'account.folder', 'account.usagePage', 'session.stop', 'session.buffer'] as const).map(type => z.object({ type: z.literal(type), id }).strict()),
+  z.object({ type: z.literal('account.add'), provider: z.enum(['claude', 'codex']), name, existing: z.boolean().optional(), settingsSource: z.union([z.literal('default'), id]).optional() }).strict(),
+  z.object({ type: z.literal('account.permissions.preview'), id, source: z.union([z.literal('default'), z.literal('shared'), id]) }).strict(),
+  z.object({ type: z.literal('account.permissions.apply'), id, source: z.union([z.literal('default'), z.literal('shared'), id]), revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  z.object({ type: z.literal('account.workspace.inspect'), id }).strict(),
+  z.object({
+    type: z.literal('account.workspace.resolve'), id, revision: z.string().regex(/^[a-f0-9]{64}$/),
+    selections: z.array(z.object({ path: z.string().min(1).max(4096), use: z.enum(['original', 'shared']) }).strict()).refine(rows => new Set(rows.map(row => row.path)).size === rows.length).optional(),
+  }).strict(),
+  z.object({
+    type: z.literal('account.update'), id, name: name.optional(), renewalAt: timestamp.optional(),
+    expected: z.object({ createdAt: timeSchema, name: z.string(), renewalAt: timestamp }).strict().optional(),
+    schedule: z.object(scheduleFields).strict().optional(),
+  }).strict(),
+  z.object({ type: z.literal('schedule.update'), id, ...scheduleFields }).strict(),
+  z.object({ type: z.literal('schedule.run'), id, expected: scheduleFields.expected.optional(), acknowledgeUncertain: scheduleFields.acknowledgeUncertain }).strict(),
+  z.object({
+    type: z.literal('reset.use'), id, creditId: z.string().min(1).optional(), expectedKey: z.string().min(1).optional(),
+    expectedTarget: z.object({ identity: z.string().nullable(), workspaceId: z.string().nullable() }).strict().optional(),
+  }).strict().refine(value => !value.expectedKey || !value.expectedTarget),
+  z.object({ type: z.literal('reset.add'), id, title: z.string().trim().min(1).max(100), expiresAt: timestamp }).strict(),
+  z.object({ type: z.literal('reset.update'), id, creditId: z.string().min(1).max(500), title: z.string().trim().min(1).max(100), expiresAt: timestamp }).strict(),
+  z.object({ type: z.literal('reset.remove'), id, creditId: z.string().min(1).max(500) }).strict(),
+  z.object({ type: z.literal('reset.mark'), id, creditId: z.string().min(1).max(500) }).strict(),
+  z.object({ type: z.literal('session.start'), id, cwd: z.string().min(1).max(4096), name, cols: initialCols, rows: initialRows }).strict().refine(value => (value.cols === undefined) === (value.rows === undefined)),
+  z.object({ type: z.literal('session.restart'), id, cols: initialCols, rows: initialRows }).strict().refine(value => (value.cols === undefined) === (value.rows === undefined)),
+  z.object({ type: z.literal('session.input'), id, data: z.string().max(50000), generation: z.number().int().positive(), plainMultiline: z.boolean().optional() }).strict(),
+  z.object({ type: z.literal('session.resize'), id, cols: z.number().int().min(TERMINAL_MIN_DIMENSION).max(TERMINAL_MAX_DIMENSION), rows: z.number().int().min(TERMINAL_MIN_DIMENSION).max(TERMINAL_MAX_DIMENSION) }).strict(),
+  z.object({ type: z.literal('settings.update'), settings: settingsPatch, expected: settingsPatch.optional() }).strict(),
+]);
+export interface Host { updates?: AppUpdatesPort; appVersion?: string; pickExecutable?(provider: Provider): Promise<string | null>; openFolder(path: string): Promise<void>; showItemInFolder?(path: string): void | Promise<void>; pickDirectory(): Promise<string | null>; setLaunchAtLogin(enabled: boolean): void; copyText(text: string): Promise<void>; readText(): Promise<string>; launcherEntry?: string; deviceTestLoopback?: boolean; terminalAccessibilitySupported?: () => boolean }
+export interface Host { codexHome?: string; pickUsageCsvPath?(): Promise<string | null>; saveUsageCsv?(text: string, verify: () => void): Promise<string | null>; quit?(): void; isDarkMode?: () => boolean; appearanceResolve?: typeof run }
+type CliCheck = { setting: string; result: Promise<CliStatus> };
+type CliReadback = { setting: string; status: CliStatus };
+type PendingReadback = {
+  account: Account;
+  prepare: (access?: ProfileGuard) => Account | undefined;
+  resolve: (accepted: boolean) => void;
+  reject: (error: unknown) => void;
+};
+
+function pendingLogin(session: ManagedSession) {
+  return session.kind === 'login' && (session.loginState === 'waiting' || session.loginState === 'checking');
+}
+function assertWorkAllowed(account: Account) {
+  assertSubscription(account);
+  const denied = codexAccessBlockReason(account);
+  if (denied) throw new OperationError('invalid', denied);
+}
+// Only group diagnostics that preserve all prior identity, permission and retry evidence.
+function transientReadFailure(account: Account, error: unknown) {
+  return error instanceof ProviderReadUnavailableError && error.retryable && error.code === 'failed'
+    && account.auth === 'connected' && !account.pendingRedemption;
+}
+function sameReadback(account: Account, candidate: Account) {
+  return account.usage.updatedAt === candidate.usage.updatedAt && isDeepStrictEqual(account, candidate);
+}
+
+type ResetOutcome = Awaited<ReturnType<Providers['consume']>>['outcome'];
+
+function resetStorageFailure(error: StatePublicationError, outcome?: ResetOutcome) {
+  // StateFileWriter groups cleanup errors after the write failure and wraps directory fsync.
+  const cause: unknown = error.cause instanceof AggregateError ? error.cause.errors[0] : error.cause;
+  const failure = cause instanceof Error && cause.cause instanceof Error ? cause.cause : cause;
+  if (!(failure instanceof Error) || !('code' in failure) || failure.code !== 'ENOSPC') return error;
+  const message = outcome === 'reset' || outcome === 'alreadyRedeemed'
+    ? '제공자가 리셋권 사용을 확인했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중이라면 새 요청을 만들지 말고 같은 요청 번호로만 확인하세요.'
+    : outcome === 'noCredit' ? '제공자가 사용 가능한 리셋권이 없다고 응답했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.'
+    : outcome === 'nothingToReset' ? '제공자가 초기화할 한도가 없다고 응답했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.'
+    : '저장 공간이 부족해 이번 리셋 요청을 보내지 않았습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.';
+  return new OperationError('storage', message);
+}
+
+export class Controller {
+  readonly analytics: AnalyticsService;
+  private analyticsProfileErrors:string[]=[];
+  readonly store: Store;
+  readonly providers: Providers;
+  readonly sessions: Sessions;
+  readonly scheduler: Scheduler;
+  readonly appearance: AppearanceStore;
+  readonly terminalIntegration: TerminalIntegration;
+  readonly profileRoots: ProfileRoots;
+  readonly cliSettings: CliSettings;
+  readonly workspace: SharedWorkspace;
+  readonly sharedSkills: SharedSkills;
+  readonly devices: DeviceService;
+  readonly externalSessions: ExternalSessions;
+  private readonly codexStorage: CodexStorage;
+  cli: Snapshot['cli'] = { claude: { available: false, path: '' }, codex: { available: false, path: '' } };
+  private cliChecks = new Map<Provider, CliCheck>();
+  private cliReadbacks = new Map<Provider, CliReadback>();
+  private capabilityChecks = new Map<string, CliCheck>();
+  private capabilityReadbacks = new Map<string, CliReadback>();
+  private locks = new Set<string>();
+  private providerLocks = new Set<Provider>();
+  private preparing = new Map<string, Provider>();
+  private refreshFlights = new Map<string, { result: Promise<void>; bulk: boolean }>();
+  private startupReads?: WeakSet<Account> = new WeakSet();
+  private refreshRound?: Promise<RefreshReport>;
+  private refreshProgress?: Snapshot['refreshProgress'];
+  private queuedRefreshes = new Set<string>();
+  private pendingReadbacks: PendingReadback[] = [];
+  private readbackTimer?: NodeJS.Timeout;
+  private readbackDelay = 4;
+  private refreshActive = { total: 0, claude: 0, codex: 0 };
+  private refreshQueue: Array<{ provider: Provider; bulk: boolean; resolve: () => void }> = [];
+  private finishingLogins = new Set<string>();
+  private closing = false;
+  private installingUpdate = false;
+  private drain?: Promise<void>;
+  private pending = new Set<Promise<unknown>>();
+  private updateBlockingPending = new Set<Promise<unknown>>();
+  private reportedUpdateOperation = false;
+  private changeNotice?: NodeJS.Immediate;
+  private publishMode: 'none' | 'analytics' | 'background' | 'state' = 'none';
+  private lastReadback?: ReturnType<Controller['readback']>;
+  private lastEmitted?: { readback: ReturnType<Controller['readback']>; snapshot: Snapshot };
+  private readonly workPrepCache = new Map<string, { stamp: string; workDirectory: string; settingsRevision?: number }>();
+  private launcherDaemon?: LauncherDaemon;
+  private skillLinksCache?: { accounts: Account[]; snapshots: Account[]; links: SkillLink[]; expiresAt: number };
+  private unsubscribeUpdates?: () => void;
+  private settingsFlight?: Promise<void>;
+  private cliSettingsFlight?: Promise<CliSettingsView>;
+  private cliSettingsRead?: Promise<void>;
+  private readonly cliSettingsAbort = new AbortController();
+  private profileChanges = 0;
+  private storageEpoch = 0;
+  private storageChanges = 0;
+  private separationApplying = false;
+  private workspaceStartupBlocked = false;
+  private externalPoll?: Promise<void>;
+  private externalNotice=0;
+  readonly childScope = new ChildScope();
+  constructor(readonly home: string, readonly dataDirectory: string, readonly host: Host, readonly emit: (event: AppEvent) => void, designResources = join(process.cwd(), 'resources/design'), conversationNative?: NativeRunner) {
+    try { this.store = new Store(dataDirectory); }
+    catch (storageFailure) {
+      try { new TerminalRouting(dataDirectory, nativeCliExecutor(host.launcherEntry ?? join(process.cwd(), 'dist-electron/launcher.cjs'))).prepare(); }
+      catch (routingFailure) { throw new AggregateError([storageFailure, routingFailure], safeError(storageFailure)); }
+      throw storageFailure;
+    }
+    host.updates?.preferences(this.store.state.settings);
+    this.unsubscribeUpdates = host.updates?.subscribe(() => this.changed('background'));
+    this.externalSessions = new ExternalSessions(join(dataDirectory, 'external-sessions'), { scope: this.childScope });
+    this.devices = new DeviceService(dataDirectory, (id, name) => { this.store.assertWritable(); return localDevicePayload(this.store.deviceState(), this.externalSessions.work, id, name, this.externalSessions.observation); }, () => { this.analytics?.refreshRemoteGrants(); this.changed('background'); }, host.deviceTestLoopback);
+    this.terminalIntegration = new TerminalIntegration(home, dataDirectory, process.execPath, host.launcherEntry ?? join(process.cwd(), 'dist-electron/launcher.cjs'), { changed: () => this.changed('background') });
+    this.profileRoots = new ProfileRoots(home, dataDirectory, this.terminalIntegration.entry);
+    this.cliSettings = new CliSettings(dataDirectory, this.terminalIntegration.entry);
+    const verifyProfile = (account: Account) => this.registered(account);
+    this.workspace = new SharedWorkspace(home, dataDirectory, this.terminalIntegration.entry, verifyProfile, conversationNative, account => this.profileRoots.currentAccess(account, this.store.state.accounts), account => this.profileRoots.access(account, this.store.state.accounts), () => this.profileRoots.registeredAccessBatch(this.store.state.accounts));
+    this.sharedSkills = new SharedSkills(home, dataDirectory, verifyProfile, account => this.profileRoots.currentAccess(account, this.store.state.accounts),
+      () => { this.invalidateSkillLinksCache(); this.changed('background'); }, accounts => this.profileRoots.currentAccessBatch(accounts), () => this.settingsAccess(),
+      accounts => this.profileRoots.checkDisplay(accounts));
+    this.appearance = new AppearanceStore(join(dataDirectory, 'appearance'), designResources, host.appearanceResolve ? { resolve: host.appearanceResolve } : undefined);
+    this.providers = new Providers(home, () => this.store.state.settings, verifyProfile, { scope: this.childScope, capabilityGuard: (account, capability) => this.ensureCli(account, capability), binaryResolver: (account, capability) => this.resolvedCli(account.provider, capability), binaryGuard: (account, binary, capability) => this.assertCliStatus(account, binary, capability) });
+    this.sessions = new Sessions(this.store, this.providers, emit, () => this.changed(), session => { void this.finishLogin(session).catch(() => {}); }, this.terminalIntegration.entry, undefined, conversationNative, this.workspace, () => {
+      const mode = this.appearance.value.mode;
+      if (mode === 'light' || mode === 'dark') return mode;
+      return host.isDarkMode ? (host.isDarkMode() ? 'dark' : 'light') : undefined;
+    });
+    this.codexStorage = new CodexStorage({
+      home, dataDirectory, environment: host.codexHome, scope: this.childScope,
+      access: () => this.workspace.currentAccessBatch(this.profileRoots.currentAccessBatch(this.store.state.accounts)),
+      retained: () => this.workspace.retainedCodexWorkspace(this.store.state.accounts,
+        profiles => this.profileRoots.registeredAccessBatch(profiles)),
+      context: () => ({
+        state: this.store.state, epoch: this.storageEpoch,
+        inactive: session => this.sessions.inactiveCodexWork(session),
+        external: this.externalSessions,
+      }),
+      pendingLedger: () => this.analytics.pendingMigration,
+      ready: async () => { this.assertConnected(); await this.observeExternal(); this.assertOpen(); },
+      assertIdle: () => {
+        this.assertOpen(); this.assertConnected(); this.store.assertWritable();
+        if (this.storageChanges || [...this.preparing.values()].includes('codex') || this.providerLocks.has('codex'))
+          throw new OperationError('conflict', '계정이나 작업을 변경하고 있습니다. 완료 후 대화를 다시 확인하세요.', true);
+      },
+      forget: ids => this.sessions.forgetCodexWork(ids),
+    });
+    this.scheduler = new Scheduler(this.store, { paused: account => this.usageDisabled(account), refresh: async account => { this.assertConnected(); await this.ensureCli(account); await this.refresh(account, true); }, prepare: async account => { this.assertConnected(); await this.providers.assertExecutionIdentity(account); this.assertConnected(); }, send: (account, beforeSend) => { this.assertConnected(); return this.providers.kickoff(account, beforeSend); } }, () => this.changed(), id => !this.isSeparated() && !this.installingUpdate && !this.loginPending(id) && !this.locks.has(id) && !this.refreshFlights.has(id) && !this.providerLocks.has(this.account(id).provider));
+    this.analytics = new AnalyticsService(dataDirectory, this.terminalIntegration.entry, () => {
+      this.analyticsProfileErrors = [];
+      const accounts = this.store.state.accounts;
+      const access = this.workspace.currentAccessBatch(this.profileRoots.currentAccessBatch(accounts));
+      return analyticsSources(home, accounts, account => directoryIdentity(access(account).directory), this.analyticsProfileErrors);
+    }, () => this.store.activityCandidates(), () => this.changed('analytics'),()=>this.analyticsProfileErrors, cursor => this.store.historicalWork(cursor));
+    this.devices.setAnalyticsExporter((query,id,name)=>this.analytics.pageInWorker(query,id,name));
+    this.analytics.attachDevices({targets:()=>this.devices.analyticsTargets(),fetch:(id,query,signal)=>this.devices.fetchAnalytics(id,query,[],signal)});
+  }
+  private invalidateSkillLinksCache() { this.skillLinksCache = undefined; }
+  private displaySkillLinks(allowCache: boolean): SkillLink[] {
+    const accounts = this.store.state.accounts;
+    if (!accounts.length) {
+      this.skillLinksCache = undefined;
+      return this.sharedSkills.status(accounts);
+    }
+    const cached = allowCache ? this.skillLinksCache : undefined;
+    if (cached && performance.now() < cached.expiresAt
+        && cached.accounts === accounts
+        && cached.snapshots.length === accounts.length
+        && accounts.every((account, index) => cached.snapshots[index] === account)) {
+      return cached.links.map(link => ({ ...link }));
+    }
+    const links = this.sharedSkills.status(accounts);
+    if (allowCache && !links.some(link => link.checking || link.status === 'conflict')) {
+      this.skillLinksCache = { accounts, snapshots: [...accounts], links: links.map(link => ({ ...link })), expiresAt: performance.now() + 1500 };
+    } else if (!allowCache) {
+      this.skillLinksCache = undefined;
+    }
+    return links.map(link => ({ ...link }));
+  }
+  private readback(allowSkillCache = false) {
+    const rawIntegration = this.terminalIntegration.status();
+    const terminalIntegration = {
+      ...rawIntegration,
+      shells: [...rawIntegration.shells],
+      ...(rawIntegration.pathConflicts ? { pathConflicts: [...rawIntegration.pathConflicts] } : {}),
+    };
+    const updates = this.host.updates?.snapshot(this.updateBlockers(terminalIntegration)) ?? initialAppUpdate(this.host.appVersion ?? 'development');
+    this.reportedUpdateOperation = updates.status === 'ready' && updates.blockers.includes('operations');
+    const rawSeparation = this.separationStatus();
+    const cliSeparation = {
+      ...rawSeparation,
+      portableRoots: rawSeparation.portableRoots.map(root => ({ ...root })),
+      ...(rawSeparation.warnings ? { warnings: rawSeparation.warnings.map(warning => ({ ...warning })) } : {}),
+    };
+    const externalWork = this.externalSessions.work;
+    return {
+      updates, storageCapacity: this.store.capacity(), storageError: this.store.storageError,
+      refreshingAccountIds: [...this.refreshFlights.keys()], refreshProgress: this.refreshProgress && { ...this.refreshProgress },
+      terminalGenerations: this.sessions.liveGenerations(), devices: this.devices.snapshot(),
+      cli: { claude: { ...this.cli.claude }, codex: { ...this.cli.codex } },
+      appearance: { ...this.appearance.value }, terminalIntegration, cliSeparation,
+      skillLinks: this.displaySkillLinks(allowSkillCache),
+      terminalAccessibilitySupported: this.host.terminalAccessibilitySupported?.() ?? false,
+      ...(externalWork.length ? { externalWork: externalWork.map(item => ({ ...item })) } : {}),
+    };
+  }
+  snapshot(reuse?: string, readback = this.readback(false)): Snapshot {
+    if (reuse !== 'broadcast') this.lastEmitted = undefined;
+    const state = this.store.snapshotState(reuse, this.sessions.switchingRows());
+    return { ...state, ...readback,
+      appVersion: this.host.appVersion ?? 'development', home: this.home, dataDirectory: this.dataDirectory };
+  }
+  get separationState() { return this.separationStatus().status; }
+  private separationStatus(): CliSeparationView {
+    if (!this.workspaceStartupBlocked) {
+      try {
+        const workspace = this.workspace.status(), intent = this.store.state.cliDetachment;
+        return { ...workspace, status: workspace.status === 'detached' ? 'detached' : intent?.status ?? workspace.status, ...(intent?.error ? { error: intent.error } : {}) };
+      } catch { /* A read failure does not establish a separation intent. */ }
+    }
+    return { status: 'unavailable', portableRoots: [], linkedAccounts: 0, error: workspaceReadError };
+  }
+  private isSeparated() { return this.separationApplying || this.separationStatus().status !== 'connected'; }
+  get managedWorkEnabled() { return !this.isSeparated(); }
+  private assertConnected() {
+    const status = this.separationStatus().status;
+    if (status === 'unavailable') throw new OperationError('storage', workspaceReadError);
+    if (this.separationApplying || status !== 'connected') throw new OperationError('conflict', 'CLI 연결 분리가 시작되었습니다. 독립 CLI 명령을 사용하거나 분리를 완료하세요.');
+  }
+  private assertRedemptionsSettled() {
+    if (this.store.state.accounts.some(account => account.pendingRedemption))
+      throw new OperationError('uncertain', '리셋권에서 이전 요청의 결과를 먼저 확인하세요. 완전히 분리하면 앱에서 확인할 수 없습니다.');
+  }
+  private detachedApplication() {
+    const application = this.store.state.settingsApplication;
+    if (!application) return;
+    const pending = { ...application.pending };
+    for (const key of Object.keys(pending) as (keyof Settings)[]) {
+      if (!settingAvailable('detached', key) || pending[key] !== this.store.state.settings[key]) delete pending[key];
+    }
+    return Object.keys(pending).length ? { pending } : undefined;
+  }
+  private async prepareSeparation() {
+    this.assertRedemptionsSettled();
+    const accounts = this.store.state.accounts, portableSqlite = new Set<string>();
+    const workspace = await this.workspace.inspectDetach(accounts, portableSqlite);
+    this.assertRedemptionsSettled();
+    const profiles = this.workspace.detachProfiles(), linked = new Set(profiles.map(profile => profile.id));
+    const byDirectory = new Map(accounts.map(({ id, provider, directory }) => [directory, { id, provider, directory }]));
+    // Removed native registrations can share the same path with their replacement.
+    // Prefer the linked record so only one settings and skill plan owns that path.
+    for (const profile of profiles) if (!linked.has(byDirectory.get(profile.directory)?.id ?? '') || portableSqlite.has(profile.id)) byDirectory.set(profile.directory, profile);
+    const allProfiles = [...byDirectory.values()];
+    const verify = (profile: Pick<Account, 'id' | 'provider' | 'directory'>) => {
+      if (linked.has(profile.id)) return this.workspace.verifyDetachProfile(profile, this.store.state.accounts);
+      const current = this.account(profile.id);
+      if (current.provider !== profile.provider || current.directory !== profile.directory) throw new OperationError('conflict', '분리할 계정 폴더가 변경되었습니다. 분리 준비를 다시 확인하세요.', true);
+      return this.profileRoots.access(current, this.store.state.accounts);
+    };
+    const portableRoots = Object.fromEntries(workspace.portableRoots.map(root => [root.provider, root.directory]));
+    const managed = allProfiles.filter(profile => profile.provider === 'codex' && portableSqlite.has(profile.id));
+    const local = allProfiles.filter(profile => !portableSqlite.has(profile.id));
+    const settings = this.workspace.settings.prepareDetach(managed, portableRoots, verify);
+    const unlinked = this.workspace.settings.prepareDetach(local, {}, verify);
+    const skills = this.sharedSkills.prepareDetach(allProfiles, portableRoots, this.terminalIntegration.entry, verify, (provider, path) => this.workspace.verifyPortableRoot(provider, path));
+    const root = directoryIdentity(this.dataDirectory), accountRoots = allProfiles.map(profile => [profile, verify(profile)]);
+    const revision = createHash('sha256').update(JSON.stringify([workspace.revision, settings.revision, unlinked.revision, skills.revision, root, accountRoots, this.store.state.settings.launchAtLogin])).digest('hex');
+    const inspection: CliSeparationInspection = { ...workspace, status: this.separationStatus().status, revision, warnings: [...settings.warnings, ...unlinked.warnings] };
+    const verifyAll = () => { verifyDirectory(root); settings.verify(); unlinked.verify(); skills.verify(); };
+    return { inspection, workspace, verify: verifyAll, apply: () => { settings.apply(); unlinked.verify(); skills.apply(); } };
+  }
+  private assertSeparationIdle() {
+    this.assertRedemptionsSettled();
+    if (this.sessions.terminals.size || this.store.state.sessions.some(session => ['starting', 'idle', 'busy', 'switching'].includes(session.state) || session.loginState === 'checking') || this.locks.size || this.providerLocks.size || this.preparing.size || this.finishingLogins.size || this.refreshFlights.size || this.settingsFlight || this.updateBlockingPending.size > 1 || this.store.state.accounts.some(account => this.scheduler.isRunning(account.id))) throw new OperationError('conflict', '진행 중인 작업을 종료한 뒤 CLI 연결 분리를 다시 확인하세요.', true);
+    if (this.store.state.switchOperations?.some(operation => operation.status !== 'complete')) throw new OperationError('recovery', '계정 전환 복구를 완료한 뒤 CLI 연결을 분리하세요.');
+  }
+  private async applySeparation(revision: string) {
+    if (this.separationApplying) throw new OperationError('conflict', 'CLI 연결 분리가 진행 중입니다.', true);
+    const releaseLaunches = this.terminalIntegration.holdManagedLaunches();
+    this.separationApplying = true;
+    try {
+      this.assertSeparationIdle();
+      const runs = await this.terminalIntegration.inspectRuns();
+      this.assertOpen(); this.assertSeparationIdle();
+      const uncertain = runs.find(run => run.status === 'unknown');
+      if (uncertain) {
+        const path = join(this.dataDirectory, 'terminal-runs', uncertain.id ? uncertain.id + '.json' : '');
+        const message = uncertain.pid
+          ? `기존 기록 또는 조회 권한 때문에 PID ${uncertain.pid}의 시작 시각을 확인하지 못했습니다. ${path}에서 실행 기록을 확인한 뒤 다시 시도하세요.`
+          : `외부 CLI 실행 기록을 읽을 수 없습니다. ${path}에서 기록과 접근 권한을 확인한 뒤 다시 시도하세요.`;
+        throw new OperationError('conflict', message, true);
+      }
+      if (runs.length) throw new OperationError('conflict', '외부 터미널의 SwapDesk CLI 작업을 종료한 뒤 다시 시도하세요.', true);
+      await this.observeExternal(); this.assertOpen(); this.assertSeparationIdle();
+      if (this.externalSessions.observation !== 'complete' || this.externalSessions.work.length) throw new OperationError('conflict', '외부 CLI 작업이 종료되었는지 확인할 수 없습니다. 터미널 작업을 확인한 뒤 다시 시도하세요.', true);
+      const prepared = await this.prepareSeparation(); this.assertOpen(); this.assertSeparationIdle();
+      if (prepared.inspection.revision !== revision) throw new OperationError('conflict', '확인 이후 연결이나 설정이 변경되었습니다. 분리 준비를 다시 확인하세요.', true);
+      if (prepared.inspection.warnings?.length) throw new OperationError('conflict', '앱에 의존하는 사용자 훅 또는 상태 명령이 있습니다. CLI 설정에서 해당 명령을 정리한 뒤 분리를 다시 확인하세요.');
+      prepared.verify();
+      this.store.commit({ cliDetachment: { status: 'detaching' } }); this.changed();
+      await this.terminalIntegration.nativeRouting();
+      this.devices.close();
+      const daemon = this.launcherDaemon;
+      this.launcherDaemon = undefined;
+      await Promise.all([this.analytics.close(), this.devices.drain(), ...(daemon ? [daemon.close()] : [])]); this.assertOpen(); prepared.verify();
+      await this.workspace.detach(this.store.state.accounts, prepared.workspace.revision, () => {
+        prepared.apply(); this.host.setLaunchAtLogin(false);
+        this.store.commit({ settings: { ...this.store.state.settings, launchAtLogin: false } });
+      });
+      this.assertOpen();
+      this.store.commit({ cliDetachment: { status: 'detached' }, settingsApplication: this.detachedApplication() });
+      this.workPrepCache.clear();
+      this.changed();
+      return this.snapshot();
+    } catch (error) {
+      if (this.store.state.cliDetachment && this.store.writable) {
+        try {
+          const status = this.workspace.status().status === 'detached' ? 'detached' : 'detaching';
+          this.store.commit({ cliDetachment: { status, error: safeError(error) }, ...(status === 'detached' && { settingsApplication: this.detachedApplication() }) });
+        }
+        catch { /* The original detaching intent remains the recovery fence. */ }
+      }
+      this.changed(); throw error;
+    } finally { this.separationApplying = false; releaseLaunches(); }
+  }
+  private sameBroadcastSnapshot(previous: Snapshot, next: Snapshot) {
+    const prevCache = previous.sessionCache, nextCache = next.sessionCache;
+    if (prevCache || nextCache) {
+      if (!prevCache || !nextCache || prevCache.id !== nextCache.id || prevCache.size !== nextCache.size || prevCache.change || nextCache.change) return false;
+      if (prevCache.omitted && !nextCache.omitted) return false;
+      if (prevCache.omitted && nextCache.omitted && !isDeepStrictEqual(previous.sessions, next.sessions)) return false;
+      const { sessions: _ps, sessionCache: _pc, ...prevRest } = previous;
+      const { sessions: _ns, sessionCache: _nc, ...nextRest } = next;
+      return isDeepStrictEqual(prevRest, nextRest);
+    }
+    return isDeepStrictEqual(previous, next);
+  }
+  changed(source: 'state' | 'analytics' | 'background' = 'state') {
+    if (this.closing) return;
+    if (source === 'state' || (source === 'background' && this.publishMode !== 'state') || (source === 'analytics' && this.publishMode === 'none')) {
+      this.publishMode = source;
+    }
+    if (this.changeNotice) return;
+    this.changeNotice = setImmediate(() => {
+      this.changeNotice = undefined;
+      if (this.closing) return;
+      const mode = this.publishMode;
+      this.publishMode = 'none';
+      try {
+        this.analytics?.wake();
+        // Reports have their own visible-page refresh. A collection still checks
+        // live host status, but need not resend an unchanged local app snapshot.
+        const readback = this.readback(true);
+        if (mode === 'analytics' && this.lastReadback && isDeepStrictEqual(readback, this.lastReadback)) return;
+        const snapshot = this.snapshot('broadcast', readback);
+        if (mode !== 'state' && this.lastEmitted && this.sameBroadcastSnapshot(this.lastEmitted.snapshot, snapshot)) {
+          this.lastReadback = readback.devices.enabled ? undefined : readback;
+          return;
+        }
+        this.emit({ type: 'state', snapshot });
+        this.lastEmitted = { readback, snapshot };
+        this.lastReadback = readback.devices.enabled ? undefined : readback;
+      } catch (error) {
+        if (!this.closing) console.error('SwapDesk state broadcast failed:', safeError(error));
+      }
+    });
+  }
+  private assertOpen() { if (this.closing || this.installingUpdate) throw new Error('앱이 종료 중입니다. 새 작업을 시작할 수 없습니다.'); }
+  private operation<T>(task: () => Promise<T>, blocksUpdate = true, trackPending = true): Promise<T> {
+    try { this.assertOpen(); } catch (error) { return Promise.reject(error); }
+    const pending = task();
+    if (trackPending) this.pending.add(pending);
+    if (blocksUpdate) this.updateBlockingPending.add(pending);
+    const settled = () => {
+      if (trackPending) this.pending.delete(pending);
+      this.updateBlockingPending.delete(pending);
+      // Clear an observed blocker once. Terminal input and resize often settle
+      // before anyone observes an operation, so no state broadcast is needed.
+      if (blocksUpdate && this.reportedUpdateOperation && !this.hasUpdateOperation()) this.changed();
+    };
+    void pending.then(settled, settled); return pending;
+  }
+  account(id: string) { const account = this.store.state.accounts.find(a => a.id === id); if (!account) throw new Error('계정을 찾을 수 없습니다.'); return account; }
+  private applySchedule(account: Account, change: ScheduleChange) {
+    const schedule = account.schedule;
+    if (!scheduleMatches(schedule, change.expected)) throw new Error('자동 개시 상태가 변경됐습니다. 최신 상태를 확인하고 다시 설정하세요.');
+    const enabled = change.enabled ?? schedule.enabled, model = change.model ?? schedule.model;
+    if (enabled === schedule.enabled && model === schedule.model) return false;
+    if (enabled) assertSubscription(account);
+    if (schedule.state === 'uncertain' && enabled && !change.acknowledgeUncertain) throw new Error('이전 전송 결과를 먼저 확인한 뒤 자동 개시를 다시 켜세요.');
+    const previous = { ...account, schedule: { ...schedule } };
+    schedule.model = model; schedule.enabled = enabled;
+    if (enabled && previous.schedule.enabled) {
+      // A model edit can change which limits apply without starting a new reservation.
+      this.scheduler.reconcileReadback(account, Date.now(), previous);
+    } else if (enabled) {
+      scheduleReadback(account);
+    } else if (previous.schedule.enabled) {
+      schedule.nextRunAt = null; schedule.state = 'off'; delete schedule.error;
+    }
+    return true;
+  }
+  init() { return this.operation(() => this.initialize()); }
+  private async initialize() {
+    this.assertOpen();
+    // A failed startup skips overlay recovery and login resumption. Retry before taking that branch.
+    let status = this.separationStatus().status;
+    if (status === 'unavailable') status = this.separationStatus().status;
+    if (status === 'unavailable') {
+      this.workspaceStartupBlocked = true;
+      this.changed();
+      return;
+    }
+    if (this.separationApplying || status !== 'connected') {
+      const nativeWarning = await this.terminalIntegration.nativeRouting().catch(safeError);
+      if (this.separationStatus().status === 'detached' && this.store.state.settingsApplication && this.store.writable) {
+        const settingsApplication = this.detachedApplication();
+        if (!isDeepStrictEqual(settingsApplication?.pending, this.store.state.settingsApplication.pending)) this.store.commit({ settingsApplication });
+        if (settingsApplication?.pending.claudePath === undefined && settingsApplication?.pending.codexPath === undefined) await this.refreshCli();
+        await this.applyPendingSettings();
+      } else await this.refreshCli();
+      if (nativeWarning && !this.terminalIntegration.status().error)
+        this.store.log('터미널 연동을 확인해 주세요.', 'error', undefined, nativeWarning);
+      return;
+    }
+    void this.pollDevices().catch(() => {});
+    const overlays = new ClaudeSettingsOverlays(this.store.directory); overlays.recover();
+    this.store.log('Claude 설정 보존 파일을 확인해 주세요.', 'info', undefined, overlays.warnings);
+    this.startLauncherDaemon();
+    this.sharedSkills.sync(this.store.state.accounts, this.store.state.settings.sharedSkills);
+    await Promise.all([
+      this.sharedSkills.refreshStatus(this.store.state.accounts),
+      this.refreshCli(),
+    ]);
+    this.assertOpen();
+    await this.applyPendingSettings();
+    this.assertOpen();
+    this.startLauncherDaemon();
+    void this.launcherDaemon?.prewarmWork().catch(() => {});
+    for (const session of this.store.activityCandidates()) if (session.kind === 'login' && session.loginState === 'checking') void this.finishLogin(session).catch(() => {});
+  }
+  private startLauncherDaemon() {
+    if (this.closing || this.launcherDaemon || this.isSeparated() || !this.store.writable) return;
+    const { runtime, entry, configFile } = this.terminalIntegration;
+    if (!runtime || !entry || !existsSync(runtime) || !existsSync(entry)) return;
+    try {
+      const daemon = new LauncherDaemon({
+        home: this.home,
+        directory: this.dataDirectory,
+        runtime,
+        entry,
+        configFile,
+        getState: () => this.store.state,
+        childScope: this.childScope,
+        env: process.env,
+        providers: this.providers,
+      });
+      daemon.start();
+      this.launcherDaemon = daemon;
+    } catch {
+      this.launcherDaemon = undefined;
+    }
+  }
+  private async checkCli(force = false) {
+    await Promise.all((['claude', 'codex'] as const).map(async provider => {
+      const check = this.beginCliCheck(provider, force), status = await check.result;
+      this.assertOpen(); this.publishCli(provider, check, status);
+    }));
+    this.assertOpen();
+  }
+  private async refreshCli(requireTerminalSync = false, force = false) {
+    await this.checkCli(force);
+    try {
+      if (this.isSeparated()) { this.terminalIntegration.prepareNative(this.cliPaths(), this.automaticCliProviders()); await this.terminalIntegration.nativeRouting(); }
+      else await this.terminalIntegration.sync(this.cliPaths(), this.automaticCliProviders());
+    } catch (error) {
+      if (requireTerminalSync) throw error;
+      if (!this.closing && !this.terminalIntegration.status().recoveryRequired) this.store.log('터미널 연동을 확인해 주세요.', 'error', undefined, safeError(error));
+    }
+    this.assertOpen();
+    this.changed('background');
+    if (!this.isSeparated()) {
+      void this.launcherDaemon?.prewarmWork().catch(() => {});
+    }
+  }
+  private cliSetting(provider: Provider) { return this.store.state.settings[`${provider}Path`]; }
+  private beginCliCheck(provider: Provider, force = false): CliCheck {
+    const setting = this.cliSetting(provider), previous = this.cliReadbacks.get(provider);
+    const preferredPath = !force && previous?.setting === setting && previous.status.available ? previous.status.path : undefined;
+    const check = { setting, result: resolveCliCapabilities(provider, this.home, { ...this.store.state.settings }, this.childScope, { force, preferredPath, capability: this.isSeparated() ? 'native' : 'full', cacheDirectory: this.dataDirectory }) };
+    this.cliChecks.set(provider, check); return check;
+  }
+  private publishCli(provider: Provider, check: CliCheck, status: CliStatus) {
+    if (this.cliChecks.get(provider) !== check || this.cliSetting(provider) !== check.setting) return;
+    this.cli[provider] = status; this.cliReadbacks.set(provider, { setting: check.setting, status });
+  }
+  private resolvedCli(provider: Provider, capability: CliCapability = 'full') {
+    const readback = capability === 'full' ? this.cliReadbacks.get(provider) : this.capabilityReadbacks.get(`${provider}:${capability}`);
+    return readback?.setting === this.cliSetting(provider) ? readback.status.path : '';
+  }
+  private assertCliStatus(account: Account, binary: string, capability: CliCapability = 'full') {
+    this.assertConnected();
+    const readback = capability === 'full' ? this.cliReadbacks.get(account.provider) : this.capabilityReadbacks.get(`${account.provider}:${capability}`);
+    if (!readback || readback.setting !== this.cliSetting(account.provider) || readback.status.path !== binary) throw new OperationError('conflict', 'CLI 실행 경로의 확인 결과가 변경됐습니다. 최신 실행 파일을 다시 확인하세요.', true);
+    if (!readback.status.available) throw new OperationError(readback.status.unsupported ? 'unsupported' : 'cli-unavailable', readback.status.reason ?? 'CLI 연결을 확인하세요.');
+    if (!currentCliStatus(account.provider, readback.status)) throw new OperationError('conflict', '확인 중 CLI 실행 파일이 변경됐습니다. CLI를 다시 찾으세요.', true);
+    const full = this.cliReadbacks.get(account.provider);
+    if (capability !== 'full' && full?.setting === readback.setting && full.status.available && full.status.path !== binary) throw new OperationError('conflict', 'CLI 실행 경로의 확인 결과가 변경됐습니다. 최신 실행 파일을 다시 확인하세요.', true);
+  }
+  private async ensureCli(account: Account, capability: CliCapability = 'full') {
+    this.assertOpen(); this.assertConnected();
+    if (capability !== 'full') return this.ensureCapability(account, capability);
+    let check = this.beginCliCheck(account.provider), status = await check.result;
+    this.assertOpen(); this.publishCli(account.provider, check, status);
+    while (status.available && this.cliChecks.get(account.provider) !== check) {
+      check = this.cliChecks.get(account.provider)!;
+      status = await check.result; this.assertOpen();
+    }
+    if (!status.available) { this.changed(); throw new OperationError(status.unsupported ? 'unsupported' : 'cli-unavailable', status.reason ?? 'CLI 연결을 확인하세요.'); }
+    if (this.cliSetting(account.provider) !== check.setting) throw new OperationError('conflict', '확인 중 CLI 실행 경로가 변경됐습니다. 최신 실행 파일을 다시 확인하세요.', true);
+    this.assertCliStatus(account, status.path); return status.path;
+  }
+  private async ensureCapability(account: Account, capability: CliCapability): Promise<string> {
+    const key = `${account.provider}:${capability}`;
+    for (;;) {
+      const setting = this.cliSetting(account.provider);
+      let full = this.cliChecks.get(account.provider), preferredPath: string | undefined;
+      while (full?.setting === setting) {
+        const status = await full.result; this.assertOpen();
+        if (this.cliSetting(account.provider) !== setting) throw new OperationError('conflict', '확인 중 CLI 실행 경로가 변경됐습니다. 최신 실행 파일을 다시 확인하세요.', true);
+        if (this.cliChecks.get(account.provider) !== full) { full = this.cliChecks.get(account.provider); continue; }
+        if (status.available) preferredPath = status.path;
+        break;
+      }
+      let check = { setting, result: resolveCliCapabilities(account.provider, this.home, { ...this.store.state.settings }, this.childScope, { capability, preferredPath, cacheDirectory: this.dataDirectory }) };
+      this.capabilityChecks.set(key, check);
+      let status = await check.result; this.assertOpen();
+      while (status.available && this.capabilityChecks.get(key) !== check) { check = this.capabilityChecks.get(key)!; status = await check.result; this.assertOpen(); }
+      if (!status.available) { this.changed(); throw new OperationError(status.unsupported ? 'unsupported' : 'cli-unavailable', status.reason ?? 'CLI 연결을 확인하세요.'); }
+      if (this.cliSetting(account.provider) !== check.setting) throw new OperationError('conflict', '확인 중 CLI 실행 경로가 변경됐습니다. 최신 실행 파일을 다시 확인하세요.', true);
+      if (this.cliChecks.get(account.provider) !== full) continue;
+      this.capabilityReadbacks.set(key, { setting: check.setting, status });
+      this.assertCliStatus(account, status.path, capability); return status.path;
+    }
+  }
+  pollDevices() { return this.operation(() => this.pollDeviceState()); }
+  private async pollDeviceState() {
+    if (this.isSeparated()) return;
+    if (!this.separationApplying) await this.terminalIntegration.pruneRuns();
+    await this.observeExternal();
+    this.assertOpen();
+    if (!this.devices.enabled || this.isSeparated()) return;
+    await this.devices.poll();
+  }
+  private observeExternal() {
+    if (this.externalPoll) return this.externalPoll;
+    const { work, observation } = this.externalSessions;
+    const flight = this.externalSessions.poll().then(() => {
+      if (this.isSeparated()) return;
+      const workChanged = !isDeepStrictEqual(work, this.externalSessions.work);
+      if (!this.devices.enabled) {
+        if (workChanged) this.changed();
+        return;
+      }
+      // Keep a lone local device fresh even if no remote poll can emit a snapshot.
+      const now = Date.now();
+      if (now - this.externalNotice >= 20000 || now < this.externalNotice || observation !== this.externalSessions.observation || workChanged) {
+        this.externalNotice = now;
+        this.changed();
+      }
+    }); this.externalPoll = flight;
+    const settled = () => { if (this.externalPoll === flight) this.externalPoll = undefined; };
+    void flight.then(settled, settled); return flight;
+  }
+  private async refreshIdentity(account: Account, bulk = false, verified?: ProviderAccountRead) {
+    this.startupReads?.add(account);
+    try {
+      this.registered(account);
+      const provider = account.provider, directory = account.directory;
+      const combined = provider === 'codex' ? verified ?? await this.providers.readAccount(account) : undefined;
+      const needsProof = account.pendingRedemption && (account.pendingRedemption.verifyWorkspace || account.identity !== combined?.identity?.identity);
+      if (combined?.usageError && (needsProof || combined.usageError instanceof OperationError && combined.usageError.code === 'auth')) {
+        this.analytics.sample(account, 'failed');
+        throw combined.usageError;
+      }
+      const identity = parseProviderIdentity(provider === 'codex' ? combined?.identity : await this.providers.identity(account));
+      this.assertOpen();
+      this.registered(account, provider, directory);
+      if (identity.connected && identity.subscription && !identity.identity?.trim()) throw new OperationError('auth', '로그인 신원을 확인하지 못했습니다. 계정 정보를 다시 조회한 뒤 실행하세요.');
+      if (identity.connected && identity.subscription && !identityCompatible(account, identity)) throw loginMismatch(account, identity);
+      const reason = !identity.connected ? '로그인이 필요합니다.' : !identity.subscription ? '구독 계정으로 로그인해야 구독 사용량과 자동 개시를 이용할 수 있습니다.' : undefined;
+      const candidate: Account = { ...account, schedule: { ...account.schedule }, auth: !identity.connected ? 'signed-out' : identity.subscription ? 'connected' : 'error', subscription: identity.subscription,
+        email: reason ? account.email : identity.email ?? account.email, plan: reason ? account.plan : identity.plan ?? account.plan, identity: reason ? account.identity : identity.identity };
+      if (reason) {
+        candidate.authError = reason;
+        candidate.usage = { ...account.usage, error: reason };
+      } else delete candidate.authError;
+      if (!reason && this.usageDisabled(account) && account.usage.error && (account.usage.error === account.authError || account.usage.error === CLAUDE_USAGE_DISABLED)) {
+        candidate.usage = { ...account.usage }; delete candidate.usage.error;
+      }
+      if (!isDeepStrictEqual(account, candidate)) this.store.commitAccount(account, candidate);
+      if (reason) throw new Error(reason);
+      return { identity, combined };
+    } catch (error) {
+      if (this.closing || error instanceof StatePublicationError || error instanceof StateValidationError) throw error;
+      if (bulk && transientReadFailure(account, error)) {
+        const prepare = () => this.identityFailure(account, error);
+        // A repeated outage needs no slot in a write batch. Keep the cancellation
+        // boundary and confirm the complete result against the live account first.
+        if (this.queuedRefreshes.size > this.refreshActive.total && account.authError &&
+            account.authError === account.usage.error && account.authError === safeError(error)) {
+          await new Promise<void>(resolve => setImmediate(resolve));
+          this.assertReadbackAccount(account);
+          if (sameReadback(account, prepare())) throw error;
+        }
+        await this.queueReadback(account, prepare);
+      } else this.recordIdentityFailure(account, error);
+      throw error;
+    }
+  }
+  private identityFailure(account: Account, error: unknown) {
+    const unverified = error instanceof OperationError && error.code === 'auth' || error instanceof ClaudeIdentityUnavailableError && account.auth === 'signed-out';
+    const candidate: Account = { ...account, schedule: { ...account.schedule }, auth: unverified ? 'error' : account.auth, authError: safeError(error), usage: { ...account.usage, error: safeError(error) } };
+    if (account.pendingRedemption && error instanceof CodexUsageConflict)
+      candidate.pendingRedemption = { ...account.pendingRedemption, verifyWorkspace: true };
+    return candidate;
+  }
+  private recordIdentityFailure(account: Account, error: unknown) {
+    this.commitReadback(account, () => this.identityFailure(account, error));
+  }
+  finishLogin(session: ManagedSession) { return this.operation(() => this.completeLogin(session)); }
+  private async completeLogin(session: ManagedSession) {
+    const account = this.store.state.accounts.find(a => a.id === session.accountId);
+    if (!account || this.finishingLogins.has(session.id)) return;
+    if (session.loginState !== 'checking') return;
+    this.finishingLogins.add(session.id);
+    let reserved = false, locked = false;
+    try {
+      await this.refreshFlights.get(account.id)?.result.catch(() => {});
+      while (this.locks.has(account.id) || this.scheduler.isRunning(account.id) || this.providerLocks.has(account.provider)) {
+        this.assertOpen(); await new Promise<void>(resolve => setTimeout(resolve, 25));
+      }
+      this.assertOpen(); this.locks.add(account.id); locked = true;
+      await this.reserveRefresh(account.provider); reserved = true;
+      let failure: string | undefined;
+      try {
+        const { identity, combined } = await this.refreshIdentity(account);
+        this.assertOpen();
+        // The login response can already contain a denial. Publish it before completing
+        // the login, independently of saving a first default selection.
+        if (combined) await this.refreshUsage(account, false, combined);
+        await inheritClaudeOnboarding(this.home, account, async () => identity, candidate => { this.assertOpen(); return this.providers.verify(candidate); });
+        this.assertOpen();
+      } catch (error) {
+        if (this.closing || error instanceof StatePublicationError || error instanceof StateValidationError) throw error;
+        failure = safeError(error);
+      }
+      const candidate: ManagedSession = { ...session, loginState: failure === undefined ? 'complete' : 'error' };
+      if (failure === undefined) delete candidate.error;
+      else candidate.error = failure;
+      const activities = failure === undefined
+        ? this.store.activity('로그인을 완료했습니다.', 'success', account.id)
+        : this.store.activity('로그인 연결을 확인하지 못했습니다.', 'error', account.id, failure);
+      try { this.store.commitSession(session, candidate, activities); }
+      catch (error) {
+        // Only retry an unpublished local write. Never repeat the provider operation.
+        if (!(error instanceof StatePublicationError) || !this.store.writable) throw error;
+        if (error.publication === 'not-published') this.store.commitSession(session, candidate, activities);
+        else if (error.publication === 'published-verified') this.store.log('로그인 결과를 저장했지만 후속 처리를 완료하지 못했습니다.', 'info', account.id, safeError(error));
+        else throw error;
+      }
+      this.changed();
+      if (failure === undefined) {
+        this.initializeDefault(account);
+        if (account.provider === 'claude') {
+          this.assertOpen(); await this.refreshUsage(account); this.assertOpen(); this.changed();
+        }
+      }
+    } catch (error) {
+      if (session.loginState === 'checking' && (error instanceof StatePublicationError || error instanceof StateValidationError))
+        session.error = this.store.storageError ?? '로그인 결과를 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인하고 앱을 다시 시작하세요.';
+      throw error;
+    } finally {
+      if (reserved) this.releaseRefresh(account.provider);
+      if (locked) this.locks.delete(account.id);
+      this.finishingLogins.delete(session.id);
+      this.changed('background');
+      if (!this.closing && this.store.writable) this.sessions.trimLogins();
+    }
+  }
+  private initializeDefault(account: Account) {
+    if (account.auth !== 'connected' || !account.subscription || this.store.state.active[account.provider]) return;
+    try { this.store.commit({ active: { ...this.store.state.active, [account.provider]: account.id } }); }
+    catch (error) {
+      const message = `로그인은 완료됐지만 기본 계정을 저장하지 못했습니다. 기본 계정을 직접 선택해 주세요. ${safeError(error)}`;
+      try { this.store.log('로그인은 완료됐지만 기본 계정을 선택하지 못했습니다.', 'error', account.id, message); } catch { /* Authentication remains confirmed if warning publication also fails. */ }
+      throw new OperationError(operationError(error).code, message);
+    }
+  }
+  private usageDisabled(account: Account) {
+    return account.provider === 'claude' && !this.store.state.settings.claudeUsageEnabled;
+  }
+  private commitReadback(account: Account, prepare: PendingReadback['prepare']) {
+    const candidate = prepare();
+    if (!candidate) return false;
+    if (!sameReadback(account, candidate)) this.store.commitAccount(account, candidate);
+    return true;
+  }
+  // Keep each refresh permit and account lock until the shared publication completes.
+  // Recheck the profile and derive its patch in the same synchronous pass as the write.
+  private queueReadback(account: Account, prepare: PendingReadback['prepare']) {
+    if (this.closing) return Promise.reject(new Error('앱이 종료 중입니다. 새 작업을 시작할 수 없습니다.'));
+    return new Promise<boolean>((resolve, reject) => {
+      this.pendingReadbacks.push({ account, prepare, resolve, reject });
+      if (this.pendingReadbacks.length === 1) setImmediate(() => {
+        // Let nearby responses join one write only while the bulk queue is still busy.
+        if (!this.closing && this.queuedRefreshes.size > this.refreshActive.total && this.pendingReadbacks.length < this.refreshActive.total)
+          this.readbackTimer = setTimeout(() => this.publishReadbacks(), this.readbackDelay);
+        else this.publishReadbacks();
+      });
+      else if (this.readbackTimer && this.pendingReadbacks.length === this.refreshActive.total) {
+        clearTimeout(this.readbackTimer);
+        this.readbackTimer = undefined;
+        queueMicrotask(() => this.publishReadbacks());
+      }
+    });
+  }
+  private assertReadbackAccount(account: Account) {
+    this.assertOpen();
+    if (this.account(account.id) !== account) throw new Error('계정 등록 정보가 변경되었습니다. 다시 실행하세요.');
+  }
+  private publishReadbacks() {
+    this.readbackTimer = undefined;
+    const pending = this.pendingReadbacks.splice(0);
+    const changes = new Map<Account, Account>();
+    try {
+      let guard: ProfileGuard | undefined;
+      const access = pending.length > 1 ? (account: Account) => (guard ??= this.profileRoots.accessBatch(this.store.state.accounts))(account) : undefined;
+      for (const item of pending) {
+        try {
+          this.assertReadbackAccount(item.account);
+          const candidate = item.prepare(access);
+          if (!candidate || sameReadback(item.account, candidate)) item.resolve(!!candidate);
+          else changes.set(item.account, candidate);
+        } catch (error) { item.reject(error); }
+      }
+      if (changes.size) {
+        const start = performance.now();
+        this.store.commitAccounts(changes);
+        // Allow half the cost of a slow write for another result, up to 16 ms.
+        // A new round starts with the short window again.
+        this.readbackDelay = Math.max(4, Math.min(16, Math.round((performance.now() - start) / 2)));
+      }
+      for (const item of pending) if (changes.has(item.account)) item.resolve(true);
+    } catch (error) {
+      // Isolate a bad candidate only after validation failed before the write.
+      // Never retry a storage failure on behalf of another account.
+      if (error instanceof StateValidationError && changes.size > 1 && this.store.writable) {
+        for (const item of pending) {
+          const candidate = changes.get(item.account);
+          if (!candidate) continue;
+          try { this.store.commitAccount(item.account, candidate); item.resolve(true); }
+          catch (failure) { item.reject(failure); }
+        }
+      } else for (const item of pending) item.reject(error);
+    }
+  }
+  private async refreshUsage(account: Account, requireUsage = false, combined?: ProviderAccountRead, bulk = false) {
+    if (this.usageDisabled(account)) return;
+    try {
+      const provider = account.provider, directory = account.directory;
+      // A combined Codex result already passed the check before the provider call.
+      if (!combined) this.registered(account);
+      const usage = parseProviderUsage(combined ? this.readUsage(combined) : await this.providers.usage(account));
+      const prepare = (access?: ProfileGuard) => {
+        this.assertOpen();
+        if (this.usageDisabled(account)) return;
+        this.registered(account, provider, directory, access);
+        const candidate = { ...account, schedule: { ...account.schedule }, usage: mergeUsageReadback(account, usage) };
+        if (usage.source === 'codex' && account.pendingRedemption?.verifyWorkspace) {
+          candidate.pendingRedemption = { ...account.pendingRedemption };
+          delete candidate.pendingRedemption.verifyWorkspace;
+        }
+        const previousDenial = codexAccessBlockReason(account), currentDenial = codexAccessBlockReason(candidate);
+        if (!candidate.schedule.enabled && candidate.schedule.state === 'off' && previousDenial && candidate.schedule.error === previousDenial && currentDenial !== previousDenial) {
+          if (currentDenial) candidate.schedule.error = currentDenial; else delete candidate.schedule.error;
+        }
+        this.scheduler.reconcileReadback(candidate, Date.now(), account);
+        return candidate;
+      };
+      if (bulk) {
+        if (!await this.queueReadback(account, prepare)) return;
+      } else if (!this.commitReadback(account, prepare)) return;
+      this.analytics.sample(account,usage.updatedAt!==null&&(usage.source==='codex'||usage.source==='claude-oauth')?'ready':'unknown');
+    } catch (error) {
+      if (this.closing || error instanceof StatePublicationError || error instanceof StateValidationError) throw error;
+      const prepare = () => {
+        if (this.usageDisabled(account)) return;
+        const usage = { ...account.usage, error: safeError(error) };
+        if (error instanceof ClaudeUsageCredentialError) { delete usage.retryAt; delete usage.rateLimitCount; delete usage.rateLimitTokenExpiresAt; }
+        if (error instanceof UsageRateLimitedError) {
+          if (error.verified) { usage.retryAt = error.retryAt; usage.rateLimitCount = error.count; usage.rateLimitTokenExpiresAt = error.tokenExpiresAt; }
+          else usage.error = '조회 제한 응답의 계정을 확인하지 못했습니다. 요청을 잠시 보류한 뒤 다시 확인합니다.';
+        }
+        return { ...account, schedule: { ...account.schedule }, usage };
+      };
+      if (bulk && transientReadFailure(account, error)) {
+        if (!await this.queueReadback(account, prepare)) return;
+      } else if (!this.commitReadback(account, prepare)) return;
+      this.analytics.sample(account,'failed');
+      if (requireUsage) throw error;
+    }
+  }
+  private reserveRefresh(provider: Provider, bulk = false) {
+    return new Promise<void>(resolve => {
+      this.refreshQueue.push({ provider, bulk, resolve });
+      if (this.refreshActive[provider] < 2) this.pumpRefresh();
+    });
+  }
+  private releaseRefresh(provider: Provider) {
+    this.refreshActive.total--; this.refreshActive[provider]--; this.pumpRefresh();
+  }
+  private pumpRefresh() {
+    for (let index = 0; index < this.refreshQueue.length && this.refreshActive.total < 3;) {
+      const item = this.refreshQueue[index];
+      if (this.refreshActive[item.provider] >= 2 || (item.bulk && this.providerLocks.has(item.provider))) { index++; continue; }
+      this.refreshQueue.splice(index, 1); this.refreshActive.total++; this.refreshActive[item.provider]++; item.resolve();
+    }
+  }
+  private startRefresh(account: Account, bulk?: { reserved: true; progress: () => void }) {
+    const notify = bulk?.progress ?? (() => this.changed());
+    const flight = (async () => {
+      if (!bulk?.reserved) await this.reserveRefresh(account.provider);
+      try { this.assertOpen(); await this.refreshAccount(account, !!bulk); }
+      finally { this.releaseRefresh(account.provider); }
+    })();
+    this.refreshFlights.set(account.id, { result: flight, bulk: !!bulk }); notify();
+    const settled = () => { this.refreshFlights.delete(account.id); notify(); };
+    void flight.then(settled, settled);
+    return flight;
+  }
+  refresh(account: Account, requireUsage = false) {
+    return this.operation(async () => {
+      this.assertConnected();
+      const flight = this.refreshFlights.get(account.id)?.result ?? this.startRefresh(account);
+      try { await flight; } catch (error) { if (requireUsage || this.closing || error instanceof StatePublicationError || error instanceof StateValidationError) throw error; }
+    });
+  }
+  private async refreshAccount(account: Account, bulk: boolean, verified?: ProviderAccountRead) {
+    const { combined } = await this.refreshIdentity(account, bulk, verified);
+    await this.refreshUsage(account, true, combined, bulk);
+  }
+  private readUsage(result: ProviderAccountRead) {
+    if (result.usageError) throw result.usageError;
+    if (!result.usage) throw new Error('사용량 응답을 확인하지 못했습니다. 다시 조회하세요.');
+    return result.usage;
+  }
+  refreshAll(trigger?: 'startup') {
+    // The renderer can finish a manual check while local CLI setup is still running.
+    const checked = trigger === 'startup' ? this.startupReads : undefined;
+    if (checked) this.startupReads = undefined;
+    // A manual refresh can arrive during the startup or periodic round. Share
+    // the report for that round instead of skipping every active account.
+    return this.operation(() => this.refreshRound ??= this.refreshAccounts(checked).finally(() => {
+      this.refreshRound = undefined;
+    }));
+  }
+  private loginPending(id: string) {
+    return this.store.activityCandidates().some(session => session.accountId === id && pendingLogin(session));
+  }
+  private async refreshAccounts(checked?: WeakSet<Account>): Promise<RefreshReport> {
+    if (!this.store.writable || this.isSeparated()) return { results: [] };
+    this.readbackDelay = 4;
+    const round = { processed: 0, total: this.store.state.accounts.length };
+    const loggingIn = new Set(this.store.activityCandidates().filter(pendingLogin).map(session => session.accountId));
+    let notice: NodeJS.Timeout | undefined, started = false;
+    const progress = () => {
+      if (!started) { started = true; this.refreshProgress = round; this.changed(); }
+      else notice ??= setTimeout(() => {
+        notice = undefined;
+        // When all reads have completed, the next publication will retire this whole group.
+        if (this.pendingReadbacks.length < this.refreshFlights.size) this.changed();
+      }, 250);
+    };
+    const read = async (account: Account): Promise<RefreshReport['results'][number]> => {
+      this.assertOpen();
+      const accountId = account.id;
+      const blocked = () => this.locks.has(account.id) || this.refreshFlights.has(account.id)
+        || this.scheduler.isRunning(account.id) || this.providerLocks.has(account.provider);
+      if (loggingIn.has(accountId)) return { accountId, status: 'skipped', reason: 'login' };
+      if (this.queuedRefreshes.has(accountId)) return { accountId, status: 'skipped', reason: 'busy' };
+      if (account.owned && account.auth === 'unknown' && !account.authError) return { accountId, status: 'skipped', reason: 'unchecked' };
+      if (blocked()) return { accountId, status: 'skipped', reason: 'busy' };
+      if (checked?.has(account)) return { accountId, status: 'skipped', reason: 'startup' };
+      this.queuedRefreshes.add(account.id);
+      await this.reserveRefresh(account.provider, true);
+      this.queuedRefreshes.delete(account.id);
+      const unavailable = this.closing || this.isSeparated() || !this.store.writable || !this.store.state.accounts.includes(account);
+      const reason = unavailable ? 'unavailable' : this.loginPending(account.id) ? 'login' : blocked() ? 'busy' : undefined;
+      if (reason) {
+        this.releaseRefresh(account.provider); return { accountId, status: 'skipped', reason };
+      }
+      this.locks.add(account.id);
+      try { await this.startRefresh(account, { reserved: true, progress }); return { accountId: account.id, status: 'success' as const }; }
+      catch (error) { return { accountId: account.id, status: 'error' as const, error: safeError(error) }; }
+      finally { this.locks.delete(account.id); }
+    };
+    try {
+      const results = await Promise.all(this.store.state.accounts.map(async account => {
+        try { return await read(account); }
+        finally { round.processed++; }
+      }));
+      return { results };
+    } finally {
+      clearTimeout(notice);
+      this.refreshProgress = undefined;
+      if (started) this.changed();
+    }
+  }
+  storageTick() {
+    if (!this.codexStorage.due || this.isSeparated()) return Promise.resolve();
+    return this.operation(() => this.codexStorage.tick());
+  }
+  invoke(raw: unknown, knownSessions?: unknown): Promise<unknown> {
+    const type = raw && typeof raw === 'object' && 'type' in raw ? raw.type : undefined;
+    const nativeDialog = type === 'directory.pick' || type === 'cli.choose'
+      || (type === 'analytics.export' && !!this.host.pickUsageCsvPath);
+    const pending = this.operation(
+      () => this.executeCommand(raw, knownSessions),
+      type !== 'snapshot' && !(typeof type === 'string' && type.startsWith('updates.')),
+      !nativeDialog,
+    );
+    if (type === 'cliSettings.get') {
+      // A reconciliation is finished only once the operation has left the
+      // update/separation blockers. Later commands recheck their own inputs.
+      const settled = () => { if (this.cliSettingsRead === read) this.cliSettingsRead = undefined; };
+      // An invalid request can fail validation before waiting for a prior read.
+      const read = Promise.allSettled([this.cliSettingsRead, pending]).then(settled);
+      this.cliSettingsRead = read;
+    }
+    return pending;
+  }
+  private changesCodexStorage(command: Command) {
+    const state = this.store.state;
+    const profile = (id: string) => state.accounts.find(account => account.id === id)?.provider === 'codex';
+    switch (command.type) {
+      case 'account.add': case 'cliSettings.account': case 'cliSettings.update': return command.provider === 'codex';
+      case 'account.remove': case 'account.permissions.apply': case 'account.reconnect.apply':
+      case 'account.workspace.resolve': case 'account.login': case 'session.start': return profile(command.id);
+      case 'session.remove': case 'session.archive': case 'session.restore':
+        return (this.store.privateSessionProvider(command.id) ?? state.sessions.find(row => row.id === command.id)?.provider) === 'codex';
+      case 'session.restart':
+        return state.sessions.find(item => item.id === command.id)?.provider === 'codex';
+      case 'session.removeMany': case 'session.archiveMany': {
+        const ids = new Set(command.ids);
+        return this.store.hasRegisteredSession(ids, 'codex');
+      }
+      case 'session.switch.preview': return profile(command.targetId);
+      case 'session.switch.retry': case 'session.switch.recover':
+        return state.switchOperations?.find(item => item.id === command.operationId)?.provider === 'codex';
+      case 'settings.update': return command.settings.codexPath !== undefined;
+      case 'session.switch.execute': case 'cli.refresh': case 'separation.apply': return true;
+      default: return false;
+    }
+  }
+  private async executeCommand(raw: unknown, knownSessions?: unknown): Promise<unknown> {
+    const requested = sessionCacheId.safeParse(knownSessions);
+    if (!requested.success) throw new OperationError('invalid', '세션 목록을 다시 확인하세요.');
+    const reuse = requested.data;
+    const result = commandSchema.safeParse(raw);
+    if (!result.success) throw new OperationError('invalid', `요청 형식을 확인하세요 (${result.error.issues[0]?.path.join('.') || 'command'}).`);
+    const command = result.data as Command;
+    // A settings inspection or automatic cleanup can delay even the first account check.
+    let queuedProject: ReturnType<typeof sessionProjectDirectory> | undefined;
+    if (this.cliSettingsRead || this.codexStorage.deleting) {
+      if (command.type === 'session.start') queuedProject = sessionProjectDirectory(command.cwd);
+      if (command.type === 'session.restart') {
+        const session = this.sessions.get(command.id);
+        if (session.kind === 'work') queuedProject = sessionProjectDirectory(session.cwd, true);
+      }
+    }
+    const save = command.type === 'cliSettings.update' || command.type === 'cliSettings.account';
+    const changesProfiles = profileCommands.has(command.type) || command.type === 'settings.update' &&
+      (command.settings.claudePath !== undefined || command.settings.codexPath !== undefined);
+    const cleanup = this.codexStorage.deleting && this.changesCodexStorage(command);
+    const held = (command.type === 'session.switch.execute' || command.type === 'session.switch.retry') &&
+      (cleanup || (this.cliSettingsRead && !this.cliSettingsFlight)) ? this.sessions.holdSwitchInput(command) : undefined;
+    try {
+      if (cleanup) {
+        await this.codexStorage.yieldAutomatic();
+        this.assertOpen();
+      }
+      // A settings read may start during cleanup. A pending save must still report its conflict.
+      const waitForRead = changesProfiles || save ? !this.cliSettingsFlight : command.type === 'cliSettings.get' ||
+        command.type === 'terminal.select' || command.type === 'session.switch.preview' || command.type === 'separation.inspect';
+      if (waitForRead && this.cliSettingsRead) {
+        await this.cliSettingsRead;
+        this.assertOpen();
+      }
+      held?.check();
+    } finally { held?.release(); }
+    if (this.cliSettingsFlight && (changesProfiles || save))
+      throw new OperationError('conflict', 'CLI 설정을 저장하고 있습니다. 적용이 끝난 뒤 다시 시도하세요.', true);
+    if (save && this.profileChanges) throw new OperationError('conflict', 'CLI 실행 준비가 끝난 뒤 설정을 저장하세요.', true);
+    const touchesStorage = this.changesCodexStorage(command);
+    if (touchesStorage) {
+      if (this.codexStorage.deleting) throw new OperationError('conflict', '대화 파일을 정리하고 있습니다. 완료 후 다시 시도하세요.', true);
+      this.storageEpoch++;
+      this.storageChanges++;
+    }
+    if (!changesProfiles && !touchesStorage) return this.dispatch(command, reuse);
+    if (changesProfiles) this.profileChanges++;
+    try { return await this.dispatch(command, reuse, queuedProject); }
+    finally {
+      if (changesProfiles) this.profileChanges--;
+      if (touchesStorage) this.storageChanges--;
+    }
+  }
+  private async dispatch(command: Command, reuse?: string, queuedProject?: ReturnType<typeof sessionProjectDirectory>): Promise<unknown> {
+    if (command.type === 'snapshot') return this.snapshot();
+    if (skillLinksInvalidatingCommands.has(command.type)) this.invalidateSkillLinksCache();
+    if (storageCommand(command)) return this.codexStorage.command(command);
+    if (command.type === 'terminal.native' || command.type === 'terminal.nativeQuit') {
+      await this.terminalIntegration.nativeRouting(command.type === 'terminal.native' && command.provider ? [command.provider] : undefined);
+      this.changed();
+      if (command.type === 'terminal.nativeQuit') this.host.quit?.();
+      return command.type === 'terminal.native' ? this.snapshot(reuse) : null;
+    }
+    if ((command.type.startsWith('separation.') || command.type === 'cli.refresh' || command.type === 'cli.choose') && this.separationStatus().status === 'unavailable')
+      throw new OperationError('storage', workspaceReadError);
+    if (command.type === 'separation.inspect') return (await this.prepareSeparation()).inspection;
+    if (command.type === 'separation.apply') return this.applySeparation(command.revision);
+    if (command.type === 'separation.copyCommand') {
+      const account = this.account(command.id); this.profileRoots.access(account, this.store.state.accounts);
+      const provider = account.provider, directory = account.directory, settings = { ...this.store.state.settings }, setting = settings[`${provider}Path`];
+      const current = this.cliReadbacks.get(provider), candidates = [...cliCandidates(provider, this.home, settings)];
+      const preferredPath = current?.setting === setting && current.status.available && candidates.includes(current.status.path) ? current.status.path : undefined;
+      const status = preferredPath && current && currentCliStatus(provider, current.status, true) ? current.status
+        : await resolveCliCapabilities(provider, this.home, settings, this.childScope, { capability: 'native', preferredPath, cacheDirectory: this.dataDirectory });
+      this.assertOpen();
+      if (this.account(command.id) !== account || account.provider !== provider || account.directory !== directory) throw new OperationError('conflict', '계정 등록 정보가 변경되었습니다. 다시 실행하세요.', true);
+      this.profileRoots.access(account, this.store.state.accounts);
+      if (setting !== this.cliSetting(provider)) throw new OperationError('conflict', '확인 중 CLI 실행 경로가 변경됐습니다. 최신 실행 파일을 다시 확인하세요.', true);
+      if (!status.available || !currentCliStatus(provider, status)) throw new OperationError('cli-unavailable', '독립 CLI 실행 파일을 찾을 수 없습니다. 원본 실행 파일을 설치하거나 경로를 지정하세요.');
+      const binary = status.path;
+      const environment = account.provider === 'claude' && account.directory === join(this.home, '.claude') ? '-u CLAUDE_CONFIG_DIR' : `${account.provider === 'codex' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR'}=${shellQuote(account.directory)}`;
+      const node = cliNodeDirectory(binary, this.home);
+      const runtimePath = node ? `PATH=${shellQuote(node)}:"$PATH" ` : '';
+      await this.host.copyText(`env ${environment} ${runtimePath}${shellQuote(binary)}`); return null;
+    }
+    const safePreferences = command.type === 'settings.update' && this.canUpdateSettings(command.settings);
+    if (!safePreferences && !['storage.folder', 'app.restart', 'cli.refresh', 'cli.choose', 'account.folder', 'session.folder', 'session.stop', 'session.resize', 'session.buffer', 'directory.pick', 'clipboard.copy', 'clipboard.read', 'appearance.update', 'terminal.uninstall', 'terminal.recovery.inspect', 'terminal.recovery.resolve', 'notifications.read', 'notifications.dismiss'].includes(command.type) && !command.type.startsWith('updates.')) this.assertConnected();
+    if (this.installingUpdate) throw new OperationError('conflict', '업데이트 설치를 준비 중입니다.');
+    if (command.type.startsWith('updates.')) {
+      const updates = this.host.updates;
+      if (!updates) throw new OperationError('unsupported', '이 배포본에는 업데이트 서버가 연결되지 않았습니다. 다음 정식 배포본을 설치하세요.');
+      const view = updates.snapshot([]);
+      if (view.unavailableReason) throw new OperationError('unsupported', updateUnavailableMessages[view.unavailableReason]);
+      if (command.type === 'updates.check') void updates.check().catch(() => {});
+      if (command.type === 'updates.download') {
+        if (!view.version) throw new OperationError('invalid', '먼저 새 업데이트를 확인하세요.');
+        void updates.download().catch(() => {});
+      }
+      if (command.type === 'updates.cancel') await updates.cancel();
+      if (command.type === 'updates.install') {
+        this.store.assertWritable();
+        const blockers = this.updateBlockers();
+        this.store.save();
+        if (!blockers.length) this.terminalIntegration.assertReadyForUpdate();
+        updates.prepareInstall(blockers);
+        this.installingUpdate = true;
+      }
+      this.changed(); return this.snapshot(reuse);
+    }
+    if(command.type.startsWith('analytics.')){
+      const migration=this.analytics.prepareLedger('initialize');
+      if(migration){await migration;this.assertOpen();this.assertConnected();}
+    }
+    if (command.type === 'analytics.prices.get') return this.analytics.prices(command.beforeRevision);
+    if(command.type==='analytics.prices.update'){this.store.assertWritable();return this.analytics.updatePrices(command.overrides,command.expected);}
+    if (command.type === 'analytics.get' || command.type === 'analytics.collect') {
+      const collect = command.type === 'analytics.collect';
+      const query = markValidatedAnalyticsQuery(command.query);
+      if (collect) this.store.assertWritable();
+      else void this.analytics.collectRemote(query);
+      const report = await this.analytics.reportInWorker(query, collect ? 'collect' : 'read');
+      const error = this.sessions.workHistoryError;
+      return error ? { ...report, error, partial: true } : report;
+    }
+    if (command.type === 'analytics.export') {
+      if (!this.host.pickUsageCsvPath && !this.host.saveUsageCsv) throw new Error('CSV 저장 기능을 사용할 수 없습니다.');
+      const query = markValidatedAnalyticsQuery(command.query);
+      const authorized = this.analytics.csvAuthorization(query);
+      const verify = () => { this.assertOpen(); authorized(); };
+      const csv = await this.analytics.csvInWorker(query);
+      verify();
+      try {
+        if (this.host.pickUsageCsvPath) {
+          const filePath = await this.host.pickUsageCsvPath();
+          if (!filePath) return null;
+          verify();
+          return await this.operation(() => saveUsageCsv(filePath, csv, verify), false, true);
+        }
+        return await this.host.saveUsageCsv!(csv, verify);
+      }
+      catch (error) {
+        if (error instanceof Error && 'path' in error) {
+          throw new Error('저장 폴더의 쓰기 권한과 남은 공간을 확인하거나 다른 위치를 선택하세요.');
+        }
+        throw error;
+      }
+    }
+    if (command.type === 'cliSettings.get') {
+      while (this.cliSettingsFlight) {
+        await this.cliSettingsFlight.catch(() => {});
+        this.assertOpen(); this.assertConnected();
+      }
+      const view = await this.processCliSettings(command);
+      this.cliSettings.remember(view);
+      return view;
+    }
+    if (command.type === 'storage.folder') { await this.host.openFolder(this.dataDirectory); return this.snapshot(reuse); }
+    if (command.type === 'app.restart') return null;
+    if (command.type === 'cli.choose') return this.host.pickExecutable?.(command.provider) ?? null;
+    if (command.type === 'cli.refresh') { await this.refreshCli(false, true); return this.snapshot(reuse); }
+    if (command.type === 'accounts.refresh') return this.refreshAll();
+    if (!['session.stop', 'session.resize', 'session.buffer', 'session.folder', 'directory.pick', 'clipboard.copy', 'clipboard.read', 'account.folder', 'terminal.recovery.inspect'].includes(command.type)) this.store.assertWritable();
+    if (command.type === 'cliSettings.update' || command.type === 'cliSettings.account') {
+      if (this.providerLocks.has(command.provider) || [...this.preparing.values()].includes(command.provider)) throw new Error('CLI 실행 준비가 끝난 뒤 설정을 저장하세요.');
+      this.workPrepCache.clear();
+      this.cliSettingsFlight = this.processCliSettings(command);
+      try { return await this.cliSettingsFlight; }
+      finally { this.cliSettingsFlight = undefined; }
+    }
+    if (command.type === 'notifications.read' || command.type === 'notifications.dismiss') {
+      const ids = new Set(command.ids);
+      const notifications = (this.store.state.notifications ?? []).map(item => ids.has(item.id)
+        ? { ...item, read: true, dismissed: item.dismissed || command.type === 'notifications.dismiss' } : item);
+      try { this.store.commit({ notifications }); }
+      finally { this.changed(); }
+      return this.snapshot(reuse);
+    }
+    if (command.type === 'devices.configure') { await this.devices.configure(command); await this.pollDevices(); return this.snapshot(reuse); }
+    if (command.type === 'devices.cancelPair') { this.devices.cancelPair(command.attempt); return this.snapshot(reuse); }
+    if (command.type === 'devices.resumePair') { await this.devices.resumePair(); return this.snapshot(reuse); }
+    if (command.type === 'devices.pairing') { this.devices.createPairing(); return this.snapshot(reuse); }
+    if (command.type === 'devices.add') { await this.devices.add(command.address, command.port, command.code); return this.snapshot(reuse); }
+    if (command.type === 'devices.remove') { this.devices.remove(command.id); return this.snapshot(reuse); }
+    if (command.type === 'devices.revoke') { this.devices.revoke(command.id); return this.snapshot(reuse); }
+    if (command.type === 'devices.refresh') { await this.pollDevices(); return this.snapshot(reuse); }
+    if (command.type === 'appearance.update') { await this.appearance.update(command.appearance, { deferRetention: true }); this.changed(); return this.snapshot(reuse); }
+    if (command.type === 'directory.pick') return this.host.pickDirectory();
+    if (command.type === 'clipboard.copy') { await this.host.copyText(command.text); return null; }
+    if (command.type === 'clipboard.read') return this.host.readText();
+    if (command.type === 'terminal.install') {
+      try {
+        await this.terminalIntegration.install(command.shell, async () => {
+          await this.checkCli();
+          this.assertConnected();
+          const enabled = (['claude', 'codex'] as const).filter(provider => {
+            const active = this.store.state.accounts.find(account => account.id === this.store.state.active[provider]);
+            return active?.provider === provider && active.auth === 'connected' && active.subscription && this.cli[provider].available;
+          });
+          return { providers: this.cliPaths(), automatic: this.automaticCliProviders(), enabled };
+        });
+        return this.snapshot(reuse);
+      } finally { this.changed(); }
+    }
+    if (command.type === 'terminal.uninstall') { await this.terminalIntegration.uninstall(); this.changed(); return this.snapshot(reuse); }
+    if (command.type === 'terminal.recovery.inspect') return this.terminalIntegration.recoveryInspect();
+    if (command.type === 'terminal.recovery.resolve') { await this.terminalIntegration.recoveryResolve(command.id, command.revision, command.action); this.changed(); return this.snapshot(reuse); }
+    if (command.type === 'terminal.copyActivation') { await this.host.copyText(this.terminalIntegration.activation(command.shell)); return null; }
+    if (command.type === 'terminal.copyCommand') {
+      const account = this.account(command.id);
+      await this.ensureCli(account);
+      const source = command.sourceId ? this.account(command.sourceId) : undefined;
+      if (source && source.provider !== account.provider) throw new OperationError('invalid', '같은 서비스의 원본 계정을 선택하세요.');
+      const descriptor = source && command.nativeId ? { sourceId: source.id, nativeId: command.nativeId } : undefined;
+      const text = await this.terminalIntegration.command(account, this.cliPaths(), command.resume, descriptor);
+      this.assertOpen(); await this.host.copyText(text); return null;
+    }
+    if (command.type === 'terminal.select') {
+      const account = this.account(command.id); assertSubscription(account);
+      try {
+        await this.terminalIntegration.select(account.provider, () => {
+          this.assertOpen(); this.assertConnected(); this.registered(account); assertSubscription(account);
+          this.store.commit({ active: { ...this.store.state.active, [account.provider]: account.id } });
+        }, async () => { await this.ensureCli(account); });
+      }
+      finally { this.changed('background'); }
+      void this.launcherDaemon?.prewarmWork([account.id]).catch(() => {});
+      return this.snapshot(reuse);
+    }
+    if (command.type === 'project.recent.remove') { this.store.commit({ recentProjects: (this.store.state.recentProjects ?? []).filter(project => project.cwd !== command.cwd) }); this.changed(); return this.snapshot(reuse); }
+    if (command.type === 'session.switch.preview') {
+      const target = this.account(command.targetId);
+      return this.withSwitchTarget(target, () => this.sessions.previewSwitch(target, command.sessionIds));
+    }
+    if (command.type === 'session.switch.execute') {
+      const existing = (this.store.state.switchOperations ?? []).find(operation => operation.previewId === command.previewId);
+      if (existing) return this.sessions.executeSwitch(command.previewId, command.revision);
+      const target = this.account(this.sessions.previewTargetId(command.previewId, command.revision));
+      return this.withSwitchTarget(target, prepare => this.sessions.executeSwitch(command.previewId, command.revision, prepare));
+    }
+    if (command.type === 'session.switch.retry') return this.withSwitchTarget(this.switchTarget(command.operationId), prepare => this.sessions.retrySwitch(command.operationId, command.sessionIds, command.revision, prepare));
+    if (command.type === 'session.switch.recover') return this.withSwitchTarget(this.switchTarget(command.operationId), prepare =>
+      this.sessions.recoverSwitch(command.operationId, command.sessionId, command.action, command.revision, command.action === 'target' ? prepare : undefined), 'recovery');
+    if (command.type === 'settings.update') {
+      while (this.settingsFlight) await this.settingsFlight;
+      this.assertOpen();
+      if (!this.canUpdateSettings(command.settings)) this.assertConnected();
+      if (!command.settings) throw new Error('설정 값이 필요합니다.');
+      if (command.expected && Object.entries(command.expected).some(([key, value]) => !isDeepStrictEqual(this.store.state.settings[key as keyof typeof command.expected], value))) throw new OperationError('conflict', '설정이 다른 창이나 작업에서 변경됐습니다. 최신 설정을 확인하고 다시 저장하세요.', true);
+      const settings = { ...this.store.state.settings, ...command.settings };
+      const pending = { ...this.store.state.settingsApplication?.pending, ...command.settings };
+      for (const key of immediateSettings) if (Object.hasOwn(command.settings, key)) delete pending[key];
+      const settingsApplication = Object.keys(pending).length ? { pending } : undefined;
+      try { this.store.commit({ settings, settingsApplication }, () => { Object.assign(this.store.state.settings, command.settings); this.store.state.settingsApplication = settingsApplication; }); }
+      finally { this.changed(); }
+      await this.applyPendingSettings();
+      return this.snapshot(reuse);
+    }
+    if (command.type === 'account.add') {
+      if (!command.name || !command.provider) throw new Error('계정 이름과 서비스를 선택하세요.');
+      if (command.existing && command.settingsSource) throw new Error('기본 폴더 연결에는 설정 가져오기를 적용할 수 없습니다.');
+      let settings;
+      if (command.settingsSource) {
+        const source = command.settingsSource === 'default' ? null : this.account(command.settingsSource);
+        if (source && source.provider !== command.provider) throw new Error('같은 서비스의 프로필을 선택하세요.');
+        if (source) this.registered(source);
+        settings = initialProfileSettings(command.provider, source?.directory ?? join(this.home, `.${command.provider}`), this.home);
+      }
+      const imported = settings && this.cliSettings.initialValues(command.provider, settings.selected, this.cli[command.provider].version);
+      const initial = !this.store.state.accounts.some(candidate => candidate.provider === command.provider);
+      let slug = slugify(command.name), directory = join(this.home, `.${command.provider}-${slug}`);
+      if (command.existing) {
+        directory = join(this.home, `.${command.provider}`); slug = 'default';
+        if (!existsSync(directory)) throw new Error('기본 CLI 폴더가 없습니다. 새 계정을 추가해 주세요.');
+        if (this.store.state.accounts.some(a => a.directory === directory)) throw new Error('이미 연결한 기본 계정입니다.');
+      } else {
+        let suffix = 2; const base = slug;
+        while (existsSync(directory)) { slug = `${base}-${suffix++}`; directory = join(this.home, `.${command.provider}-${slug}`); }
+      }
+      const account: Account = { id: randomUUID(), provider: command.provider, name: command.name, slug, directory, owned: !command.existing, email: null, identity: null, plan: null, auth: 'unknown', subscription: false, createdAt: Date.now(), renewalAt: null, usage: blankUsage(), schedule: { enabled: false, model: command.provider === 'claude' ? DEFAULT_CLAUDE_AUTOMATION_MODEL : DEFAULT_CODEX_AUTOMATION_MODEL, nextRunAt: null, lastRunAt: null, lastWindow: null, state: 'off' }, manualCredits: [] };
+      if (account.owned) this.profileRoots.validate(account);
+      const created = account.owned ? (mkdirSync(directory, { mode: 0o700 }), lstatSync(directory)) : null;
+      let registered = false;
+      try {
+        if (account.owned) {
+          this.profileRoots.verify(account, this.store.state.accounts);
+          registered = true;
+          if (settings) {
+            prepareFilePublication(directory, join(directory, settings.filename), Buffer.from(settings.contents), null, [settings.snapshot], this.terminalIntegration.entry, 'config').publish();
+          }
+        }
+        try { this.store.commit({ accounts: [...this.store.state.accounts, account], activities: this.store.activity('계정을 등록했습니다.', 'success', account.id, directory) }); }
+        finally { this.changed(); }
+      } catch (error) {
+        // Delete only our empty, unchanged, entirely unpublished directory.
+        // An unreadable registry or ambiguous publication preserves the folder.
+        try {
+          if (created && !registered && !this.store.state.accounts.some(a => a.id === account.id) && !this.profileRoots.hasBinding(account)) {
+            const current = lstatSync(directory);
+            if (current.isDirectory() && !current.isSymbolicLink() && current.dev === created.dev && current.ino === created.ino) rmdirSync(directory);
+          }
+        } catch { /* Preserved for recovery, including nonempty or changed roots. */ }
+        throw error;
+      }
+      try {
+        if (initial && imported) this.cliSettings.seedDefaults(account.provider, imported);
+        this.cliSettings.apply(account, candidate => this.registered(candidate));
+        this.sharedSkills.sync([account], this.store.state.settings.sharedSkills, this.store.state.accounts);
+        if (command.existing) { this.workspace.reclaimDefault(account); await this.refresh(account); this.initializeDefault(account); }
+      } catch (error) { throw new OperationError(operationError(error).code, `계정은 등록됐지만 후속 연결을 완료하지 못했습니다. ${safeError(error)}`, operationError(error).retryable); }
+      return account;
+    }
+    if (command.type === 'session.archiveMany') {
+      this.sessions.archiveMany(command.ids);
+      return this.snapshot(reuse);
+    }
+    if (command.type === 'session.removeMany') {
+      this.sessions.removeMany(command.ids, session => {
+        if (this.locks.has(session.accountId) || this.preparing.has(session.accountId) || this.providerLocks.has(session.provider)) throw new OperationError('conflict', '세션 준비 또는 계정 작업이 진행 중입니다. 잠시 기다려 주세요.', true);
+      });
+      return this.snapshot(reuse);
+    }
+    if (command.type === 'session.folder') {
+      const session = this.sessions.get(command.sessionId);
+      if (this.host.showItemInFolder) await this.host.showItemInFolder(session.cwd);
+      else await this.host.openFolder(session.cwd);
+      return null;
+    }
+    if (command.type.startsWith('session.')) {
+      if (!('id' in command) || !command.id) throw new Error('세션 ID가 필요합니다.');
+      if (command.type === 'session.start') {
+        const dimensions = command.cols !== undefined && command.rows !== undefined ? { cols: command.cols, rows: command.rows } : undefined;
+        const project = sessionProjectDirectory(command.cwd, false, queuedProject);
+        return this.prepareSession(command.id, true, (a, settingsRevision) =>
+          this.sessions.start(a, project.cwd, command.name, 'work', project, dimensions, settingsRevision));
+      }
+      if (command.type === 'session.archive') { this.sessions.archive(command.id); return this.snapshot(reuse); }
+      if (command.type === 'session.restore') { this.sessions.restore(command.id); return this.snapshot(reuse); }
+      if (command.type === 'session.rename') { this.sessions.rename(command.id, command.name); return this.snapshot(reuse); }
+      if (command.type === 'session.remove') { this.sessions.remove(command.id); return this.snapshot(reuse); }
+      if (command.type === 'session.input') {
+        if (!await this.sessions.input(command.id, command.data, command.generation, command.plainMultiline)) throw new OperationError('conflict', '세션 상태가 변경되어 입력을 모두 전달하지 못했습니다. 터미널 기록을 확인하세요.');
+        return null;
+      }
+      if (command.type === 'session.loginCode') { this.sessions.submitLoginCode(command.id, command.code, command.generation); return null; }
+      if (command.type === 'session.resize') { this.sessions.resize(command.id, command.cols, command.rows); return null; }
+      if (command.type === 'session.buffer') return this.sessions.buffer(command.id);
+      if (command.type === 'session.stop') { await this.sessions.stop(command.id); return this.snapshot(reuse); }
+      if (command.type === 'session.restart') {
+        const dimensions = command.cols !== undefined && command.rows !== undefined ? { cols: command.cols, rows: command.rows } : undefined;
+        const session = this.sessions.assertRestartable(command.id);
+        const work = session.kind === 'work';
+        const project = sessionProjectDirectory(session.cwd, work, queuedProject);
+        return this.prepareSession(session.accountId, work, (_account, settingsRevision) =>
+          this.sessions.restart(command.id, work ? project : undefined, dimensions, work ? settingsRevision : undefined));
+      }
+    }
+    if (!('id' in command) || !command.id) throw new Error('계정 ID가 필요합니다.');
+    const account = this.account(command.id);
+    if (command.type === 'account.folder') {
+      await this.host.openFolder(account.directory);
+      return this.snapshot(reuse);
+    }
+    if (this.locks.has(account.id) || this.refreshFlights.has(account.id) || this.scheduler.isRunning(account.id) || this.providerLocks.has(account.provider)) throw new OperationError('conflict', '이 계정의 작업이 진행 중입니다. 잠시 기다려 주세요.', true);
+    this.locks.add(account.id);
+    let resetOutcome: ResetOutcome | undefined;
+    try {
+      switch (command.type) {
+        case 'account.workspace.inspect': return await this.workspace.inspect(account);
+        case 'account.workspace.resolve': await this.workspace.resolve(account, command.revision, command.selections); this.changed(); return this.snapshot(reuse);
+        case 'account.reconnect.preview':
+        case 'account.reconnect.apply': {
+          this.sessions.assertReconnectable(account.id);
+          if (this.providerLocks.has(account.provider)) throw new Error('계정 전환 중에는 폴더를 다시 연결할 수 없습니다.');
+          const preview = this.profileRoots.inspectRebind(account, this.store.state.accounts);
+          const guard = (candidate: Account) => { this.assertOpen(); this.store.assertWritable(); if (candidate !== account || this.account(account.id) !== account) throw new Error('계정 등록 정보가 변경됐습니다.'); this.sessions.assertReconnectable(account.id); verifyDirectory(preview.root); return preview.root; };
+          const isolated = new Providers(this.home, () => this.store.state.settings, guard, { scope: this.childScope, claudeAuthRenewal: 'disabled', capabilityGuard: (candidate, capability) => this.ensureCli(candidate, capability), binaryResolver: (candidate, capability) => this.resolvedCli(candidate.provider, capability), binaryGuard: (candidate, binary, capability) => this.assertCliStatus(candidate, binary, capability) });
+          const { workspaceId, usage, ...read } = await isolated.readRebindIdentity(account, command.type === 'account.reconnect.apply');
+          const identity = { ...parseProviderIdentity(read), workspaceId }; guard(account);
+          const identityRevision = rebindRevision(preview.revision, account, identity);
+          const workspace = this.workspace.inspectRebind(account, preview.root);
+          const revision = workspace ? createHash('sha256').update(identityRevision).update(workspace.revision).digest('hex') : identityRevision;
+          if (command.type === 'account.reconnect.preview') return { revision, directory: account.directory, identity: identity.email ?? identity.identity ?? account.name, ...(workspace ? { backup: workspace.backup } : {}) };
+          if (revision !== command.revision) throw new Error('폴더나 등록 정보가 변경됐습니다. 다시 확인하세요.');
+          if (workspace && !command.acceptBackup) throw new Error('복원한 작업 공간 보관본을 검토하고 다시 연결을 승인하세요.');
+          // Keep the approved login and its matching quota together. A fresh read after
+          // rebind could promote a different login with the same email and workspace.
+          const verified = account.provider === 'codex' && account.pendingRedemption
+            ? { identity: read, usage: parseProviderUsage(usage) } : undefined;
+          this.profileRoots.rebind(account, this.store.state.accounts, identityRevision, identity);
+          workspace?.apply();
+          if (verified) await this.refreshAccount(account, false, verified);
+          else await this.refresh(account);
+          break;
+        }
+        case 'account.permissions.preview':
+        case 'account.permissions.apply': {
+          if (!account.owned) throw new Error('연결한 기본 폴더의 권한은 CLI에서 직접 변경하세요.');
+          const root = this.profileRoots.verify(account, this.store.state.accounts);
+          const inherit = command.source === 'shared';
+          const source = command.source === 'default' || inherit ? null : this.account(command.source);
+          if (source && source.provider !== account.provider) throw new Error('같은 서비스의 프로필을 선택하세요.');
+          if (source) this.registered(source);
+          const scope = this.workspace.settings.permissionScope(account, inherit);
+          const change = profilePermissionChange(account.provider, inherit ? 'shared' : source?.directory ?? join(this.home, `.${account.provider}`), account.directory, this.home, root, this.terminalIntegration.entry, scope.common);
+          if (command.type === 'account.permissions.preview') return change.preview;
+          change.apply(command.revision, inherit ? undefined : scope.change);
+          if (inherit) scope.change();
+          this.store.log('실행 권한 설정을 가져왔습니다. CLI를 재시작하세요.', 'success', account.id);
+          break;
+        }
+        case 'account.update': {
+          const expected = command.expected;
+          if (expected && (account.createdAt !== expected.createdAt ||
+              command.name !== undefined && account.name !== expected.name && account.name !== command.name ||
+              command.renewalAt !== undefined && account.renewalAt !== expected.renewalAt && account.renewalAt !== command.renewalAt))
+            throw new OperationError('conflict', '편집 중에 계정 정보가 변경되어 저장하지 않았습니다. 계정 상세를 다시 열어 최신 값을 확인하세요.');
+          const candidate = { ...account, schedule: { ...account.schedule } };
+          const scheduleChanged = command.schedule ? this.applySchedule(candidate, command.schedule) : false;
+          if (command.name !== undefined) candidate.name = command.name;
+          if (command.renewalAt !== undefined) candidate.renewalAt = command.renewalAt;
+          this.store.commitAccount(account, candidate, scheduleChanged ? this.store.activity('자동 개시 설정을 변경했습니다.', 'info', account.id) : undefined);
+          this.changed(); return this.snapshot(reuse);
+        }
+        case 'account.remove': {
+          if (account.pendingRedemption) throw new OperationError('uncertain', '이전에 요청한 리셋권의 결과를 먼저 확인해야 합니다. 같은 리셋권으로 다시 시도하세요.');
+          if (this.providerLocks.has(account.provider)) throw new Error('계정 전환이 진행 중입니다. 잠시 기다려 주세요.');
+          this.sessions.assertRemovable(account.id);
+          this.workspace.assertRemovable(account);
+          if (this.store.referencesAccount(account.id)) throw new Error('완료되지 않은 계정 전환 기록을 먼저 복구하세요.');
+          let root: DirectoryIdentity | undefined;
+          try { root = this.profileRoots.access(account, this.store.state.accounts); } catch { /* Metadata removal is allowed for an unavailable profile. */ }
+          const active = { ...this.store.state.active };
+          if (active[account.provider] === account.id) delete active[account.provider];
+          const records = accountRemovalRecords(this.store.state, account.id);
+          const revision = createHash('sha256').update(accountRemovalScope(this.store.state, account.id, records)).digest('hex');
+          if (command.revision !== revision) throw new OperationError('conflict', '계정이나 함께 지워질 기록이 바뀌어 제거하지 않았습니다. 계정 상세에서 다시 확인하세요.');
+          const { sessions, removed, switchOperations } = records;
+          const activities = this.store.activity('계정을 목록에서 제거했습니다. 로그인 폴더는 보존했습니다.', 'info', account.id)
+            .map(event => event.accountId === account.id ? { ...event, provider: account.provider } : event);
+          const patch = { switchOperations, accounts: this.store.state.accounts.filter(a => a.id !== account.id), sessions, active, activities };
+          const cleanup: string[] = [];
+          const report = (issue: keyof typeof removalIssues, error: unknown) => {
+            const reason = error instanceof StatePublicationError && error.publication !== 'publication-unknown' && error.cause instanceof Error
+              ? error.cause : error;
+            const detail = reason instanceof StateFileBusyError ? '다른 프로세스가 상태를 저장하고 있습니다.' : safeError(reason).replace(/[\r\n]+/g, ' ');
+            // Leave room for each independent issue in the bounded operation message.
+            cleanup.push(removalIssues[issue], detail.length > 150 ? detail.slice(0, 150) + '…' : detail);
+          };
+          let warning: StatePublicationError | undefined;
+          try {
+            this.cliSettings.forget(account.id, () => {
+              try { this.store.commit(patch, () => { Object.assign(this.store.state, patch); this.sessions.forget(removed); }); }
+              catch (error) {
+                if (!(error instanceof StatePublicationError) || error.publication !== 'published-verified') throw error;
+                warning = error;
+              }
+            });
+          } catch (error) {
+            if (this.store.state.accounts !== patch.accounts) {
+              if (error instanceof StateFileBusyError) throw new OperationError('conflict', error.message, true);
+              throw error;
+            }
+            report(error instanceof StatePublicationError && error.publication === 'published-verified' ? 'confirmed' : 'cli', error);
+          }
+          this.workPrepCache.delete(account.id);
+          this.changed();
+          try { this.workspace.settings.forget(account.id); }
+          catch (error) { report('workspace', error); }
+          try { if (!root) throw new Error('등록한 폴더를 확인할 수 없어 스킬 연결을 보존했습니다.'); this.sharedSkills.disconnectRemoved(account, root); }
+          catch (error) { report('skills', error); }
+          if (cleanup.length) {
+            if (warning) report('registry', warning);
+            throw new OperationError('storage', [removalNotice, ...cleanup].join('\n'));
+          }
+          if (warning) throw warning;
+          return this.snapshot(reuse);
+        }
+        case 'account.refresh': await this.refresh(account); break;
+        case 'account.login': {
+          if (!account.owned) throw new OperationError('auth', '기본 계정의 로그인은 원래 CLI에서 갱신한 뒤 계정을 새로고침하세요.');
+          this.registered(account);
+          await this.ensureCli(account);
+          if (this.providerLocks.has(account.provider)) throw new Error('계정 전환 중입니다.');
+          return await this.sessions.start(account, account.directory, `${account.name} 로그인`, 'login');
+        }
+        case 'account.usagePage': {
+          const url = account.provider === 'claude' ? 'https://claude.ai/settings/usage' : 'https://chatgpt.com/codex/settings/usage';
+          const browser = findChromiumBrowser(this.home);
+          if (!browser) throw new Error('계정별 웹 창을 열려면 Chrome·Brave·Arc·Edge 등 Chromium 기반 브라우저를 설치하세요.');
+          const profile = join(this.dataDirectory, 'browser-profiles', account.id); mkdirSync(profile, { recursive: true, mode: 0o700 });
+          const child = spawn(browser.path, [`--user-data-dir=${profile}`, '--no-first-run', '--no-default-browser-check', url], { detached: true, stdio: 'ignore' });
+          await new Promise<void>((resolve, reject) => {
+            let timer: NodeJS.Timeout | undefined;
+            let confirm: NodeJS.Immediate | undefined;
+            const settle = (error?: Error) => {
+              if (timer) { clearTimeout(timer); timer = undefined; }
+              if (confirm) { clearImmediate(confirm); confirm = undefined; }
+              child.off('spawn', spawned);
+              child.off('error', settle);
+              child.off('exit', exited);
+              child.unref();
+              if (error) reject(error); else resolve();
+            };
+            const exited = (code: number | null, signal: NodeJS.Signals | null) => {
+              settle(code === 0 ? undefined : new Error(`${browser.name} 실행을 확인하지 못했습니다 (${signal ?? code}).`));
+            };
+            const spawned = () => {
+              // A delayed timer can run before an already pending child exit.
+              // Let the event loop poll for that exit before accepting a live browser.
+              timer = setTimeout(() => { confirm = setImmediate(settle); }, 500);
+            };
+            child.once('spawn', spawned);
+            child.once('error', settle);
+            child.once('exit', exited);
+          });
+          break;
+        }
+        case 'schedule.update': {
+          const candidate = { ...account, schedule: { ...account.schedule } };
+          if (this.applySchedule(candidate, command)) this.store.commitAccount(account, candidate, this.store.activity('자동 개시 설정을 변경했습니다.', 'info', account.id));
+          this.changed(); return this.snapshot(reuse);
+        }
+        case 'schedule.run': {
+          if (command.expected && !scheduleMatches(account.schedule, command.expected)) throw new OperationError('conflict', '자동 개시 상태가 변경됐습니다. 최신 상태를 확인하고 다시 설정하세요.');
+          if (account.schedule.state === 'uncertain' && (!command.expected || !command.acknowledgeUncertain))
+            throw new OperationError('uncertain', '이전 전송 결과를 먼저 확인한 뒤 수동 개시를 다시 시도하세요.');
+          await this.scheduler.execute(account, true); break;
+        }
+        case 'reset.use': {
+          if (account.provider !== 'codex') throw new Error('Claude 리셋권은 공식 Usage 화면에서 사용해 주세요.');
+          const pending = account.pendingRedemption;
+          if (pending && !command.expectedKey) throw new OperationError('uncertain', '이전에 요청한 리셋권의 결과를 먼저 확인해야 합니다. 같은 리셋권으로 다시 시도하세요.');
+          if (pending?.idempotencyKey !== command.expectedKey || (pending && pending.creditId !== command.creditId))
+            throw new OperationError('conflict', '이전 리셋 요청이 변경되었거나 이미 확인됐습니다. 최신 내역을 확인하세요.');
+          if (!pending) {
+            const target = command.expectedTarget ?? resetTarget(account);
+            const checkTarget = () => {
+              if (!resetTargetMatches(account, target))
+                throw new OperationError('conflict', '로그인 계정이나 작업 공간이 변경되어 리셋 요청을 보내지 않았습니다. 계정을 새로고침하고 리셋권을 다시 확인하세요.', true);
+            };
+            checkTarget();
+            assertSubscription(account);
+            await this.refresh(account, true); this.assertOpen(); assertSubscription(account);
+            checkTarget();
+            assertNewCodexRedemption(account, command.creditId);
+          }
+          const request = pending ? { ...pending } : { idempotencyKey: randomUUID(), creditId: command.creditId };
+          const { identity, email } = account, workspace = account.usage.codexAccess?.accountId;
+          const { outcome } = await this.providers.consume(account, request.idempotencyKey, request.creditId, promotedId => {
+            this.assertOpen(); this.registered(account);
+            if (account.identity !== identity || account.email !== email || account.usage.codexAccess?.accountId !== workspace ||
+                !isDeepStrictEqual(account.pendingRedemption, pending && request))
+              throw new OperationError('conflict', '이전 리셋 요청이 변경되었거나 이미 확인됐습니다. 최신 내역을 확인하세요.');
+            if (pending) {
+              // A lost reply must not leave an email-only binding after a verified ID was used.
+              if (promotedId) this.store.commitAccount(account, { ...account, identity: promotedId });
+              return;
+            }
+            assertNewCodexRedemption(account, request.creditId);
+            this.store.commitAccount(account, { ...account, pendingRedemption: request });
+          }).catch(error => {
+            if (!this.closing && pending && error instanceof OperationError && error.code === 'auth') this.recordIdentityFailure(account, error);
+            throw error;
+          });
+          resetOutcome = outcome;
+          this.assertOpen();
+          const accepted = outcome === 'reset' || outcome === 'alreadyRedeemed';
+          const invalidate = () => {
+            // Retain the workspace binding and explicit access restrictions through the reread.
+            const usage = accepted ? { ...blankUsage(), codexAccess: account.usage.codexAccess }
+              : { ...account.usage, credits: [], resetCount: null };
+            const candidate = { ...account, usage };
+            delete candidate.pendingRedemption;
+            this.store.commitAccount(account, candidate);
+          };
+          invalidate();
+          try {
+            await this.refresh(account, true);
+          } catch (error) {
+            if (accepted) {
+              const warning = '리셋권 사용은 확인됐지만 최신 잔량을 확인하지 못했습니다.';
+              const activities = this.store.activity(warning, 'info', account.id, safeError(error));
+              if (account.usage.updatedAt === null && !account.usage.error)
+                this.store.commitAccount(account, { ...account, usage: { ...account.usage, error: warning } }, activities);
+              else this.store.commit({ activities });
+              break;
+            }
+          }
+          if (outcome === 'noCredit' && account.usage.resetCount && (!request.creditId || account.usage.credits.some(c => c.id === request.creditId && c.status === 'available'))) invalidate();
+          if (!accepted) throw new Error(outcome === 'noCredit' ? '사용 가능한 리셋권이 없습니다.' : '현재 초기화할 수 있는 한도가 없습니다.');
+          this.store.log('Codex 리셋권을 사용했습니다.', 'success', account.id);
+          break;
+        }
+        case 'reset.add':
+          if (!command.title) throw new Error('리셋권 이름을 입력하세요.');
+          this.store.commitAccount(account, { ...account, manualCredits: [...account.manualCredits, { id: randomUUID(), title: command.title, expiresAt: command.expiresAt, status: 'available', source: 'manual' }] });
+          this.changed(); return this.snapshot(reuse);
+        case 'reset.update': {
+          if (!command.title) throw new Error('리셋권 이름을 입력하세요.');
+          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('수동 등록한 리셋권을 찾을 수 없습니다.');
+          this.store.commitAccount(account, {
+            ...account,
+            manualCredits: account.manualCredits.map(c => c.id === command.creditId ? { ...c, title: command.title, expiresAt: command.expiresAt } : c),
+          });
+          this.changed(); return this.snapshot(reuse);
+        }
+        case 'reset.remove': {
+          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('수동 등록한 리셋권을 찾을 수 없습니다.');
+          this.store.commitAccount(account, {
+            ...account,
+            manualCredits: account.manualCredits.filter(c => c.id !== command.creditId),
+          });
+          this.changed(); return this.snapshot(reuse);
+        }
+        case 'reset.mark': {
+          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('수동 등록한 리셋권을 찾을 수 없습니다.');
+          this.store.commitAccount(account, { ...account, manualCredits: account.manualCredits.map(c => c.id === command.creditId ? { ...c, status: 'used' } : c) });
+          this.changed(); return this.snapshot(reuse);
+        }
+        default: throw new Error('지원하지 않는 작업입니다.');
+      }
+      this.assertOpen(); this.changed(); return this.snapshot(reuse);
+    } catch (error) {
+      if (!this.closing && !(error instanceof StateValidationError) && !(error instanceof StatePublicationError)) {
+        const removed = command.type === 'account.remove' && !this.store.state.accounts.includes(account);
+        try { this.store.log(removed ? '계정 제거 후 확인할 항목이 있습니다.' : '작업을 완료하지 못했습니다.', 'error', account.id, safeError(error)); } catch { /* Preserve the operation error when logging also fails. */ }
+      }
+      this.changed('background');
+      if (command.type === 'reset.use' && error instanceof StatePublicationError) throw resetStorageFailure(error, resetOutcome);
+      throw error;
+    }
+    finally { this.locks.delete(account.id); }
+  }
+  private switchTarget(operationId: string) {
+    const operation = this.store.state.switchOperations?.find(item => item.id === operationId);
+    if (!operation) throw new OperationError('invalid', '계정 전환 기록을 찾을 수 없습니다.');
+    return this.account(operation.targetId);
+  }
+  private async withSwitchTarget<T>(account: Account, task: (prepare: () => Promise<void>) => Promise<T>, mode?: 'recovery'): Promise<T> {
+    const provider = account.provider, directory = account.directory;
+    const reads: Promise<void>[] = [];
+    const busy = () => new OperationError('conflict', '같은 서비스의 계정 작업 또는 세션 준비가 진행 중입니다. 잠시 기다려 주세요.', true);
+    const loggingIn = () => this.store.state.sessions.some(session => session.provider === provider && session.kind === 'login' &&
+      (this.sessions.terminals.has(session.id) || session.loginState === 'checking' || session.loginState === 'waiting'));
+    if (this.providerLocks.has(provider) || [...this.preparing.values()].includes(provider) || loggingIn()) throw busy();
+    for (const peer of this.store.state.accounts) {
+      if (peer.provider !== provider) continue;
+      if (this.scheduler.isRunning(peer.id)) throw busy();
+      const flight = this.refreshFlights.get(peer.id);
+      if (mode === 'recovery' && flight?.bulk) reads.push(flight.result);
+      else if (flight || this.locks.has(peer.id)) throw busy();
+    }
+    // Let active reads publish before recovery, without losing queued accounts
+    // or reserving a read slot needed by the destination's own identity check.
+    let locked = false;
+    this.providerLocks.add(provider);
+    try {
+      if (reads.length) {
+        const results = await Promise.allSettled(reads);
+        this.assertOpen(); this.assertConnected(); this.store.assertWritable();
+        for (const result of results) if (result.status === 'rejected' &&
+          (result.reason instanceof StatePublicationError || result.reason instanceof StateValidationError)) throw result.reason;
+        if (this.account(account.id) !== account || account.provider !== provider || account.directory !== directory)
+          throw new OperationError('conflict', '계정 등록 정보가 변경되었습니다. 다시 실행하세요.', true);
+        if (loggingIn() || this.store.state.accounts.some(peer => peer.provider === provider &&
+          (this.locks.has(peer.id) || this.refreshFlights.has(peer.id) || this.scheduler.isRunning(peer.id)))) throw busy();
+      }
+      this.assertOpen();
+      this.locks.add(account.id); locked = true;
+      return await task(async () => {
+        await this.ensureCli(account); await this.refresh(account);
+        this.assertOpen(); this.registered(account, provider, directory); assertWorkAllowed(account);
+        await this.providers.assertExecutionIdentity(account);
+        const preparedWork = await this.prepareWork(account);
+        if (preparedWork?.recheckIdentity !== false) await this.providers.assertExecutionIdentity(account);
+        this.assertOpen(); this.registered(account, provider, directory);
+      });
+    } finally {
+      if (locked) this.locks.delete(account.id);
+      this.providerLocks.delete(provider); this.pumpRefresh(); this.changed('background');
+    }
+  }
+  private cliPaths() { return Object.fromEntries((['claude', 'codex'] as const).map(provider => [provider, this.cliSetting(provider) || this.resolvedCli(provider)])); }
+  private automaticCliProviders() { return (['claude', 'codex'] as const).filter(provider => !this.cliSetting(provider)); }
+  private registered(account: Account, provider = account.provider, directory = account.directory, access?: ProfileGuard) {
+    this.store.assertWritable();
+    const current = this.account(account.id);
+    if (current !== account || current.provider !== provider || current.directory !== directory) throw new Error('계정 등록 정보가 변경되었습니다. 다시 실행하세요.');
+    return access ? access(current) : this.profileRoots.access(current, this.store.state.accounts);
+  }
+  private async prepareSession<T>(id: string, work: boolean, start: (account: Account, settingsRevision?: number) => T | Promise<T>) {
+    const account = this.account(id);
+    const { provider, directory } = account;
+    if (this.locks.has(id) || this.refreshFlights.has(id) || this.scheduler.isRunning(id) || this.providerLocks.has(account.provider)) throw new Error('세션 준비 또는 계정 작업이 진행 중입니다. 잠시 기다려 주세요.');
+    if (work) assertWorkAllowed(account);
+    else if (!account.owned) throw new OperationError('auth', '기본 계정의 로그인은 원래 CLI에서 갱신한 뒤 계정을 새로고침하세요.');
+    this.locks.add(id); this.preparing.set(id, account.provider);
+    try {
+      await this.ensureCli(account);
+      let settingsRevision: number | undefined;
+      if (work) {
+        await this.providers.assertExecutionIdentity(account);
+        const preparedWork = await this.prepareWork(account);
+        settingsRevision = preparedWork?.settingsRevision;
+        if (preparedWork?.recheckIdentity !== false) await this.providers.assertExecutionIdentity(account);
+      }
+      this.assertOpen();
+      this.registered(account, provider, directory);
+      if (this.providerLocks.has(account.provider)) throw new Error('계정 전환이 진행 중입니다.');
+      if (work) assertWorkAllowed(account);
+      return await start(account, settingsRevision);
+    } finally { this.preparing.delete(id); this.locks.delete(id); }
+  }
+  private computeWorkStamp(account: Account, workDirectory: string): string {
+    const settingsFileName = account.provider === 'claude' ? 'settings.json' : 'config.toml';
+    const profileSettingsFile = join(account.directory, settingsFileName);
+    const credStamp = this.providers.credentialStamp(account) ?? 'uncached';
+    const parts = [
+      account.id,
+      account.provider,
+      account.owned ? '1' : '0',
+      account.directory,
+      String(account.createdAt),
+      workDirectory,
+      this.cli[account.provider].version ?? '',
+      credStamp,
+      this.store.state.cliDetachment?.status ?? '',
+      pathStamp(join(this.dataDirectory, 'profile-roots.json')),
+      pathStamp(join(this.dataDirectory, 'cli-settings.json')),
+      pathStamp(join(this.dataDirectory, 'shared-workspace.json')),
+      pathStamp(join(this.dataDirectory, 'shared-profile-settings.json')),
+      pathStamp(profileSettingsFile),
+      pathStamp(account.directory),
+      pathStamp(dirname(account.directory)),
+    ];
+    if (account.provider === 'claude') {
+      parts.push(pathStamp(join(account.directory, '.claude.json')), pathStamp(join(this.home, '.claude.json')));
+    }
+    if (workDirectory !== account.directory) {
+      parts.push(pathStamp(workDirectory), pathStamp(join(workDirectory, settingsFileName)));
+    }
+    for (const folder of workspaceFolders[account.provider]) {
+      parts.push(pathStamp(join(account.directory, folder)));
+      if (workDirectory !== account.directory) parts.push(pathStamp(join(workDirectory, folder)));
+    }
+    return parts.join('|');
+  }
+  private async prepareWork(account: Account): Promise<{ recheckIdentity: boolean; settingsRevision?: number }> {
+    // Sessions can still launch without history. WorkHistory reports a failed
+    // upgrade through the existing analytics warning and never retries it here.
+    const migration = this.analytics.prepareLedger('initialize');
+    if (migration) await migration.catch(() => {});
+    this.assertOpen(); this.assertConnected();
+    const cached = this.workPrepCache.get(account.id);
+    if (cached && cached.stamp === this.computeWorkStamp(account, cached.workDirectory)) {
+      return { recheckIdentity: false, settingsRevision: cached.settingsRevision };
+    }
+    this.workPrepCache.delete(account.id);
+    const validatedDigest = this.workspace.settings.validate(account);
+    const verifyProfile = (candidate: Account) => this.registered(candidate);
+    const shared = this.cliSettings.prepareShared(this.store.state.accounts, account, verifyProfile, { version: this.cli[account.provider].version, selectedOnly: true, validatedDigest }) as { checked: unknown; firstSharing: boolean; revision?: number };
+    const { firstSharing } = shared;
+    const work = await this.workspace.prepare(account, firstSharing, validatedDigest);
+    if (work.directory !== account.directory) this.workspace.settings.sync([account], account, verifyProfile, directoryIdentity(work.directory));
+    let onboardingVerified = false;
+    const inherited = await inheritClaudeOnboarding(this.home, account, () => { onboardingVerified = true; return this.providers.identity(account); }, candidate => { this.assertOpen(); return this.providers.verify(candidate); });
+    if (work.directory !== account.directory) {
+      if (this.workPrepCache.size >= 32) this.workPrepCache.clear();
+      this.workPrepCache.set(account.id, {
+        stamp: this.computeWorkStamp(account, work.directory),
+        workDirectory: work.directory,
+        settingsRevision: shared.revision,
+      });
+    }
+    return { recheckIdentity: Boolean(onboardingVerified || inherited), settingsRevision: shared.revision };
+  }
+  private canUpdateSettings(settings: Partial<Settings>) {
+    if (this.separationApplying) return false;
+    const status = this.separationStatus().status;
+    return (Object.keys(settings) as (keyof Settings)[]).every(key => settingAvailable(status, key));
+  }
+  private applyPendingSettings(): Promise<void> {
+    if (this.settingsFlight) return this.settingsFlight;
+    const flight = this.performSettingsApplication(); this.settingsFlight = flight;
+    const settled = () => { if (this.settingsFlight === flight) this.settingsFlight = undefined; };
+    void flight.then(settled, settled); return flight;
+  }
+  private async performSettingsApplication() {
+    if (!this.store.state.settingsApplication) return;
+    const failures: string[] = [];
+    const apply = async <K extends keyof Settings>(keys: K[], effect: () => void | Promise<void>, confirmed?: (key: K) => boolean) => {
+      const pending = this.store.state.settingsApplication?.pending;
+      const selected = keys.filter(key => pending && Object.hasOwn(pending, key));
+      if (!selected.length) return;
+      this.assertOpen();
+      try { await effect(); }
+      catch (error) { if (this.closing || error instanceof StatePublicationError || error instanceof StateValidationError) throw error; failures.push(safeError(error)); return; }
+      this.assertOpen();
+      const applied = confirmed ? selected.filter(confirmed) : selected;
+      if (!applied.length) return;
+      const remaining = { ...this.store.state.settingsApplication?.pending };
+      for (const key of applied) delete remaining[key];
+      this.store.commit({ settingsApplication: Object.keys(remaining).length ? { pending: remaining } : undefined });
+    };
+    try {
+      await apply(['automaticUpdateChecks', 'autoDownloadUpdates'], () => { this.host.updates?.preferences(this.store.state.settings); });
+      await apply(['launchAtLogin'], () => this.host.setLaunchAtLogin(this.store.state.settings.launchAtLogin));
+      if (!this.isSeparated()) await apply(['sharedSkills'], async () => {
+        this.sharedSkills.sync(this.store.state.accounts, this.store.state.settings.sharedSkills);
+        const failed = (await this.sharedSkills.refreshStatus(this.store.state.accounts)).filter(link => link.status === 'conflict');
+        if (failed.length) throw new Error(failed.map(link => link.error ?? '스킬 연결 적용 결과를 확인하지 못했습니다.').join(' '));
+      });
+      if (settingAvailable(this.separationStatus().status, 'claudePath') && !this.separationApplying) {
+        // Both paths share one terminal sync. Only acknowledge paths that passed their own check.
+        await apply(['claudePath', 'codexPath'], () => this.refreshCli(true, true), field => {
+          const provider = field === 'claudePath' ? 'claude' : 'codex';
+          const result = this.cli[provider];
+          if (!this.cliSetting(provider) || result.available) return true;
+          failures.push(safeError(result.reason ?? 'CLI 연결을 확인하세요.'));
+          return false;
+        });
+      }
+      // Older saves can still have pending entries for settings applied by the state publication itself.
+      await apply(this.isSeparated() ? immediateSettings.filter(key => settingAvailable('detached', key)) : immediateSettings, () => {});
+      if (failures.length && this.store.state.settingsApplication) this.store.commit({ settingsApplication: { pending: { ...this.store.state.settingsApplication.pending }, error: failures.join(' ') } });
+    } finally { this.changed('background'); }
+  }
+  private settingsAccess() {
+    const accounts = this.store.state.accounts, registered = new Set(accounts);
+    const access = this.profileRoots.accessBatch(accounts);
+    return (account: Account) => {
+      this.store.assertWritable();
+      if (this.store.state.accounts !== accounts || !registered.has(account)) throw new Error('계정 등록 정보가 변경되었습니다. 다시 실행하세요.');
+      return access(account);
+    };
+  }
+  private async processCliSettings(command: SettingsCommand) {
+    const accounts = this.store.state.accounts;
+    const reading = command.type === 'cliSettings.get';
+    const cli = { claude: { version: this.cli.claude.version }, codex: { version: this.cli.codex.version } };
+    const active = { ...this.store.state.active };
+    const refresh = reading && this.store.writable && !this.providerLocks.size && !this.preparing.size ? { active, cli } : undefined;
+    if (reading && (!this.store.writable || this.profileChanges || !accounts.length)) {
+      const verify = this.settingsAccess();
+      return workspaceStatus(this.workspace, inspectCliSettings(this.cliSettings, accounts, verify, refresh), accounts, verify);
+    }
+    const profiles = accounts.map(account => {
+      const { id, provider, owned, directory, name, slug } = account;
+      return { id, provider, owned, directory, name, slug, confirmedBinding: this.profileRoots.confirmedBinding(account) };
+    });
+    const originals = new Map(accounts.map((account, index) => [account.id, { account, profile: profiles[index], index }]));
+    const changed = () => new Error('계정 등록 정보가 변경되었습니다. 다시 실행하세요.');
+    const original = (id: string) => {
+      const row = originals.get(id);
+      if (!row || accounts[row.index] !== row.account || row.account.id !== id || row.account.provider !== row.profile.provider ||
+          row.account.directory !== row.profile.directory || row.account.slug !== row.profile.slug ||
+          row.account.name !== row.profile.name || row.account.owned !== row.profile.owned) throw changed();
+      return row;
+    };
+    const checkWorkspace = this.workspace.statusGuard();
+    const verify = (id?: string, full = false, confirmed?: DirectoryIdentity) => {
+      this.assertOpen();
+      if (id === undefined) checkWorkspace();
+      this.assertConnected(); this.store.assertWritable();
+      if (accounts !== this.store.state.accounts || accounts.length !== profiles.length ||
+          (reading ? cli.claude.version !== this.cli.claude.version || cli.codex.version !== this.cli.codex.version ||
+            active.claude !== this.store.state.active.claude || active.codex !== this.store.state.active.codex
+            : cli[command.provider].version !== this.cli[command.provider].version)) throw changed();
+      if (id === undefined) {
+        for (const profile of profiles) original(profile.id);
+        return;
+      }
+      const row = original(id);
+      if (full) return this.registered(row.account, row.profile.provider, row.profile.directory);
+      if (confirmed) this.profileRoots.confirmWorkerRegistration(row.account, confirmed);
+    };
+    // For small inspections, starting a worker costs more than checking the
+    // files. Defer to a fresh worker pass before any settings write or repair.
+    if (reading && accounts.length <= 24) {
+      let deferred = false;
+      const defer = (): never => { deferred = true; throw new Error('설정 적용이 필요합니다.'); };
+      const access = this.settingsAccess();
+      const view = inspectCliSettings(this.cliSettings, accounts, account => deferred ? defer() : access(account), refresh, defer);
+      if (!deferred) {
+        if (accounts.length <= 6) return workspaceStatus(this.workspace, view, accounts, access);
+        await nextTurn(0);
+        verify();
+        return workspaceStatus(this.workspace, view, accounts, this.settingsAccess());
+      }
+    }
+    const view = await runCliSettings({
+      home: this.home, directory: this.cliSettings.updateDirectory(), entry: this.terminalIntegration.entry, profiles,
+      command: reading ? command : { ...command, observations: command.observations ?? this.cliSettings.observedAt(command.expected) },
+      version: reading ? undefined : cli[command.provider].version, refresh,
+    }, verify, { signal: this.cliSettingsAbort.signal, timeoutMs: 60_000 });
+    verify();
+    return view;
+  }
+  private hasUpdateOperation() {
+    return this.updateBlockingPending.size > 0 || this.locks.size > 0 || this.providerLocks.size > 0 || this.preparing.size > 0 || this.finishingLogins.size > 0 || this.store.state.accounts.some(account => this.scheduler.isRunning(account.id));
+  }
+  updateBlockers(terminal = this.terminalIntegration.status()): UpdateBlocker[] {
+    const blockers: UpdateBlocker[] = [];
+    if (this.sessions.terminals.size || this.store.activityCandidates().some(session => session.loginState === 'checking' || ['starting', 'switching', 'busy'].includes(session.state))) blockers.push('sessions');
+    if (this.hasUpdateOperation()) blockers.push('operations');
+    if (this.store.state.switchOperations?.some(operation => operation.status !== 'complete') || terminal.recoveryRequired) blockers.push('recovery');
+    else if (terminal.checking) blockers.push('recovery-checking');
+    if (!this.store.writable) blockers.push('storage');
+    return blockers;
+  }
+  shutdown(timeoutMs = 10_000): Promise<void> {
+    if (this.drain) return this.drain;
+    this.closing = true;
+    this.unsubscribeUpdates?.();
+    this.unsubscribeUpdates = undefined;
+    this.invalidateSkillLinksCache();
+    this.workPrepCache.clear();
+    this.lastEmitted = undefined;
+    const daemon = this.launcherDaemon;
+    this.launcherDaemon = undefined;
+    this.cliSettingsAbort.abort(new Error('앱이 종료 중입니다. 새 작업을 시작할 수 없습니다.'));
+    this.codexStorage.close();
+    if (this.changeNotice) { clearImmediate(this.changeNotice); this.changeNotice = undefined; }
+    if (this.readbackTimer) { clearTimeout(this.readbackTimer); this.readbackTimer = undefined; }
+    if (this.pendingReadbacks.length) {
+      const closingError = new Error('앱이 종료 중입니다. 새 작업을 시작할 수 없습니다.');
+      for (const item of this.pendingReadbacks.splice(0)) item.reject(closingError);
+    }
+    this.scheduler.beginClosing(); this.sessions.beginClosing(); this.devices.close(); this.childScope.beginClosing();
+    const deadline = performance.now() + Math.max(1, timeoutMs);
+    const tasks = [...(daemon ? [daemon.close()] : []), this.appearance.flushRetention(), this.analytics.close(), this.devices.drain(), this.sessions.shutdown(deadline).finally(() => this.workspace.close()), this.childScope.shutdown(), this.terminalIntegration.shutdown(), this.sharedSkills.shutdown(), this.scheduler.shutdown(), ...[...this.pending].map(pending => pending.then(() => {}, () => {}))];
+    const settled = Promise.allSettled(tasks);
+    this.drain = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.sessions.forceClose(); this.terminalIntegration.terminateOwned();
+        reject(new Error('앱 종료의 제한 시간이 초과되었습니다. 미완료 작업과 보존 기록을 확인하고 다시 시작하세요.'));
+      }, Math.max(1, deadline - performance.now()));
+      settled.then(results => {
+        clearTimeout(timer);
+        const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
+        if (failures.length) { this.sessions.forceClose(); this.terminalIntegration.terminateOwned(); reject(new AggregateError(failures.map(result => result.reason), '일부 작업의 종료 결과를 확인하지 못했습니다. 미완료 기록을 보존했습니다.')); }
+        else resolve();
+      }, error => { clearTimeout(timer); reject(error); });
+    });
+    return this.drain;
+  }
+}

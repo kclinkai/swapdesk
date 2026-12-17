@@ -1,0 +1,70 @@
+{
+  "source": "Codex rust-v0.157.1 status_line_style.rs; Catppuccin Mocha/Latte TextMate scopes",
+  "dark": {
+    "model": "#f9e2af",
+    "context": "#fab387",
+    "limit": "#f38ba8",
+    "path": "#a6e3a1",
+    "account": "#9399b2",
+    "background": "#1e1e2e"
+  },
+  "light": {
+    "model": "#df8e1d",
+    "context": "#fe640b",
+    "limit": "#d20f39",
+    "path": "#40a02b",
+    "account": "#7c7f93",
+    "background": "#eff1f5"
+  },
+  "ansi": { "model": 36, "context": 32, "limit": 35, "path": 32, "account": 36, "muted": 39 },
+  "desktopAnsi": {
+    "dark": {
+      "background": "#090909",
+      "foreground": "#e5e5e5",
+      "cursor": "#24c8b1",
+      "cursorAccent": "#090909",
+      "selectionBackground": "#1e3a38",
+      "selectionForeground": "#e5e5e5",
+      "black": "#1a1a1a",
+      "red": "#f87171",
+      "green": "#34d399",
+      "yellow": "#fbbf24",
+      "blue": "#60a5fa",
+      "magenta": "#c084fc",
+      "cyan": "#2dd4bf",
+      "white": "#e5e5e5",
+      "brightBlack": "#858585",
+      "brightRed": "#fca5a5",
+      "brightGreen": "#6ee7b7",
+      "brightYellow": "#fcd34d",
+      "brightBlue": "#93c5fd",
+      "brightMagenta": "#d8b4fe",
+      "brightCyan": "#5eead4",
+      "brightWhite": "#fafafa"
+    },
+    "light": {
+      "background": "#f8f8f8",
+      "foreground": "#262626",
+      "cursor": "#007766",
+      "cursorAccent": "#fcfcfc",
+      "selectionBackground": "#b7e8e3",
+      "selectionForeground": "#262626",
+      "black": "#1c1c1c",
+      "red": "#b91c1c",
+      "green": "#065f46",
+      "yellow": "#854d0e",
+      "blue": "#1d4ed8",
+      "magenta": "#7e22ce",
+      "cyan": "#155e75",
+      "white": "#525252",
+      "brightBlack": "#666666",
+      "brightRed": "#dc2626",
+      "brightGreen": "#047857",
+      "brightYellow": "#b45309",
+      "brightBlue": "#2563eb",
+      "brightMagenta": "#9333ea",
+      "brightCyan": "#0e7490",
+      "brightWhite": "#171717"
+    }
+  }
+}

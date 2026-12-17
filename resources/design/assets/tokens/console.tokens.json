@@ -1,0 +1,158 @@
+{
+  "$schema": "dev-os-design.variation.v1",
+  "id": "console",
+  "$description": "Variation C 'Console' (decision 5.2, 5.8). Character: an instrument panel — maximum information per screen, borders do the separation, near-zero decoration, accent reserved for state. Transcribed from the approved decision record sha256 8c4437fd7ebfb0d8b21126c1d1a4e1d9bf0be09930ed45f67bb66321ae54448c; the decision is the only value authority.",
+  "type": {
+    "stacks": {
+      "sans": {
+        "$type": "fontFamily",
+        "$value": ["IBM Plex Sans", "Pretendard Variable", "-apple-system", "BlinkMacSystemFont", "Segoe UI", "Apple SD Gothic Neo", "Noto Sans CJK", "sans-serif"]
+      },
+      "mono": {
+        "$type": "fontFamily",
+        "$value": ["IBM Plex Mono", "JetBrains Mono", "ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"]
+      }
+    },
+    "ramp-px": {
+      "$type": "dimension",
+      "$value": { "micro": 10, "xs": 11, "sm": 12, "base": 13, "lg": 15, "xl": 18, "2xl": 22, "3xl": 28 },
+      "$description": "ratio ~1.16"
+    },
+    "weights": {
+      "$type": "fontWeight",
+      "$value": { "normal": 400, "medium": 500, "strong": 600, "display": 600 }
+    },
+    "display-tracking-em": { "$type": "number", "$value": 0 },
+    "line-heights": {
+      "$type": "number",
+      "$value": { "tight": 1.2, "ui": 1.35, "body": 1.5, "reader": 1.6 }
+    }
+  },
+  "density": {
+    "default": { "$type": "other", "$value": "compact" },
+    "clamp-row": {
+      "$type": "other",
+      "$value": {
+        "compact": { "rowPx": 28, "controlPx": 28, "panelPaddingPx": 12 },
+        "comfortable": { "rowPx": 32, "controlPx": 32, "panelPaddingPx": 16 },
+        "spacious": { "rowPx": 36, "controlPx": 36, "panelPaddingPx": 20 }
+      },
+      "$description": "row px / control px / panel padding px; panel padding px is the u = 4 resolution of scale steps 3u/4u/5u"
+    },
+    "floors": {
+      "$type": "other",
+      "$value": { "rowControlMinPx": 24, "bodyMinEffectivePx": 12 }
+    },
+    "type-changes-with-density": { "$type": "other", "$value": false }
+  },
+  "radius": {
+    "base-px": { "$type": "dimension", "$value": 4 },
+    "scale-px": { "$type": "dimension", "$value": [0, 2, 4, 6, 8, 12, 9999] },
+    "clamp": {
+      "$type": "other",
+      "$value": {
+        "sharpFactor": 0.5,
+        "softFactor": 1.5,
+        "baseRangePx": [2, 8],
+        "roundToNearestPx": true,
+        "exemptSteps": [0, 9999]
+      },
+      "$description": "sharp x0.5, soft x1.5, applied to every step except 0 and 9999, rounded to nearest px; base clamped to [2, 8]px, all steps rescale by the clamped ratio"
+    }
+  },
+  "contrast": {
+    "$type": "other",
+    "$value": { "level": "high", "darkPageL": 0.12, "darkPrimaryTextL": 0.92, "bodyPairMinRatio": 11 },
+    "$description": "high — dark page L 12%, primary text L 92%, body pair 11:1 or better"
+  },
+  "accent-behavior": {
+    "$type": "other",
+    "$value": { "posture": "reserved", "maxAccentElementsPerView": 2 },
+    "$description": "reserved — accent may touch at most 2 elements per view (current selection, primary action)"
+  },
+  "motion": {
+    "durations-ms": {
+      "$type": "duration",
+      "$value": { "instant": 0, "fast": 90, "base": 120, "slow": 160, "slower": 200 }
+    },
+    "easing": {
+      "$type": "cubicBezier",
+      "$value": { "primary": "cubic-bezier(0.2, 0, 0, 1)" }
+    },
+    "transforms": { "$type": "other", "$value": "allowed" }
+  },
+  "chrome-weight": {
+    "$type": "other",
+    "$value": { "posture": "border-led" },
+    "$description": "1px hairline borders; shadow only on floating layers"
+  },
+  "surface": {
+    "$type": "other",
+    "$value": { "treatment": "flat", "elevationFills": 4, "translucency": "none" }
+  },
+  "neutrals": {
+    "$description": "Decision 5.8 Console table. L per mode; chroma is tint-chroma at the accent hue when neutral-tint is subtle, 0 when none.",
+    "tint-chroma": { "$type": "number", "$value": 0.006 },
+    "fills": {
+      "$type": "color",
+      "$value": {
+        "fill-0": { "light": { "L": 0.985 }, "dark": { "L": 0.12 } },
+        "fill-1": { "light": { "L": 0.965 }, "dark": { "L": 0.15 } },
+        "fill-2": { "light": { "L": 0.945 }, "dark": { "L": 0.18 } },
+        "fill-3": { "light": { "L": 0.92 }, "dark": { "L": 0.22 } }
+      }
+    },
+    "texts": {
+      "$type": "color",
+      "$value": {
+        "text-primary": { "light": { "L": 0.16 }, "dark": { "L": 0.92 } },
+        "text-secondary": { "light": { "L": 0.36 }, "dark": { "L": 0.76 } },
+        "text-muted": { "light": { "L": 0.46 }, "dark": { "L": 0.62 } }
+      }
+    },
+    "borders": {
+      "$type": "color",
+      "$value": {
+        "border-hairline": { "light": { "L": 0.84 }, "dark": { "L": 0.32 } },
+        "border-strong": { "light": { "L": 0.58 }, "dark": { "L": 0.54 } }
+      }
+    }
+  },
+  "elevation": {
+    "$description": "Decision 5.8 Console elevation table. Levels: 0 page, 1 raised, 2 sticky chrome, 3 popover/menu, 4 dialog. Shadow layers are black with paired light/dark alpha (IC-13).",
+    "levels": {
+      "$type": "other",
+      "$value": {
+        "0": { "fill": "fill-0", "shadow": { "layers": [] }, "separation": "none" },
+        "1": { "fill": "fill-1", "shadow": { "layers": [] }, "separation": "border-hairline" },
+        "2": { "fill": "fill-2", "shadow": { "layers": [] }, "separation": "border-hairline" },
+        "3": {
+          "fill": "fill-3",
+          "shadow": {
+            "ringRole": "border-hairline",
+            "layers": [
+              { "x": 0, "y": 4, "blur": 12, "spread": -2, "alphaLight": 0.1, "alphaDark": 0.45 },
+              { "x": 0, "y": 1, "blur": 2, "spread": 0, "alphaLight": 0.06, "alphaDark": 0.3 }
+            ]
+          },
+          "separation": "shadow"
+        },
+        "4": {
+          "fill": "fill-3",
+          "shadow": {
+            "ringRole": "border-hairline",
+            "layers": [
+              { "x": 0, "y": 16, "blur": 40, "spread": -8, "alphaLight": 0.16, "alphaDark": 0.55 },
+              { "x": 0, "y": 2, "blur": 6, "spread": -1, "alphaLight": 0.08, "alphaDark": 0.35 }
+            ]
+          },
+          "separation": "shadow"
+        }
+      }
+    },
+    "scrim": {
+      "$type": "color",
+      "$value": { "alphaLight": 0.4, "alphaDark": 0.6 }
+    }
+  }
+}

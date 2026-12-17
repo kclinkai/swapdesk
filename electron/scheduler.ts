@@ -1,0 +1,274 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { Account, Activity, Schedule } from '../shared/types';
+import { USAGE_MAX_AGE } from '../shared/usage-status';
+import { assertSubscription, schedulingWindow, blockingWindows, scheduleReadback, resetWithGrace, codexAccessBlockReason } from './domain';
+import { safeError } from './runtime';
+import type { Store } from './store';
+import { UsageRateLimitedError } from './usage-rate-limit';
+import { StatePublicationError } from './state-file';
+import { ProviderReadUnavailableError, ProviderSendNotStartedError } from './providers';
+
+export interface ScheduleDriver { paused?(account: Account): boolean; refresh(account: Account): Promise<void>; prepare?(account: Account): Promise<void>; send(account: Account, beforeSend: () => void): Promise<void> }
+class QuotaWait extends Error {}
+class ExpiredReadback extends ProviderReadUnavailableError {
+  constructor() { super('최신 사용량을 확인할 수 없어 이번 개시 메시지는 보내지 않았습니다. 사용량을 새로고침한 뒤 다시 시도하세요.', true); }
+}
+const quotaResetWait = '소진된 한도의 리셋까지 자동 개시를 기다립니다.';
+const dueQuotaWait = '자동 개시 시각이 지났지만 소진된 다른 한도의 리셋 시각을 확인할 수 없습니다. 사용량을 새로고침하세요.';
+function pendingQuotaReset(account: Account) {
+  const { error, nextRunAt } = account.schedule;
+  if (error !== quotaResetWait && error !== dueQuotaWait) return;
+  const target = schedulingWindow(account);
+  if (target?.usedPercent !== 0 || target.resetsAt === null) return;
+  if (error === dueQuotaWait) return target.resetsAt;
+  // A deadline before the target reset can belong to an already due, unused window.
+  if (nextRunAt !== null && nextRunAt < target.resetsAt) return target.resetsAt;
+}
+function waitForQuota(account: Account, releases: (number | null)[], due: boolean) {
+  const schedule = account.schedule, unknown = releases.some(reset => reset === null);
+  schedule.nextRunAt = !schedule.enabled || unknown ? null : Math.max(...releases as number[]);
+  schedule.state = !schedule.enabled ? 'off' : unknown ? 'waiting' : 'scheduled';
+  schedule.error = !unknown ? quotaResetWait : schedule.enabled && due ? dueQuotaWait
+    : '소진된 한도의 리셋 예약 시각을 확인하거나 표현할 수 없습니다. 사용량을 새로고침한 뒤 다시 확인합니다.';
+}
+export class Scheduler {
+  private running = new Set<string>();
+  private closing = false;
+  private pending = new Set<Promise<unknown>>();
+  private readRetries = new WeakMap<Account, number>();
+  private drain?: Promise<void>;
+  constructor(readonly store: Store, readonly driver: ScheduleDriver, readonly changed: () => void, readonly available: (id: string) => boolean = () => true) {}
+  reconcileReadback(account: Account, now = Date.now(), previous = account) {
+    const schedule = account.schedule;
+    if (!schedule.enabled || this.running.has(account.id)) return;
+    if (schedule.state === 'scheduled' && (schedule.nextRunAt ?? 0) > now) {
+      // A scheduled error other than quota exhaustion reserves a pre-send retry.
+      // Preserve its deadline across ordinary refreshes and application restarts.
+      if (schedule.error && schedule.error !== quotaResetWait) return;
+    } else if (schedule.state !== 'waiting') return;
+    const pending = pendingQuotaReset(previous);
+    if (pending !== undefined && pending === pendingQuotaReset(account) && !codexAccessBlockReason(account)) {
+      const releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
+      // Missing limits remain in blockingWindows. Keep the previous deadline when
+      // there is no longer a live limit to reconcile, including the reset grace.
+      const floor = blockingWindows(previous, now).length ? now : schedule.nextRunAt;
+      if (floor === null) return scheduleReadback(account, now);
+      releases.push(floor);
+      waitForQuota(account, releases, true);
+      return;
+    }
+    scheduleReadback(account, now);
+  }
+  async tick(now?: number) {
+    if (this.closing || !this.store.writable) return;
+    const accounts = this.store.state.accounts;
+    for (const account of accounts) {
+      if (this.closing) return;
+      if (accounts !== this.store.state.accounts && !this.store.state.accounts.includes(account)) continue;
+      const current = now ?? Date.now();
+      if (account.schedule.enabled && !this.driver.paused?.(account) && account.schedule.nextRunAt !== null && account.schedule.nextRunAt <= current && !this.running.has(account.id) && this.available(account.id)) await this.execute(account, false, current);
+    }
+  }
+  execute(account: Account, manual: boolean, now = Date.now()) {
+    if (this.closing) return Promise.reject(new Error('앱이 종료 중입니다. 자동 개시를 시작할 수 없습니다.'));
+    const pending = this.performExecute(account, manual, now); this.pending.add(pending);
+    void pending.then(() => this.pending.delete(pending), () => this.pending.delete(pending)); return pending;
+  }
+  private assertOpen() { if (this.closing) throw new Error('앱이 종료 중입니다. 자동 개시를 중단했습니다.'); }
+  private async performExecute(account: Account, manual: boolean, now: number) {
+    this.store.assertWritable();
+    if (this.running.has(account.id)) throw new Error('이 계정의 자동 개시가 이미 실행 중입니다.');
+    this.running.add(account.id);
+    let attempted = false;
+    let markerPending = false;
+    let markerCommitted = false;
+    let outcomeSaved = false;
+    let completed = false;
+    let lastRunAt = account.schedule.lastRunAt;
+    let pendingSchedule: Schedule | undefined;
+    const original = { ...account.schedule };
+    let beforeSend = original;
+    const commitSchedule = (next: Schedule, log?: { title: string; level: Activity['level']; detail?: string }) => {
+      pendingSchedule = next;
+      const activities = log && this.store.writable ? this.store.activity(log.title, log.level, account.id, log.detail) : this.store.state.activities;
+      this.store.commitAccount(account, { ...account, schedule: next }, activities);
+      pendingSchedule = undefined;
+      outcomeSaved = true;
+    };
+    const ready = () => {
+      this.assertOpen();
+      if (this.driver.paused?.(account)) throw new Error('Claude 사용량 조회를 먼저 켜세요.');
+    };
+    try {
+      ready();
+      assertSubscription(account);
+      const previous = schedulingWindow(account);
+      const pending = manual ? pendingQuotaReset(account) : undefined;
+      const windowId = manual ? `manual:${now}` : `${previous?.key ?? 'initial'}:${account.schedule.nextRunAt}`;
+      if (!manual && windowId === account.schedule.lastWindow) { outcomeSaved = true; completed = true; return; }
+      const startedAt = Date.now();
+      await this.driver.refresh(account);
+      ready();
+      const denied = codexAccessBlockReason(account);
+      if (denied) {
+        this.readRetries.delete(account);
+        if (manual && original.state === 'uncertain') throw new QuotaWait(denied);
+        const next: Schedule = { ...account.schedule, nextRunAt: null, state: account.schedule.enabled ? 'waiting' : 'off', error: denied };
+        if (manual) { commitSchedule(next); throw new QuotaWait(denied); }
+        commitSchedule(next, { title: '제공자의 사용 허용 확인을 기다립니다.', level: 'info' });
+        completed = true; return;
+      }
+      const current = schedulingWindow(account);
+      if (!manual && resetWithGrace(current?.resetsAt ?? null) === null) {
+        this.readRetries.delete(account);
+        const next: Schedule = { ...account.schedule, nextRunAt: null, state: 'waiting', error: '다음 리셋 시각이 필요합니다. 사용량을 새로고침하거나 첫 개시를 실행하세요.' };
+        commitSchedule(next, { title: '한도 리셋까지 자동 개시를 기다립니다.', level: 'info' });
+        completed = true; return;
+      }
+      const exhausted = blockingWindows(account, now);
+      if (exhausted.length) {
+        this.readRetries.delete(account);
+        const resets = exhausted.map(w => resetWithGrace(w.resetsAt));
+        // A refused one-off request must not turn a secondary reset into an early automatic kickoff.
+        const due = !manual || original.nextRunAt !== null && original.nextRunAt <= now
+          || pending !== undefined && pending === pendingQuotaReset(account);
+        if (original.enabled && !due) resets.push(resetWithGrace(current?.resetsAt ?? null));
+        const candidate: Account = { ...account, schedule: { ...account.schedule } };
+        waitForQuota(candidate, resets, due && current?.usedPercent === 0 && current.resetsAt !== null && current.resetsAt > now);
+        if (manual && original.state === 'uncertain') throw new QuotaWait(candidate.schedule.error);
+        if (manual) { commitSchedule(candidate.schedule); throw new QuotaWait(candidate.schedule.error); }
+        commitSchedule(candidate.schedule, { title: '한도 리셋까지 자동 개시를 기다립니다.', level: 'info' });
+        completed = true; return;
+      }
+      if (!manual && current?.resetsAt && current.resetsAt > now && current.usedPercent > 0) {
+        this.readRetries.delete(account);
+        const candidate: Account = { ...account, schedule: { ...account.schedule } };
+        scheduleReadback(candidate, now);
+        commitSchedule(candidate.schedule, { title: '일반 작업으로 새 구간이 시작되어 자동 개시를 건너뛰었습니다.', level: 'info' });
+        completed = true; return;
+      }
+      const readAt = account.usage.updatedAt ?? Date.now(), resetAt = current?.resetsAt;
+      const needsReadback = (at: number) => at < Math.max(startedAt, readAt) || at - readAt > USAGE_MAX_AGE
+        || resetAt != null && resetAt > readAt && resetAt <= at;
+      await this.driver.prepare?.(account);
+      ready();
+      let sentAt = Date.now();
+      if (needsReadback(sentAt)) {
+        if (manual) throw new ExpiredReadback();
+        outcomeSaved = true; completed = true; return;
+      }
+      beforeSend = { ...account.schedule };
+      const runningSchedule: Schedule = { ...account.schedule, state: 'running', lastWindow: windowId }; delete runningSchedule.error;
+      markerPending = true; this.store.commitAccount(account, { ...account, schedule: runningSchedule }); markerPending = false; markerCommitted = true;
+      this.changed(); ready(); this.store.assertWritable(); attempted = true;
+      await this.driver.send(account, () => {
+        sentAt = Date.now();
+        if (needsReadback(sentAt)) throw new ExpiredReadback();
+      });
+      this.readRetries.delete(account);
+      // A manual send after a clock rollback must not make an older reset eligible again.
+      lastRunAt = Math.max(original.lastRunAt ?? sentAt, sentAt, Date.now());
+      this.assertOpen();
+      let readBack = false;
+      if (!this.driver.paused?.(account)) {
+        try { await this.driver.refresh(account); readBack = true; } catch { /* Sending succeeded; a missing readback must not cause a second send. */ }
+      }
+      const confirmedAt = Date.now();
+      const confirmedCandidate: Account = { ...account, schedule: { ...account.schedule, lastRunAt } };
+      const reset = schedulingWindow(confirmedCandidate)?.resetsAt;
+      const confirmed = readBack && !this.driver.paused?.(account) && typeof reset === 'number' && Number.isFinite(reset) && reset > confirmedAt;
+      if (confirmed) {
+        scheduleReadback(confirmedCandidate, confirmedAt);
+        commitSchedule(confirmedCandidate.schedule, { title: '자동 개시 메시지를 보냈습니다.', level: 'success' });
+      } else {
+        const uncertain: Schedule = {
+          ...account.schedule,
+          lastRunAt,
+          nextRunAt: null,
+          enabled: false,
+          state: 'uncertain',
+          error: '메시지는 전송됐지만 다음 리셋 시각을 확인하지 못했습니다. 사용량을 확인하고 다시 켜세요.',
+        };
+        commitSchedule(uncertain, { title: '자동 개시 후 다음 리셋 시각 확인이 필요합니다.', level: 'info' });
+      }
+      completed = true;
+    } catch (error) {
+      let restoredFromMarker = false;
+      if (attempted && error instanceof ProviderSendNotStartedError) {
+        attempted = false;
+        restoredFromMarker = true;
+        // After sleep or a clock adjustment the original reservation may already be due.
+        if (!manual && error.cause instanceof ExpiredReadback) {
+          commitSchedule({ ...beforeSend });
+          completed = true;
+          return;
+        }
+      }
+      const base = restoredFromMarker || (!attempted && markerCommitted) ? beforeSend : account.schedule;
+      const restoreReservation = this.driver.paused?.(account) || manual && (original.state === 'uncertain'
+        || error instanceof UsageRateLimitedError || error instanceof ProviderReadUnavailableError && error.retryable);
+      const saveCaught = (next: Schedule, log?: { title: string; level: Activity['level']; detail?: string }) => {
+        if (!manual) { commitSchedule(next, log); return; }
+        try { commitSchedule(next, log); } catch { /* Preserve the primary manual execution error if persisting fails. */ }
+      };
+      if (!attempted && restoreReservation) {
+        const restored: Schedule = { ...original };
+        if (markerCommitted || !isDeepStrictEqual(account.schedule, restored)) saveCaught(restored);
+        else outcomeSaved = true;
+      } else if (markerPending && error instanceof StatePublicationError && error.publication === 'published-verified') {
+        const next: Schedule = {
+          ...account.schedule,
+          enabled: false,
+          nextRunAt: null,
+          state: 'uncertain',
+          error: '전송 전 기록은 저장됐지만 후속 처리를 완료하지 못해 메시지를 보내지 않았습니다. 사용량을 확인하고 다시 켜세요.',
+        };
+        saveCaught(next);
+      } else if (!attempted && this.closing) {
+        // No send was attempted. Keep the persisted reservation for the next launch.
+        if (markerCommitted) saveCaught({ ...beforeSend });
+        else outcomeSaved = true;
+      } else if (!attempted && error instanceof UsageRateLimitedError) {
+        const next: Schedule = { ...base, state: base.enabled ? 'scheduled' : 'off', nextRunAt: base.enabled ? error.retryAt : null, error: error.message };
+        saveCaught(next, { title: '사용량 조회 제한으로 자동 개시를 기다립니다.', level: 'info', detail: error.message });
+      } else if (!attempted && error instanceof ProviderReadUnavailableError && error.retryable) {
+        const count = (this.readRetries.get(account) ?? 0) + 1;
+        this.readRetries.set(account, Math.min(count, 7));
+        const next: Schedule = {
+          ...base,
+          state: base.enabled ? 'scheduled' : 'off',
+          nextRunAt: base.enabled ? Math.min(8_640_000_000_000_000, Math.max(now, Date.now()) + Math.min(300000, 5000 * 2 ** Math.min(count - 1, 6))) : null,
+          error: safeError(error),
+        };
+        saveCaught(next, { title: '제공자 조회를 다시 확인한 뒤 자동 개시를 재시도합니다.', level: 'info', detail: next.error });
+      } else if (!(error instanceof QuotaWait) && !(error instanceof StatePublicationError)) {
+        const next: Schedule = {
+          ...base,
+          ...(attempted ? { lastRunAt } : {}),
+          state: attempted ? 'uncertain' : 'error',
+          enabled: false,
+          nextRunAt: null,
+          error: safeError(error),
+        };
+        saveCaught(next, { title: attempted ? '자동 개시 결과 확인이 필요합니다.' : '자동 개시를 실행하지 못했습니다.', level: 'error', detail: next.error });
+      }
+      if (manual) throw error;
+      completed = true;
+    } finally {
+      this.running.delete(account.id);
+      // Only run a fallback save when an automatic run caught a publication error
+      // without throwing; never double-save or mask an error thrown from try/catch.
+      if (completed && !outcomeSaved && this.store.writable) {
+        if (pendingSchedule) this.store.commitAccount(account, { ...account, schedule: pendingSchedule });
+        else this.store.save();
+      }
+      this.changed();
+    }
+  }
+  isRunning(id: string) { return this.running.has(id); }
+  beginClosing() { this.closing = true; }
+  shutdown(): Promise<void> {
+    if (this.drain) return this.drain;
+    this.beginClosing(); this.drain = Promise.allSettled(this.pending).then(() => {}); return this.drain;
+  }
+}

@@ -1,0 +1,65 @@
+import type { DeviceAccount, DeviceView, DeviceWork } from './devices';
+import { quotaWindows } from './usage-windows';
+import { currentWindows, USAGE_MAX_AGE, type UsageStatus } from './usage-status';
+
+export type DeviceQuota = { usageAt: number | null; usageStatus: UsageStatus; windows: DeviceAccount['windows'] };
+export type DeviceAccountMember = { device: DeviceView; account: DeviceAccount; work: DeviceWork[]; profileQuota?: DeviceQuota };
+export type DeviceAccountGroup = DeviceQuota & { key: string; account: DeviceAccount; localRegistered: boolean; members: DeviceAccountMember[] };
+export const DEVICE_MAX_AGE = 30_000;
+export const deviceIsCurrent = (device: DeviceView, now: number) => device.online && device.fetchedAt !== null && device.fetchedAt > now - DEVICE_MAX_AGE && device.fetchedAt <= now + 60_000;
+export function deviceUsageStatus(device: DeviceView, account: DeviceAccount, now: number): UsageStatus {
+  return account.usageStatus !== 'ready' ? account.usageStatus ?? 'unknown'
+    : !deviceIsCurrent(device, now) || account.usageAt === null || now - account.usageAt > USAGE_MAX_AGE || account.usageAt > (device.fetchedAt ?? 0) + 60_000 ? 'stale' : 'ready';
+}
+// A verified provider ID wins. Email fallback is merged only when it is unambiguous.
+export function groupDeviceAccounts(devices: DeviceView[], now = Date.now(), orderByLogin=true): DeviceAccountGroup[] {
+  const ids = new Map<string, Set<string>>();
+  const stable = (a: DeviceAccount) => a.identity && a.identity.toLowerCase() !== a.email?.toLowerCase() ? a.identity : null;
+  for (const d of devices) for (const a of d.data?.accounts ?? []) {
+    const identity=stable(a);
+    if (a.email && identity) { const key = `${a.provider}:${a.email.toLowerCase()}`; const values = ids.get(key) ?? new Set(); values.add(identity); ids.set(key, values); }
+  }
+  const groups = new Map<string, DeviceAccountGroup>();
+  for (const device of devices) {
+    const workIndex = new Map<string, DeviceWork[]>();
+    const workKey = (id:string,item: Pick<DeviceWork, 'provider' | 'identity' | 'email'>) => JSON.stringify([id, item.provider, item.identity, item.email]);
+    for (const work of device.data?.work ?? []) { const key = workKey(work.accountId,work), entries = workIndex.get(key) ?? []; entries.push(work); workIndex.set(key, entries); }
+    for (const account of device.data?.accounts ?? []) {
+      const emailKey = account.email ? `${account.provider}:${account.email.toLowerCase()}` : null;
+      const known = emailKey ? ids.get(emailKey) : undefined;
+      const identity = stable(account) ?? (known?.size === 1 ? [...known][0] : null);
+      const login = identity ? `${account.provider}:id:${identity}` : emailKey && !known?.size ? emailKey : `${device.id}:${account.id}`;
+      const key = account.provider==='codex'&&account.workspaceKey ? JSON.stringify([login,account.workspaceKey]) : login;
+      const group = groups.get(key) ?? { key, account, usageAt: null, usageStatus: 'unknown', localRegistered: false, windows: [], members: [] };
+      group.localRegistered ||= device.local && !account.id.startsWith('launch:');
+      if (!group.account.email && account.email) group.account = account;
+      group.members.push({ device, account, work: workIndex.size?workIndex.get(workKey(account.id,account))??[]:[] });
+      groups.set(key, group);
+    }
+  }
+  const result=[...groups.values()];
+  for (const group of result) {
+    // Keep the login summary, but a matching login alone cannot establish a shared Codex workspace.
+    const separate = group.members.length > 1 && group.account.provider === 'codex' && !group.account.workspaceKey;
+    let hasQuota = false;
+    for (const member of group.members) {
+      const { device, account } = member;
+      const status = deviceUsageStatus(device, account, now);
+      const windows = status === 'ready' ? currentWindows(account.windows, now) : [];
+      if (separate) member.profileQuota = { usageStatus: status, usageAt: status === 'ready' ? account.usageAt : null, windows };
+      if (status === 'ready' && account.usageAt !== null) {
+        const usable = quotaWindows(account.provider, windows).length > 0;
+        if (usable && !hasQuota || usable === hasQuota && (group.usageAt === null || account.usageAt > group.usageAt)) {
+          group.usageAt = account.usageAt;
+          group.windows = windows;
+          group.usageStatus = 'ready';
+          hasQuota = usable;
+        }
+      } else if (group.usageStatus !== 'ready' && (status === 'rate-limited' || group.usageStatus === 'unknown')) {
+        group.usageStatus = status;
+      }
+    }
+  }
+  if(!orderByLogin)return result;
+  return result.sort((a, b) => (a.account.email ?? a.account.name).localeCompare(b.account.email ?? b.account.name) || a.account.provider.localeCompare(b.account.provider));
+}

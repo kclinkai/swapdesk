@@ -1,0 +1,57 @@
+import type { AnalyticsReport, AnalyticsRow } from '../shared/analytics';
+import type { Account } from '../shared/types';
+import { accountLabels } from '../shared/account-label';
+
+export type UsageFacets = Pick<AnalyticsReport, 'accounts' | 'devices' | 'models' | 'projects'>;
+
+export const localDay = (date: Date) =>
+  `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+
+export function usageRange(period: string, from: string, to: string, now = new Date()) {
+  if (period !== 'custom') {
+    const start = period === 'today' ? new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+      : now.getTime() - Number(period) * 86400000;
+    return { from: start, to: now.getTime() + 1, rolling: true };
+  }
+  const start = new Date(`${from}T00:00:00`), end = new Date(`${to}T00:00:00`);
+  // A midnight transition can skip an entire date or move its start to 01:00.
+  // The next boundary must start its own day, independent of that adjustment.
+  return {
+    from: localDay(start) === from ? start.getTime() : NaN,
+    to: localDay(end) === to ? end.setHours(24, 0, 0, 0) : NaN,
+    calendarZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+  };
+}
+
+// Retained project labels include the device name, even when that device
+// is absent from the current filtered rows.
+export function usageFacetScope(remote: AnalyticsReport['remote']) {
+  return JSON.stringify(remote.filter(d => d.origin && d.status !== 'revoked').map(d => [d.id, d.origin, d.name]).sort());
+}
+
+// Keep recent options when drilling into a result, but never carry device data into another scope.
+export function usageFacets(next: UsageFacets, previous?: UsageFacets): UsageFacets {
+  function merge(rows: AnalyticsRow[], older?: AnalyticsRow[]) {
+    if (!older?.length) return rows;
+    const options = new Map(rows.map(row => [row.key, row]));
+    for (const row of older) {
+      if (options.size >= 500) break;
+      if (!options.has(row.key)) options.set(row.key, row);
+    }
+    return [...options.values()];
+  }
+  return {
+    accounts: merge(next.accounts, previous?.accounts),
+    devices: merge(next.devices, previous?.devices),
+    models: merge(next.models, previous?.models),
+    projects: merge(next.projects, previous?.projects),
+  };
+}
+
+export function usageAccountNames(accounts: Account[], historical: AnalyticsRow[]) {
+  const names = new Map(accountLabels(accounts));
+  for (const row of historical) {
+    if (!row.key.startsWith('unknown:') && !names.has(row.key)) names.set(row.key, row.label);
+  }
+  return names;
+}

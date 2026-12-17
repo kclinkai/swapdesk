@@ -1,0 +1,517 @@
+import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { SessionSnapshots } from './session-snapshots';
+import { isDeepStrictEqual, types } from 'node:util';
+import { randomUUID, createHash } from 'node:crypto';
+import type { AppState, Activity, Account, ManagedSession, SessionResumeDescriptor, SwitchOperation, StorageCapacity } from '../shared/types';
+import { switchEntryResolved, switchStatus } from '../shared/switch-operation';
+import { validBinding, recoveryHint } from './codex-binding';
+import { parseStoredState, StoredStateEncoder, defaultSettings } from './state-schema';
+import { StateValidationError } from '../shared/operation-error';
+import { StateFileWriter, StatePublicationError, type StateFileOperations } from './state-file';
+import { reconcileNotifications } from './notifications';
+
+export const emptyState = (): AppState => ({ version: 2, accounts: [], sessions: [], active: {}, activities: [], settings: { ...defaultSettings }, notifications: [], switchOperations: [], recentProjects: [] });
+export const operationUnresolved = (operation: SwitchOperation) => operation.status !== 'complete';
+const activityLimit = 300;
+const switchBytes = (operation: SwitchOperation) => Buffer.byteLength(JSON.stringify(operation, null, 2), 'utf8');
+const switchReservation = (operation: SwitchOperation) => {
+  if (!operationUnresolved(operation)) return 0;
+  const base = { ...operation, entries: operation.entries.map(({ target: _target, error: _error, ...entry }) => ({ ...entry, phase: 'planned' })) };
+  return Math.max(0, switchBytes(base as SwitchOperation) + operation.entries.length * 49152 + 2048 - switchBytes(operation));
+};
+export interface SwitchStart { session: ManagedSession; descriptor: SessionResumeDescriptor }
+
+// Metadata carrying user-defined accessors or serialization hooks must keep
+// the original read order. Inspect descriptors without evaluating getters.
+function passive(value: unknown, seen = new Set<object>()): boolean {
+  if (!value || typeof value !== 'object') return typeof value !== 'function';
+  if (types.isProxy(value) || seen.has(value) || 'toJSON' in value ||
+      Object.getPrototypeOf(value) !== (Array.isArray(value) ? Array.prototype : Object.prototype)) return false;
+  seen.add(value);
+  for (const key of Object.keys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key);
+    if (!field || !('value' in field) || !passive(field.value, seen)) return false;
+  }
+  return true;
+}
+
+// Deep-copy plain JSON-like state graphs without V8 structuredClone serialization
+// overhead, falling back to structuredClone for non-plain objects, Proxies or cycles.
+function cloneSnapshotValue<T>(value: T, depth = 0): T {
+  if (value === null || typeof value !== 'object') {
+    if (typeof value === 'function') return structuredClone(value);
+    return value;
+  }
+  if (depth > 16 || types.isProxy(value)) return structuredClone(value);
+  const proto = Object.getPrototypeOf(value);
+  if (Array.isArray(value)) {
+    if (proto !== Array.prototype) return structuredClone(value);
+    const length = value.length;
+    const out = new Array(length);
+    for (let i = 0; i < length; i++) {
+      if (!(i in value)) continue;
+      const item = value[i];
+      out[i] = item !== null && (typeof item === 'object' || typeof item === 'function')
+        ? cloneSnapshotValue(item, depth + 1)
+        : item;
+    }
+    return out as unknown as T;
+  }
+  if (proto !== Object.prototype || Object.getOwnPropertySymbols(value).length > 0) {
+    return structuredClone(value);
+  }
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(value)) {
+    const item = (value as Record<string, unknown>)[key];
+    const cloned = item !== null && (typeof item === 'object' || typeof item === 'function')
+      ? cloneSnapshotValue(item, depth + 1)
+      : item;
+    if (key === '__proto__') {
+      Object.defineProperty(out, key, { value: cloned, writable: true, enumerable: true, configurable: true });
+    } else {
+      out[key] = cloned;
+    }
+  }
+  return out as T;
+}
+
+export class Store {
+  #history?: {
+    owner: AppState; rows: ManagedSession[]; read: () => ManagedSession[]; revision: symbol;
+    lastEdit?: { from: symbol; to: symbol; index: number };
+    next?: { rows: ManagedSession[]; revision: symbol; index?: number; removed?: ReadonlySet<number> };
+  };
+  readonly #projection = new SessionSnapshots();
+
+  // Only freshly decoded, unrepaired rows are private. The first public read
+  // permanently hands the live list back to the mutable session lifecycle.
+  #retain(rows: ManagedSession[]) {
+    const owner = this.state;
+    const release = (value: ManagedSession[]) => {
+      this.#history = undefined;
+      Object.defineProperty(owner, 'sessions', { value, writable: true, configurable: true, enumerable: true });
+    };
+    const read = () => {
+      if (this.#privateRows()?.rows === rows) {
+        if (Object.getOwnPropertyDescriptor(owner, 'sessions')?.configurable) release(rows);
+        else this.#history = undefined;
+      }
+      return rows;
+    };
+    this.#history = { owner, rows, read, revision: Symbol() };
+    Object.defineProperty(owner, 'sessions', { get: read, set: release, configurable: true, enumerable: true });
+  }
+  #privateRows() {
+    const current = this.#history;
+    if (current && (current.owner !== this.state || Object.getOwnPropertyDescriptor(this.state, 'sessions')?.get !== current.read))
+      this.#history = undefined;
+    return this.#history;
+  }
+  #view() {
+    const current = this.#privateRows();
+    if (!current) return { ...this.state };
+    // A getter may replace sessions or remove a later field during the spread.
+    // Preserve native evaluation order for anything other than plain fields.
+    const keys = Object.keys(this.state) as (keyof AppState)[];
+    if (Object.getOwnPropertySymbols(this.state).length ||
+        keys.some(key => key !== 'sessions' && !('value' in Object.getOwnPropertyDescriptor(this.state, key)!)))
+      return { ...this.state };
+    const copy = {} as AppState;
+    for (const key of keys) {
+      Object.defineProperty(copy, key, { value: key === 'sessions' ? current.rows : this.state[key], writable: true, enumerable: true, configurable: true });
+    }
+    return copy;
+  }
+  // A retained revision contains only stopped sessions with no pending logins.
+  // A consumer needing the history receives only its own projected scalar data.
+  activityCandidates() {
+    return this.#privateRows() ? [] : this.state.sessions;
+  }
+  deviceState(): Pick<AppState, 'accounts' | 'active' | 'settings' | 'sessions'> {
+    const { accounts, active, settings } = this.state;
+    return { accounts, active, settings, sessions: this.activityCandidates() };
+  }
+  historicalWork(cursor: string) {
+    const rows = this.#privateRows()?.rows;
+    return rows?.filter(row => row.kind === 'work' && row.id > cursor)
+      .map(({ id, provider, nativeId, cwd }) => ({ id, provider, nativeId, cwd }));
+  }
+  snapshotState(reuse?: string, switching?: ManagedSession[]) {
+    const privateRows = switching ? undefined : this.#privateRows();
+    const rows = switching ?? privateRows?.rows ?? this.state.sessions;
+    const view = this.#projection.project(this.state, rows, reuse, privateRows?.revision, privateRows?.lastEdit);
+    const base = { ...this.#view(), ...view };
+    return cloneSnapshotValue(base);
+  }
+
+  state: AppState;
+  readonly file: string;
+  private readonly writer: StateFileWriter;
+  private readonly encoder = new StoredStateEncoder(rows => {
+    const current = this.#privateRows();
+    if (current?.rows === rows) return current.revision;
+    return current?.next?.rows === rows ? current.next.revision : undefined;
+  }, rows => {
+    const current = this.#privateRows();
+    if (current?.next?.rows !== rows) return;
+    const { index } = current.next;
+    if (index === undefined) return;
+    return { revision: current.revision, before: current.rows[index], after: rows[index] };
+  }, rows => {
+    const current = this.#privateRows();
+    if (current?.next?.rows !== rows || !current.next.removed) return;
+    return { revision: current.revision, total: current.rows.length, removed: current.next.removed, remaining: rows };
+  });
+  private projectReservations = new Map<symbol, number>();
+  private published: Buffer | null;
+  storageError?: string;
+  get writable() { return !this.storageError; }
+  assertWritable() { if (this.storageError) throw new StateValidationError(this.storageError); }
+  constructor(readonly directory: string, fileOperations: Partial<StateFileOperations> = {}) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    this.file = join(directory, 'state.json');
+    this.writer = new StateFileWriter(this.file, fileOperations);
+    let bytes: Buffer | null;
+    try { bytes = this.writer.read(Number.MAX_SAFE_INTEGER); }
+    catch { throw new Error('저장된 데이터를 안전하게 읽을 수 없습니다. state.json을 보존한 상태로 앱을 종료합니다.'); }
+    this.published = bytes;
+    let value: unknown;
+    if (bytes !== null) {
+      const loaded = this.encoder.decodePublished(bytes);
+      value = loaded.value;
+      this.state = loaded.data;
+      if (this.state.version === 1) {
+        const backup = new StateFileWriter(join(directory, 'state-v1-backup.json'));
+        const existing = backup.read(Number.MAX_SAFE_INTEGER);
+        if (existing === null) backup.write(bytes, null);
+        else {
+          try {
+            const legacy = parseStoredState(JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(existing)));
+            if (legacy.version !== 1) throw new StateValidationError();
+          }
+          catch { throw new StateValidationError('기존 마이그레이션 백업을 확인하지 못했습니다. state.json과 백업을 보존했습니다.'); }
+          if (!existing.equals(bytes)) {
+            const digest = createHash('sha256').update(bytes).digest('hex');
+            const retained = new StateFileWriter(join(directory, `state-v1-backup-${digest}.json`));
+            const previous = retained.read(Number.MAX_SAFE_INTEGER);
+            if (previous === null) retained.write(bytes, null);
+            else if (!previous.equals(bytes)) throw new StateValidationError('마이그레이션 백업의 원본을 확인하지 못했습니다. 기존 파일을 보존했습니다.');
+          }
+        }
+        this.state = { ...this.state, version: 2, switchOperations: [], recentProjects: [] };
+      }
+    } else {
+      const entries = readdirSync(directory);
+      const backups = entries.filter(name => /^state-v1-backup(?:-[a-f0-9]{64})?\.json$/.test(name)).sort();
+      if (backups.length || entries.some(name => ['profile-roots.json', 'shared-workspace.json', 'cli-settings.json'].includes(name))) {
+        const details = backups.map(name => {
+          try {
+            const contents = new StateFileWriter(join(directory, name)).read(Number.MAX_SAFE_INTEGER);
+            if (!contents) throw new Error();
+            const saved = parseStoredState(JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(contents)));
+            if (saved.version !== 1) throw new Error();
+            return `${name} (계정 ${saved.accounts.length}, 세션 ${saved.sessions.length})`;
+          } catch { return `${name} (확인 필요)`; }
+        });
+        throw new StateValidationError(`기존 상태 폴더에 state.json이 없습니다. 앱을 종료하고 ${directory}에서 보존한 최신 상태를 확인한 뒤 복원하세요.${details.length ? ' v1 백업에는 이후 작업이 없습니다. ' + details.join(', ') : ''}`);
+      }
+      this.state = emptyState();
+    }
+    if (value) this.state.sessions = this.restoreSessions((value as AppState).sessions);
+    for (const account of this.state.accounts) if (account.schedule.state === 'running') {
+      account.schedule.state = 'uncertain'; account.schedule.enabled = false;
+      account.schedule.nextRunAt = null;
+      account.schedule.error = '앱 종료 전에 보낸 메시지의 결과를 확인하지 못했습니다. 사용량 확인 후 다시 켜세요.';
+    }
+    const unfinished = this.state.switchOperations?.filter(operationUnresolved);
+    if (unfinished?.length) {
+      const sessions = new Map(this.state.sessions.map(session => [session.id, session]));
+      for (const operation of unfinished) this.reconcileSwitch(operation, sessions);
+    }
+    this.state.notifications = reconcileNotifications(this.state);
+    if (!isDeepStrictEqual(value, this.state) || (lstatSync(this.file).mode & 0o777) !== 0o600) this.save();
+    else if (this.state.sessions.length >= 128 && this.state.sessions === (value as AppState).sessions && !unfinished?.length &&
+             !this.state.sessions.some(row => row.loginState === 'checking')) {
+      this.#retain(this.state.sessions);
+      this.encoder.bindPrivateRevision(this.#history!.revision);
+    }
+  }
+  private restoreSessions(saved: ManagedSession[]) {
+    // The strict session schema has already checked every row without transforms.
+    // Copy only repaired rows so unchanged history keeps its published key order.
+    let restored = saved;
+    for (let i = 0; i < saved.length; i++) {
+      const current = saved[i], binding: unknown = current.codexBinding;
+      const block = current.kind === 'work' && current.provider === 'codex' && !validBinding(binding);
+      if (!block && current.state === 'stopped' && current.loginState !== 'waiting') continue;
+      const session: ManagedSession = { ...current, state: 'stopped' };
+      if (session.loginState === 'waiting') session.loginState = 'cancelled';
+      if (block) {
+        session.error = `이 대화의 원본을 확인할 수 없습니다. ${recoveryHint}`;
+        if (binding && typeof binding === 'object') session.codexBinding = { ...binding, status: 'blocked', invalid: true } as ManagedSession['codexBinding'];
+      }
+      if (restored === saved) restored = saved.slice();
+      restored[i] = session;
+    }
+    return restored;
+  }
+  private reconcileSwitch(operation: SwitchOperation, sessions: Map<string, ManagedSession>) {
+    let changed = false;
+    for (const entry of operation.entries) {
+      if (switchEntryResolved(entry)) {
+        const recorded = entry.phase === 'completed' ? entry.target : entry.source;
+        const current = sessions.get(entry.sessionId);
+        if (recorded && current?.kind === 'work' && current.accountId === recorded.accountId &&
+            current.nativeId === recorded.nativeId && current.transcript === recorded.transcript &&
+            (current.provider !== 'codex' || validBinding(current.codexBinding) && current.codexBinding.status === 'verified' &&
+              isDeepStrictEqual(current.codexBinding, recorded.codexBinding))) continue;
+      } else if (['failed', 'not-attempted', 'recovery-required'].includes(entry.phase)) continue;
+      entry.phase = 'recovery-required'; entry.error = '중단된 작업의 원본과 연결 대상을 확인한 뒤 복구하세요.';
+      changed = true;
+    }
+    const status = switchStatus(operation.entries);
+    if (changed || operation.status !== status) {
+      operation.status = status; operation.revision += 1; operation.updatedAt = Date.now();
+    }
+  }
+  save() {
+    this.commit({});
+  }
+  private recordFault(error: unknown) {
+    if (error instanceof StatePublicationError && error.publication === 'publication-unknown') this.storageError = error.message;
+  }
+  capacity(): StorageCapacity {
+    const state = this.state, bytes = this.published?.length ?? 0;
+    const reservedBytes = (state.switchOperations ?? []).reduce((sum, operation) => sum + switchReservation(operation), 0) + [...this.projectReservations.values()].reduce((sum, bytes) => sum + bytes, 0);
+    return { bytes, maxBytes: null, reservedBytes, availableBytes: null };
+  }
+  commit(patch: Partial<AppState>, apply: () => void = () => Object.assign(this.state, patch)) {
+    const { bytes, publish } = this.prepareCommit(patch, apply);
+    this.write(bytes, publish);
+  }
+  private prepareCommit(patch: Partial<AppState>, apply: () => void) {
+    this.assertWritable();
+    const current = this.#privateRows();
+    const candidate = { ...this.#view(), ...patch };
+    candidate.notifications = reconcileNotifications(candidate);
+    if (current && (candidate.sessions === current.rows || candidate.sessions === current.next?.rows) &&
+        (current !== this.#privateRows() || candidate.version !== 2 || 'toJSON' in Array.prototype ||
+          !passive({ ...candidate, sessions: [] }))) current.read();
+    const { bytes, published } = this.encoder.encode(candidate);
+    const publish = () => { this.published = bytes; published(); apply(); this.state.notifications = candidate.notifications; };
+    return { bytes, publish };
+  }
+  private write(bytes: Buffer, publish: () => void) {
+    try { this.writer.write(bytes, this.published); }
+    catch (error) { this.publicationFailed(error, publish); }
+    publish();
+  }
+  private publicationFailed(error: unknown, publish: () => void): never {
+    this.recordFault(error);
+    if (error instanceof StatePublicationError && error.publication === 'not-published') {
+      try {
+        const current = this.writer.read(Number.MAX_SAFE_INTEGER);
+        if (current === null ? this.published !== null : !this.published?.equals(current)) {
+          this.storageError = '앱이 실행되는 동안 state.json이 교체되거나 변경되었습니다. 현재 파일을 보존하고 앱을 다시 시작하세요.';
+          throw new StateValidationError(this.storageError);
+        }
+      } catch (readError) {
+        if (readError instanceof StateValidationError) throw readError;
+      }
+    }
+    if (error instanceof StatePublicationError && error.publication === 'published-verified') publish();
+    throw error;
+  }
+  // The live PTY is already registered. Capture the same full snapshot as
+  // save(), without applying old session fields over output received meanwhile.
+  async saveRunning(current: () => boolean, signal?: AbortSignal) {
+    if (signal?.aborted || !current()) return;
+    const expected = this.published, superseded = new Error('저장한 파일의 후속 정리를 완료하지 못했습니다.');
+    const { bytes, publish } = this.prepareCommit({}, () => {});
+    await this.writer.writeAfterFileSync(bytes, expected, () => {
+      if (signal?.aborted || !current() || this.published !== expected) throw superseded;
+      this.assertWritable();
+    }, failure => {
+      if (!failure) { publish(); return; }
+      const { error } = failure;
+      if (!(error instanceof StatePublicationError && error.publication === 'not-published' && error.cause === superseded))
+        this.publicationFailed(error, publish);
+      if (signal?.aborted || !current()) return;
+      // A newer commit saved the live session as well. Reconfirm its entire
+      // revision under lock instead of publishing an older snapshot.
+      this.assertWritable();
+      if (!this.published) throw error;
+      try { this.writer.confirmSyncedState(this.published); }
+      catch (cause) { this.publicationFailed(cause, () => {}); }
+    }, signal);
+  }
+  activity(title: string, level: Activity['level'] = 'info', accountId?: string, detail?: string | readonly string[]) {
+    const provider = accountId && !this.state.accounts.some(account => account.id === accountId)
+      ? this.state.activities.find(event => event.accountId === accountId && event.provider)?.provider : undefined;
+    const details = typeof detail === 'object' ? detail.slice(-activityLimit) : [detail];
+    const entries: Activity[] = details.map(detail => ({ id: randomUUID(), at: Date.now(), title, level, accountId, detail, provider }));
+    return entries.reverse().concat(this.state.activities.slice(0, activityLimit - entries.length));
+  }
+  commitAccount(account: Account, candidate: Account, activities = this.state.activities) {
+    this.commitAccounts(new Map([[account, candidate]]), activities);
+  }
+  commitAccounts(changes: ReadonlyMap<Account, Account>, activities = this.state.activities) {
+    let found = 0;
+    const accounts = this.state.accounts.map(account => {
+      const candidate = changes.get(account);
+      if (!candidate) return account;
+      if (candidate.id !== account.id) throw new Error('계정 등록 정보가 변경되었습니다.');
+      found++;
+      return candidate;
+    });
+    if (found !== changes.size) throw new Error('계정 등록 정보가 변경되었습니다.');
+    this.commit({ accounts, activities }, () => {
+      for (const [account, candidate] of changes) {
+        const schedule = account.schedule;
+        for (const key of Object.keys(account)) if (!(key in candidate)) Reflect.deleteProperty(account, key);
+        for (const key of Object.keys(schedule)) if (!(key in candidate.schedule)) Reflect.deleteProperty(schedule, key);
+        Object.assign(schedule, candidate.schedule);
+        Object.assign(account, candidate, { schedule });
+      }
+      this.state.activities = activities;
+    });
+  }
+  privateAccountHasWork(accountId: string, pending: (id: string) => boolean) {
+    // Retained rows exclude checking logins. Runtime jobs still need an ID check.
+    return this.#privateRows()?.rows.some(row => row.accountId === accountId && pending(row.id));
+  }
+  privateSessionProvider(id: string) {
+    return this.#privateRows()?.rows.find(row => row.id === id)?.provider;
+  }
+  archivePrivate(id: string, archived: boolean, check: (row: ManagedSession) => void) {
+    const current = this.#privateRows();
+    if (!current) return false;
+    const index = current.rows.findIndex(row => row.id === id);
+    if (index < 0) return false;
+    const row = current.rows[index]!;
+    check(structuredClone(row));
+    if (this.#privateRows() !== current) return false;
+    const candidate = { ...row };
+    if (archived) candidate.archivedAt = Date.now();
+    else delete candidate.archivedAt;
+    // Only this edit of a private row may reuse the unchanged prefix and suffix.
+    // Publish the new revision together with the archive change.
+    const next = { rows: current.rows.slice(), revision: Symbol(), index };
+    next.rows[index] = candidate;
+    current.next = next;
+    try {
+      const { bytes, publish } = this.prepareCommit({ sessions: next.rows }, () => {
+        const previousRevision = current.revision;
+        if (archived) row.archivedAt = candidate.archivedAt;
+        else delete row.archivedAt;
+        current.revision = next.revision;
+        current.lastEdit = { from: previousRevision, to: next.revision, index };
+      });
+      this.write(bytes, publish);
+    } finally { delete current.next; }
+    return true;
+  }
+  commitSession(session: ManagedSession, candidate: ManagedSession, activities = this.state.activities) {
+    this.commitSessionChange(session, candidate, { activities });
+  }
+  private commitSessionChange(session: ManagedSession, candidate: ManagedSession, patch: Pick<AppState, 'activities'> | Pick<AppState, 'switchOperations'>) {
+    if (!this.state.sessions.includes(session) || candidate.id !== session.id) throw new Error('세션 등록 정보가 변경되었습니다.');
+    this.commit({ ...patch, sessions: this.state.sessions.map(current => current === session ? candidate : current) }, () => {
+      for (const key of Object.keys(session)) if (!(key in candidate)) Reflect.deleteProperty(session, key);
+      Object.assign(session, candidate);
+      Object.assign(this.state, patch);
+    });
+  }
+  commitSwitch(operation: SwitchOperation, starting?: SwitchStart) {
+    const previous = this.state.switchOperations ?? [];
+    const operations = [...previous.filter(item => item.id !== operation.id), operation];
+    const complete = operations.filter(item => !operationUnresolved(item)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 20);
+    const switchOperations = [...operations.filter(operationUnresolved), ...complete];
+    if (starting) {
+      const { session, descriptor } = starting;
+      this.commitSessionChange(session, { ...session, ...descriptor, state: 'stopped' }, { switchOperations });
+    } else this.commit({ switchOperations });
+  }
+  referencesSession(id: string) { return (this.state.switchOperations ?? []).some(item => operationUnresolved(item) && item.entries.some(entry => entry.sessionId === id)); }
+  referencesAccount(id: string) { return (this.state.switchOperations ?? []).some(item => operationUnresolved(item) && (item.targetId === id || item.entries.some(entry => entry.source.accountId === id))); }
+  privateRemovalRows(ids: Set<string>) {
+    const current = this.#privateRows();
+    if (!current) return;
+    const revision = current.revision;
+    // Guards need only scalar status and ownership fields, never live rows.
+    const rows = current.rows.filter(row => ids.has(row.id)).map(({ id, accountId, provider, state, loginState, archivedAt }) =>
+      ({ id, accountId, provider, state, loginState, archivedAt }));
+    return { rows, assertCurrent: () => {
+      if (this.#privateRows()?.revision !== revision) throw new Error('세션 등록 정보가 변경되었습니다.');
+    } };
+  }
+  hasRegisteredSession(ids: Set<string>, provider?: ManagedSession['provider']) {
+    return (this.#privateRows()?.rows ?? this.state.sessions).some(row => (!provider || provider === row.provider) && ids.has(row.id));
+  }
+  removeSession(id: string, removed?: () => void) {
+    if (this.referencesSession(id)) throw new Error('계정 전환 복구를 완료한 뒤 작업 기록을 정리하세요.');
+    this.removeSessions(new Set([id]), removed);
+  }
+  projectsWith(cwd: string) { return [{ cwd, lastUsedAt: Date.now() }, ...(this.state.recentProjects ?? []).filter(item => item.cwd !== cwd)].slice(0, 12); }
+  reserveProject(cwd: string) {
+    const bytes = Buffer.byteLength(JSON.stringify({ cwd, lastUsedAt: Date.now() }), 'utf8') + 4352;
+    const reservation = Symbol(); this.projectReservations.set(reservation, bytes);
+    return () => this.projectReservations.delete(reservation);
+  }
+  recordProject(cwd: string) { this.commit({ recentProjects: this.projectsWith(cwd) }); }
+  removeSessions(ids: Set<string>, removed?: () => void) {
+    const current = this.#privateRows();
+    let sessions: ManagedSession[];
+    let removedIndices: Set<number> | undefined;
+    if (current) {
+      removedIndices = new Set<number>();
+      sessions = [];
+      for (let i = 0; i < current.rows.length; i++) {
+        const item = current.rows[i];
+        if (ids.has(item.id)) removedIndices.add(i);
+        else sessions.push(item);
+      }
+    } else {
+      sessions = this.state.sessions.filter(item => !ids.has(item.id));
+    }
+    const switchOperations = (this.state.switchOperations ?? []).flatMap(operation => {
+      const entries = operation.entries.filter(entry => !ids.has(entry.sessionId));
+      if (entries.length === operation.entries.length) return [operation];
+      if (operationUnresolved(operation)) throw new Error('계정 전환 복구를 완료한 뒤 작업 기록을 정리하세요.');
+      return entries.length ? [{ ...operation, entries }] : [];
+    });
+    if (!current) return this.commit({ sessions, switchOperations }, () => {
+      this.state.sessions = sessions; this.state.switchOperations = switchOperations;
+      removed?.();
+    });
+    const revision = current.revision;
+    const next = { rows: sessions, revision: Symbol(), removed: removedIndices };
+    current.next = next;
+    try {
+      const { bytes, publish } = this.prepareCommit({ sessions, switchOperations }, () => {
+        if (current === this.#privateRows() && sessions.length >= 128) {
+          // Keep the original getter identity so a saved descriptor still releases the live revision.
+          for (let i = 0; i < sessions.length; i++) current.rows[i] = sessions[i];
+          current.rows.length = sessions.length;
+          current.revision = next.revision;
+          delete current.lastEdit;
+        } else this.state.sessions = sessions;
+        this.state.switchOperations = switchOperations;
+        removed?.();
+      });
+      if (this.#privateRows()?.revision !== revision) throw new Error('세션 등록 정보가 변경되었습니다.');
+      this.write(bytes, publish);
+    } finally { delete current.next; }
+  }
+  trimLogins(protectedIds = new Set<string>(), removed?: (obsolete: Set<string>) => void) {
+    const completed = this.state.sessions.filter(item => item.kind === 'login' && ['complete', 'cancelled', 'error'].includes(item.loginState ?? '') && !protectedIds.has(item.id) && !this.referencesSession(item.id)).sort((a, b) => b.startedAt - a.startedAt);
+    const obsolete = new Set(completed.slice(20).map(item => item.id));
+    if (obsolete.size) this.removeSessions(obsolete, () => removed?.(obsolete));
+    return [...obsolete];
+  }
+  log(title: string, level: Activity['level'] = 'info', accountId?: string, detail?: string | readonly string[]) {
+    if (!this.writable || (Array.isArray(detail) && !detail.length)) return false;
+    this.commit({ activities: this.activity(title, level, accountId, detail) }); return true;
+  }
+}

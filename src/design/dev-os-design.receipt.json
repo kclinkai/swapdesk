@@ -1,0 +1,485 @@
+{
+  "schema": "dev-os-design.resolution-receipt.v1",
+  "resolverVersion": "1.0.0",
+  "variation": "kinetic",
+  "axes": {
+    "mode": "dark",
+    "density": "comfortable",
+    "accent-hue": "teal",
+    "radius-scale": "as-designed",
+    "contrast-boost": "off",
+    "type-base-nudge": 0,
+    "motion-scale": "x0.75",
+    "neutral-tint": "none"
+  },
+  "flags": [
+    "reduce-transparency",
+    "tabular-numerals"
+  ],
+  "namespaces": [
+    {
+      "namespace": "relay",
+      "roles": [
+        "sidebar-width",
+        "content-width",
+        "card-min",
+        "dialog-width",
+        "terminal-height",
+        "quota-low",
+        "quota-full"
+      ],
+      "icons": [
+        "grid",
+        "users",
+        "terminal",
+        "clock",
+        "ticket",
+        "settings",
+        "plus",
+        "arrow-right",
+        "refresh",
+        "folder",
+        "external",
+        "play",
+        "pause",
+        "close",
+        "chevron",
+        "search",
+        "activity",
+        "check",
+        "alert",
+        "bolt",
+        "link",
+        "bell",
+        "edit",
+        "command",
+        "history",
+        "help",
+        "monitor",
+        "globe",
+        "download",
+        "database",
+        "chart",
+        "copy",
+        "switch",
+        "sliders",
+        "sort",
+        "arrow-up",
+        "arrow-down"
+      ]
+    }
+  ],
+  "spacingBaseUnitPx": 4,
+  "roleCount": 100,
+  "roles": {
+    "accent-border": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "accent-solid": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "accent-solid-active": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "accent-solid-hover": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "accent-subtle-bg": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "accent-text": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "border-hairline": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "border-strong": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "control-height": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "ease-entry": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "ease-primary": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "elevation-fill-0": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "elevation-fill-1": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "elevation-fill-2": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "elevation-fill-3": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "elevation-fill-4": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "fill-0": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "fill-1": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "fill-2": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "fill-3": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "focus-ring": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "focus-ring-shadow": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "font-display": {
+      "winningLayer": "project",
+      "sourceDigest": "sha256:205e707961a4c6ef892fa8f21c6478f149f979126f496216703ea88f724ef404"
+    },
+    "font-mono": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "font-sans": {
+      "winningLayer": "project",
+      "sourceDigest": "sha256:205e707961a4c6ef892fa8f21c6478f149f979126f496216703ea88f724ef404"
+    },
+    "leading-body": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "leading-reader": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "leading-tight": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "leading-ui": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "motion-base": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "motion-fast": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "motion-instant": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "motion-slow": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "motion-slower": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "motion-transforms": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "numerals": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "on-accent": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "panel-backdrop-filter": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "panel-opacity": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "panel-padding": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "radius-full": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "radius-lg": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "radius-md": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "radius-none": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "radius-sm": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "radius-xl": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "radius-xs": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "row-height": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "scrim": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "shadow-level-1": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "shadow-level-2": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "shadow-level-3": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "shadow-level-4": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "space-0": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-1": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-10": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-11": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-12": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-13": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-14": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-15": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-2": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-3": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-4": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-5": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-6": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-7": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-8": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "space-9": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-danger-border": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-danger-on": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-danger-solid": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-danger-subtle-bg": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-danger-text": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-success-border": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-success-on": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-success-solid": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-success-subtle-bg": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-success-text": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-warning-border": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-warning-on": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-warning-solid": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-warning-subtle-bg": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "status-warning-text": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a"
+    },
+    "text-2xl": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-3xl": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-base": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-lg": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-micro": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-muted": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-primary": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-secondary": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-sm": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-xl": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "text-xs": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "tracking-display": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "weight-display": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "weight-medium": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "weight-normal": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    },
+    "weight-strong": {
+      "winningLayer": "default",
+      "sourceDigest": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917"
+    }
+  },
+  "sources": {
+    "core.tokens.json": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a",
+    "kinetic.tokens.json": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917",
+    "profile": "sha256:205e707961a4c6ef892fa8f21c6478f149f979126f496216703ea88f724ef404"
+  },
+  "outputs": {
+    "sheet": "dev-os-design.generated.css"
+  },
+  "resolutionDigest": "sha256:3bdce22a88dc77d805e618bc58acf1e07d866da977362d13e9bbcd6299e7f439"
+}

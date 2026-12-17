@@ -1,0 +1,852 @@
+import { createPortal } from 'react-dom';
+import { managedWorkReason } from '../shared/settings-availability';
+import { displayPath } from './display-path';
+import { t, displayMessage, intlLocale, useLocale } from './i18n';
+import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { Command, ManagedSession, Snapshot } from '../shared/types';
+import { Button } from './Button';
+import { Icon, ProviderMark } from './icons';
+import { LoginSession } from './LoginSession';
+import { Modal } from './Modal';
+import { loadTerminal, TerminalLoader, TerminalShortcut } from './TerminalLoader';
+import { accountFolderHint, accountLabels } from '../shared/account-label';
+import { reconcileTerminalInputs } from './terminal-input';
+import { switchReferences } from '../shared/switch-operation';
+import { sessionDisplayName, sessionLabel as label, workIdMatcher, workMarkerIds } from './session-label';
+import { codexAccessBlockReason } from '../shared/codex-access';
+import { workStartReason } from '../shared/work-availability';
+
+const ended = (session: ManagedSession) => ['stopped', 'error'].includes(session.state);
+const preloadTerminal = () => { void loadTerminal(); };
+const escapeSessionId = (value: string) => typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+  ? CSS.escape(value) : value.replace(/["\\]/g, '\\$&');
+
+// A held Enter can follow focus both into the dialog and back to its opener.
+function preventConfirmationRepeat(event: React.KeyboardEvent) {
+  if (event.key === 'Enter' && event.repeat && !event.nativeEvent.isComposing) event.preventDefault();
+}
+
+type SessionConfirmation = {
+  title: string; message: string;
+  command: Extract<Command, { type: 'session.stop' | 'session.remove' }> | null;
+  ids?: string[];
+  confirmedRemovals?: number;
+};
+
+// A removal can be visible in readback even when the command reported a
+// directory sync warning. Never expand a retry to newly archived sessions.
+export function reconcileSessionConfirmation(current: SessionConfirmation, eligible: Pick<ReadonlySet<string>, 'has'>) {
+  if (current.command) return eligible.has(current.command.id) ? current : null;
+  if (!current.ids?.length) return null;
+  if (current.ids.every(id => eligible.has(id))) return current;
+  const ids = current.ids.filter(id => eligible.has(id));
+  return ids.length ? { ...current, ids } : null;
+}
+
+type SessionView = 'work' | 'all' | 'archived';
+
+function sessionSearchText(accountsById: ReadonlyMap<string, Snapshot['accounts'][number]>, labels: ReadonlyMap<string, string>) {
+  const statuses = new Map<string, string>();
+  return (session: ManagedSession) => {
+    const account = accountsById.get(session.accountId);
+    const state = session.kind === 'login' && session.loginState ? 'login:' + session.loginState : session.state;
+    if (!statuses.has(state)) statuses.set(state, label(session));
+    const identity = labels.get(session.accountId);
+    return [sessionDisplayName(session), session.cwd, account?.name, account?.email, session.provider, statuses.get(state), identity !== account?.name ? identity : ''].join(' ').normalize('NFKC').toLocaleLowerCase();
+  };
+}
+
+function matchSession(needle: string) {
+  // A displayed ID can outlive the duplicate that made it visible.
+  const byId = workIdMatcher(needle);
+  return (session: ManagedSession, text: string) => text.includes(needle) || (session.kind === 'work' && byId?.(session.id));
+}
+
+function canClean(session: ManagedSession, referenced: ReadonlySet<string>) {
+  return session.archivedAt && ended(session) && session.loginState !== 'checking' && !referenced.has(session.id);
+}
+
+// A command reply can arrive before React commits the matching state event.
+function narrowPending(pending: Set<string>, snapshot: Snapshot, needle: string) {
+  const { referenced } = switchReferences(snapshot.switchOperations);
+  const matches = matchSession(needle);
+  const text = needle && sessionSearchText(new Map(snapshot.accounts.map(a => [a.id, a])), accountLabels(snapshot.accounts));
+  const missing = new Set(pending);
+  for (const session of snapshot.sessions) {
+    if (!missing.has(session.id) || !canClean(session, referenced)) continue;
+    if (!text || matches(session, text(session))) missing.delete(session.id);
+  }
+  for (const id of missing) pending.delete(id);
+}
+
+// Zoom can reflow the toolbar while the same button still has keyboard focus.
+function keepReconnectVisible(button: HTMLButtonElement) {
+  if (!button.matches(':focus-visible')) return;
+  const held = new AbortController(), options = { signal: held.signal, passive: true };
+  let scroll = window.scrollY;
+  const stop = () => { observer.disconnect(); held.abort(); };
+  const reveal = () => {
+    if (document.activeElement !== button || document.hidden || !document.hasFocus() ||
+        document.querySelector('dialog[open], :popover-open')) return stop();
+    const bounds = button.getBoundingClientRect();
+    if (bounds.top < 0 || bounds.bottom > window.innerHeight)
+      button.scrollIntoView({ block: 'center', inline: 'nearest' });
+    scroll = window.scrollY;
+  };
+  const observer = new ResizeObserver(reveal);
+  observer.observe(button.parentElement ?? button);
+  window.addEventListener('resize', reveal, options);
+  window.addEventListener('scroll', () => { if (window.scrollY !== scroll) stop(); }, options);
+  for (const event of ['blur', 'wheel']) window.addEventListener(event, stop, options);
+  document.addEventListener('visibilitychange', stop, options);
+  button.addEventListener('blur', stop, options);
+}
+
+// The observer can outlive several history revisions while the search and tab stay the same.
+function useSessionViewport(virtual: boolean, view: SessionView, needle: string) {
+  const list = useRef<HTMLDivElement>(null);
+  const plainTop = useRef<number | null>(null);
+  const [viewport, setViewport] = useState({ top: 0, height: 0, row: 1 });
+  function measure() {
+    const el = list.current;
+    if (!el) return;
+    if (!virtual) { plainTop.current = el.scrollTop; return; }
+    const row = el.querySelector<HTMLElement>('.session-item')?.offsetHeight;
+    if (!row || !el.clientHeight) return;
+    const top = Math.floor((plainTop.current ?? el.scrollTop) / row), height = el.clientHeight;
+    setViewport(previous => previous.top === top && previous.height === height && previous.row === row ? previous : { top, height, row });
+  }
+  useLayoutEffect(() => {
+    plainTop.current = null;
+    if (list.current) list.current.scrollTop = 0;
+  }, [view, needle]);
+  useLayoutEffect(() => {
+    measure();
+    if (!list.current || !virtual) return;
+    const observer = new ResizeObserver(measure); observer.observe(list.current);
+    return () => observer.disconnect();
+  }, [virtual, view, needle]);
+  useLayoutEffect(() => {
+    // When a plain list grows, replacing its rows can clamp the browser's
+    // scroll position. Restore it once the spacers use the measured height.
+    const el = list.current;
+    if (!virtual || !el || plainTop.current === null || viewport.top !== Math.floor(plainTop.current / viewport.row) ||
+        viewport.row !== el.querySelector<HTMLElement>('.session-item')?.offsetHeight) return;
+    el.scrollTop = plainTop.current;
+    plainTop.current = null;
+    measure();
+  }, [virtual, viewport]);
+  function measureSelection() {
+    plainTop.current = null;
+    measure();
+  }
+  return { list, viewport, measure, measureSelection };
+}
+
+function TerminalReturn({ slot, panel, session, account, home, marker }: {
+  slot: React.RefObject<HTMLSpanElement | null>; panel: React.RefObject<HTMLDivElement | null>;
+  session: ManagedSession; account: string; home: string; marker?: string;
+}) {
+  const title = `${session.name} · ${account} · ${displayPath(session.cwd, home)} · ${marker ?? '#' + session.id.slice(-8)}`;
+  const [container, setContainer] = useState<HTMLElement | null>(null);
+  useLayoutEffect(() => { setContainer(slot.current); }, [slot]);
+  const button = useRef<HTMLButtonElement>(null);
+  const pressed = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const trigger = button.current;
+    return () => {
+      if (trigger === document.activeElement) trigger?.closest('header')?.querySelector('h1')?.focus({ preventScroll: true });
+    };
+  }, [container]);
+  const focus = () => {
+    if (document.hidden || !document.hasFocus() || document.querySelector('dialog[open], :popover-open')) return;
+    const work = panel.current;
+    const group = work?.querySelector<HTMLElement>(':scope > [role=group]');
+    if (!work || !group?.getClientRects().length) return;
+    const input = !group.querySelector(':scope > .terminal-error') && group.querySelector('textarea');
+    // Keep the target and the prompt together. Prioritize the prompt when they cannot fit.
+    const bounds = work.getBoundingClientRect();
+    const screen = group.querySelector('.xterm-screen') ?? group;
+    if (bounds.height <= window.innerHeight) work.scrollIntoView({ block: 'center' });
+    else if (screen.getBoundingClientRect().bottom - bounds.top <= window.innerHeight) work.scrollIntoView({ block: 'start' });
+    else group.scrollIntoView({ block: 'center' });
+    (input || group).focus();
+  };
+  return container && createPortal(<button ref={button} className="button terminal-return" title={title}
+    aria-label={t("터미널로 이동")} aria-description={title} onClick={focus}
+    onBlur={() => { pressed.current = null; }}
+    onKeyDown={event => {
+      if (event.key !== 'Enter' && event.key !== ' ') return;
+      // Transfer on release so holding Enter cannot submit a waiting prompt.
+      event.preventDefault();
+      if (!event.repeat) pressed.current = event.nativeEvent.isComposing || event.metaKey || event.altKey || event.ctrlKey ? null : event.key;
+    }}
+    onKeyUp={event => {
+      if (pressed.current !== event.key) return;
+      pressed.current = null;
+      if (!event.nativeEvent.isComposing && event.currentTarget === document.activeElement) focus();
+    }}>
+    <Icon name="terminal"/><span>{t("터미널로 이동")}<small><span>{session.name}</span>·<span>{account}</span></small></span><Icon name="arrow-right"/>
+  </button>, container);
+}
+
+type WorkspaceProps = {
+  latestSnapshot?: React.RefObject<Snapshot | null>;
+  openStorage?: () => void;
+  actionSlot?: React.RefObject<HTMLSpanElement | null>;
+  guided?: boolean; reveal?: number; startReason: string | undefined;
+  state: Pick<Snapshot, 'accounts' | 'appearance' | 'cli' | 'cliSeparation' | 'home' | 'sessions' | 'switchOperations' | 'terminalGenerations'>;
+  busy: boolean; busySession?: (id: string) => boolean; selectedSession: string | null; select: (id: string) => void;
+  act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>; screenReaderMode: boolean; launch: (accountId?: string, cwd?: string) => void; openAccounts: () => void; details: (accountId: string) => void;
+  switchAccount?: (accountId: string, sessionId?: string) => void;
+  onModalChange?: (open: boolean) => void;
+};
+
+export function mountedSessionIds(selected: string | null, visited: readonly string[], sessions: ReadonlyMap<string, ManagedSession>, generations: Snapshot['terminalGenerations']) {
+  const ids = [...new Set([...(selected ? [selected] : []), ...visited])].filter(id => sessions.has(id));
+  // Keep the selected terminal first. At capacity, prefer retaining a live
+  // Claude sign-in form over a terminal that can be rebuilt from its buffer.
+  if (ids.length > 4) {
+    for (let i = ids.length - 1; i > 0; i--) {
+      const session = sessions.get(ids[i])!;
+      if (session.kind === 'login' && session.provider === 'claude' && session.loginState === 'waiting' &&
+          !ended(session) && generations?.[session.id] !== undefined) continue;
+      ids.splice(i, 1);
+      break;
+    }
+  }
+  return ids.slice(0, 4);
+}
+
+function useWorkspaceSelection() {
+  const [view, setView] = useState<SessionView>('work');
+  const [confirmation, setConfirmation] = useState<SessionConfirmation | null>(null);
+  const [visited, setVisited] = useState<string[]>([]);
+  return { view, setView, confirmation, setConfirmation, visited, setVisited };
+}
+
+export function SessionWorkspace({ state, currentRows, pageVisible = true, ...props }: WorkspaceProps & {
+  currentRows?: ManagedSession[]; pageVisible?: boolean;
+}) {
+  const selection = useWorkspaceSelection();
+  const { view, confirmation, visited } = selection;
+  const { selectedSession } = props;
+  // A selected or mounted terminal may belong to the archive, even on the work tab.
+  const sessions = useMemo(() => {
+    if (!currentRows || view === 'archived' || confirmation) return state.sessions;
+    const required = new Set(visited);
+    if (selectedSession) required.add(selectedSession);
+    for (let index = currentRows.length - 1; index >= 0 && required.size; index--) required.delete(currentRows[index].id);
+    return required.size ? state.sessions : currentRows;
+  }, [currentRows, state.sessions, view, confirmation, visited, selectedSession]);
+  const { accounts, appearance, cli, cliSeparation, home, switchOperations, terminalGenerations } = state;
+  const workspaceState = useMemo(
+    () => ({ accounts, appearance, cli, cliSeparation, home, sessions, switchOperations, terminalGenerations }),
+    [accounts, appearance, cli, cliSeparation, home, sessions, switchOperations, terminalGenerations],
+  );
+  return <WorkspaceContent {...props} {...selection} pageVisible={pageVisible} state={workspaceState}/>;
+}
+
+const WorkspaceContent = memo(function WorkspaceContent({
+  state, latestSnapshot, busy, busySession, selectedSession, reveal, guided, pageVisible, actionSlot, openStorage, select, act, screenReaderMode, startReason, launch, openAccounts, details, switchAccount, onModalChange,
+  view, setView, confirmation, setConfirmation, visited, setVisited,
+}: WorkspaceProps & ReturnType<typeof useWorkspaceSelection> & { pageVisible: boolean }) {
+  useLocale();
+  const baseBusy = busy;
+  const managedReason = state.cliSeparation.status !== 'connected' ? displayMessage(managedWorkReason(state.cliSeparation.status)) : undefined;
+  const [query, setQuery] = useState('');
+  const deferredQuery = useDeferredValue(query);
+  const search = useRef<HTMLInputElement>(null);
+  const [error, setError] = useState('');
+  const [modalError, setModalError] = useState('');
+  const [archiving, setArchiving] = useState(false);
+  const archivingRef = useRef(false);
+  const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
+  const restoreRenameFocus = useRef<string | null>(null);
+  useEffect(() => {
+    if (renaming && (renaming.id !== selectedSession || managedReason)) { restoreRenameFocus.current = null; setRenaming(null); }
+  }, [selectedSession, renaming, managedReason]);
+  useLayoutEffect(() => {
+    const targetId = restoreRenameFocus.current;
+    if (renaming || !targetId) return;
+    restoreRenameFocus.current = null;
+    activePanel.current?.querySelector<HTMLButtonElement>(`button[data-rename-trigger="${escapeSessionId(targetId)}"]`)?.focus({ preventScroll: true });
+  }, [renaming]);
+  const confirmationTrigger = useRef<{ trigger: Element | null; status: HTMLElement | null; keyboard: boolean } | null>(null);
+  function openConfirmation(next: SessionConfirmation) {
+    const trigger = document.activeElement;
+    confirmationTrigger.current = {
+      trigger,
+      status: next.command?.type === 'session.stop'
+        ? trigger?.closest('.terminal-toolbar')?.querySelector<HTMLElement>('.tag') ?? null : null,
+      keyboard: !!trigger?.matches(':focus-visible'),
+    };
+    setModalError('');
+    setConfirmation(next);
+  }
+  const request = useRef(0);
+  useLayoutEffect(() => reconcileTerminalInputs(state.terminalGenerations), [state.terminalGenerations]);
+  const { sessionsById, current, archived, latestActive, activeCount, markers } = useMemo(() => {
+    const sessionsById = new Map<string, ManagedSession>(), current: ManagedSession[] = [], archived: ManagedSession[] = [];
+    const active: ManagedSession[] = [];
+    let latestActive: ManagedSession | undefined;
+    for (let index = state.sessions.length - 1; index >= 0; index--) {
+      const session = state.sessions[index];
+      sessionsById.set(session.id, session);
+      (session.archivedAt ? archived : current).push(session);
+      if (session.kind === 'work' && session.archivedAt == null && !ended(session)) {
+        active.push(session);
+        if (!latestActive || session.startedAt > latestActive.startedAt) latestActive = session;
+      }
+    }
+    return { sessionsById, current, archived, latestActive, activeCount: active.length, markers: workMarkerIds(active) };
+  }, [state.sessions]);
+  const accountsById = useMemo(() => new Map(state.accounts.map(account => [account.id, account])), [state.accounts]);
+  const labels = useMemo(() => accountLabels(state.accounts), [state.accounts]);
+  // Only resolve visible duplicate profiles. Usage-only refreshes keep the same folder hints.
+  const folderKeys = useMemo(() => JSON.stringify(state.accounts.map(a => [a.id, a.provider, a.name, a.directory])), [state.accounts]);
+  const folderHints = useMemo(() => new Map<string, string | undefined>(), [folderKeys]);
+  const { pending, referenced } = useMemo(() => switchReferences(state.switchOperations), [state.switchOperations]);
+  const mountedIds = mountedSessionIds(selectedSession, visited, sessionsById, state.terminalGenerations);
+  useEffect(() => {
+    setVisited(previous => previous.join('\0') === mountedIds.join('\0') ? previous : mountedIds);
+  }, [selectedSession, state.sessions]);
+  const dialogOpen = !!confirmation;
+  useEffect(() => {
+    onModalChange?.(dialogOpen);
+    return () => { if (dialogOpen) onModalChange?.(false); };
+  }, [dialogOpen, onModalChange]);
+  const completedCommand = useRef<Command | null>(null);
+  useEffect(() => {
+    if (!dialogOpen) return;
+    const saved = confirmationTrigger.current;
+    const trigger = saved?.trigger ?? document.activeElement;
+    const command = confirmation?.command;
+    // Stop and Remove can disappear before or after the command completes.
+    const status = saved?.status ?? (command?.type === 'session.stop'
+      ? trigger?.closest('.terminal-toolbar')?.querySelector<HTMLElement>('.tag') ?? null : null);
+    const keyboard = saved?.keyboard ?? !!trigger?.matches(':focus-visible');
+    let left = false;
+    const cancelReturn = () => { left = true; };
+    window.addEventListener('blur', cancelReturn);
+    return () => {
+      window.removeEventListener('blur', cancelReturn);
+      confirmationTrigger.current = null;
+      const target = (command && completedCommand.current === command) || !trigger?.isConnected
+        ? status ?? search.current : trigger;
+      completedCommand.current = null;
+      if (!left && target instanceof HTMLElement && target.getClientRects().length && !document.hidden && document.hasFocus() &&
+          (document.activeElement === document.body || document.activeElement === trigger) && !document.querySelector('dialog[open], :popover-open'))
+        target.focus({ preventScroll: target === status && !keyboard });
+    };
+  }, [dialogOpen]);
+  const run = async (command: Command, success?: string): Promise<boolean> => {
+    const owner = ++request.current, selectedConfirmation = confirmation;
+    const inModal = selectedConfirmation?.command === command;
+    if (inModal) setModalError(''); else setError('');
+    try {
+      await act(command, success, true);
+      if (owner === request.current) {
+        if (inModal) completedCommand.current = command;
+        setConfirmation(current => current === selectedConfirmation ? null : current);
+      }
+      return true;
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : t("작업을 완료하지 못했습니다. 다시 시도해 주세요.");
+      if (owner === request.current) {
+        if (inModal) setModalError(message);
+        else setError(message);
+      }
+      return false;
+    }
+  };
+  const archiveEndedWork = async () => {
+    if (archivingRef.current || busy || !!managedReason || !endedWorkIds.length) return;
+    archivingRef.current = true;
+    setArchiving(true);
+    setError('');
+    const ids = [...endedWorkIds];
+    let archivedCount = 0;
+    try {
+      for (let offset = 0; offset < ids.length; offset += 10_000) {
+        const batch = ids.slice(offset, offset + 10_000);
+        const last = offset + batch.length >= ids.length;
+        await act({ type: 'session.archiveMany', ids: batch }, last ? t("종료된 세션 {0}개를 보관했습니다.", [archivedCount + batch.length]) : undefined, true);
+        archivedCount += batch.length;
+      }
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : t("작업을 완료하지 못했습니다. 다시 시도해 주세요."));
+    } finally {
+      archivingRef.current = false;
+      setArchiving(false);
+    }
+  };
+  const needle = deferredQuery.normalize('NFKC').trim().toLocaleLowerCase(), locale = intlLocale();
+  const rows = view === 'archived' ? archived : current;
+  const pastMarkers = useMemo(() => workMarkerIds(rows.filter(session => session.kind === 'work' && ended(session))), [rows]);
+  const markerFor = (session: ManagedSession) => {
+    if (session.kind !== 'work') return;
+    return ended(session) ? pastMarkers(session) : markers(session);
+  };
+  const selectedLogin = view === 'work' ? selectedSession : null;
+  // A fresh usage snapshot should not re-index the archive. For duplicate
+  // account names the qualified label also contains the sign-in folder.
+  // Reuse indexed rows between searches, then release them when leaving an unfiltered list.
+  const searching = !!needle, retainIndex = pageVisible || searching;
+  const searchAccounts = useMemo(() => retainIndex ? JSON.stringify(state.accounts.map(a => [a.id, labels.get(a.id), a.email])) : '', [retainIndex, state.accounts, labels]);
+  // Session deltas replace changed objects and retain untouched archive entries.
+  const indexed = useMemo(() => ({ entries: new WeakMap<ManagedSession, string>() }), [locale, searchAccounts]);
+  // A previous render can still hold this cache after the list is hidden.
+  useEffect(() => () => { indexed.entries = new WeakMap(); }, [indexed]);
+  const terms = useMemo(() => {
+    if (!searching) return;
+    const text = sessionSearchText(accountsById, labels);
+    return rows.map(session => {
+      const cached = indexed.entries.get(session);
+      if (cached !== undefined) return cached;
+      const value = text(session);
+      indexed.entries.set(session, value);
+      return value;
+    });
+  }, [rows, indexed, searching]);
+  const visible = useMemo(() => {
+    if (!terms && view !== 'work') return rows;
+    const matches = matchSession(needle);
+    return rows.filter((session, index) => {
+      if (view === 'work' && session.kind === 'login' && ended(session) && session.id !== selectedLogin) return false;
+      return !terms || matches(session, terms[index]);
+    });
+  }, [rows, terms, view, selectedLogin, needle]);
+  const virtual = visible.length > 80;
+  const { list, viewport, measure, measureSelection } = useSessionViewport(virtual, view, needle);
+  const start = virtual ? Math.min(Math.max(0, viewport.top - 8), Math.max(0, visible.length - 1)) : 0;
+  const end = virtual ? Math.min(visible.length, start + (viewport.height ? Math.ceil(viewport.height / viewport.row) + 17 : 32)) : visible.length;
+  const selected = selectedSession ? sessionsById.get(selectedSession) : undefined;
+  const selectedIndex = useMemo(() => selected ? visible.indexOf(selected) : -1, [visible, selected]);
+  const selectedVisible = selectedIndex >= 0;
+  const activePanel = useRef<HTMLDivElement>(null);
+  const live = pageVisible && selectedVisible && !guided && !managedReason && !baseBusy && selected?.kind === 'work' &&
+    !selected.archivedAt && (selected.state === 'idle' || selected.state === 'busy') && !busySession?.(selected.id) &&
+    !referenced.has(selected.id) && state.terminalGenerations?.[selected.id];
+  const activeLabel = live && selected ? labels.get(selected.accountId) : undefined;
+  const handled = useRef(0);
+  const revealSelection = useRef<string | undefined>(undefined);
+  const loginFocus = useRef<{
+    id: string; item: HTMLButtonElement | HTMLInputElement; scroll: number; list?: number;
+    top: number; width: number; height: number; zoom: number;
+  } | null>(null);
+  function rememberLoginFocus(item: HTMLButtonElement | HTMLInputElement) {
+    loginFocus.current = selected?.kind === 'login' ? {
+      id: selected.id, item, scroll: window.scrollY, list: list.current?.scrollTop, top: item.getBoundingClientRect().top,
+      width: window.innerWidth, height: window.innerHeight, zoom: item.currentCSSZoom,
+    } : null;
+  }
+  // Keep keyboard focus on the same job when a history update moves it
+  // outside the mounted window. A deliberate scroll away cancels this.
+  const focusedRow = useRef<{ id: string; index: number; virtual: boolean } | null>(null);
+  function scrollList() {
+    const item = document.activeElement;
+    if (focusedRow.current && item instanceof HTMLButtonElement && list.current?.contains(item)) {
+      const bounds = item.getBoundingClientRect(), box = list.current.getBoundingClientRect();
+      if (bounds.bottom <= box.top || bounds.top >= box.bottom) focusedRow.current = null;
+    } else focusedRow.current = null;
+    measure();
+  }
+  useLayoutEffect(() => {
+    const el = list.current, row = focusedRow.current;
+    if (!el || !row || !pageVisible || (reveal && handled.current !== reveal)) return;
+    if (row.virtual === virtual && visible[row.index]?.id === row.id) return;
+    const index = visible.findIndex(session => session.id === row.id);
+    if (index < 0) {
+      focusedRow.current = null;
+      // A status or account update can remove the focused search result.
+      if (needle && document.activeElement === document.body) search.current?.focus();
+      return;
+    }
+    const items = el.querySelectorAll<HTMLButtonElement>('.session-item');
+    if (virtual && viewport.row !== items[0]?.offsetHeight) return;
+    const item = el.querySelector<HTMLButtonElement>(`.session-item[data-session-id="${escapeSessionId(row.id)}"]`) ?? items[index - start];
+    if (!item && virtual && items.length) {
+      el.scrollTop = index * items[0].offsetHeight;
+      measureSelection();
+      return;
+    }
+    if (!item) return;
+    if (document.activeElement === document.body) item.focus({ preventScroll: true });
+    focusedRow.current = { id: row.id, index, virtual };
+    const nearest = { block: 'nearest', container: 'nearest' } as const;
+    if (document.activeElement === item) item.scrollIntoView(nearest);
+    measureSelection();
+  }, [visible, virtual, start, viewport.row, pageVisible, reveal, needle]);
+  // An explicit launch can arrive before its snapshot. Reveal it once and then
+  // leave subsequent search or archive changes under the user's control.
+  useLayoutEffect(() => {
+    if (!pageVisible || selected?.id !== revealSelection.current) revealSelection.current = undefined;
+    if (!list.current || (!revealSelection.current && (!reveal || handled.current === reveal))) return;
+    if (!selected) {
+      const waiting = new AbortController();
+      const cancel = () => { if (reveal) handled.current = reveal; waiting.abort(); };
+      for (const event of ['focusin', 'keydown', 'pointerdown']) document.addEventListener(event, cancel, { signal: waiting.signal });
+      return () => waiting.abort();
+    }
+    if (Boolean(selected.archivedAt) !== (view === 'archived')) {
+      setView(selected.archivedAt ? 'archived' : 'work');
+      return;
+    }
+    if (selectedIndex < 0 && needle) { setQuery(''); return; }
+    const item = list.current.querySelector<HTMLButtonElement>('.session-item.selected');
+    if (!item && virtual && selectedIndex >= 0) {
+      const row = list.current.querySelector<HTMLElement>('.session-item')?.offsetHeight;
+      if (row) {
+        list.current.scrollTop = selectedIndex * row;
+        measureSelection();
+      }
+      return;
+    }
+    if (!item) return;
+    revealSelection.current = undefined;
+    if (reveal) handled.current = reveal;
+    item.focus({ preventScroll: true });
+    item.scrollIntoView({ block: selected.kind === 'login' ? 'center' : 'nearest' });
+    measureSelection();
+    // The terminal shortcut mounts in a second layout pass and can wrap the header.
+    if (activeLabel && actionSlot?.current && !actionSlot.current.firstChild) {
+      queueMicrotask(() => {
+        if (document.activeElement === item && item.getBoundingClientRect().bottom > window.innerHeight)
+          item.scrollIntoView({ block: 'center' });
+      });
+    }
+    rememberLoginFocus(item);
+  }, [reveal, selected, view, selectedIndex, needle, virtual, start, end, pageVisible]);
+  // The setup guide above the list can grow when the provider confirms sign-in.
+  const loginAuth = selected?.kind === 'login' && accountsById.get(selected.accountId)?.auth;
+  const loginComplete = loginAuth === 'connected' && selected?.loginState === 'complete';
+  useLayoutEffect(() => {
+    const row = loginFocus.current;
+    if (!row) return;
+    const bounds = row.item.getBoundingClientRect();
+    const editing = row.item instanceof HTMLInputElement;
+    // Scroll anchoring can change scrollY while keeping the login row in place.
+    const anchored = !editing && guided && !screenReaderMode && Math.abs(bounds.top - row.top) < 1;
+    if (!pageVisible || document.hidden || !document.hasFocus() || document.activeElement !== row.item ||
+        document.querySelector('dialog[open], :popover-open') || selected?.id !== row.id || view === 'archived' ||
+        (!editing && (!selectedVisible || !row.item.matches('.selected') || list.current?.scrollTop !== row.list)) ||
+        window.innerWidth !== row.width || window.innerHeight !== row.height || row.item.currentCSSZoom !== row.zoom ||
+        (window.scrollY !== row.scroll && !anchored)) {
+      loginFocus.current = null;
+      return;
+    }
+    if (guided && loginComplete) {
+      loginFocus.current = null;
+      if (editing) {
+        // Keep the caret and any IME composition on the same line of the screen.
+        if (row.top >= 0 && row.top + bounds.height <= window.innerHeight && bounds.bottom > window.innerHeight)
+          window.scrollBy(0, bounds.top - row.top);
+        return;
+      }
+      // Keep Enter inert until the user tabs to an action.
+      const step = row.item.closest('.page')?.querySelector<HTMLElement>('[data-focus=onboarding]');
+      step?.focus({ preventScroll: true });
+      const guide = step?.parentElement;
+      (guide && guide.getBoundingClientRect().height <= window.innerHeight ? guide : step)?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    if (editing) return;
+    row.top = bounds.top;
+    if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
+      row.item.scrollIntoView({ block: 'center' });
+      row.top = row.item.getBoundingClientRect().top;
+    }
+    row.scroll = window.scrollY;
+  }, [guided, loginAuth, selected?.id, selected?.loginState, selectedVisible, view, pageVisible, screenReaderMode, reveal]);
+  useLayoutEffect(() => {
+    if (!guided || !pageVisible || selected?.kind !== 'login' || loginComplete ||
+        (selected.loginState && !['waiting', 'checking'].includes(selected.loginState))) return;
+    const waiting = new AbortController();
+    const options = { signal: waiting.signal, passive: true };
+    const cancel = () => { loginFocus.current = null; };
+    const cancelRow = () => { if (loginFocus.current?.item instanceof HTMLButtonElement) cancel(); };
+    for (const event of ['blur', 'wheel']) window.addEventListener(event, cancel, options);
+    for (const event of ['keydown', 'pointerdown']) window.addEventListener(event, cancelRow, options);
+    document.addEventListener('visibilitychange', cancel, options);
+    window.addEventListener('resize', () => {
+      const held = loginFocus.current;
+      if (held && (window.innerWidth !== held.width || window.innerHeight !== held.height)) cancel();
+    }, options);
+    window.addEventListener('scroll', () => { if (window.scrollY !== loginFocus.current?.scroll) cancel(); }, options);
+    return () => waiting.abort();
+  }, [guided, loginComplete, selected?.kind, selected?.id, selected?.loginState, pageVisible]);
+  const archivedEnded = useMemo(() => view === 'archived'
+    ? visible.filter(session => canClean(session, referenced))
+    : [], [view, visible, referenced]);
+  const endedWorkIds = useMemo(() => view === 'work'
+    ? visible.filter(session => session.kind === 'work' && ended(session) && !session.archivedAt && !referenced.has(session.id)).map(session => session.id)
+    : [], [view, visible, referenced]);
+  const [confirmingAction, setConfirmingAction] = useState(false);
+  const confirming = useRef(false);
+  const remaining = useRef(new Set<string>());
+  useLayoutEffect(() => {
+    if (!confirmation) return;
+    const eligible = confirmation.command ? sessionsById : new Set(archivedEnded.map(row => row.id));
+    if (confirmingAction) {
+      // Later chunks and retries must also exclude rows that left the search.
+      for (const id of remaining.current) if (!eligible.has(id)) remaining.current.delete(id);
+      return;
+    }
+    const next = reconcileSessionConfirmation(confirmation, eligible);
+    if (next !== confirmation) setConfirmation(next);
+  }, [confirmation, confirmingAction, sessionsById, archivedEnded]);
+  const confirmCommand = confirmation?.command;
+  const disabled = confirmingAction || busy || !!(confirmCommand && busySession?.(confirmCommand.id))
+    || (!!managedReason && confirmCommand?.type !== 'session.stop');
+  const confirm = async () => {
+    if (confirming.current || disabled) return;
+    confirming.current = true;
+    setConfirmingAction(true); setModalError('');
+    const ids = confirmation?.ids ?? [];
+    const pending = remaining.current;
+    let confirmedRemovals = confirmation?.confirmedRemovals ?? 0;
+    try {
+      if (confirmCommand) { await run(confirmCommand); return; }
+      for (const id of ids) pending.add(id);
+      for (let start = 0; start < ids.length; start += 10_000) {
+        const batch = ids.slice(start, start + 10_000).filter(id => pending.has(id));
+        if (!batch.length) continue;
+        const result = await act({ type: 'session.removeMany', ids: batch }, undefined, true) as Snapshot;
+        confirmedRemovals += batch.length;
+        for (const id of batch) pending.delete(id);
+        const outstanding = ids.length - start - batch.length;
+        if (outstanding > 0) {
+          narrowPending(pending, result, needle);
+          const latest = latestSnapshot?.current;
+          if (latest && latest !== result && pending.size) narrowPending(pending, latest, needle);
+          if (pending.size !== outstanding) throw new Error(pending.size
+            ? t("정리 대상이 바뀌어 중단했습니다. 남은 대상을 확인한 뒤 다시 시도하세요.")
+            : t("{0}개를 정리했습니다. 남은 대상이 바뀌어 정리를 중단했습니다.", [confirmedRemovals]));
+        }
+      }
+      setConfirmation(current => current === confirmation ? null : current);
+    } catch (failure) {
+      if (confirmation) {
+        const retry = reconcileSessionConfirmation({ ...confirmation, confirmedRemovals }, pending);
+        setConfirmation(current => current === confirmation ? retry : current);
+      }
+      setModalError(failure instanceof Error ? failure.message : t("보관 목록 정리를 완료하지 못했습니다."));
+    }
+    finally { pending.clear(); confirming.current = false; setConfirmingAction(false); }
+  };
+  const sessionNotice = <div className={managedReason ? 'info-strip warning session-notice' : 'session-notice'}><Icon name={managedReason ? 'alert' : view === 'archived' ? 'folder' : 'switch'} className={managedReason ? 'warning' : undefined}/><span>{managedReason || (view === 'archived' && openStorage
+    ? t("보관함을 정리해도 대화 파일은 남습니다. Codex 대화 파일을 지우려면 저장 공간을 여세요.")
+    : t("계정 화면의 ‘앱 세션 전환’에서 실행 중인 작업을 다른 계정으로 옮길 수 있습니다."))}</span>
+    {!managedReason && openStorage && <button type="button" className="button small" aria-haspopup="dialog" onClick={openStorage}>
+      <Icon name="database"/>{t("Codex 대화 저장 공간")}
+    </button>}
+  </div>;
+  return <>
+    {actionSlot && activeLabel && selected && <TerminalReturn key={`${selected.id}:${selected.accountId}:${selected.startedAt}:${live}`}
+      slot={actionSlot} panel={activePanel} session={selected} account={activeLabel} home={state.home} marker={markers(selected)}/>}
+    {managedReason && sessionNotice}
+    <div className="filter-bar"><div className="segmented" role="group" aria-label={t("작업 세션")}>{(['work', 'all', 'archived'] as const).map(value => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)}>{value === 'work' ? t("작업") : value === 'all' ? t("로그인 포함") : t("보관함")}</button>)}</div><label className="search-input"><Icon name="search"/><input ref={search} type="search" aria-label={t("작업 세션 검색")} placeholder={t("작업 이름, 프로젝트, 계정 검색")} value={query}
+      onFocus={event => { if (guided && !loginComplete) rememberLoginFocus(event.currentTarget); }} onBlur={() => { loginFocus.current = null; }}
+      onChange={event => setQuery(event.target.value)}/></label></div>
+    {error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}
+    {view === 'work' && endedWorkIds.length > 1 && <Button small style={{ marginBottom: 'var(--dos-space-4)' }} icon="folder" disabled={busy || archiving || !!managedReason} busy={archiving} title={managedReason} onClick={() => void archiveEndedWork()}>{t("종료된 세션 모두 보관")} ({endedWorkIds.length})</Button>}
+    {view === 'archived' && archivedEnded.length > 0 && <Button small style={{ marginBottom: 'var(--dos-space-4)' }} disabled={busy || confirmingAction || !!managedReason} title={managedReason} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("보관함을 정리할까요?"), message: needle ? t("검색에 맞는 종료된 보관 세션과 화면 기록만 제거합니다. 이 Mac의 대화 파일은 남습니다.") : t("앱에서 종료된 보관 세션과 화면 기록을 제거합니다. 이 Mac의 대화 파일은 남습니다."), command: null, ids: archivedEnded.map(session => session.id) })}>{needle ? t("검색 결과에서 {0}개 정리", [archivedEnded.length]) : t("종료된 보관 세션 정리")}</Button>}
+    <div className="session-workspace"><div ref={list} className={`session-list${virtual ? ' windowed' : ''}`} aria-label={t("작업 세션")} onScroll={scrollList} onKeyDown={event => {
+      if (!list.current || !visible.length) return;
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        const current = focusedRow.current?.index ?? (selectedIndex >= 0 ? selectedIndex : -1);
+        const delta = event.key === 'ArrowDown' ? 1 : -1;
+        const targetIndex = current < 0 ? (delta > 0 ? 0 : visible.length - 1) : Math.max(0, Math.min(visible.length - 1, current + delta));
+        if (targetIndex === current) return;
+        event.preventDefault();
+        const targetId = visible[targetIndex].id;
+        const selector = `.session-item[data-session-id="${escapeSessionId(targetId)}"]`;
+        const direct = list.current.querySelector<HTMLButtonElement>(selector);
+        if (direct) {
+          direct.focus({ preventScroll: true });
+          direct.scrollIntoView({ block: 'nearest' });
+          return;
+        }
+        if (virtual) {
+          const rowHeight = list.current.querySelector<HTMLElement>('.session-item')?.offsetHeight || viewport.row;
+          focusedRow.current = { id: targetId, index: targetIndex, virtual };
+          list.current.scrollTop = targetIndex * rowHeight;
+          measureSelection();
+          requestAnimationFrame(() => {
+            const target = list.current?.querySelector<HTMLButtonElement>(selector);
+            if (target) { target.focus({ preventScroll: true }); target.scrollIntoView({ block: 'nearest' }); }
+          });
+        }
+        return;
+      }
+      if (!['Home', 'End'].includes(event.key)) return;
+      focusedRow.current = null;
+      const last = event.key === 'End', from = document.activeElement; event.preventDefault();
+      list.current.scrollTop = last ? list.current.scrollHeight : 0; measureSelection();
+      requestAnimationFrame(() => {
+        // Scrolling can unmount the original row. Respect any newer focus choice.
+        if (!document.hasFocus() || (document.activeElement !== from && (document.activeElement !== document.body || from?.isConnected))) return;
+        const buttons = list.current?.querySelectorAll<HTMLButtonElement>('.session-item');
+        buttons?.[last ? buttons.length - 1 : 0]?.focus();
+      });
+    }}>{virtual && <div aria-hidden="true" style={{ height: start * viewport.row }}/ >}{visible.slice(start, end).map((session, offset) => {
+      const name = sessionDisplayName(session), status = label(session), path = displayPath(session.cwd, state.home);
+      const account = accountsById.get(session.accountId), identity = labels.get(session.accountId);
+      const provider = session.provider === 'claude' ? 'Claude Code' : 'Codex';
+      const accountName = identity ?? t("제거된 계정");
+      const marker = markerFor(session);
+      if (account && identity !== account.name && !folderHints.has(account.id))
+        folderHints.set(account.id, accountFolderHint(account, state.accounts));
+      const folder = folderHints.get(session.accountId);
+      const spoken = [name, marker, accountName, (!account || identity === account.name) && provider, status, path].filter(Boolean).join(' · ');
+      return <button key={session.id} data-session-id={session.id} title={[name, marker, identity, session.cwd].filter(Boolean).join(' · ')} aria-label={spoken} aria-description={session.cwd}
+        className={`session-item ${selectedSession === session.id ? 'selected' : ''}`} aria-pressed={selectedSession === session.id}
+        onFocus={() => { focusedRow.current = { id: session.id, index: start + offset, virtual }; }}
+        onBlur={() => { focusedRow.current = null; loginFocus.current = null; }} onClick={() => { loginFocus.current = null; select(session.id); }}>
+        <ProviderMark decorative provider={session.provider}/>
+        <div>
+          <strong>{name}</strong>{marker && <code className="work-id">{marker}</code>}
+          <small>{folder && account ? `${folder} · ${account.name} · ${provider}` : accountName} · {status}</small><small>{path}</small>
+        </div>
+        <span className={`session-dot ${session.state}`} aria-hidden="true"/>
+      </button>;
+    })}{virtual && <div aria-hidden="true" style={{ height: (visible.length - end) * viewport.row }}/ >}{!visible.length && <div className="quiet-empty">
+        <Icon name={needle ? 'search' : view === 'archived' ? 'folder' : 'terminal'}/>
+        <p>{needle ? t("검색 결과가 없습니다.") : view === 'archived' ? t("보관한 세션이 없습니다.") : startReason || t("표시할 작업이 없습니다. 새 작업을 시작해 주세요.")}</p>
+        {needle ? <Button small onClick={() => setQuery('')}>{t("검색 지우기")}</Button>
+          : view !== 'archived' && (startReason ? <Button onClick={openAccounts}>{t("계정으로 이동")}</Button>
+            : <Button primary disabled={busy} onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => launch()}>{t("새 작업 시작")}</Button>)}
+      </div>}</div>
+      <div className="terminal-panel">{mountedIds.map(id => {
+        const selected = sessionsById.get(id)!, marker = markerFor(selected);
+        const account = accountsById.get(selected.accountId);
+        const busy = baseBusy || !!busySession?.(id) || selected.state === 'switching';
+        const manageReason = managedReason || (referenced.has(id) ? t("계정 전환 복구를 먼저 완료하세요.") : undefined);
+        const restartReason = managedReason || (selected.archivedAt ? t("보관된 작업을 복원한 뒤 다시 접속하세요.") :
+          pending.has(id) ? t("이 작업의 전환 복구 화면에서 연결을 확인하세요.") : displayMessage(workStartReason(account, state.cli)));
+        const writable = !ended(selected) && selected.state !== 'switching' && !managedReason;
+        const resumeId = account && selected.nativeId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selected.nativeId) ? selected.nativeId : null;
+        const statusTone = selected.state === 'idle' ? 'success'
+          : selected.state === 'error' ? 'danger'
+          : selected.state === 'stopped' ? 'muted'
+          : 'warning';
+        const metadata = ended(selected) && selected.loginState !== 'checking' && <>
+          <Button small title={manageReason} disabled={busy || !!manageReason} onClick={event => {
+            // This button can be disabled before the row leaves the current filter.
+            if (!event.detail && event.currentTarget === document.activeElement) search.current?.focus();
+            void run({ type: selected.archivedAt ? 'session.restore' : 'session.archive', id });
+          }}>{selected.archivedAt ? t("보관 해제") : t("보관")}</Button>
+          <Button small danger title={manageReason} disabled={busy || !!manageReason} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("세션을 목록에서 제거할까요?"), message: selected.kind === 'login' ? t("앱에 저장된 로그인 세션과 화면 기록을 제거합니다. 제공자 로그인 폴더는 보존됩니다.") : t("앱에서 이 세션과 화면 기록을 제거합니다. 이 Mac의 대화 파일은 남습니다."), command: { type: 'session.remove', id } })}>{t("목록에서 제거")}</Button>
+        </>;
+        return <div key={id} ref={id === selectedSession && selectedVisible ? activePanel : undefined} hidden={id !== selectedSession || !selectedVisible}>{selected.kind === 'login' ? <>
+          {account && <LoginSession session={selected} guided={guided && id === selectedSession} generation={state.terminalGenerations?.[id]} account={account} cli={state.cli} managedReason={managedReason}
+            themeKey={state.appearance.digest} screenReaderMode={screenReaderMode} busy={busy} reportInputError={setError}
+            restart={() => void run(account.owned ? { type: 'session.restart', id } : { type: 'account.refresh', id: account.id })}
+            cancel={() => void run({ type: 'session.stop', id })} openAccounts={openAccounts} launch={() => launch(account.id)}/>}
+          {metadata && <div className="row-controls" style={{ padding: 'var(--dos-space-3) var(--dos-space-5)' }}>{metadata}</div>}
+        </> : <>
+          <div className="terminal-toolbar" data-live={writable && state.terminalGenerations?.[id] ? true : undefined}>
+            <div className="terminal-identity" id={`terminal-task-${id}`}>
+              {renaming?.id === id ? <form className="row-controls" onSubmit={event => {
+                event.preventDefault();
+                if (busy || managedReason) return;
+                const nextName = renaming.value.trim();
+                if (!nextName || nextName.length > 80) return;
+                if (nextName === selected.name) { restoreRenameFocus.current = id; setRenaming(null); return; }
+                void run({ type: 'session.rename', id, name: nextName }).then(ok => {
+                  if (ok) { restoreRenameFocus.current = id; setRenaming(current => current?.id === id ? null : current); }
+                });
+              }}>
+                <input type="text" required maxLength={80} autoFocus aria-label={t("세션 이름 변경")} value={renaming.value} disabled={busy || !!managedReason}
+                  onChange={event => setRenaming(current => current?.id === id ? { ...current, value: event.target.value } : current)}
+                  onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); restoreRenameFocus.current = id; setRenaming(null); } }}/>
+                <Button small type="button" disabled={busy} onClick={() => { restoreRenameFocus.current = id; setRenaming(null); }}>{t("취소")}</Button>
+                <Button small primary type="submit" disabled={busy || !!managedReason || !renaming.value.trim()}>{t("저장")}</Button>
+              </form> : <strong>{selected.name}{marker && <> <code className="work-id">{marker}</code></>}</strong>}
+              <small>{labels.get(selected.accountId) ?? t("제거된 계정")} · {displayPath(selected.cwd, state.home)}</small>
+            </div>
+            {renaming?.id !== id && !managedReason && <button type="button" data-rename-trigger={id} className="icon-button" aria-label={t("세션 이름 변경")} title={t("세션 이름 변경")} disabled={busy || !!managedReason}
+              onClick={() => { if (!managedReason) setRenaming({ id, value: selected.name }); }}><Icon name="edit"/></button>}
+            <button type="button" className="icon-button" aria-label={t("Finder에서 열기")} title={`${t("Finder에서 열기")} · ${displayPath(selected.cwd, state.home)}`} disabled={busy}
+              onClick={() => { void run({ type: 'session.folder', sessionId: selected.id }); }}><Icon name="folder"/></button>
+            <span className={`tag ${statusTone}`} tabIndex={-1} aria-describedby={`terminal-task-${id}`}>{label(selected)}</span>
+            {(() => {
+              const switchCandidate = switchAccount && !ended(selected) && !selected.archivedAt && selected.state !== 'switching' && !managedReason && !referenced.has(id) && state.terminalGenerations?.[id]
+                ? state.accounts.find(a => a.provider === selected.provider && a.id !== selected.accountId && a.auth === 'connected' && a.subscription && !codexAccessBlockReason(a)) : undefined;
+              return switchAccount && switchCandidate && <Button small icon="switch" disabled={busy} onClick={() => switchAccount(switchCandidate.id, id)}>
+                {t("다른 계정으로 전환")}
+              </Button>;
+            })()}
+            {ended(selected) ? <>
+              <Button small title={restartReason} disabled={busy || !!restartReason}
+                onPointerEnter={preloadTerminal}
+                onFocus={event => { preloadTerminal(); keepReconnectVisible(event.currentTarget); }} onClick={event => {
+                // Move before the button is disabled. Never hand a held Enter to the PTY or refocus on a late reply.
+                if (!event.detail && event.currentTarget === document.activeElement) {
+                  const panel = activePanel.current;
+                  panel?.querySelector<HTMLElement>(':scope > [role=group]')?.focus({ preventScroll: true });
+                  panel?.scrollIntoView({ block: 'start', inline: 'nearest' });
+                }
+                void run({ type: 'session.restart', id });
+              }}>{t("재접속")}</Button>
+              {metadata}
+            </> : <Button small danger disabled={busy} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("세션을 종료할까요?"), message: t("실행 중인 작업이 중단됩니다. 제공자에 저장된 대화는 보존됩니다."), command: { type: 'session.stop', id } })}>{t("종료")}</Button>}
+            {resumeId && <div className="terminal-resume">
+              <Button small title={managedReason} disabled={busy || !!managedReason}
+                aria-describedby={`resume-help-${id}`} onClick={() => {
+                  void act({ type: 'terminal.copyCommand', id: selected.accountId, resume: true, sourceId: selected.accountId, nativeId: resumeId },
+                    t("이 계정의 원본 대화를 이어가는 명령을 복사했습니다. 외부 터미널에 붙여넣으세요."), true)
+                    .catch(failure => setError(failure instanceof Error ? failure.message : t("명령을 복사하지 못했습니다.")));
+                }}>{t("원본 대화 이어가기 명령 복사")}</Button>
+              <p id={`resume-help-${id}`} className="form-help">{t("현재 계정 폴더의 이 대화를 지정합니다. 앱 작업과 새 CLI 기본 계정은 바뀌지 않습니다.")}</p>
+            </div>}
+          </div>
+          {ended(selected) && !managedReason && (restartReason || manageReason) && <p className="form-help terminal-error">{restartReason || manageReason}</p>}
+          {selected.error && <div className="inline-error terminal-error" role="alert">
+            <p>{displayMessage(selected.error)}</p>
+            {account && <div className="detail-toolbar">
+              <Button small onClick={() => details(account.id)}>{t("계정 상세 열기")}</Button>
+              {ended(selected) && state.terminalGenerations?.[id] === undefined && !pending.has(id) &&
+                <Button small title={managedReason || displayMessage(workStartReason(account, state.cli))} disabled={busy || !!managedReason || !!workStartReason(account, state.cli)}
+                  onPointerEnter={preloadTerminal} onFocus={preloadTerminal}
+                  onClick={() => launch(account.id, selected.cwd)}>{t("새 세션 시작")}</Button>}
+            </div>}
+          </div>}
+        <TerminalLoader key={selected.id} id={selected.id} describedBy={`terminal-task-${id}`} generation={state.terminalGenerations?.[id]} writable={writable} themeKey={state.appearance.digest} screenReaderMode={screenReaderMode} reportInputError={setError}/>
+        <div className="terminal-footer"><Icon name="terminal"/><span>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'} · {selected.nativeId ? t("세션 {0}", [selected.nativeId.slice(0, 8)]) : t("대화 기록을 기다리는 중")}{!writable && <> · {t("읽기 전용 터미널 기록")}</>}</span><TerminalShortcut/></div></>}</div>; })}
+        {!selectedVisible && <div className="quiet-empty"><Icon name="terminal"/><p>{selected ? t("선택한 세션이 현재 필터에 포함되지 않습니다. 터미널은 선택한 작업에 유지됩니다.") : latestActive && activeCount > 0 ? t("실행 중인 작업 {0}개가 있습니다. 목록에서 선택하거나 아래 버튼으로 바로 여세요.", [activeCount]) : t("목록에서 작업을 선택해 주세요.")}</p>{selected ? <Button onClick={() => { revealSelection.current = selected.id; setQuery(''); setView(selected.archivedAt ? 'archived' : 'all'); }}>{t("선택한 작업 보기")}</Button> : latestActive && <Button onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => select(latestActive.id)}>{t("최근 활성 세션 열기")}</Button>}</div>}
+      </div></div>
+    {!managedReason && sessionNotice}
+    {confirmation && <Modal title={confirmation.title} description={<>{displayMessage(confirmation.message)}{confirmation.ids && <> {confirmation.confirmedRemovals === undefined ? t("대상 세션 {0}개", [confirmation.ids.length]) : t("정리 확인 {0}개 · 재시도 대상 {1}개", [confirmation.confirmedRemovals, confirmation.ids.length])}</>}</>} pending={confirmingAction} close={() => { if (!confirming.current) { setModalError(''); setConfirmation(null); } }}>
+      {modalError && <p className="inline-error" role="alert">{displayMessage(modalError)}</p>}
+      <div className="modal-actions">
+        <Button data-initial-focus disabled={confirmingAction} onClick={() => { setModalError(''); setConfirmation(null); }}>{t("취소")}</Button>
+        <Button primary danger icon={confirmingAction ? 'refresh' : undefined} disabled={disabled} aria-busy={confirmingAction || undefined} onClick={event => {
+          // At higher zoom the new button can appear under the opening double-click.
+          if (event.detail <= 1) void confirm();
+        }}>{confirmingAction ? (confirmation.command ? t("진행 중") : t("정리 중…")) : t("확인")}</Button>
+      </div>
+    </Modal>}
+  </>;
+}, (previous, next) => {
+  if (!previous.pageVisible && !next.pageVisible) {
+    return previous.view === next.view && previous.confirmation === next.confirmation && previous.visited === next.visited &&
+      // Discard the previous generation's input even while the workspace is hidden.
+      previous.visited.every(id => previous.state.terminalGenerations?.[id] === next.state.terminalGenerations?.[id]);
+  }
+  return previous.pageVisible === next.pageVisible &&
+    previous.state === next.state &&
+    previous.busy === next.busy &&
+    previous.busySession === next.busySession &&
+    previous.selectedSession === next.selectedSession &&
+    previous.reveal === next.reveal &&
+    previous.guided === next.guided &&
+    previous.screenReaderMode === next.screenReaderMode &&
+    previous.startReason === next.startReason &&
+    previous.launch === next.launch &&
+    previous.switchAccount === next.switchAccount &&
+    previous.view === next.view &&
+    previous.confirmation === next.confirmation &&
+    previous.visited === next.visited;
+});

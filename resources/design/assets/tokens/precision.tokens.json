@@ -1,0 +1,147 @@
+{
+  "$schema": "dev-os-design.variation.v1",
+  "id": "precision",
+  "$description": "Variation P 'Precision' (decision 5.5, 5.8). Character: institutional and evidence-forward — zero decoration, maximum predictability, near-monochrome with one semantic accent, tabular emphasis. Transcribed from the approved decision record sha256 8c4437fd7ebfb0d8b21126c1d1a4e1d9bf0be09930ed45f67bb66321ae54448c; the decision is the only value authority.",
+  "type": {
+    "stacks": {
+      "sans": {
+        "$type": "fontFamily",
+        "$value": ["Public Sans", "Pretendard Variable", "-apple-system", "Segoe UI", "Noto Sans CJK", "sans-serif"]
+      },
+      "mono": {
+        "$type": "fontFamily",
+        "$value": ["Roboto Mono", "ui-monospace", "SFMono-Regular", "Menlo", "Consolas", "monospace"]
+      }
+    },
+    "numerals-default": {
+      "$type": "other",
+      "$value": "tabular",
+      "$description": "font-variant-numeric: tabular-nums on by default in all data regions"
+    },
+    "ramp-px": {
+      "$type": "dimension",
+      "$value": { "micro": 10, "xs": 11, "sm": 12, "base": 14, "lg": 16, "xl": 20, "2xl": 26, "3xl": 34 },
+      "$description": "ratio ~1.15"
+    },
+    "weights": {
+      "$type": "fontWeight",
+      "$value": { "normal": 400, "medium": 500, "strong": 600, "display": 700 }
+    },
+    "display-tracking-em": { "$type": "number", "$value": 0 },
+    "line-heights": {
+      "$type": "number",
+      "$value": { "tight": 1.2, "ui": 1.4, "body": 1.55, "reader": 1.65 }
+    }
+  },
+  "density": {
+    "default": { "$type": "other", "$value": "comfortable" },
+    "clamp-row": {
+      "$type": "other",
+      "$value": {
+        "compact": { "rowPx": 28, "controlPx": 28, "panelPaddingPx": 12 },
+        "comfortable": { "rowPx": 32, "controlPx": 32, "panelPaddingPx": 16 },
+        "spacious": { "rowPx": 36, "controlPx": 36, "panelPaddingPx": 20 }
+      }
+    },
+    "floors": {
+      "$type": "other",
+      "$value": { "rowControlMinPx": 24, "bodyMinEffectivePx": 12 }
+    },
+    "type-changes-with-density": { "$type": "other", "$value": false }
+  },
+  "radius": {
+    "base-px": { "$type": "dimension", "$value": 2 },
+    "scale-px": { "$type": "dimension", "$value": [0, 2, 2, 4, 4, 6, 9999] },
+    "clamp": {
+      "$type": "other",
+      "$value": {
+        "sharpFactor": 0.5,
+        "softFactor": 1.5,
+        "baseRangePx": [1, 6],
+        "roundToNearestPx": true,
+        "exemptSteps": [0, 9999]
+      },
+      "$description": "sharp x0.5, soft x1.5, applied to every step except 0 and 9999, rounded to nearest px; base clamped to [1, 6]px, all steps rescale by the clamped ratio"
+    }
+  },
+  "contrast": {
+    "$type": "other",
+    "$value": { "level": "maximum", "darkBodyMinRatio": 12, "lightBodyMinRatio": 10 },
+    "$description": "maximum — body 12:1 or better in dark, 10:1 or better in light"
+  },
+  "accent-behavior": {
+    "$type": "other",
+    "$value": { "posture": "semantic-only" },
+    "$description": "semantic-only — accent never decorates; it marks exactly the focused or active object. Status and severity are the only other chromatic elements"
+  },
+  "motion": {
+    "durations-ms": {
+      "$type": "duration",
+      "$value": { "instant": 0, "fast": 80, "base": 100, "slow": 140, "slower": 180 }
+    },
+    "easing": {
+      "$type": "cubicBezier",
+      "$value": { "primary": "cubic-bezier(0.2, 0, 0, 1)" },
+      "$description": "No 5.5 table cell pins an easing for Precision; this value is the decision's section-3 adopted standard curve, carried because the resolver emits --dos-ease-primary for every variation"
+    },
+    "transforms": {
+      "$type": "other",
+      "$value": "none",
+      "$description": "opacity and color only, no transforms in any state — this variation behaves as though reduced-motion is always set for transforms"
+    }
+  },
+  "chrome-weight": {
+    "$type": "other",
+    "$value": { "posture": "border-led" },
+    "$description": "1px high-contrast borders, zero shadow except the modal scrim"
+  },
+  "surface": {
+    "$type": "other",
+    "$value": { "treatment": "flat", "elevationFills": 3, "translucency": "never" }
+  },
+  "neutrals": {
+    "$description": "Decision 5.8 Precision table. Tint chroma 0 is locked: monochrome is the character, so neutral-tint resolves to none only.",
+    "tint-chroma": { "$type": "number", "$value": 0 },
+    "tint-locked": { "$type": "other", "$value": "none" },
+    "fills": {
+      "$type": "color",
+      "$value": {
+        "fill-0": { "light": { "L": 1 }, "dark": { "L": 0.11 } },
+        "fill-1": { "light": { "L": 0.97 }, "dark": { "L": 0.14 } },
+        "fill-2": { "light": { "L": 0.94 }, "dark": { "L": 0.17 } }
+      }
+    },
+    "texts": {
+      "$type": "color",
+      "$value": {
+        "text-primary": { "light": { "L": 0.12 }, "dark": { "L": 0.97 } },
+        "text-secondary": { "light": { "L": 0.32 }, "dark": { "L": 0.8 } },
+        "text-muted": { "light": { "L": 0.44 }, "dark": { "L": 0.66 } }
+      }
+    },
+    "borders": {
+      "$type": "color",
+      "$value": {
+        "border-hairline": { "light": { "L": 0.78 }, "dark": { "L": 0.4 } },
+        "border-strong": { "light": { "L": 0.55 }, "dark": { "L": 0.58 } }
+      }
+    }
+  },
+  "elevation": {
+    "$description": "Decision 5.8 Precision elevation table. No shadow anywhere except the modal scrim; popover and dialog separate with a 1px border-strong ring.",
+    "levels": {
+      "$type": "other",
+      "$value": {
+        "0": { "fill": "fill-0", "shadow": { "layers": [] }, "separation": "none" },
+        "1": { "fill": "fill-1", "shadow": { "layers": [] }, "separation": "border-hairline" },
+        "2": { "fill": "fill-1", "shadow": { "layers": [] }, "separation": "border-hairline" },
+        "3": { "fill": "fill-2", "shadow": { "ringRole": "border-strong", "layers": [] }, "separation": "border-strong-ring" },
+        "4": { "fill": "fill-2", "shadow": { "ringRole": "border-strong", "layers": [] }, "separation": "border-strong-ring" }
+      }
+    },
+    "scrim": {
+      "$type": "color",
+      "$value": { "alphaLight": 0.45, "alphaDark": 0.65 }
+    }
+  }
+}

@@ -1,0 +1,106 @@
+{
+  "name": "swapdesk",
+  "version": "0.3.29",
+  "homepage": "https://swapdesk.app",
+  "private": true,
+  "license": "MIT",
+  "description": "Local multi-account workspace for Claude Code and Codex",
+  "type": "module",
+  "main": "dist-electron/main.cjs",
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/quota-colors.mjs && tsc --noEmit && vite build && node scripts/build.mjs && node scripts/release-inputs.mjs --capture",
+    "start": "node scripts/release-inputs.mjs --check-local && electron .",
+    "test": "tsx --test --test-concurrency=4 tests/*.test.ts",
+    "test:ui": "node scripts/ui-smoke.mjs",
+    "test:devices": "node --import tsx scripts/devices-ui-smoke.mjs",
+    "package": "npm run package:from-build",
+    "postinstall": "install-electron && node scripts/patch-picomatch.mjs && node scripts/patch-node-pty.mjs && electron-rebuild -f --build-from-source -w node-pty",
+    "package:from-build": "node scripts/package-from-build.mjs",
+    "test:native:offline": "node scripts/native-offline.mjs",
+    "test:performance": "SWAPDESK_PERFORMANCE_TESTS=1 node --import tsx --test --test-concurrency=1 --test-name-pattern=\"thirty-one real HTTP timeouts|MiB managed resume keeps snapshot\" tests/devices.test.ts tests/conversation-jobs.test.ts",
+    "test:release": "node --test scripts/release-inputs.test.mjs scripts/release-publication.test.mjs scripts/update-release.test.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/bricolage-grotesque": "^5.3.0",
+    "@fontsource-variable/plus-jakarta-sans": "^5.3.0",
+    "@xterm/addon-fit": "^0.10.0",
+    "@xterm/xterm": "^5.5.0",
+    "electron-updater": "6.8.9",
+    "js-yaml": "4.3.2",
+    "node-pty": "1.1.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "smol-toml": "^1.9.0",
+    "undici": "7.30.5",
+    "zod": "4.6.6"
+  },
+  "devDependencies": {
+    "@electron/rebuild": "^4.2.1",
+    "@playwright/test": "1.66.0",
+    "@types/js-yaml": "4.0.9",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.0.0",
+    "@types/react-dom": "^19.0.0",
+    "@vitejs/plugin-react": "^5.0.0",
+    "electron": "45.7.0",
+    "electron-builder": "^26.18.1",
+    "esbuild": "0.28.2",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0",
+    "vite": "8.4.3"
+  },
+  "overrides": {
+    "cross-spawn": "7.1.2",
+    "form-data": "4.0.7",
+    "node-gyp": "13.2.0",
+    "tar": "8.1.8"
+  },
+  "build": {
+    "appId": "app.swapdesk",
+    "productName": "SwapDesk",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json",
+      "LICENSE",
+      "resources/trayTemplate*.png",
+      "!node_modules/{react,react-dom,scheduler,smol-toml,undici,zod}/**/*.{js,cjs,ts,cts}",
+      "!node_modules/@xterm/{xterm,addon-fit}/**/*.{js,css,map,ts}",
+      "!node_modules/@fontsource-variable/{bricolage-grotesque,plus-jakarta-sans}/**/*.{woff2,css,scss,ts}",
+      "!node_modules/node-pty/prebuilds/{win32-*,darwin-x64}",
+      "!node_modules/node-pty/deps/winpty/!(LICENSE)",
+      "!node_modules/node-pty/{src,lib}/{win,windows*,conpty*,shared/conout*,worker/conout*}"
+    ],
+    "asarUnpack": [
+      "node_modules/node-pty/**/*",
+      "dist-electron/native/**/*",
+      "dist-electron/conversation-worker.cjs",
+      "dist-electron/cli-settings-worker.cjs",
+      "dist-electron/usage-worker.cjs",
+      "dist-electron/codex-storage-worker.cjs",
+      "dist-electron/device-cache-worker.cjs",
+      "dist-electron/status-watch-worker.cjs"
+    ],
+    "mac": {
+      "category": "public.app-category.developer-tools",
+      "target": [
+        "dir"
+      ],
+      "identity": "-",
+      "hardenedRuntime": false,
+      "icon": "resources/icon.icns"
+    },
+    "extraResources": [
+      {
+        "from": "resources/design",
+        "to": "design"
+      }
+    ]
+  },
+  "author": "SwapDesk",
+  "packageManager": "npm@12.2.3"
+}

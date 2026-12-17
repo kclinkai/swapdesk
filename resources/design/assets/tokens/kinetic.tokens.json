@@ -1,0 +1,198 @@
+{
+  "$schema": "dev-os-design.variation.v1",
+  "id": "kinetic",
+  "$description": "Variation K 'Kinetic' (decision 5.4, 5.8). Character: a confident consumer product — strong display type, rounded geometry, structural accent, layered translucency, real motion. Transcribed from the approved decision record sha256 8c4437fd7ebfb0d8b21126c1d1a4e1d9bf0be09930ed45f67bb66321ae54448c; the decision is the only value authority.",
+  "type": {
+    "stacks": {
+      "display": {
+        "$type": "fontFamily",
+        "$value": ["Bricolage Grotesque", "Space Grotesk", "Pretendard Variable", "sans-serif"]
+      },
+      "sans": {
+        "$type": "fontFamily",
+        "$value": ["Plus Jakarta Sans", "Pretendard Variable", "-apple-system", "Segoe UI", "Noto Sans CJK", "sans-serif"]
+      },
+      "mono": {
+        "$type": "fontFamily",
+        "$value": ["JetBrains Mono", "ui-monospace", "SFMono-Regular", "Menlo", "monospace"]
+      }
+    },
+    "ramp-px": {
+      "$type": "dimension",
+      "$value": { "micro": 11, "xs": 12, "sm": 13, "base": 15, "lg": 18, "xl": 24, "2xl": 34, "3xl": 48 },
+      "$description": "deliberately wide top-end spread"
+    },
+    "weights": {
+      "$type": "fontWeight",
+      "$value": { "normal": 400, "medium": 500, "strong": 700, "display": 800 }
+    },
+    "display-tracking-em": { "$type": "number", "$value": -0.02 },
+    "line-heights": {
+      "$type": "number",
+      "$value": { "tight": 1.05, "ui": 1.4, "body": 1.55, "reader": 1.65 }
+    }
+  },
+  "density": {
+    "default": { "$type": "other", "$value": "comfortable" },
+    "clamp-row": {
+      "$type": "other",
+      "$value": {
+        "compact": { "rowPx": 32, "controlPx": 32, "panelPaddingPx": 16 },
+        "comfortable": { "rowPx": 36, "controlPx": 36, "panelPaddingPx": 20 },
+        "spacious": { "rowPx": 40, "controlPx": 40, "panelPaddingPx": 24 }
+      }
+    },
+    "floors": {
+      "$type": "other",
+      "$value": { "rowControlMinPx": 24, "bodyMinEffectivePx": 12 }
+    },
+    "type-changes-with-density": { "$type": "other", "$value": false }
+  },
+  "radius": {
+    "base-px": { "$type": "dimension", "$value": 12 },
+    "scale-px": { "$type": "dimension", "$value": [0, 6, 12, 16, 20, 28, 9999] },
+    "clamp": {
+      "$type": "other",
+      "$value": {
+        "sharpFactor": 0.5,
+        "softFactor": 1.5,
+        "baseRangePx": [8, 20],
+        "roundToNearestPx": true,
+        "exemptSteps": [0, 9999]
+      },
+      "$description": "sharp x0.5, soft x1.5, applied to every step except 0 and 9999, rounded to nearest px; base clamped to [8, 20]px (sharp therefore lands at 8, not 6), all steps rescale by the clamped ratio"
+    }
+  },
+  "contrast": {
+    "$type": "other",
+    "$value": { "level": "medium", "enforcedRatio": 4.5 },
+    "$description": "medium — 4.5:1 enforced, accent-on-accent pairs precomputed"
+  },
+  "accent-behavior": {
+    "$type": "other",
+    "$value": { "posture": "structural", "maxAccentFilledRegionsPerView": 1 },
+    "$description": "structural — accent carries navigation state, the primary action, and at most one accent-filled region per view"
+  },
+  "motion": {
+    "durations-ms": {
+      "$type": "duration",
+      "$value": { "instant": 0, "fast": 140, "base": 240, "slow": 380, "slower": 520 }
+    },
+    "easing": {
+      "$type": "cubicBezier",
+      "$value": {
+        "primary": "cubic-bezier(0.2, 0, 0, 1.5)",
+        "entry": "cubic-bezier(0, 0, 0, 1)"
+      },
+      "$description": "primary is the emphasized curve; entry is the decelerate curve"
+    },
+    "stagger": {
+      "$type": "other",
+      "$value": { "maxItems": 3, "perItemMs": 60 },
+      "$description": "staggered reveals capped at 3 items x 60ms"
+    },
+    "transforms": { "$type": "other", "$value": "allowed" }
+  },
+  "chrome-weight": {
+    "$type": "other",
+    "$value": { "posture": "fill-led" },
+    "$description": "separation by background delta plus composed shadow; borders rare"
+  },
+  "surface": {
+    "$type": "other",
+    "$value": {
+      "treatment": "translucent-capable",
+      "elevationFills": 4,
+      "blurPx": 16,
+      "saturate": 1.1,
+      "panelOpacity": 0.84,
+      "opaqueFallback": "mandatory"
+    },
+    "$description": "backdrop-filter: blur(16px) saturate(1.10), panel opacity 84%, with a mandatory opaque fallback; levels 2-3 may render translucent"
+  },
+  "neutrals": {
+    "$description": "Decision 5.8 Kinetic table. L per mode; chroma is tint-chroma at the accent hue when neutral-tint is subtle, 0 when none.",
+    "tint-chroma": { "$type": "number", "$value": 0.006 },
+    "fills": {
+      "$type": "color",
+      "$value": {
+        "fill-0": { "light": { "L": 0.98 }, "dark": { "L": 0.14 } },
+        "fill-1": { "light": { "L": 0.955 }, "dark": { "L": 0.18 } },
+        "fill-2": { "light": { "L": 0.93 }, "dark": { "L": 0.22 } },
+        "fill-3": { "light": { "L": 0.9 }, "dark": { "L": 0.26 } }
+      }
+    },
+    "texts": {
+      "$type": "color",
+      "$value": {
+        "text-primary": { "light": { "L": 0.18 }, "dark": { "L": 0.92 } },
+        "text-secondary": { "light": { "L": 0.38 }, "dark": { "L": 0.75 } },
+        "text-muted": { "light": { "L": 0.48 }, "dark": { "L": 0.65 } }
+      }
+    },
+    "borders": {
+      "$type": "color",
+      "$value": {
+        "border-hairline": { "light": { "L": 0.85 }, "dark": { "L": 0.36 } },
+        "border-strong": { "light": { "L": 0.55 }, "dark": { "L": 0.58 } }
+      }
+    }
+  },
+  "elevation": {
+    "$description": "Decision 5.8 Kinetic elevation table. Level 4 is the level-3 stack plus one wide low layer.",
+    "levels": {
+      "$type": "other",
+      "$value": {
+        "0": { "fill": "fill-0", "shadow": { "layers": [] }, "separation": "none" },
+        "1": {
+          "fill": "fill-1",
+          "shadow": {
+            "layers": [
+              { "x": 0, "y": 1, "blur": 2, "spread": -0.5, "alphaLight": 0.04, "alphaDark": 0.06 },
+              { "x": 0, "y": 1, "blur": 3, "spread": 0, "alphaLight": 0.05, "alphaDark": 0.1 }
+            ]
+          },
+          "separation": "shadow"
+        },
+        "2": {
+          "fill": "fill-2",
+          "shadow": {
+            "layers": [
+              { "x": 0, "y": 6, "blur": 12, "spread": -2, "alphaLight": 0.075, "alphaDark": 0.1 },
+              { "x": 0, "y": 4, "blur": 8, "spread": -2, "alphaLight": 0.075, "alphaDark": 0.15 },
+              { "x": 0, "y": 1, "blur": 2, "spread": 0, "alphaLight": 0.1, "alphaDark": 0.15 }
+            ]
+          },
+          "separation": "shadow"
+        },
+        "3": {
+          "fill": "fill-3",
+          "shadow": {
+            "layers": [
+              { "x": 0, "y": 16, "blur": 48, "spread": -6, "alphaLight": 0.05, "alphaDark": 0.15 },
+              { "x": 0, "y": 6, "blur": 12, "spread": -2, "alphaLight": 0.025, "alphaDark": 0.1 },
+              { "x": 0, "y": 1, "blur": 2.5, "spread": 0, "alphaLight": 0.025, "alphaDark": 0.1 }
+            ]
+          },
+          "separation": "shadow"
+        },
+        "4": {
+          "fill": "fill-3",
+          "shadow": {
+            "layers": [
+              { "x": 0, "y": 16, "blur": 48, "spread": -6, "alphaLight": 0.05, "alphaDark": 0.15 },
+              { "x": 0, "y": 6, "blur": 12, "spread": -2, "alphaLight": 0.025, "alphaDark": 0.1 },
+              { "x": 0, "y": 1, "blur": 2.5, "spread": 0, "alphaLight": 0.025, "alphaDark": 0.1 },
+              { "x": 0, "y": 24, "blur": 64, "spread": -16, "alphaLight": 0.18, "alphaDark": 0.55 }
+            ]
+          },
+          "separation": "shadow"
+        }
+      }
+    },
+    "scrim": {
+      "$type": "color",
+      "$value": { "alphaLight": 0.4, "alphaDark": 0.6 }
+    }
+  }
+}

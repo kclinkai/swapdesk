@@ -1,0 +1,15 @@
+--- a/binding.gyp
++++ b/binding.gyp
+@@ -1,5 +1,12 @@
+ {
+   'target_defaults': {
++    'configurations': {
++      'Release': {
++        'xcode_settings': {
++          'OTHER_LDFLAGS': ['-Wl,-S'],
++        },
++      },
++    },
+     'dependencies': [
+       "<!(node -p \"require('node-addon-api').targets\"):node_addon_api_except",
+     ],

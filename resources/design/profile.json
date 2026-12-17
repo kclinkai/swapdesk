@@ -1,0 +1,93 @@
+{
+  "variation": "kinetic",
+  "axes": {
+    "mode": "dark",
+    "density": "comfortable",
+    "accent-hue": "teal",
+    "radius-scale": "as-designed",
+    "contrast-boost": "off",
+    "type-base-nudge": 0,
+    "motion-scale": "x0.75",
+    "neutral-tint": "none"
+  },
+  "flags": [
+    "tabular-numerals",
+    "reduce-transparency"
+  ],
+  "overlay": {
+    "font": {
+      "display": [
+        "Bricolage Grotesque Variable",
+        "Pretendard Variable",
+        "-apple-system",
+        "Apple SD Gothic Neo",
+        "PingFang SC",
+        "sans-serif"
+      ],
+      "sans": [
+        "Plus Jakarta Sans Variable",
+        "Pretendard Variable",
+        "-apple-system",
+        "Apple SD Gothic Neo",
+        "PingFang SC",
+        "Segoe UI",
+        "Noto Sans CJK",
+        "sans-serif"
+      ]
+    }
+  },
+  "namespaces": [
+    {
+      "namespace": "relay",
+      "roles": [
+        "sidebar-width",
+        "content-width",
+        "card-min",
+        "dialog-width",
+        "terminal-height",
+        "quota-low",
+        "quota-full"
+      ],
+      "icons": [
+        "grid",
+        "users",
+        "terminal",
+        "clock",
+        "ticket",
+        "settings",
+        "plus",
+        "arrow-right",
+        "refresh",
+        "folder",
+        "external",
+        "play",
+        "pause",
+        "close",
+        "chevron",
+        "search",
+        "activity",
+        "check",
+        "alert",
+        "bolt",
+        "link",
+        "bell",
+        "edit",
+        "command",
+        "history",
+        "help",
+        "monitor",
+        "globe",
+        "download",
+        "database",
+        "chart",
+        "copy",
+        "switch",
+        "sliders",
+        "sort",
+        "arrow-up",
+        "arrow-down"
+      ]
+    }
+  ],
+  "spacing-base-unit-px": 4
+}
