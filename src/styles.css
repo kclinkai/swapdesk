@@ -1044,7 +1044,7 @@ details.detail-section + form { margin-top: var(--dos-space-6); padding-top: var
 .dashboard-tools :is(.search-input, .dashboard-search) { flex: 1 1 var(--dos-space-15); max-width: var(--relay-card-min); min-width: min(100%, var(--dos-space-15)); }
 .account-count { color: var(--dos-text-secondary); margin-left: auto; font-size: var(--dos-text-xs); }
 .quota-timezone { margin-left: auto; color: var(--dos-text-secondary); font-weight: var(--dos-weight-normal); font-size: var(--dos-text-xs); }
-.dashboard-filter-options > summary:focus-visible, .dashboard-accounts .quota-scroll:focus-visible { outline: none; box-shadow: var(--dos-focus-ring-shadow); }
+.dashboard-filter-options > summary:focus-visible, .dashboard-accounts .quota-frame:has(> .quota-scroll:focus-visible) { outline: none; box-shadow: var(--dos-focus-ring-shadow); }
 .dashboard-filter-options > summary:hover { color: var(--dos-accent-text); }
 .dashboard-applied { display: flex; align-items: center; flex-wrap: wrap; gap: var(--dos-space-4); margin-bottom: var(--dos-space-4); }
 .dashboard-filter-options[open] + .dashboard-applied { display: none; }
@@ -1429,9 +1429,16 @@ button.analytics-bar:active { background: var(--dos-fill-3); }
 }
 [hidden] { display: none !important; }
 
-/* Scale columns with the table text. Keep the account visible while comparing a wide row. */
+/* Scale columns with the table text. The page is the only vertical scroller: the frame clips the rounded
+   corners without becoming a scroll container, so the column headings stay at the top of the window.
+   The table scrolls sideways only when its columns cannot fit, keeping the account visible. */
+.dashboard-accounts .quota-frame {
+  container-type: inline-size; font-size: var(--dos-text-xs); overflow: clip;
+  border: 1px solid var(--dos-border-hairline); border-radius: var(--dos-radius-sm);
+}
+:root:has(.dashboard-accounts .quota-frame) { scroll-padding-top: max(var(--dos-space-14), calc(6 * var(--dos-text-xs))); }
 .dashboard-accounts .quota-scroll {
-  container-type: inline-size; max-height: 64vh; font-size: var(--dos-text-xs);
+  overflow: visible; border: none; border-radius: var(--dos-radius-none);
   scroll-padding: max(var(--dos-space-14), calc(6 * var(--dos-text-xs))) var(--dos-space-4) var(--dos-space-4) calc(clamp(var(--dos-space-15), 24%, calc(var(--dos-space-15) * 2)) + var(--dos-space-4));
 }
 .dashboard-accounts .quota-table { table-layout: fixed; min-width: 58em; }
@@ -1445,11 +1452,13 @@ button.analytics-bar:active { background: var(--dos-fill-3); }
 .dashboard-accounts .quota-table .quota-column { width: clamp(max(8.5em, calc(var(--dos-space-13) + var(--dos-space-6))), calc(35cqi / 2), calc(var(--dos-space-14) * 2)); }
 .dashboard-accounts .quota-table:has(col:nth-child(8)) .quota-column { width: clamp(max(7.6em, calc(var(--dos-space-13) + var(--dos-space-3))), calc(38.4cqi / 3), calc(var(--dos-space-14) * 2)); }
 @container (width < 60.5em) {
+  .dashboard-accounts .quota-scroll:has(col:nth-child(8)) { overflow-x: auto; }
   .dashboard-accounts .quota-table:has(col:nth-child(8)) thead th:first-child { left: 0; z-index: 2; }
   .dashboard-accounts .quota-table:has(col:nth-child(8)) .table-account-cell { position: sticky; left: 0; z-index: 1; background: var(--dos-fill-1); }
   .dashboard-accounts .quota-table:has(col:nth-child(8)) tr:is(:hover, :focus-within, .weekly-exhausted) .table-account-cell { background: inherit; }
 }
 @container (width < 58em) {
+  .dashboard-accounts .quota-scroll { overflow-x: auto; }
   .dashboard-accounts .quota-table thead th:first-child { left: 0; z-index: 2; }
   .dashboard-accounts .table-account-cell { position: sticky; left: 0; z-index: 1; background: var(--dos-fill-1); }
   .dashboard-accounts tr:is(:hover, :focus-within, .weekly-exhausted) .table-account-cell { background: inherit; }

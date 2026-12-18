@@ -309,6 +309,19 @@ test('the usage worker waits for launch observations before requesting sources a
   }finally{finish();await service.close();}
 });
 
+test('a ledger conversion that outlasts any deadline commits instead of starting over',async t=>{
+  const root=temporary(t),{ledger,rows,version,service}=migrationFixture(root),before=rows(),app=service();
+  t.mock.timers.enable({apis:['setTimeout']});
+  try{
+    const migration=app.prepareLedger()!;
+    // A large ledger converts in one transaction for many minutes. Abandoning it
+    // rolls everything back, and the next request would start the same work again.
+    t.mock.timers.tick(60*60*1000);
+    await migration;
+    assert.equal(version(),6);assert.deepEqual(rows(),before);
+  }finally{t.mock.timers.reset();await app.close();ledger.close();}
+});
+
 test('startup and early analytics commands share a background WAL migration without blocking a snapshot',async t=>{
   const home=temporary(t),root=join(home,'.swapdesk');mkdirSync(root);
   const {ledger,rows,version,peer}=migrationFixture(root),before=rows();

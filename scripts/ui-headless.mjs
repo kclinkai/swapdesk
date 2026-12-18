@@ -2596,19 +2596,22 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await page.keyboard.press('Meta+1');
   const table = page.locator('.dashboard-accounts'), scroll = table.locator('.quota-scroll');
   const dashboardSearch = label(table, '대시보드 계정 검색');
-  const scrollDown = () => scroll.evaluate(node => { node.scrollTop = node.scrollHeight; return node.scrollTop > 0; });
-  await expect(scroll).toHaveJSProperty('scrollTop', 0);
+  const scrollDown = () => page.evaluate(() => { scrollTo(0, document.documentElement.scrollHeight); return scrollY > 0; });
+  const tableTop = () => scroll.evaluate(node => Math.round(node.getBoundingClientRect().top));
   await dashboardSearch.fill('no-match-here');
   await button(table, '전체 계정 보기').press('Enter');
   await expect(dashboardSearch).toHaveValue('');
   await expect(dashboardSearch).toBeFocused();
+  // The page is the only vertical scroller: the table never scrolls inside it and its headings stay at the top of the window.
+  assert.equal(await scroll.evaluate(node => node.scrollHeight - node.clientHeight), 0);
   assert.ok(await scrollDown());
+  assert.ok(await tableTop() < 0);
+  await expect.poll(() => table.locator('thead th').first().evaluate(node => Math.round(node.getBoundingClientRect().top))).toBe(0);
   await dashboardSearch.fill('Separate');
-  await expect(scroll).toHaveJSProperty('scrollTop', 0);
   assert.ok(await scrollDown());
   await button(table, '다음 계정 페이지').click();
   await expect(label(table, '계정 페이지')).toHaveValue('1');
-  await expect(scroll).toHaveJSProperty('scrollTop', 0);
+  await expect.poll(tableTop).toBeGreaterThanOrEqual(0);
   const pageAccount = state.accounts[24];
   const accountRow = table.getByRole('row', { name: /^Separate 25\b/ });
   const cliChoice = accountRow.locator('.cli-select');

@@ -201,7 +201,6 @@ export class AnalyticsService {
   private schemaReady?:LedgerIdentity;
   private migration?:Promise<void>;
   private migrationWorker?:Worker;
-  private migrationTimeoutMs=30000;
   private closeTimeoutMs=15000;
   private quotaWorker?: Worker;
   private quotaStopping?: Promise<void>;
@@ -532,13 +531,13 @@ export class AnalyticsService {
     const migration=new Promise<void>((resolve,reject)=>{
       const worker=new Worker(this.workerPath(),{workerData:{task:'migrate',directory:this.directory,file},resourceLimits:{maxOldGenerationSizeMb:256}});
       this.migrationWorker=worker;
-      let committed=false,settled=false;
-      const finish=(ok:boolean)=>{if(settled)return;settled=true;clearTimeout(timeout);if(ok)resolve();else reject();};
-      const timeout=setTimeout(()=>{committed=false;void this.terminateWorker(worker);finish(false);},this.migrationTimeoutMs);
-      timeout.unref();
+      // No deadline: a large ledger converts in one transaction for many minutes.
+      // Abandoning it rolls everything back, and the next request starts over.
+      // Closing the app still terminates the worker.
+      let committed=false;
       worker.once('message',value=>{committed=value===true;});
       worker.once('error',error=>{committed=false;locked=ledgerBusy(error);});
-      worker.once('exit',code=>{finish(code===0&&committed);});
+      worker.once('exit',code=>{if(code===0&&committed)resolve();else reject();});
     });
     this.migration=migration.then(()=>{
       // A replacement cannot inherit the worker's successful initialization.

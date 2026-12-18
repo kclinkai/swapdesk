@@ -363,7 +363,7 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
         </button>;
       })}
     </div>}
-    {count ? <div className="quota-scroll" ref={scroll} tabIndex={0} role="region" aria-label={t("계정별 사용량과 자동 개시")}
+    {count ? <div className="quota-frame"><div className="quota-scroll" ref={scroll} tabIndex={0} role="region" aria-label={t("계정별 사용량과 자동 개시")}
       onFocus={event => {
         // A button behind the sticky account column is still inside the scrollport.
         if (!event.currentTarget.scrollLeft || !event.target.matches(':focus-visible') || !event.target.closest('td')) return;
@@ -421,7 +421,7 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
         <td role="cell" className="table-weekly" data-label={t("주간")}><Quota window={weekly} now={now} absent={absent} absentTitle={absentTitle} status={quotaStatus} onInspect={() => details(a.id, 'usage')} expectedLabel={t("주간")}/></td>
         {showFable && <td role="cell" className="table-fable" data-label="Fable"><Quota window={fable} now={now} absent={fableAbsent} absentTitle={fableAbsent === absent ? absentTitle : undefined} status={fableAbsent === absent ? quotaStatus : 'unknown'} onInspect={fableAbsent === absent ? () => details(a.id, 'usage') : undefined} expectedLabel="Fable"/></td>}
       </tr>;
-    })}</tbody>)}</table></div> : <div className="quiet-empty"><Icon name="search"/><p>{t("조건에 맞는 계정이 없습니다.")}</p><button className="button small" onClick={() => { resetFilters(); search.current?.focus(); }}>{t("전체 계정 보기")}</button></div>}
+    })}</tbody>)}</table></div></div> : <div className="quiet-empty"><Icon name="search"/><p>{t("조건에 맞는 계정이 없습니다.")}</p><button className="button small" onClick={() => { resetFilters(); search.current?.focus(); }}>{t("전체 계정 보기")}</button></div>}
     <p className="table-caption">{t("계정을 선택하면 설치된 터미널 연동이 다시 켜지고 새 CLI에 적용됩니다. 실행 중인 CLI의 계정은 바뀌지 않습니다.")}</p>
   </section></>;
 });
