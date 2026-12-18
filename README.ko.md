@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="버전 0.3.29" src="https://img.shields.io/badge/version-0.3.29-14b8a6?style=flat-square">
+  <img alt="버전 0.3.31" src="https://img.shields.io/badge/version-0.3.31-14b8a6?style=flat-square">
   <img alt="macOS 13 이상, Apple Silicon" src="https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square&logo=apple">
   <img alt="무료" src="https://img.shields.io/badge/price-Free-16a34a?style=flat-square">
   <a href="LICENSE"><img alt="MIT 라이선스" src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square"></a>
