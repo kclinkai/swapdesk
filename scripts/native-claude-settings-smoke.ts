@@ -62,7 +62,7 @@ function candidates(path = settingsFile) {
     const original = ['--settings', path];
     return {
       original,
-      footer: presentation(a, { unifiedStatusline: true, accountBanner: false }, original, true, runtime, bundleDirectory, overlays).args,
+      footer: presentation(a, [a], { unifiedStatusline: true, accountBanner: false }, original, true, runtime, bundleDirectory, overlays).args,
       relaunch: claudeRelaunchArgs(original, { id, path: transcript }, profile, env, runtime, bundleDirectory, directoryIdentity(profile), overlays, binary),
     };
   } finally { process.chdir(cwd); }
@@ -85,7 +85,7 @@ try {
   }
   for (const args of process.argv.includes('--managed-only') ? [] : [['auto-mode', 'defaults', '--label', 'OwnedNoMatchingRule'], ['daemon', '--help'], ['logs', '--help']]) {
     assert.notEqual(commandKind('claude', args), 'interactive-work');
-    const passed = presentation(a, { unifiedStatusline: true, accountBanner: true }, args, false, runtime, bundleDirectory, overlays);
+    const passed = presentation(a, [a], { unifiedStatusline: true, accountBanner: true }, args, false, runtime, bundleDirectory, overlays);
     assert.deepEqual(passed.args, args); assert.equal(passed.banner, '');
     const original = await invoke(args), candidate = await invoke(passed.args);
     assert.equal(candidate.code, original.code); assert.equal(candidate.stdout, original.stdout); assert.equal(candidate.stderr, original.stderr);
@@ -161,7 +161,7 @@ try {
     const originalBytes = readFileSync(settingsFile), originalMode = statSync(settingsFile).mode;
     const outcomes: { label: string; denials: number; read: boolean; edited: boolean; code: number | null; argv: string[] }[] = [];
     const launches = candidates() as { [key: string]: string[] };
-    if (baseline && tool === 'Read' && anchor === '/' && decision === 'deny') launches.baseline = baseline.presentation(a, { unifiedStatusline: true, accountBanner: false }, launches.original, true, runtime, bundleDirectory).args;
+    if (baseline && tool === 'Read' && anchor === '/' && decision === 'deny') launches.baseline = baseline.presentation(a, [a], { unifiedStatusline: true, accountBanner: false }, launches.original, true, runtime, bundleDirectory).args;
     for (const [label, args] of Object.entries(launches)) {
       requests = 0; toolResult = ''; writeFileSync(target, 'ORIGINAL_SENTINEL');
       const result = await invoke([...nativeArgs, ...args], loopbackEnv); assert.equal(result.code, 0, result.stderr);
@@ -198,7 +198,7 @@ try {
     const original = ['--settings', settingsFile];
     chmodSync(policy, 0o500);
     try {
-      const optional = presentation(a, { unifiedStatusline: true, accountBanner: false }, original, true, runtime, bundleDirectory, overlays).args;
+      const optional = presentation(a, [a], { unifiedStatusline: true, accountBanner: false }, original, true, runtime, bundleDirectory, overlays).args;
       assert.deepEqual(optional, original);
       assert.throws(() => claudeRelaunchArgs(original, { id, path: transcript }, profile, env, runtime, bundleDirectory, directoryIdentity(profile), overlays, binary), /쓰기 가능한/);
       const outcomes: { label: string; denials: number; sentinelRead: boolean; code: number | null }[] = [];

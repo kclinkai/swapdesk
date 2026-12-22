@@ -18,12 +18,12 @@ const result = (vulnerabilities, status = 1) => ({ status, stdout: JSON.stringif
 test('npm audit distinguishes clean, attributed development findings and acquisition failures', () => {
   assert.deepEqual(readNpmAudit(result({}, 0), lock, 'all').findings, []);
   const finding = readNpmAudit(result({ minimatch: issue }), lock, 'all').findings[0];
-  const now = new Date('2026-12-15T00:00:00Z');
-  assert.equal(assessFindings([finding], now)[0].status, 'reviewed-development-exposure');
-  for (const change of [{ development: false }, { version: '10.2.5' }, { id: 'different' }, { severity: 'high' }, { modified: '2026-12-15T00:00:00Z' }]) {
-    assert.equal(assessFindings([{ ...finding, ...change }], now)[0].status, 'needs-review');
+  const now = new Date('2026-12-23T00:00:00Z'), reviewed = { ...finding, asset: 'host-npm', version: '10.2.5' };
+  assert.equal(assessFindings([reviewed], now)[0].status, 'reviewed-development-exposure');
+  for (const change of [{ development: false }, { asset: 'lock' }, { version: '10.2.6' }, { id: 'different' }, { severity: 'high' }, { modified: '2026-12-23T00:00:00Z' }]) {
+    assert.equal(assessFindings([{ ...reviewed, ...change }], now)[0].status, 'needs-review');
   }
-  assert.equal(assessFindings([finding], new Date('2026-12-22T00:00:00Z'))[0].status, 'needs-review');
+  assert.equal(assessFindings([reviewed], new Date('2026-12-30T00:00:00Z'))[0].status, 'needs-review');
   assert.equal(readNpmAudit(result({ minimatch: issue }), lock, 'production').findings[0].development, false);
   for (const bad of [result({}, 1), result({ minimatch: issue }, 0), { status: 1, stdout: '{"error":{"code":"E503"}}' },
     { status: null, stdout: '' }, result({ parent: { name: 'parent', via: ['missing'], nodes: ['node_modules/parent'] } }),
@@ -44,7 +44,7 @@ test('release npm refuses altered tool archives before extraction and leaves an 
   await assert.rejects(prepareReleaseNpm(directory), /integrity mismatch/);
   assert.deepEqual(readdirSync(directory), []);
   const finding = { asset: 'host-npm', name: 'glob', version: '13.0.6', development: true, id: 'GHSA-3g3m-2fjr-6pw4', modified: '2026-11-30T16:00:17.656153Z' };
-  assert.equal(assessFindings([finding], new Date('2026-12-15T00:00:00Z'))[0].status, 'needs-review');
+  assert.equal(assessFindings([finding], new Date('2026-12-23T00:00:00Z'))[0].status, 'needs-review');
 });
 
 test('OSV counts every queried group and exposes the affected lock copies', () => {
@@ -66,7 +66,7 @@ test('vendor checks retain newly relevant advisories and reject partial upstream
   assert.equal(assessNvdRecord(cve, names, upstreams)[0].status, 'needs-review');
   assert.deepEqual(assessNvdRecord({ ...cve, references: [{ url: 'https://github.com/other/undici' }] }, names, upstreams), []);
   const onePage = { startIndex: 0, totalResults: 1, vulnerabilities: [{ cve }] };
-  const run = data => changedNvd({ now: new Date('2026-12-15T00:00:00Z'), names, upstreams,
+  const run = data => changedNvd({ now: new Date('2026-12-23T00:00:00Z'), names, upstreams,
     jsonSource: async () => ({ data, sha256: 'fixture' }), pause: async () => {} });
   assert.equal((await run(onePage)).findings[0].id, cve.id);
   await assert.rejects(run({ ...onePage, totalResults: 2 }));

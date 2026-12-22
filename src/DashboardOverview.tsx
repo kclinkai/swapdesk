@@ -4,7 +4,7 @@ import { accountLabels } from '../shared/account-label';
 import { dashboardAvailability, reservedStarts } from './dashboard-model';
 import { displayMessage, formatShortDateTime, intlLocale, t } from './i18n';
 import { sessionLabel, workMarkers } from './session-label';
-import { accountQuotas, startSummary, useNow } from './AccountUsage';
+import { startSummary, usedUpLimits, useNow } from './AccountUsage';
 import { LaunchTarget, useAccountChoiceFocus } from './LaunchAccounts';
 import { folderAccount } from './folder-account';
 import { switchEntryResolved } from '../shared/switch-operation';
@@ -117,9 +117,7 @@ export const WorkOverview = memo(function WorkOverview({ state, now: explicitNow
   const suggested = current && first;
   const hasActions = !!suggested || showPicker;
   const suggestedAction = suggested && `${t("새 작업")} · ${targetLabel}`;
-  const limits = first && accountQuotas(first, now);
-  const exhausted = limits && [limits.short, limits.weekly].flatMap(w =>
-    w && w.usedPercent >= 100 ? [t("{0} {1} 남음", [displayMessage(w.label), '0%'])] : []).join(' · ') || undefined;
+  const exhausted = first && usedUpLimits(first, now).map(limit => t("{0} {1} 남음", [displayMessage(limit.label), '0%'])).join(' · ') || undefined;
   const notice = exhausted && <span className="work-limit" aria-hidden="true">{exhausted}</span>;
   const blockedName = blocked && (labels.get(blocked.account.id) ?? blocked.account.name);
   const attentionAccount = firstPending ? undefined : blocked && blocked.same > 1 ? t("{0} 외 {1}개", [blockedName!, blocked.same - 1]) : blockedName;

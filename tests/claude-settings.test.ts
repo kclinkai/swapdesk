@@ -105,7 +105,7 @@ test('a settings file SwapDesk refuses to read says why the account status line 
   symlinkSync(file, linked);
   const shown = (path: string) => {
     const overlays = new ClaudeSettingsOverlays(data), args = ['--settings', path];
-    const result = presentation(account(root), { unifiedStatusline: true, accountBanner: false }, args, true, process.execPath, process.cwd(), overlays);
+    const result = presentation(account(root), [], { unifiedStatusline: true, accountBanner: false }, args, true, process.execPath, process.cwd(), overlays);
     assert.deepEqual(result.args, args);
     return overlays.warnings;
   };

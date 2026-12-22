@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Account, Organization, Settings, Usage } from '../shared/types';
@@ -108,6 +108,19 @@ function claudeLoginStamp(account: Pick<Account, 'provider' | 'directory'>, read
   const keychain = process.platform === 'darwin' ? readKeychain(claudeKeychainService(account)) : 'missing';
   return keychain && `${file ? `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}` : 'missing'}|${keychain}`;
 }
+function claudeConfigFile(account: Pick<Account, 'provider' | 'directory'>) {
+  return join(usesDefaultClaudeProfile(account) ? dirname(resolve(account.directory)) : account.directory, '.claude.json');
+}
+/** Everything `claude auth status` answers from: the stored login, the account details beside it, and the settings, which can name an API key instead. */
+function claudeAnswerStamp(account: Pick<Account, 'provider' | 'directory'>, readLogin: () => string | null) {
+  try {
+    const login = readLogin(), config = claudeConfigFile(account);
+    if (!login) return null;
+    const details = existsSync(config) ? JSON.parse(readFileSync(config, 'utf8')).oauthAccount : undefined;
+    const settings = statSync(join(account.directory, 'settings.json'), { bigint: true, throwIfNoEntry: false });
+    return JSON.stringify([login, details, settings && `${settings.dev}:${settings.ino}:${settings.size}:${settings.mtimeNs}:${settings.ctimeNs}`]);
+  } catch { return null; } // Claude Code can be writing these files, or they cannot be read. It is asked again then.
+}
 
 export function accountCredentialStamp(
   account: Pick<Account, 'provider' | 'directory'>,
@@ -116,8 +129,7 @@ export function accountCredentialStamp(
   const dirStat = lstatSync(account.directory, { bigint: true, throwIfNoEntry: false });
   if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink()) return null;
   if (account.provider === 'claude') {
-    const configDir = usesDefaultClaudeProfile(account) ? dirname(resolve(account.directory)) : account.directory;
-    const config = stampCredentialFile(join(configDir, '.claude.json'), { allowStatOnlyOverLimit: true }), login = config && claudeLoginStamp(account, readKeychain);
+    const config = stampCredentialFile(claudeConfigFile(account), { allowStatOnlyOverLimit: true }), login = config && claudeLoginStamp(account, readKeychain);
     if (!login || login === 'missing|missing') return null;
     return `claude|${dirStat.dev}:${dirStat.ino}|${login}|${config.stamp}`;
   }
@@ -240,6 +252,7 @@ function providerReadError(error: unknown, context?: 'pending-reconnect') {
 export class Providers {
   private startUsage = new WeakMap<Account, { at: number; usage: Usage }>();
   private connectedLogins = new WeakMap<Account, string | null>();
+  private confirmedLogins = new WeakMap<Account, string | null>();
   private usageRequests = new Map<string, Promise<Usage>>();
   private executionIdentityCache = new Map<string, CachedExecutionIdentity>();
   readonly scope: ChildScope;
@@ -323,6 +336,7 @@ export class Providers {
     }
     options?.onBinary?.(binary);
     const env = accountEnv(account, binary, this.home, options?.env);
+    const login = preStamp && preStamp.split('|').slice(2, 4).join('|'), answer = claudeAnswerStamp(account, () => login);
     const read = async () => {
       this.scope.assertOpen(); options?.signal?.throwIfAborted(); this.verify(account);
       const result = await run(binary, ['auth', 'status', '--json'], env, { cwd: account.directory, scope: this.scope, completeStdoutBytes: 2 * 1024 * 1024, signal: options?.signal }).catch(async error => {
@@ -345,15 +359,16 @@ export class Providers {
       let identity = await read();
       if (!identity.connected) identity = await read();
       if (identity.connected) {
-        this.connectedLogins.set(account, preStamp && preStamp.split('|').slice(2, 4).join('|'));
+        this.connectedLogins.set(account, login);
+        this.confirmedLogins.set(account, !options?.env && identity.subscription && identityCompatible(account, identity) ? answer : null);
         this.recordExecutionIdentity(account, preStamp, this.binaryPathStamp(binary), identity);
         return identity;
       }
       if (options?.reportedOnly) return identity;
       // Claude also reports loggedIn:false when it cannot read its login. If the login that
       // last worked is still stored unchanged, keep the connection instead of a sign-out.
-      const login = claudeLoginStamp(account, this.keychainStamp);
-      if (!login || login === this.connectedLogins.get(account))
+      const stored = claudeLoginStamp(account, this.keychainStamp);
+      if (!stored || stored === this.connectedLogins.get(account))
         throw new ClaudeIdentityUnavailableError('Claude 인증 저장소를 확인하지 못했습니다. 기존 연결을 보존했습니다. 키체인 접근 상태를 확인한 뒤 다시 조회하세요.', true);
       this.executionIdentityCache.delete(account.id);
       return identity;
@@ -361,6 +376,11 @@ export class Providers {
       this.executionIdentityCache.delete(account.id);
       throw error;
     }
+  }
+  /** Claude Code confirmed the login of this account, and nothing it answers from has changed since. */
+  loginConfirmed(account: Account) {
+    const confirmed = this.confirmedLogins.get(account);
+    return !!confirmed && confirmed === claudeAnswerStamp(account, () => claudeLoginStamp(account, this.keychainStamp));
   }
   async readRebindIdentity(account: Account, applying = false): Promise<ProviderIdentity & { workspaceId?: string | null; usage?: Usage }> {
     if (account.provider === 'claude') return this.identity(account);
@@ -608,7 +628,7 @@ export class Providers {
       } finally { rmSync(cwd, { recursive: true, force: true }); }
     }
     this.scope.assertOpen(); this.verify(account);
-    assertExpectedIdentity(expected, await this.identity(account));
+    if (!usage || !this.loginConfirmed(account)) assertExpectedIdentity(expected, await this.identity(account));
     if (!usage) throw new ProviderReadUnavailableError('Claude Code가 지금 사용 한도를 알려 주지 않았습니다. 인터넷 연결을 확인하고 잠시 후 다시 조회하세요. 계속되면 이 계정으로 다시 로그인하세요.', true);
     return usage;
   }

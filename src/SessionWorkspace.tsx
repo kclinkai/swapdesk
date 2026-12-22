@@ -2,16 +2,18 @@ import { createPortal } from 'react-dom';
 import { managedWorkReason } from '../shared/settings-availability';
 import { backgroundJobs } from '../shared/background-work';
 import { displayPath } from './display-path';
-import { t, displayMessage, formatLastUsed, formatShortDateTime, intlLocale, useLocale } from './i18n';
+import { usedUpLimits, useNow } from './AccountUsage';
+import { t, displayMessage, formatCompactResetTime, formatLastUsed, formatShortDateTime, intlLocale, useLocale } from './i18n';
 import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Command, ManagedSession, Snapshot } from '../shared/types';
+import type { Account, Command, ManagedSession, Snapshot } from '../shared/types';
 import { Button } from './Button';
+import { DistinctText, distinctFrom } from './DistinctText';
 import { ConflictAction } from './ConflictAction';
 import { Icon, ProviderMark } from './icons';
 import { LoginSession } from './LoginSession';
 import { Modal } from './Modal';
 import { focusTerminal, loadTerminal, TerminalLoader, TerminalShortcut } from './TerminalLoader';
-import { accountFolderHint, accountLabels } from '../shared/account-label';
+import { accountFolderHint, accountLabels, accountOrganization } from '../shared/account-label';
 import { reconcileTerminalInputs } from './terminal-input';
 import { switchReferences } from '../shared/switch-operation';
 import { lastUsed, newestFirst, sessionDisplayName, sessionLabel as label, shownState, workIdMatcher, workMarkerIds } from './session-label';
@@ -48,14 +50,19 @@ export function reconcileSessionConfirmation(current: SessionConfirmation, eligi
 
 type SessionView = 'work' | 'all' | 'archived';
 
-function sessionSearchText(accountsById: ReadonlyMap<string, Snapshot['accounts'][number]>, labels: ReadonlyMap<string, string>, waiting?: readonly string[]) {
+const serviceName = (session: ManagedSession) => session.provider === 'claude' ? 'Claude Code' : 'Codex';
+// A row of finished work shows when it was last used instead of its state.
+const shownDate = (session: ManagedSession, now: number) => session.kind === 'work' && session.state === 'stopped' ? formatLastUsed(lastUsed(session), now) : undefined;
+
+/** Search finds work by every phrase on its row, and by the full folder path. */
+export function sessionSearchText(accountsById: ReadonlyMap<string, Snapshot['accounts'][number]>, labels: ReadonlyMap<string, string>, home: string, now: number, waiting?: readonly string[]) {
   const statuses = new Map<string, string>();
   return (session: ManagedSession) => {
     const account = accountsById.get(session.accountId);
     const state = session.kind === 'login' && session.loginState ? 'login:' + session.loginState : shownState(session, waiting);
     if (!statuses.has(state)) statuses.set(state, label(session, waiting));
     const identity = labels.get(session.accountId);
-    return [sessionDisplayName(session), session.cwd, account?.name, account?.email, session.provider, statuses.get(state), identity !== account?.name ? identity : ''].join(' ').normalize('NFKC').toLocaleLowerCase();
+    return [sessionDisplayName(session), session.cwd, displayPath(session.cwd, home), account ? account.name : t("제거된 계정"), account?.email, serviceName(session), shownDate(session, now), statuses.get(state), identity !== account?.name ? identity : ''].join(' ').normalize('NFKC').toLocaleLowerCase();
   };
 }
 
@@ -73,7 +80,7 @@ function canClean(session: ManagedSession, referenced: ReadonlySet<string>) {
 function narrowPending(pending: Set<string>, snapshot: Snapshot, needle: string) {
   const { referenced } = switchReferences(snapshot.switchOperations);
   const matches = matchSession(needle);
-  const text = needle && sessionSearchText(new Map(snapshot.accounts.map(a => [a.id, a])), accountLabels(snapshot.accounts), snapshot.waitingSessions);
+  const text = needle && sessionSearchText(new Map(snapshot.accounts.map(a => [a.id, a])), accountLabels(snapshot.accounts), snapshot.home, Date.now(), snapshot.waitingSessions);
   const missing = new Set(pending);
   for (const session of snapshot.sessions) {
     if (!missing.has(session.id) || !canClean(session, referenced)) continue;
@@ -146,9 +153,9 @@ function useSessionViewport(virtual: boolean, view: SessionView, needle: string)
   return { list, viewport, measure, measureSelection };
 }
 
-function TerminalReturn({ slot, panel, session, account, home, marker }: {
+function TerminalReturn({ slot, panel, session, account, row, home, marker }: {
   slot: React.RefObject<HTMLSpanElement | null>; panel: React.RefObject<HTMLDivElement | null>;
-  session: ManagedSession; account: string; home: string; marker?: string;
+  session: ManagedSession; account: string; row: { text: string; from?: number }; home: string; marker?: string;
 }) {
   const title = `${session.name} · ${account} · ${displayPath(session.cwd, home)} · ${marker ?? '#' + session.id.slice(-8)}`;
   const [container, setContainer] = useState<HTMLElement | null>(null);
@@ -189,8 +196,18 @@ function TerminalReturn({ slot, panel, session, account, home, marker }: {
       pressed.current = null;
       if (!event.nativeEvent.isComposing && event.currentTarget === document.activeElement) focus();
     }}>
-    <Icon name="terminal"/><span>{t("터미널로 이동")}<small><span>{session.name}</span>·<span>{account}</span></small></span><Icon name="arrow-right"/>
+    <Icon name="terminal"/><span>{t("터미널로 이동")}<small><span>{session.name}</span>·<span><DistinctText {...row}/></span></small></span><Icon name="arrow-right"/>
   </button>, container);
+}
+
+// The clock removes this notice when the limit resets.
+function ReconnectLimit({ id, account }: { id: string; account: Account }) {
+  const limits = usedUpLimits(account, useNow());
+  if (!limits.length) return null;
+  const resets = limits.flatMap(({ label, resetsAt }) => resetsAt === null ? [] : [t("{0} 리셋: {1}{2}", [displayMessage(label), formatCompactResetTime(resetsAt), ''])]);
+  return <div className="terminal-error"><p className="form-help" id={id}>
+    {t("{0} 한도가 소진된 계정입니다. 재접속해도 리셋 전에는 응답을 받지 못합니다.", [limits.map(limit => displayMessage(limit.label)).join(' · ')])}{resets.length > 0 && <><br/>{resets.join(' · ')}</>}
+  </p></div>;
 }
 
 type WorkspaceProps = {
@@ -313,9 +330,22 @@ const WorkspaceContent = memo(function WorkspaceContent({
   }, [state.sessions]);
   const accountsById = useMemo(() => new Map(state.accounts.map(account => [account.id, account])), [state.accounts]);
   const labels = useMemo(() => accountLabels(state.accounts), [state.accounts]);
-  // Only resolve visible duplicate profiles. Usage-only refreshes keep the same folder hints.
-  const folderKeys = useMemo(() => JSON.stringify(state.accounts.map(a => [a.id, a.provider, a.name, a.directory])), [state.accounts]);
-  const folderHints = useMemo(() => new Map<string, string | undefined>(), [folderKeys]);
+  // Only resolve visible accounts. Usage-only refreshes keep the same names.
+  const nameKeys = useMemo(() => JSON.stringify(state.accounts.map(a => [a.id, a.name, labels.get(a.id)])), [state.accounts, labels]);
+  const rowNames = useMemo(() => new Map<string, { text: string; from?: number }>(), [nameKeys]);
+  // The part that differs comes first, because the end of this line is cut off.
+  const rowName = (account: Snapshot['accounts'][number]) => {
+    let row = rowNames.get(account.id);
+    if (!row) {
+      const repeated = labels.get(account.id) !== account.name, provider = account.provider === 'claude' ? 'Claude Code' : 'Codex';
+      const folder = repeated && accountFolderHint(account, state.accounts);
+      const start = [repeated && (folder || provider), folder && accountOrganization(account, state.accounts)].filter(Boolean).map(part => `${part} · `).join('');
+      const from = folder ? undefined : distinctFrom(account.name, state.accounts.map(other => other.name));
+      row = { text: start + account.name + (folder ? ` · ${provider}` : ''), from: from && start.length + from };
+      rowNames.set(account.id, row);
+    }
+    return row;
+  };
   const { pending, referenced } = useMemo(() => switchReferences(state.switchOperations), [state.switchOperations]);
   const mountedIds = mountedSessionIds(selectedSession, visited, sessionsById, state.terminalGenerations);
   useEffect(() => {
@@ -376,7 +406,7 @@ const WorkspaceContent = memo(function WorkspaceContent({
     }
   };
   const picking = useRef(false);
-  const chooseFolder = async ({ id, cwd: from }: ManagedSession, canRestart: boolean) => {
+  const chooseFolder = async ({ id, cwd: from }: ManagedSession, canRestart: boolean, interrupted: boolean) => {
     if (picking.current) return;
     picking.current = true;
     const screen = shown.current;
@@ -390,7 +420,9 @@ const WorkspaceContent = memo(function WorkspaceContent({
         command: { type: 'session.restart', id, cwd: folders.to }, folders,
       } : {
         title: t("프로젝트 폴더를 새 위치로 바꿀까요?"),
-        message: t("지금은 이 계정에서 재접속할 수 없어 폴더만 바꿉니다. 대화는 그대로 남습니다. 같은 프로젝트가 맞는지 확인하세요. 바꾼 뒤 ‘다른 계정으로 전환’을 누르면 새 위치에서 이어집니다."),
+        message: interrupted
+          ? t("계정 전환이 끝나지 않아 폴더만 바꿉니다. 대화는 그대로 남습니다. 같은 프로젝트가 맞는지 확인하세요. 바꾼 뒤 작업 전환 기록에서 계정을 고르면 새 위치에서 이어집니다.")
+          : t("지금은 이 계정에서 재접속할 수 없어 폴더만 바꿉니다. 대화는 그대로 남습니다. 같은 프로젝트가 맞는지 확인하세요. 바꾼 뒤 ‘다른 계정으로 전환’을 누르면 새 위치에서 이어집니다."),
         command: { type: 'session.relocate', id, cwd: folders.to }, folders,
       });
     } catch (failure) {
@@ -433,12 +465,14 @@ const WorkspaceContent = memo(function WorkspaceContent({
   const searchAccounts = useMemo(() => retainIndex ? JSON.stringify(state.accounts.map(a => [a.id, labels.get(a.id), a.email])) : '', [retainIndex, state.accounts, labels]);
   // Session deltas replace changed objects and retain untouched archive entries.
   const waitingWork = retainIndex ? state.waitingSessions?.join() : undefined;
-  const indexed = useMemo(() => ({ entries: new WeakMap<ManagedSession, string>() }), [locale, searchAccounts, waitingWork]);
+  // The date on a row changes its form at midnight.
+  const today = new Date(now).toDateString();
+  const indexed = useMemo(() => ({ entries: new WeakMap<ManagedSession, string>() }), [locale, searchAccounts, waitingWork, state.home, today]);
   // A previous render can still hold this cache after the list is hidden.
   useEffect(() => () => { indexed.entries = new WeakMap(); }, [indexed]);
   const terms = useMemo(() => {
     if (!searching) return;
-    const text = sessionSearchText(accountsById, labels, state.waitingSessions);
+    const text = sessionSearchText(accountsById, labels, state.home, now, state.waitingSessions);
     return rows.map(session => {
       const cached = indexed.entries.get(session);
       if (cached !== undefined) return cached;
@@ -462,6 +496,11 @@ const WorkspaceContent = memo(function WorkspaceContent({
   const selected = selectedSession ? sessionsById.get(selectedSession) : undefined;
   const selectedIndex = useMemo(() => selected ? visible.indexOf(selected) : -1, [visible, selected]);
   const selectedVisible = selectedIndex >= 0;
+  // Tab enters the list at one row. The arrow keys, Home and End move between rows.
+  const [lastRow, setLastRow] = useState<string>();
+  const mounted = visible.slice(start, end);
+  const tabRow = [lastRow, selectedSession].find(id => id && mounted.some(session => session.id === id))
+    ?? mounted[virtual ? Math.min(Math.max(0, viewport.top - start), mounted.length - 1) : 0]?.id;
   const activePanel = useRef<HTMLDivElement>(null);
   const live = pageVisible && selectedVisible && !guided && !managedReason && !baseBusy && selected?.kind === 'work' &&
     !selected.archivedAt && (selected.state === 'idle' || selected.state === 'busy') && !busySession?.(selected.id) &&
@@ -687,7 +726,7 @@ const WorkspaceContent = memo(function WorkspaceContent({
   </div>;
   return <>
     {actionSlot && activeLabel && selected && <TerminalReturn key={`${selected.id}:${selected.accountId}:${selected.startedAt}:${live}`}
-      slot={actionSlot} panel={activePanel} session={selected} account={activeLabel} home={state.home} marker={markers(selected)}/>}
+      slot={actionSlot} panel={activePanel} session={selected} account={activeLabel} row={rowName(accountsById.get(selected.accountId)!)} home={state.home} marker={markers(selected)}/>}
     {managedReason && sessionNotice}
     <div className="filter-bar"><div className="segmented" role="group" aria-label={t("작업 세션")}>{(['work', 'all', 'archived'] as const).map(value => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)}>{value === 'work' ? t("작업") : value === 'all' ? t("로그인 포함") : t("보관함")}</button>)}</div><label className="search-input"><Icon name="search"/><input ref={search} type="search" aria-label={t("작업 세션 검색")} placeholder={t("작업 이름, 프로젝트, 계정 검색")} value={query}
       onFocus={event => { if (guided && !loginComplete) rememberLoginFocus(event.currentTarget); }} onBlur={() => { loginFocus.current = null; }}
@@ -724,8 +763,9 @@ const WorkspaceContent = memo(function WorkspaceContent({
         return;
       }
       if (!['Home', 'End'].includes(event.key)) return;
-      focusedRow.current = null;
-      const last = event.key === 'End', from = document.activeElement; event.preventDefault();
+      const last = event.key === 'End', from = document.activeElement, index = last ? visible.length - 1 : 0; event.preventDefault();
+      // The row can already have focus, and the arrow keys continue from it.
+      focusedRow.current = { id: visible[index].id, index, virtual };
       list.current.scrollTop = last ? list.current.scrollHeight : 0; measureSelection();
       requestAnimationFrame(() => {
         // Scrolling can unmount the original row. Respect any newer focus choice.
@@ -733,25 +773,22 @@ const WorkspaceContent = memo(function WorkspaceContent({
         const buttons = list.current?.querySelectorAll<HTMLButtonElement>('.session-item');
         buttons?.[last ? buttons.length - 1 : 0]?.focus();
       });
-    }}>{virtual && <div aria-hidden="true" style={{ height: start * viewport.row }}/ >}{visible.slice(start, end).map((session, offset) => {
+    }}>{virtual && <div aria-hidden="true" style={{ height: start * viewport.row }}/ >}{mounted.map((session, offset) => {
       const name = sessionDisplayName(session), status = label(session, state.waitingSessions), path = displayPath(session.cwd, state.home);
       const account = accountsById.get(session.accountId), identity = labels.get(session.accountId);
-      const provider = session.provider === 'claude' ? 'Claude Code' : 'Codex';
+      const provider = serviceName(session);
       const accountName = identity ?? t("제거된 계정");
       const marker = markerFor(session);
-      if (account && identity !== account.name && !folderHints.has(account.id))
-        folderHints.set(account.id, accountFolderHint(account, state.accounts));
-      const folder = folderHints.get(session.accountId);
       const usedAt = lastUsed(session), used = t("마지막 사용 {0}", [formatShortDateTime(usedAt)]);
       const spoken = [name, marker, accountName, (!account || identity === account.name) && provider, status, path].filter(Boolean).join(' · ');
       return <button key={session.id} data-session-id={session.id} title={[name, marker, identity, session.cwd, used].filter(Boolean).join(' · ')} aria-label={spoken} aria-description={`${session.cwd} · ${used}`}
-        className={`session-item ${selectedSession === session.id ? 'selected' : ''}`} aria-pressed={selectedSession === session.id}
-        onFocus={() => { focusedRow.current = { id: session.id, index: start + offset, virtual }; }}
+        className={`session-item ${selectedSession === session.id ? 'selected' : ''}`} aria-pressed={selectedSession === session.id} tabIndex={session.id === tabRow ? 0 : -1}
+        onFocus={() => { focusedRow.current = { id: session.id, index: start + offset, virtual }; setLastRow(session.id); }}
         onBlur={() => { focusedRow.current = null; loginFocus.current = null; }} onClick={() => { loginFocus.current = null; select(session.id); }}>
         <ProviderMark decorative provider={session.provider}/>
         <div>
           <strong>{name}</strong>{marker && <code className="work-id">{marker}</code>}
-          <small className="session-state"><span>{folder && account ? `${folder} · ${account.name} · ${provider}` : accountName}</span> · {session.kind === 'work' && session.state === 'stopped' ? formatLastUsed(usedAt, now) : status}</small><small>{path}</small>
+          <small className="session-state"><span>{account ? <DistinctText {...rowName(account)}/> : accountName}</span> · {shownDate(session, now) ?? status}</small><small><DistinctText text={path} from={path.lastIndexOf('/')}/></small>
         </div>
         <span className={`session-dot ${shownState(session, state.waitingSessions)}`} aria-hidden="true"/>
       </button>;
@@ -768,8 +805,8 @@ const WorkspaceContent = memo(function WorkspaceContent({
         const account = accountsById.get(selected.accountId);
         const busy = baseBusy || !!busySession?.(id) || selected.state === 'switching';
         const manageReason = managedReason || (referenced.has(id) ? t("계정 전환 복구를 먼저 완료하세요.") : undefined);
-        const heldReason = managedReason || (selected.archivedAt ? t("보관된 작업을 복원한 뒤 다시 접속하세요.") :
-          pending.has(id) ? t("계정 전환이 끝나지 않았습니다. 작업 전환 기록에서 이어갈 계정을 고르세요.") : undefined);
+        const folderReason = managedReason || (selected.archivedAt ? t("보관된 작업을 복원한 뒤 다시 접속하세요.") : undefined);
+        const heldReason = folderReason || (pending.has(id) ? t("계정 전환이 끝나지 않았습니다. 작업 전환 기록에서 이어갈 계정을 고르세요.") : undefined);
         const accountReason = displayMessage(workStartReason(account, state.cli)), restartReason = heldReason || accountReason;
         const writable = !ended(selected) && selected.state !== 'switching' && !managedReason;
         const resumeId = account && selected.nativeId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selected.nativeId) ? selected.nativeId : null;
@@ -830,7 +867,7 @@ const WorkspaceContent = memo(function WorkspaceContent({
             {switchWork && !selected.archivedAt && state.accounts.some(a => a.provider === selected.provider && a.id !== selected.accountId) &&
               <Button small icon="switch" title={manageReason} disabled={busy || !!manageReason} onClick={() => switchWork(id)}>{t("다른 계정으로 전환")}</Button>}
             {ended(selected) ? <>
-              <Button small title={restartReason} disabled={busy || !!restartReason}
+              <Button small title={restartReason} aria-describedby={`reconnect-limit-${id}`} disabled={busy || !!restartReason}
                 onPointerEnter={preloadTerminal}
                 onFocus={event => { preloadTerminal(); keepReconnectVisible(event.currentTarget); }} onClick={reconnect}>{t("재접속")}</Button>
               {metadata}
@@ -853,10 +890,11 @@ const WorkspaceContent = memo(function WorkspaceContent({
               title={!account.owned ? t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.") : undefined}
               onClick={() => void run({ type: account.owned ? 'account.login' : 'account.refresh', id: account.id })}>{account.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}</Button>}
           </div>}
+          {ended(selected) && account && !restartReason && <ReconnectLimit id={`reconnect-limit-${id}`} account={account}/>}
           {selected.error && <div className="inline-error terminal-error" role="alert">
             <p>{displayMessage(selected.error)}</p>
             {selected.error === projectUnavailable ? ended(selected) && <div className="detail-toolbar">
-              <Button small icon="folder" title={heldReason} disabled={busy || !!heldReason} onClick={() => void chooseFolder(selected, !accountReason)}>{t("새 위치 고르기")}</Button>
+              <Button small icon="folder" title={folderReason} disabled={busy || !!folderReason} onClick={() => void chooseFolder(selected, !restartReason, pending.has(id))}>{t("새 위치 고르기")}</Button>
             </div> : account && <div className="detail-toolbar">
               <ConflictAction message={selected.error} accountId={account.id}><Button small onClick={() => details(account.id)}>{t("계정 상세 열기")}</Button></ConflictAction>
               {ended(selected) && state.terminalGenerations?.[id] === undefined && !pending.has(id) &&
@@ -869,7 +907,7 @@ const WorkspaceContent = memo(function WorkspaceContent({
           blank={ended(selected) && <>
             <Icon name="terminal"/>
             <p>{t("터미널 화면 기록이 없습니다. 화면 기록은 앱을 종료하면 지워집니다.")}{selected.transcript && <><br/>{t("대화는 남아 있어 재접속하면 이어집니다.")}</>}</p>
-            <Button primary icon="play" title={restartReason} disabled={busy || !!restartReason} onClick={reconnect}>{t("재접속해서 이어가기")}</Button>
+            <Button primary icon="play" title={restartReason} aria-describedby={`reconnect-limit-${id}`} disabled={busy || !!restartReason} onClick={reconnect}>{t("재접속해서 이어가기")}</Button>
           </>}/>
         <div className="terminal-footer"><Icon name="terminal"/><span>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'} · {selected.nativeId ? t("세션 {0}", [selected.nativeId.slice(0, 8)]) : t("대화 기록을 기다리는 중")}{!writable && <> · {t("읽기 전용 터미널 기록")}</>}</span><TerminalShortcut/></div></>}</div>; })}
         {!selectedVisible && <div className="quiet-empty"><Icon name="terminal"/><p>{selected ? (selected.archivedAt ? t("선택한 작업은 보관함에 있습니다. 대화는 그대로 남아 있습니다.") : t("선택한 작업이 지금 목록에 없습니다. 실행 중이면 그대로 계속됩니다.")) : latestActive && activeCount > 0 ? t("실행 중인 작업 {0}개가 있습니다. 목록에서 선택하거나 아래 버튼으로 바로 여세요.", [activeCount]) : t("목록에서 작업을 선택해 주세요.")}</p>{selected ? <Button onClick={() => { revealSelection.current = selected.id; setQuery(''); setView(selected.archivedAt ? 'archived' : 'all'); }}>{t("선택한 작업 보기")}</Button> : latestActive && <Button onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => select(latestActive.id)}>{t("최근 활성 세션 열기")}</Button>}</div>}

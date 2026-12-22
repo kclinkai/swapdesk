@@ -48,17 +48,23 @@ export function useAccountPages<T extends { id: string }>(groups: Group<T>[], fi
     if (initialized.current && scroll.current) scroll.current.scrollTop = 0;
     initialized.current = true;
   }, [index, filters]);
-  const change = (index: number) => {
+  const change = (index: number, below: boolean) => {
     setSelection({ filters, revealId, target, index });
+    // The next page starts at the top of the list, so focus moves to the control there.
+    if (below) {
+      select.current?.focus({ preventScroll: true });
+      select.current?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
     if (index === 0 || index === last) select.current?.focus({ preventScroll: true });
     if (scroll.current && scroll.current.getBoundingClientRect().top < 0) scroll.current.scrollIntoView({ block: 'start' });
   };
-  const pager = last > 0 && <div className="account-pages">
-    <button type="button" className="icon-button" aria-label={labels?.previous ?? t("이전 계정 페이지")} title={labels?.previous ?? t("이전 계정 페이지")} disabled={index === 0} onClick={() => change(index - 1)}><Icon name="chevron"/></button>
-    <select ref={select} aria-label={labels?.page ?? t("계정 페이지")} value={index} onChange={event => change(Number(event.currentTarget.value))}>
+  const controls = (below: boolean) => last > 0 && <div className="account-pages">
+    <button type="button" className="icon-button" aria-label={labels?.previous ?? t("이전 계정 페이지")} title={labels?.previous ?? t("이전 계정 페이지")} disabled={index === 0} onClick={() => change(index - 1, below)}><Icon name="chevron"/></button>
+    <select ref={below ? undefined : select} aria-label={labels?.page ?? t("계정 페이지")} value={index} onChange={event => change(Number(event.currentTarget.value), below)}>
       {pages.map(({ start, end }, i) => <option key={i} value={i}>{start + 1}–{end} / {pages[last].end}</option>)}
     </select>
-    <button type="button" className="icon-button" aria-label={labels?.next ?? t("다음 계정 페이지")} title={labels?.next ?? t("다음 계정 페이지")} disabled={index === last} onClick={() => change(index + 1)}><Icon name="chevron"/></button>
+    <button type="button" className="icon-button" aria-label={labels?.next ?? t("다음 계정 페이지")} title={labels?.next ?? t("다음 계정 페이지")} disabled={index === last} onClick={() => change(index + 1, below)}><Icon name="chevron"/></button>
   </div>;
-  return { groups: pages[index].groups, count: pages[last].end, pager, scroll };
+  return { groups: pages[index].groups, count: pages[last].end, pager: controls(false), pagerBelow: controls(true), scroll };
 }

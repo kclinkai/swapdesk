@@ -2,6 +2,7 @@ import { formatFullDateTime, t, displayMessage, useLocale } from './i18n';
 import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Command, Snapshot } from '../shared/types';
 import type { DevicesSnapshot } from '../shared/devices';
+import { useActionFocus } from './action-focus';
 import { Button } from './Button';
 import { Icon } from './icons';
 
@@ -70,7 +71,8 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
   const same = (first: Draft, second: Draft) => first.enabled === second.enabled && first.name === second.name && first.address === second.address && first.port === second.port;
   const initial = { ...tuple(data), address: data.address || data.addresses[0] || '' };
   const [disconnecting, setDisconnecting] = useState<string>(), disconnectTrigger = useRef<HTMLButtonElement>(null);
-  const [draft, setDraft] = useState(initial), [baseline, setBaseline] = useState(initial), [saving, setSaving] = useState(false), [error, setError] = useState('');
+  const [draft, setDraft] = useState(initial), [baseline, setBaseline] = useState(initial), [saving, setSaving] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
+  const holdFocus = useActionFocus(saving);
   const current = useRef(draft), saved = useRef(baseline), editing = useRef(false), submitting = useRef(false), request = useRef(0), observedRevision = useRef(0);
   const stamp = (value: DevicesSnapshot) => JSON.stringify([value.id, tuple(value)]);
   const [conflict, setConflict] = useState(false), nameInput = useRef<HTMLInputElement>(null);
@@ -108,7 +110,7 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
   useEffect(() => () => { request.current++; }, []);
   const edit = (next: Partial<Draft>) => {
     current.current = { ...current.current, ...next }; editing.current = !same(current.current, saved.current);
-    setDraft(current.current); if (!editing.current) setConflict(false); setError('');
+    setDraft(current.current); if (!editing.current) setConflict(false); setError(''); setNotice('');
   };
   const cancel = () => {
     current.current = saved.current; editing.current = false; setDraft(saved.current); setConflict(false); setError('');
@@ -177,16 +179,16 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
     }
     const submitted = { ...current.current, name: trimmedName }, owner = ++request.current;
     const observed = observedRevision.current;
-    submitting.current = true; setSaving(true); setError('');
+    holdFocus(); submitting.current = true; setSaving(true); setError(''); setNotice('');
     try {
-      const snapshot = await act({ type: 'devices.configure', ...submitted, port: parsedPort }, t("기기 연결 설정을 저장했습니다."), true) as Snapshot | undefined;
+      const snapshot = await act({ type: 'devices.configure', ...submitted, port: parsedPort }, undefined, true) as Snapshot | undefined;
       if (request.current !== owner) return;
       if (observedRevision.current === observed && snapshot?.devices) {
         saved.current = { ...tuple(snapshot.devices), address: snapshot.devices.address || snapshot.devices.addresses[0] || '' };
         savedTuple.current = stamp(snapshot.devices);
       }
       current.current = saved.current; editing.current = false;
-      setBaseline(saved.current); setDraft(saved.current); setConflict(false);
+      setBaseline(saved.current); setDraft(saved.current); setConflict(false); setNotice(t("기기 연결 설정을 저장했습니다."));
     } catch (failure) { if (request.current === owner) setError((failure as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '')); }
     finally { if (request.current === owner) { submitting.current = false; setSaving(false); } }
   }
@@ -207,7 +209,7 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
       {conflict && !saving && <p className="inline-error" role="alert">{t("편집 중인 설정이 다른 작업에서 변경됐습니다. 편집 취소로 최신 설정을 가져온 뒤 다시 설정하세요.")}</p>}
       {error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}
       <div className="device-actions" style={{ justifyContent: 'space-between' }}>
-        <span id="device-config-status" className={data.error ? 'inline-error' : 'form-help'} role="status">{data.error ? displayMessage(data.error) : (data.listening ? t("연결 대기 중 · {0}:{1}", [deviceHost(data.address), data.port]) : t("기기 공유 꺼짐"))}</span>
+        <span id="device-config-status" className={data.error ? 'inline-error' : 'form-help'} role="status" data-result tabIndex={-1}>{notice && <>{displayMessage(notice)} </>}{data.error ? displayMessage(data.error) : (data.listening ? t("연결 대기 중 · {0}:{1}", [deviceHost(data.address), data.port]) : t("기기 공유 꺼짐"))}</span>
         <div className="modal-actions" style={{ marginTop: 0 }}>
           {dirty && <Button type="button" disabled={blocked} onClick={cancel}>{t("기기 편집 취소")}</Button>}
           <Button primary type="submit" busy={saving} disabled={blocked || conflict || (!dirty && !needsRecoverySave)} aria-describedby={invalid ? 'device-config-status' : undefined}>{t("기기 설정 저장")}</Button>

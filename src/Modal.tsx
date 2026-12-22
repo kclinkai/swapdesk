@@ -75,7 +75,7 @@ export function Modal({ title, description, children, close, wide, className, ar
     if (!dialog?.open) return;
     if (pending) focusInDialog(dialog, processing.current);
     else if (pending === false && !dialog.contains(document.activeElement))
-      focusInDialog(dialog, dialog.querySelector<HTMLElement>('[data-initial-focus]:enabled'));
+      focusInDialog(dialog, dialog.querySelector<HTMLElement>('[data-result]') ?? dialog.querySelector<HTMLElement>('[data-initial-focus]:enabled'));
   }, [pending]);
   const notice = useContext(OperationNoticeContext), initial = useRef(includeNotice ? 0 : notice?.serial ?? 0);
   const dismissNotice = useContext(OperationNoticeDismissContext);

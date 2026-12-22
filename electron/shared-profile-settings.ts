@@ -1,4 +1,4 @@
-import { checkSettingsSize, decodeProfileSettings, differentSettings, editedApart, permissionKeys, PROFILE_SETTINGS_BYTES, readProfileSettings } from './profile-settings';
+import { checkSettingsSize, decodeProfileSettings, differentSettings, editedApart, formerId, permissionKeys, PROFILE_SETTINGS_BYTES, readProfileSettings } from './profile-settings';
 import { basename, join, dirname, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
@@ -154,6 +154,7 @@ const partOf = (key: string) => key + '.part', noPart = '0'.repeat(64);
 // Marks a setting that the user keeps in one account only.
 const exceptionOf = (key: string) => key + '.local';
 const exceptions = (prior: Record<string, string> = {}) => Object.keys(prior).filter(key => key.endsWith(exceptionOf(''))).map(key => key.slice(0, -exceptionOf('').length));
+const exceptionMarks = (keys: string[]) => Object.fromEntries(keys.map(key => [exceptionOf(key), hookMark(1)]));
 const isMark = (key: string) => key === unreadableKey || key === heldKey || key === separatedKey || key.endsWith(partOf('')) || key.endsWith(exceptionOf(''));
 const lastPart = (prior: Record<string, string>, key: string) => partOf(key) in prior ? prior[partOf(key)] === noPart ? undefined : prior[partOf(key)] : prior[key];
 export const removedCopies = '다른 계정에서 복사된, 인증이 필요한 플러그인 마켓플레이스를 이 계정에서 지웠습니다. 계속 쓰려면 CLI에서 다시 추가하세요.';
@@ -243,8 +244,6 @@ function rebase(prior: Record<string, string>, key: string, digest: string | und
 }
 // Items removed from the shared settings, kept like an account's baseline so that earlier versions can read the ledger.
 const removedId = '00000000-0000-4000-8000-000000000001';
-// What the default account last shared before it was taken off the list. It keeps its folder and can be added again.
-const formerId: Record<Provider, string> = { claude: '00000000-0000-4000-8000-000000000003', codex: '00000000-0000-4000-8000-000000000004' };
 // Tables join by name. A single feature does too, because an import copies only a part of it.
 const tableLevels = (key: string) => key === 'features' ? 2 : 1;
 const itemOf = (table: unknown, name: string) => object(table) && Object.hasOwn(table, name) ? table[name] : undefined;
@@ -260,14 +259,16 @@ function recordRemoved(before: z.infer<typeof baselines>, provider: Provider, ke
   if (Object.keys(removed).length) before[removedId] = removed; else delete before[removedId];
 }
 // An account that joins adds what the shared settings lack. It stops where they have another value or removed the item,
-// and where permissions of both would combine into ones that neither had.
-function joinSettings(provider: Provider, common: Config, own: Config, removed: Record<string, string> = {}, prefersOwn = (_key: string) => false) {
+// and where permissions of both would combine into ones that neither had. A separate account that returns to its folder also
+// stops where it would add something, because it may have kept that for itself.
+function joinSettings(account: Profile, common: Config, own: Config, before: z.infer<typeof baselines>, prefersOwn = (_key: string) => false) {
+  const { provider } = account, removed = before[removedId] ?? {}, returns = account.owned && !!before[formerId(account)];
   const joined = { ...common }, added: { key: string; item: string }[] = [], differing: typeof added = [];
   for (const [key, value] of Object.entries(own)) {
     const join = (id: string, value: unknown, shared: unknown, levels: number): unknown => {
       if (isDeepStrictEqual(value, shared)) return shared;
       const table = levels > 0 && object(value) && (shared === undefined || object(shared));
-      if (Object.hasOwn(removed, provider + ':' + id) || shared !== undefined && !table) {
+      if (Object.hasOwn(removed, provider + ':' + id) || (shared !== undefined || returns) && !table) {
         if (id !== key || !object(value) || Object.keys(value).length) differing.push({ key, item: id });
         return prefersOwn(key) ? value : shared;
       }
@@ -292,7 +293,7 @@ function joinSettings(provider: Provider, common: Config, own: Config, removed: 
 // and folders that only differ in how they are written are the same.
 function ownChoices(account: Profile, home: string, common: Config, selected: Config, before: z.infer<typeof baselines>) {
   const own = { ...selected }, observed = baseline(selected), key = 'sandbox_workspace_write';
-  const former = !account.owned && before[formerId[account.provider]] || {};
+  const former = before[formerId(account)] ?? {};
   for (const name of Object.keys(own)) {
     if (observed[name] !== lastPart(former, name)) continue;
     if (Object.hasOwn(common, name)) own[name] = common[name]; else delete own[name];
@@ -356,6 +357,12 @@ function copiedMarketplaces(value: Config, snapshot: FileSnapshot | null, entry:
   const names = Object.keys(own).filter(name => !object(written) || !Object.hasOwn(written, name));
   return names.length ? { [marketplaces]: pick(own, names) } : {};
 }
+// An empty table and no table are the same choice. An account with only its own items has either.
+function dropEmptyTables(config: Config) {
+  const empty = itemTables.filter(key => object(config[key]) && !Object.keys(config[key]).length);
+  for (const key of empty) delete config[key];
+  return empty.length > 0;
+}
 function load<A extends Profile>(account: A, entry: string, owner: StateFileWriter, verify?: (account: A) => DirectoryIdentity, separated = true) {
   const { path, snapshot } = readProfileSettings(account, entry, owner, verify);
   const original = parseSettings(account.provider, snapshot);
@@ -363,8 +370,7 @@ function load<A extends Profile>(account: A, entry: string, owner: StateFileWrit
   const copied = separated || account.provider !== 'claude' ? {} : copiedMarketplaces(original, snapshot, entry);
   const value = replaceItems(original, copied), own = ownItems(value);
   const shared = project(account.provider, replaceItems(value, own));
-  // An empty table and no table are the same choice. An account with only its own items has either.
-  for (const key of itemTables) if (object(shared[key]) && !Object.keys(shared[key]).length) delete shared[key];
+  dropEmptyTables(shared);
   return { path, snapshot, original, value, own, copied: Object.keys(copied[marketplaces] ?? {}), selected: splitProxy(shared) };
 }
 const preferenceKeys = ['theme', 'editorMode', 'verbose', 'autoCompactEnabled', 'preferredNotifChannel'];
@@ -379,9 +385,11 @@ function readPreferences(account: Profile) {
 }
 type Shared = { state: Ledger; before: z.infer<typeof baselines> };
 type Observed = Pick<ReturnType<typeof load>, 'original' | 'value' | 'own' | 'selected'>;
+// An account that returns still has the exceptions it left.
+const exceptionsOf = ({ before }: Shared, account: Profile) => exceptions(before[account.id] ?? before[formerId(account)]);
 // What an account shares. Its own permissions and exceptions are left out.
-function scoped<T>({ state, before }: Shared, { id, provider }: Profile, values: Record<string, T>) {
-  const shared = state.localPermissions?.includes(id) ? withoutPermissions(provider, values) : values, own = exceptions(before[id]);
+function scoped<T>(ledger: Shared, account: Profile, values: Record<string, T>) {
+  const shared = ledger.state.localPermissions?.includes(account.id) ? withoutPermissions(account.provider, values) : values, own = exceptionsOf(ledger, account);
   return own.length ? without(shared, own) : shared;
 }
 // The hashes an account should have, given the settings it does not share.
@@ -392,7 +400,7 @@ const separated = ({ before }: Shared, { id }: Profile) => !!before[id]?.[separa
 function observe(shared: Shared, account: Profile, current: Observed, common: Config, original: Record<string, string>, hooks: boolean, awaitingPermissions = false) {
   const { provider } = account, prior = shared.before[account.id], actual = scoped(shared, account, current.selected);
   const observed = !awaitingPermissions && isDeepStrictEqual(actual, common) ? original : baseline(actual);
-  const marks: Record<string, string> = Object.fromEntries(exceptions(prior).map(key => [exceptionOf(key), hookMark(1)]));
+  const marks: Record<string, string> = exceptionMarks(exceptionsOf(shared, account));
   let keepHooks = false;
   if (hooks) {
     const count = unreadableHooks(current.value.hooks), known = prior?.[unreadableKey];
@@ -474,7 +482,7 @@ export class SharedProfileSettings {
     if (before[account.id]) return changes.filter(({ elsewhere }) => elsewhere).map(({ key, value }) => ({ key, names: [key], items: entries(key, common[key], value) }));
     const own = ownChoices(account, this.home, common, actual, before), groups = new Map<string, string[]>();
     // Permissions are chosen as a whole, because a mixture could be one that neither side had.
-    for (const { key, item } of joinSettings(provider, common, own, before[removedId]).differing) {
+    for (const { key, item } of joinSettings(account, common, own, before).differing) {
       const group = fields.includes(key) ? 'permissions' : key;
       groups.set(group, [...groups.get(group) ?? [], item]);
     }
@@ -536,12 +544,11 @@ export class SharedProfileSettings {
           rebase(before[id], key, observed[key]); delete before[id][partOf(key)];
         } else {
           const own = without(ownChoices(account, this.home, common, actual, before), [...kept]);
-          const { joined } = joinSettings(provider, common, own, before[removedId], key => chosen(key) === id);
+          const { joined } = joinSettings(account, common, own, before, key => chosen(key) === id);
           const permissions = chosen('permissions') && pick(chosen('permissions') === id ? own : common, fields);
           const next = permissions ? { ...without(joined, fields), ...permissions } : joined;
           for (const key of new Set([...Object.keys(common), ...Object.keys(next)])) if (!isDeepStrictEqual(next[key], common[key])) share(key, next[key]);
-          before[id] = { ...observed, ...marks };
-          if (!account.owned) delete before[formerId[provider]];
+          before[id] = { ...observed, ...marks }; delete before[formerId(account)];
         }
         for (const key of kept) {
           delete before[id][key]; delete before[id][partOf(key)];
@@ -689,7 +696,11 @@ export class SharedProfileSettings {
       if (!isDeepStrictEqual(clean, legacy)) dirty = true;
       before[id] = baseline(splitProxy(clean));
     }
-    const migrate = dirty || separated || Object.keys(state.applied).length > 0;
+    // Earlier versions recorded empty tables.
+    let emptied = false;
+    for (const common of Object.values(state.defaults)) emptied = dropEmptyTables(common) || emptied;
+    for (const prior of Object.values(before)) for (const key of itemTables) if (prior[key] === fingerprint({})) { delete prior[key]; emptied = true; }
+    const migrate = dirty || separated || emptied || Object.keys(state.applied).length > 0;
     if (dirty && original && !inspecting) this.retain('state', writer.file, original);
     state.applied = {};
     const save = () => {
@@ -699,15 +710,27 @@ export class SharedProfileSettings {
     if (migrate && !inspecting) save();
     return { state, before, save };
   }
-  forget({ id, provider, owned }: Pick<Account, 'id' | 'provider' | 'owned'>) {
+  forget(account: Pick<Account, 'id' | 'provider' | 'owned'>) {
+    const { id, owned } = account, former = formerId(account);
     for (const writer of [this.writer, this.preferences]) {
-      const { state, before, save } = this.ledger(writer);
-      if (!before[id] && !state.localPermissions?.includes(id) && !state.sharedNative?.includes(id)) continue;
-      if (!owned && before[id]) before[formerId[provider]] = before[id];
+      const { state, before, save } = this.ledger(writer), prior = before[id], local = state.localPermissions?.includes(id);
+      if (!prior && !local && !state.sharedNative?.includes(id)) continue;
+      // Its folder still has what it kept for itself.
+      if (prior) before[former] = owned ? exceptionMarks(exceptions(prior)) : prior;
       delete before[id];
-      state.localPermissions = state.localPermissions?.filter(candidate => candidate !== id);
+      state.localPermissions = [...state.localPermissions?.filter(candidate => candidate !== id && candidate !== former) ?? [], ...(local ? [former] : [])];
       state.sharedNative = state.sharedNative?.filter(candidate => candidate !== id);
       save();
+    }
+  }
+  // Before an account returns to its folder. Versions through 0.3.32 left no record when they took an account off the list.
+  reclaim(account: Pick<Account, 'id' | 'provider' | 'owned'>) {
+    const former = formerId(account);
+    for (const writer of account.provider === 'claude' ? [this.writer, this.preferences] : [this.writer]) {
+      const { state, before, save } = this.ledger(writer);
+      if (account.owned) before[former] ??= {};
+      if (state.localPermissions?.includes(former)) state.localPermissions.push(account.id);
+      if (before[former]) save();
     }
   }
   localAccounts() {
@@ -792,12 +815,11 @@ export class SharedProfileSettings {
         if (!seed) {
           const latest = { ...common };
           for (const [key, value] of edits) if (value === undefined) delete latest[key]; else latest[key] = value;
-          const { joined, differing } = joinSettings(provider, latest, ownChoices(candidate, this.home, latest, actual, before), before[removedId]);
+          const { joined, differing } = joinSettings(candidate, latest, ownChoices(candidate, this.home, latest, actual, before), before);
           if (differing.length) throw different(differing, current.path);
           for (const [key, value] of Object.entries(joined)) if (!isDeepStrictEqual(value, latest[key])) edits.set(key, value);
         }
-        before[candidate.id] = { ...observed, ...marks }; firstObservation = true;
-        if (!candidate.owned) delete before[formerId[provider]];
+        before[candidate.id] = { ...observed, ...marks }; firstObservation = true; delete before[formerId(candidate)];
         continue;
       }
       for (const { key, value, elsewhere } of changes) {
@@ -888,16 +910,15 @@ export class SharedProfileSettings {
     let firstObservation = false;
     const conflicting = new Set<string>();
     for (const item of profiles) {
-      const { actual, observed, changes } = observe({ state, before }, item.account, item, common, initial, false);
+      const { actual, observed, marks, changes } = observe({ state, before }, item.account, item, common, initial, false);
       if (!before[item.account.id]) {
         if (state.defaults.claude) {
           const latest = { ...common, ...Object.fromEntries(edits) };
-          const { joined, differing } = joinSettings('claude', latest, ownChoices(item.account, this.home, latest, actual, before), before[removedId]);
+          const { joined, differing } = joinSettings(item.account, latest, ownChoices(item.account, this.home, latest, actual, before), before);
           if (differing.length) throw different(differing, item.path);
           for (const [key, value] of Object.entries(joined)) if (value !== undefined && !isDeepStrictEqual(value, common[key])) edits.set(key, value);
         }
-        before[item.account.id] = observed; firstObservation = true;
-        if (!item.account.owned) delete before[formerId.claude];
+        before[item.account.id] = { ...observed, ...marks }; firstObservation = true; delete before[formerId(item.account)];
         continue;
       }
       for (const { key, value, elsewhere } of changes) {

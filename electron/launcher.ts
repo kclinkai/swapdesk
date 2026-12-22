@@ -158,6 +158,7 @@ function tryParseLightweightState(raw: unknown): AppState | undefined {
     if (item.provider !== 'claude' && item.provider !== 'codex') return undefined;
     if (typeof item.name !== 'string' || typeof item.slug !== 'string' || typeof item.directory !== 'string' || typeof item.owned !== 'boolean') return undefined;
     if (!isNullableString(item.email) || !isNullableString(item.identity) || !isNullableString(item.plan)) return undefined;
+    if (item.organization !== undefined && !(isPlainObject(item.organization) && typeof item.organization.id === 'string' && isNullableString(item.organization.name))) return undefined;
     if (typeof item.auth !== 'string' || !AUTH_STATES.has(item.auth) || typeof item.subscription !== 'boolean') return undefined;
     if (!isValidTime(item.createdAt) || (item.renewalAt !== null && !isValidTime(item.renewalAt))) return undefined;
     if (!isPlainObject(item.usage) || !isPlainObject(item.schedule) || !Array.isArray(item.manualCredits)) return undefined;
@@ -418,7 +419,7 @@ async function launch() {
     workspace.reclaimStorage(account);
     const validatedDigest = workspace.settings.validate(account, () => commonSettings!.differing(account));
     if (account.provider === 'codex' && codexArgsModule!.codexConfigOverrides(args).some(override => override.key[0] === 'sqlite_home')) throw new Error('사용자 지정 sqlite_home에서는 Goal 자동 이전을 지원하지 않습니다. 원래 계정에서 재개하세요.');
-    const shared = commonSettings!.prepareShared(state.accounts, account, verify, { version, selectedOnly: true, validatedDigest });
+    const shared = commonSettings!.prepareShared(state.accounts, account, verify, { version, selectedOnly: true, validatedDigest, wait: true });
     firstSharing = shared.firstSharing;
     const ledgerStampAfterShared = pathStamp(cliSettingsFile);
     assertSource();
@@ -525,7 +526,7 @@ async function launch() {
   try {
     overlays?.recover();
     const display = interactive
-      ? (await import('./cli-presentation')).presentation(account, state.settings, launchArgs, true, process.execPath, dirname(config.entry), overlays)
+      ? (await import('./cli-presentation')).presentation(account, state.accounts, state.settings, launchArgs, true, process.execPath, dirname(config.entry), overlays)
       : { args: [...launchArgs], banner: '' };
     if (claudeResume && ordinary) {
       const { claudeRelaunchArgs } = await import('./claude-relaunch');

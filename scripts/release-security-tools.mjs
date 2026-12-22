@@ -6,7 +6,11 @@ import { createRequire } from 'node:module';
 import { delimiter, dirname, join, relative } from 'node:path';
 
 const releaseNpm = { name: 'npm', version: '12.2.3', sha512: 'ovmNRRe76Jvcp1E6iOePQ6H9Zr4XMOrqgfaeGNhtRvP3XSl2Lo/a9C1N5/jRlLLrsqCem/omgGdZHpZ5a6yn1Q==' };
-const releaseGlob = { name: 'glob', version: '13.0.7', sha512: 'wfsFgXQ8A3SEI9XGf7Nl3Y9l7ffSrGh7SUCT7vU/2CzYPep9kjxAn1S40F9OPKxAMGCVl7HtNlJhrCJUeUq83g==' };
+// Patched releases that keep the interface npm's own bundled copies use.
+const bundledReplacements = [
+  { name: 'glob', version: '13.0.7', sha512: 'wfsFgXQ8A3SEI9XGf7Nl3Y9l7ffSrGh7SUCT7vU/2CzYPep9kjxAn1S40F9OPKxAMGCVl7HtNlJhrCJUeUq83g==' },
+  { name: 'tar', version: '7.5.24', sha512: 'to/OxuCk5DeVONcjjODT7aeoRq5NIPPlfPc0tNML+wLlnf6u5BcJz97Uukv3pT3jzorkFhUevylkAiBr+ZmV2w==' },
+];
 
 async function registryArchive({ name, version, sha512 }) {
   const hash = bytes => createHash('sha512').update(bytes).digest('base64');
@@ -28,15 +32,17 @@ export async function prepareReleaseNpm(directory) {
     throw new Error('The release npm archive must match package.json packageManager');
   }
   const npmRoot = join(directory, 'npm'), bin = join(directory, 'bin');
-  const [npmBytes, globBytes] = await Promise.all([registryArchive(releaseNpm), registryArchive(releaseGlob)]);
+  const [npmBytes, ...replacementBytes] = await Promise.all([releaseNpm, ...bundledReplacements].map(registryArchive));
   const extract = (bytes, destination) => {
     mkdirSync(destination);
     execFileSync('/usr/bin/tar', ['-xz', '-f', '-', '--strip-components', '1', '-C', destination], { input: bytes });
   };
   extract(npmBytes, npmRoot);
-  const nestedGlob = join(npmRoot, 'node_modules/glob');
-  rmSync(nestedGlob, { recursive: true });
-  extract(globBytes, nestedGlob);
+  for (const [index, { name }] of bundledReplacements.entries()) {
+    const bundled = join(npmRoot, 'node_modules', name);
+    rmSync(bundled, { recursive: true });
+    extract(replacementBytes[index], bundled);
+  }
   mkdirSync(bin);
   for (const name of ['npm', 'npx']) symlinkSync(join(npmRoot, 'bin', name + '-cli.js'), join(bin, name));
   return bin;

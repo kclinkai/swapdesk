@@ -668,7 +668,7 @@ try {
   await expect.poll(async () => (await snapshot(page)).sessions.find(s => s.id === work.id)?.state).toBe('stopped');
   await page.locator('.session-list button').filter({ has: page.getByText('이전 버전 대화', { exact: true }) }).click();
   await page.getByRole('button', { name: '재접속', exact: true }).click();
-  await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-error')).toContainText('원본 대화를 선택');
+  await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-error[role="alert"]')).toContainText('원본 대화를 선택');
   assert.equal((await snapshot(page)).sessions.find(s => s.id === legacyWork.id).nativeId, legacyWork.nativeId);
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-session-recovery.png' });
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 740));
@@ -744,8 +744,8 @@ try {
   await expect.poll(async () => (await snapshot(page)).notifications.filter(item => !item.dismissed && !item.read).length).toBe(0);
   assert.ok(JSON.parse(readFileSync(stateFile, 'utf8')).notifications.find(item => item.id === accessNotice.id).read);
   await accessItem.getByRole('button', { name: /^계정 확인 · / }).click();
-  const notificationDialog = page.getByRole('dialog', { name: notificationLabel, exact: true });
-  await expect(notificationDialog).toBeVisible(); await expect(notificationPanel).toBeHidden();
+  const notificationDialog = page.getByRole('dialog', { name: 'Personal', exact: true });
+  await expect(notificationDialog).toContainText(`Codex · ${notificationAccount.email}`); await expect(notificationPanel).toBeHidden();
   await expect(notificationDialog.getByRole('status').filter({ hasText: accessNotice.message })).toBeVisible();
   await notificationDialog.getByRole('button', { name: '닫기', exact: true }).click();
   await page.getByRole('button', { name: '알림', exact: true }).click();

@@ -1,13 +1,14 @@
 import { displayPath } from './display-path';
 import { memo, useMemo, useState } from 'react';
 import type { Account, Command, Snapshot } from '../shared/types';
-import { accountLabels } from '../shared/account-label';
+import { accountEmail, accountLabels } from '../shared/account-label';
 import { usageStatus, visibleUsageWindows } from '../shared/usage-status';
 import { codexAccessBlockReason } from '../shared/codex-access';
 import { workStartReason } from '../shared/work-availability';
-import { accountEmail, accountQuotas, authLabel, Meter, startSummary, useNow } from './AccountUsage';
+import { accountQuotas, authLabel, basicUse, Meter, startSummary, useNow } from './AccountUsage';
 import { FableHint } from './DashboardAccounts';
 import { useAccountPages } from './AccountPages';
+import { DistinctText, distinctFrom } from './DistinctText';
 import { Button } from './Button';
 import { resetCredits } from '../shared/reset-credits';
 import { terminalAccountSelection } from './dashboard-model';
@@ -75,16 +76,19 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
     if (sort === 'service') {
       return accounts.slice().sort((a, b) => a.provider.localeCompare(b.provider) || collator.compare(a.name, b.name));
     }
-    const remaining = new Map<string, number>();
+    const used = new Map<string, number>();
     for (const account of accounts) {
-      const { weekly, short } = accountQuotas(account, now);
-      const primary = weekly ?? short;
-      remaining.set(account.id, primary ? Math.max(0, Math.min(100, 100 - primary.usedPercent)) : -1);
+      const { short, weekly } = accountQuotas(account, now);
+      used.set(account.id, basicUse(short, weekly) ?? Infinity);
     }
-    return accounts.slice().sort((a, b) => (remaining.get(b.id) ?? -1) - (remaining.get(a.id) ?? -1) || collator.compare(a.name, b.name));
+    return accounts.slice().sort((a, b) => {
+      const left = used.get(a.id)!, right = used.get(b.id)!;
+      return left === right ? collator.compare(a.name, b.name) : left - right;
+    });
   }, [accounts, sort, now]);
   const labels = useMemo(() => accountLabels(state.accounts), [state.accounts]);
-  const { groups, pager, scroll } = useAccountPages([{ key: "", accounts: sortedAccounts }], `${filters}:${sort}`, onboardingId);
+  const names = useMemo(() => state.accounts.map(account => account.name), [state.accounts]);
+  const { groups, pager, pagerBelow, scroll } = useAccountPages([{ key: "", accounts: sortedAccounts }], `${filters}:${sort}`, onboardingId);
   const refreshing = useMemo(() => new Set(state.refreshingAccountIds), [state.refreshingAccountIds]);
   return <div className="account-list" ref={scroll}>
     {(sortProp === undefined ? accounts.length > 1 || pager : !!pager) && <div className="account-list-bar">
@@ -111,7 +115,10 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
         || (!state.cli[provider].available ? displayMessage(state.cli[provider].reason) || t("CLI 실행 파일을 찾지 못했습니다.") : undefined)
         || (!account.subscription ? t("구독 확인이 필요합니다.") : undefined)
         || (accessReason ? displayMessage(accessReason) : undefined);
+      const switchHint = switchReason || t("다른 계정에서 실행 중인 작업을 이 계정으로 옮깁니다."), selectHint = reason || t("터미널 연동에 사용할 계정 선택");
       const loginBusy = busy || !account.owned && refreshing.has(id);
+      // The same action repeats on every card, so its description names the account.
+      const about = (...notes: (string | undefined)[]) => [label, ...notes].filter(Boolean).join(' · ');
       const loginHint = !connected && (account.owned ? t("로그인 연결이 필요합니다.") : t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 아래 명령으로 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요."));
       const loginCommand = !connected && !account.owned ? defaultLoginCommand(provider, state) : undefined;
       const problem = account.authError ?? account.usage.error;
@@ -132,7 +139,7 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
       return <article key={id} aria-label={label} className={`account-card ${active ? 'is-active' : ''}`}>
         <div className="card-heading"><ProviderMark decorative={account.email == null || label !== name} provider={provider}/>
           <div className="account-identity">
-            <h3 role="heading" aria-level={2} title={label}><button type="button" className="account-card-title" onClick={() => details(id)}>{name}</button></h3><p title={subtitle}>{subtitle}</p>
+            <h3 role="heading" aria-level={2} title={label}><button type="button" className="account-card-title" onClick={() => details(id)}><DistinctText text={name} from={distinctFrom(name, names)}/></button></h3><p title={subtitle}>{subtitle}</p>
             {label !== name && <p className="profile-folder">{path}</p>}
           </div>
           <button className="icon-button" aria-label={t("{0} 설정", [label])} title={t("{0} 설정", [label])} onFocus={rememberSettings} onBlur={rememberSettings} onClick={() => details(id)}><Icon name="settings"/></button>
@@ -145,15 +152,15 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
           {renewal && <span className={`tag ${renewal.tone}`} title={`${t("구독 갱신일 · 수동 기록")} · ${renewal.title}`}><Icon name="clock"/>{renewal.label}</span>}
           {account.plan && <span className="plan-tag">{account.plan}</span>}
         </div>
-        {loginHint && <p className="card-connection-note" id={`card-login-${id}`}><Icon name="link"/><span>{loginHint}{loginCommand && <><br/><code>{loginCommand}</code></>}</span></p>}
+        {loginHint && <p className="card-connection-note"><Icon name="link"/><span>{loginHint}{loginCommand && <><br/><code>{loginCommand}</code></>}</span></p>}
         {connected && <div className="meters">
           {(provider === 'claude' || short) && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} now={now} absent={absent.short} status={quotaStatus}/>}
           <Meter window={weekly} label={displayMessage(weekly?.label) || t("주간")} now={now} absent={absent.weekly} status={quotaStatus}/>
           {provider === 'claude' && <Meter window={fable} label="Fable" labelNode={<FableHint/>} labelTitle={t("Claude 일부 요금제에서 제공되는 추가 한도입니다.")} now={now} absent={absent.fable} status={fableOffered ? quotaStatus : 'unknown'}/>}
         </div>}
         {connected && !short && !weekly && account.usage.updatedAt !== null && <p className="form-help">{t("마지막 사용량 조회: ")}{formatShortDateTime(account.usage.updatedAt)}</p>}
-        {connected && reason && reason !== issue && <p className="form-help" id={`card-start-reason-${id}`}>{reason}</p>}
-        {issue && <p className="inline-error" role="status" id={reason === issue ? `card-start-reason-${id}` : undefined}>{issue}</p>}
+        {connected && reason && reason !== issue && <p className="form-help">{reason}</p>}
+        {issue && <p className="inline-error" role="status">{issue}</p>}
         <div className="card-meta">
           {start?.warning ? <button type="button" className="start-warning" aria-haspopup="dialog" onFocus={rememberSettings} onBlur={rememberSettings} onClick={() => details(id, 'schedule')}
             aria-label={`${startLabel} · ${t("{0} 자동 개시 설정", [label])}`} title={start.hint || displayMessage(schedule.error) || undefined}>
@@ -163,16 +170,16 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
             : account.pendingRedemption ? t("리셋권 결과 확인 필요 · 수동 {0}개", [manualCount])
             : serverCount === null ? t("서버 리셋권 확인 필요 · 수동 {0}개", [manualCount]) : t("서버 리셋권 {0}개 · 수동 메모 {1}개", [serverCount, manualCount])}</span>
           {connected && !active && select && <button type="button" className="text-button card-cli-select" disabled={disabled || !!reason}
-            title={reason || t("터미널 연동에 사용할 계정 선택")} onClick={() => select(account)}>
+            title={selectHint} aria-description={about(selectHint)} onClick={() => select(account)}>
             <Icon name="terminal"/>{t("CLI 기본 계정 선택")}
           </button>}
         </div>
         <div className="card-actions">
           {connected ? <>
-            <Button small className="card-primary-action card-launch" icon="terminal" disabled={disabled || !!reason} title={reason || undefined} aria-describedby={reason ? `card-start-reason-${id}` : undefined} onClick={() => launch(id)}>{t("새 작업")}</Button>
-            <Button small icon="switch" onClick={() => switchTo(id)} disabled={disabled || !!switchReason} title={switchReason || t("다른 계정에서 실행 중인 작업을 이 계정으로 옮깁니다.")}>{t("작업 가져오기")}</Button>
-          </> : <>{loginCommand && <Button small icon="copy" onClick={() => fire({ type: 'clipboard.copy', text: loginCommand }, t("로그인 명령을 복사했습니다. 터미널에 붙여넣으세요."))}>{t("로그인 명령 복사")}</Button>}<Button small primary={!loginBusy} icon={loginBusy ? 'refresh' : 'link'} disabled={!!managedReason}
-            aria-disabled={loginBusy || undefined} aria-busy={loginBusy} aria-describedby={`card-login-${id}`} title={managedReason}
+            <Button small className="card-primary-action card-launch" icon="terminal" disabled={disabled || !!reason} title={reason || undefined} aria-description={about(reason)} onClick={() => launch(id)}>{t("새 작업")}</Button>
+            <Button small icon="switch" onClick={() => switchTo(id)} disabled={disabled || !!switchReason} title={switchHint} aria-description={about(switchHint)}>{t("작업 가져오기")}</Button>
+          </> : <>{loginCommand && <Button small icon="copy" aria-description={about(loginCommand)} onClick={() => fire({ type: 'clipboard.copy', text: loginCommand }, t("로그인 명령을 복사했습니다. 터미널에 붙여넣으세요."))}>{t("로그인 명령 복사")}</Button>}<Button small primary={!loginBusy} icon={loginBusy ? 'refresh' : 'link'} disabled={!!managedReason}
+            aria-disabled={loginBusy || undefined} aria-busy={loginBusy} aria-description={about(loginHint || undefined, loginCommand)} title={managedReason}
             onKeyDown={e => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); }}
             onClick={loginBusy ? undefined : () => fire({ type: account.owned ? 'account.login' : 'account.refresh', id })}>
             {account.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}
@@ -186,5 +193,6 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
         <button className="path-link" title={t("Finder에서 폴더 열기 · {0}", [account.directory])} onClick={() => fire({ type: 'account.folder', id })}><Icon name="folder"/><span>{path}</span></button>
       </article>;
     })}</div>
+    {pagerBelow}
   </div>;
 });

@@ -129,9 +129,9 @@ export class StateFileWriter {
     try { return this.io.lstatSync(path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
   }
-  private openLocked(path: string, flags: number, mode?: number) {
+  private openLocked(path: string, flags: number, mode?: number, wait = false) {
     if (process.platform !== 'darwin') throw new Error('상태 파일 잠금에 macOS가 필요합니다.');
-    try { return this.io.openSync(path, flags | DARWIN_O_EXLOCK | constants.O_NONBLOCK | constants.O_NOFOLLOW, mode); }
+    try { return this.io.openSync(path, flags | DARWIN_O_EXLOCK | (wait ? 0 : constants.O_NONBLOCK) | constants.O_NOFOLLOW, mode); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EAGAIN' || code === 'EWOULDBLOCK') throw new StateFileBusyError(error);
@@ -141,7 +141,8 @@ export class StateFileWriter {
   // Keep one inode across write() replacements. Call claim before every
   // mutation so a fresh installation can still perform reads without creating
   // files. The descriptor stays open until the synchronous operation ends.
-  withFileLockSync<T>(run: (claim: () => void) => T): T {
+  // A terminal launch waits for its turn. The app must not, because a suspended launch would stop its window.
+  withFileLockSync<T>(run: (claim: () => void) => T, wait = false): T {
     const path = join(this.root, basename(this.file) + '.lock');
     const valid = (entry?: Stats): entry is Stats => !!entry?.isFile() && entry.size === 0 && entry.nlink === 1 &&
       entry.uid === process.getuid?.() && (entry.mode & 0o7777) === 0o600;
@@ -156,7 +157,7 @@ export class StateFileWriter {
       if (descriptor === undefined) {
         // A competing first writer may have finished since our initial read.
         // Require exclusive creation in that case, even if the file is now idle.
-        try { descriptor = this.openLocked(path, constants.O_RDONLY | (previous ? 0 : constants.O_CREAT | constants.O_EXCL), 0o600); }
+        try { descriptor = this.openLocked(path, constants.O_RDONLY | (previous ? 0 : constants.O_CREAT | (wait ? 0 : constants.O_EXCL)), 0o600, wait); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new StateFileBusyError(error);
           throw error;
@@ -169,7 +170,7 @@ export class StateFileWriter {
       this.guard();
     };
     try {
-      if (previous) claim();
+      if (previous || wait) claim();
       const result = run(claim);
       if (descriptor !== undefined) claim();
       else if (this.entry(path)) throw new StateFileBusyError();

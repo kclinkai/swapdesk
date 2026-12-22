@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { account, temporary } from './helpers';
-import { accountFolderHint, accountLabel, accountLabels } from '../shared/account-label';
-import { accountEmail, accountQuotas, pastUsage, Meter, quotaReading } from '../src/AccountUsage';
+import { accountEmail, accountFolderHint, accountLabel, accountLabels } from '../shared/account-label';
+import { accountQuotas, pastUsage, Meter, quotaReading } from '../src/AccountUsage';
 import { accountPages } from '../src/AccountPages';
+import { AccountCards } from '../src/AccountCards';
 import { launchAlternatives, rankLaunchAccounts } from '../src/LaunchAccounts';
 import { DashboardAccounts, Quota } from '../src/DashboardAccounts';
 import { dashboardGroups, defaultFilters } from '../src/dashboard-model';
+import { distinctFrom } from '../src/DistinctText';
 import { setLocale } from '../src/i18n';
 
 test('duplicate names include the provider and stable folder even before sign-in', t => {
@@ -164,6 +166,28 @@ test('session comparison ranks the tighter current limit and preserves the order
   assert.deepEqual(expired.accounts, list);
 });
 
+test('account cards sorted by remaining usage follow the basic limit that runs out first', t => {
+  const root = temporary(t), now = Date.now();
+  const profile = (name: string, short: number | null, weekly: number | null) => {
+    const item = account(root, { provider: 'codex', name, identity: name });
+    item.usage.updatedAt = now;
+    item.usage.windows = [
+      ...short === null ? [] : [{ key: 'codex:primary:300', label: '5시간', usedPercent: short, resetsAt: now + 3600_000 }],
+      ...weekly === null ? [] : [{ key: 'codex:secondary:10080', label: '주간', usedPercent: weekly, resetsAt: now + 7200_000 }],
+    ];
+    return item;
+  };
+  const accounts = [profile('unread', null, null), profile('spent', 100, 5), profile('weekly only', null, 50), profile('even', 30, 40), profile('week low', 10, 90)];
+  const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
+  const state = { accounts, active: {}, cli, home: root, refreshingAccountIds: [], sessions: [], terminalIntegration: { status: 'disconnected' } } as any;
+  const markup = renderToStaticMarkup(createElement(AccountCards, { accounts, state, now, sort: 'quota', filters: '', onboardingId: null, busyAccount: () => false,
+    rememberSettings() {}, details() {}, launch() {}, switchTo() {}, fire() {}, refresh: async () => undefined }));
+  const shown = [...markup.matchAll(/<article aria-label="([^"]+)"/g)].map(match => match[1]);
+  assert.deepEqual(shown, ['even', 'weekly only', 'week low', 'spent', 'unread']);
+  const ranked = rankLaunchAccounts(accounts, now, cli);
+  assert.deepEqual(ranked.accounts.slice(0, ranked.count).map(a => a.name), shown.filter(name => ['even', 'week low', 'spent'].includes(name)));
+});
+
 test('low balance in a new session offers other eligible logins for the same provider and periods only', t => {
   const root = temporary(t), now = Date.now();
   const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
@@ -235,6 +259,27 @@ test('an organization name appears only where it tells accounts with the same em
   assert.deepEqual(shown(company, profile('company', 'Company Team')), [email, email]);
   assert.deepEqual(shown(company, account(root, { provider: 'codex', email })), [email, email]);
   assert.deepEqual(shown(company, account(root, { email: 'other@example.test' }), account(root)), [email, 'other@example.test', null]);
+});
+
+test('labels of accounts with one name and email include the organization', t => {
+  const root = temporary(t), email = 'same@example.test';
+  const profile = (slug: string, organization: string) => account(root, { name: 'work', slug, email, organization: { id: slug, name: organization } });
+  const korea = profile('work', 'Company Korea'), japan = profile('work-2', 'Company Japan');
+  const expected = ['work · Claude Code · Company Korea · same@example.test · .claude-work', 'work · Claude Code · Company Japan · same@example.test · .claude-work-2'];
+  assert.deepEqual([...accountLabels([korea, japan]).values()], expected);
+  assert.deepEqual([korea, japan].map(item => accountLabel(item, [korea, japan])), expected);
+});
+
+test('a name is cut before the word that tells it from similar names', () => {
+  const shown = (...names: string[]) => names.map(name => { const from = distinctFrom(name, names); return from === undefined ? null : name.slice(from); });
+  assert.deepEqual(shown('Engineering Platform Account Alpha', 'Engineering Platform Account Beta', 'Personal'), ['Alpha', 'Beta', null]);
+  assert.deepEqual(shown('회사 공용 계정 (2026년 3분기까지)', '회사 공용 계정 (2026년 4분기까지)', '회사 공용 계정 (2026년 4분기까지)'), ['3분기까지)', '4분기까지)', '4분기까지)']);
+  assert.deepEqual(shown('Shared account', 'Shared account 2'), ['account', 'account 2']);
+  // Short or whole matches have nothing to protect.
+  assert.deepEqual(shown('work', 'work 2', 'Same long account', 'Same long account'), [null, null, null, null]);
+  // A long word is divided at the difference, never inside one visible character.
+  assert.deepEqual(shown('billingserviceaccountnorth', 'billingserviceaccountsouth'), ['north', 'south']);
+  assert.deepEqual(shown('billingserviceaccount👩‍💻', 'billingserviceaccount👩‍🔬'), ['👩‍💻', '👩‍🔬']);
 });
 
 test('another organization with the same email is offered when the selected one runs low', t => {

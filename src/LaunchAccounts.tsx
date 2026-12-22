@@ -1,14 +1,14 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import type { Account, Snapshot, UsageWindow } from '../shared/types';
-import { accountFolderHint, loginWorkspace } from '../shared/account-label';
-import { displayEmail } from '../shared/email-display';
+import { accountEmail, accountFolderHint, loginWorkspace } from '../shared/account-label';
 import { visibleUsageWindows } from '../shared/usage-status';
 import { codexMainWindow, quotaWindow } from '../shared/usage-windows';
 import { workStartReason } from '../shared/work-availability';
 import { useAccountPages } from './AccountPages';
-import { accountEmail, accountQuotas, Meter, quotaReading } from './AccountUsage';
+import { accountQuotas, basicUse, Meter, quotaReading } from './AccountUsage';
 import { Button } from './Button';
 import { displayPath } from './display-path';
+import { DistinctText, distinctFrom } from './DistinctText';
 import { displayMessage, formatShortDateTime, t } from './i18n';
 import { Icon, ProviderMark } from './icons';
 import { Modal } from './Modal';
@@ -54,13 +54,13 @@ export function LaunchTarget({ account, accounts, label, compact }: { account?: 
   const name = (account?.name ?? label).replace(/\s+/g, ' ');
   const folder = useMemo(() => account && (duplicate || name.length > 20)
     ? accountFolderHint(account, accounts) : undefined, [account, accounts, duplicate, name]);
-  const tail = useMemo(() => !duplicate && !folder && name.length > 12
-    ? new Intl.Segmenter().segment(name).containing(name.length - 8)?.index
-    : undefined, [name, duplicate, folder]);
+  const from = useMemo(() => folder || duplicate && !compact ? undefined
+    : distinctFrom(name, accounts.map(other => other.name.replace(/\s+/g, ' ')))
+      ?? (!duplicate && name.length > 12 ? new Intl.Segmenter().segment(name).containing(name.length - 8)?.index : undefined),
+  [name, accounts, duplicate, compact, folder]);
   return <span className="launch-target" title={service && !duplicate ? `${service} · ${name}` : label}>
     {service && (!compact || duplicate && !folder) && <span>{service} · </span>}
-    <bdi>{name.slice(0, tail)}{!compact && duplicate && account.email && ` · ${displayEmail(account.email).replace(/\s+/g, ' ')}`}</bdi>
-    {tail !== undefined && <bdi className="launch-name-tail">{name.slice(tail)}</bdi>}
+    <bdi><DistinctText text={name} from={from}/>{!compact && duplicate && account.email && ` · ${accountEmail(account, accounts)!.replace(/\s+/g, ' ')}`}</bdi>
     {folder && <span className="launch-folder"> <Icon key={account?.id} name="folder"/><code><bdi>{folder}</bdi></code></span>}
   </span>;
 }
@@ -84,7 +84,7 @@ function launchLimits(account: Account, now: number, cli?: Snapshot['cli']): Lim
   if (windows.length < 2 || workStartReason(account, cli)) return;
   const short = quotaWindow(account.provider, windows, 'short');
   const weekly = quotaWindow(account.provider, windows, 'weekly');
-  if (short && weekly) return { short, weekly, used: Math.max(short.usedPercent, weekly.usedPercent) };
+  if (short && weekly) return { short, weekly, used: basicUse(short, weekly)! };
 }
 
 export function rankLaunchAccounts(accounts: Account[], now: number, cli?: Snapshot['cli']) {
@@ -229,7 +229,7 @@ export function LaunchAccounts({ accounts, labels, cli, now, current, alternativ
           return <div className="launch-option" key={account.id} data-selected={selected || undefined}>
             <div>
               <div className="launch-identity"><ProviderMark decorative provider={account.provider}/>
-                <span><strong>{alternatives ? account.name : label}</strong><span id={`${info}-provider`}>{[provider, accountEmail(account, profile ? [...accounts, profile] : accounts), alternatives && account.plan, checked(account)].filter(Boolean).join(' · ')}</span>
+                <span><strong>{account.name}</strong><span id={`${info}-provider`}>{[provider, accountEmail(account, profile ? [...accounts, profile] : accounts), alternatives && account.plan, checked(account)].filter(Boolean).join(' · ')}</span>
                   <code id={`${info}-folder`}>{displayPath(account.directory, home)}</code>
                 </span>
               </div>

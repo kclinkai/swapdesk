@@ -7,10 +7,11 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { stripVTControlCharacters } from 'node:util';
 import * as pty from 'node-pty';
-import { changesLogin, commandKind, formatStatusline, presentation } from '../electron/cli-presentation';
+import { changesLogin, codexChoiceLabels, commandKind, formatStatusline, presentation } from '../electron/cli-presentation';
 import { TerminalIntegration } from '../electron/terminal-integration';
 import { readLimitSample } from '../electron/limit-samples';
 import { Store } from '../electron/store';
+import type { Account } from '../shared/types';
 import { account, temporary, writeFileWithMode } from './helpers';
 import { statuslineTheme } from '../electron/terminal-colors';
 import { ClaudeSettingsOverlays } from '../electron/claude-settings';
@@ -51,7 +52,7 @@ test('quota reset dates preserve independently known limits and reject expired o
 
 test('actual statusline command renders each reset in the terminal time zone across daylight saving changes', t => {
   const root = temporary(t), a = account(root), settings = new Store(join(root, '.swapdesk')).state.settings;
-  const display = presentation(a, settings, [], true, process.execPath, resolve('dist-electron'));
+  const display = presentation(a, [a], settings, [], true, process.execPath, resolve('dist-electron'));
   const command = JSON.parse(display.args[1]).statusLine.command;
   const input = { rate_limits: {
     five_hour: { used_percentage: 20, resets_at: Date.parse('2030-03-10T06:30:00Z') / 1000 },
@@ -72,7 +73,7 @@ test('footer emits scoped colors through its piped command and follows profile t
   const input = { model: { display_name: 'Sonnet' }, context_window: { remaining_percentage: 80 }, rate_limits: { five_hour: { used_percentage: 20 }, seven_day: { used_percentage: 70 } }, cwd: '/work' };
   const themeFile = join(a.directory, '.claude.json');
   const env: NodeJS.ProcessEnv = { ...process.env, CLAUDE_CONFIG_DIR: a.directory, TERM: 'xterm-256color' }; delete env.NO_COLOR; delete env.FORCE_COLOR;
-  const display = presentation(a, settings, [], true, process.execPath, resolve('dist-electron'));
+  const display = presentation(a, [a], settings, [], true, process.execPath, resolve('dist-electron'));
   const command = JSON.parse(display.args[1]).statusLine.command;
   const outputs: string[] = [];
   for (const theme of ['dark', 'light', 'dark-ansi']) {
@@ -99,16 +100,41 @@ test('presentation preserves machine commands, explicit configuration and origin
   const config = join(a.directory, 'settings.json'), original = '{"statusLine":{"command":"my-line"},"permissions":{"allow":[]}}\n'; writeFileSync(config, original);
   for (const [provider, args] of [['claude', ['auth', 'login']], ['claude', ['-p', 'hello']], ['claude', ['--safe-mode']], ['codex', ['-m', 'gpt', 'exec', 'hi']], ['codex', ['login']], ['codex', ['app-server']], ['codex', ['--version']]] as const) {
     assert.notEqual(commandKind(provider, [...args]), 'interactive-work');
-    assert.deepEqual(presentation({ ...a, provider }, s, [...args], false, process.execPath, resolve('dist-electron')).args, args);
+    assert.deepEqual(presentation({ ...a, provider }, [a], s, [...args], false, process.execPath, resolve('dist-electron')).args, args);
   }
   assert.equal(commandKind('codex', ['-p', 'work', 'resume', 'id']), 'interactive-work');
   for (const provider of ['claude', 'codex'] as const) {
     const args = provider === 'claude' ? ['--settings', '{"statusLine":{"type":"command","command":"my-statusline"}}'] : ['-c', 'tui.status_line=["model-name"]'];
-    assert.deepEqual(presentation({ ...a, provider }, s, args, true, process.execPath, resolve('dist-electron')).args, args);
+    assert.deepEqual(presentation({ ...a, provider }, [a], s, args, true, process.execPath, resolve('dist-electron')).args, args);
   }
-  assert.deepEqual(presentation(a, { unifiedStatusline: false, accountBanner: false }, ['--resume'], true, process.execPath, resolve('dist-electron')), { args: ['--resume'], banner: '' });
-  const display = presentation(a, s, ['hello'], true, process.execPath, resolve('dist-electron'));
+  assert.deepEqual(presentation(a, [a], { unifiedStatusline: false, accountBanner: false }, ['--resume'], true, process.execPath, resolve('dist-electron')), { args: ['--resume'], banner: '' });
+  const display = presentation(a, [a], s, ['hello'], true, process.execPath, resolve('dist-electron'));
   assert.ok(display.args.includes('--settings')); assert.equal(readFileSync(config, 'utf8'), original);
+});
+
+test('the start line, the status line and conversation choices tell accounts with one name and email apart', t => {
+  const home = temporary(t), settings = new Store(join(home, '.swapdesk')).state.settings, email = 'kim@company.example';
+  const profile = (slug: string, overrides: Partial<Account>) => account(home, { name: 'work', slug, email, ...overrides });
+  const korea = profile('work', { organization: { id: 'korea', name: 'Company\x1b[2J Korea' } }), japan = profile('work-2', { email: 'Kim@company.example', organization: { id: 'japan', name: 'Company Japan' } });
+  const unknown = profile('work-3', {}), other = profile('other', { name: 'other', organization: { id: 'japan', name: 'Company Japan' } });
+  const codex = [profile('work', { provider: 'codex' }), profile('work-2', { provider: 'codex' })];
+  const shown = (item: Account, accounts: Account[]) => {
+    const { args, banner } = presentation(item, accounts, settings, [], true, process.execPath, resolve('dist-electron'));
+    const label = banner.trim().split(' · ').slice(2).join(' · ');
+    if (item.provider === 'claude') {
+      const line = spawnSync('/bin/sh', ['-c', JSON.parse(args[1]).statusLine.command], { input: '{}', encoding: 'utf8', env: { ...process.env, NO_COLOR: '1' } });
+      assert.equal(line.stdout.split('\n')[0], `Claude · Context — · ${label}`, line.stderr);
+    }
+    return label;
+  };
+  const accounts = [korea, japan, other, ...codex];
+  assert.deepEqual(accounts.map(item => shown(item, accounts)), [
+    'work · Company Korea <kim@company.example>', 'work · Company Japan <Kim@company.example>', 'other <kim@company.example>',
+    'work · .codex-work <kim@company.example>', 'work · .codex-work-2 <kim@company.example>']);
+  assert.equal(shown(unknown, [korea, unknown]), 'work · .claude-work-3 <kim@company.example>');
+  assert.equal(shown(korea, [korea]), 'work <kim@company.example>');
+  const choice = codexChoiceLabels(home, codex, 'en');
+  assert.deepEqual(codex.map(item => choice(item.directory)), ['work · .codex-work <kim@company.example>', 'work · .codex-work-2 <kim@company.example>']);
 });
 
 test('Claude hook settings retain their fields while the selected account footer remains enabled', t => {
@@ -117,7 +143,7 @@ test('Claude hook settings retain their fields while the selected account footer
   const supplied = { preferredNotifChannel: 'notifications_disabled', hooks: { SessionStart: [{ hooks: [{ type: 'command', command: 'cmux hooks claude session-start' }] }] }, permissions: { deny: ['Read(.env)'] } };
   const path = join(home, 'hook settings.json'), original = JSON.stringify(supplied); writeFileSync(path, original);
   for (const args of [['--settings', original, '--model', 'opus'], [`--settings=${original}`, '--resume', 'session-id'], ['--settings', path], ['--resume', '--settings', original], ['-r', '--settings', path], ['--resume', `--settings=${original}`], ['--resume', 'named conversation', '--settings', original], ['--resume=conversation', '--settings', path], ['-rconversation', '--settings', original]]) {
-    const display = presentation(a, settings, args, true, process.execPath, resolve('dist-electron'), overlays);
+    const display = presentation(a, [a], settings, args, true, process.execPath, resolve('dist-electron'), overlays);
     assert.equal(display.args.filter(arg => arg === '--settings' || arg.startsWith('--settings=')).length, 1);
     const { value, settings: actual } = actualSettings(display.args);
     if (!value.trim().startsWith('{')) { assert.equal(dirname(value), dirname(path)); assert.equal(statSync(value).mode & 0o777, 0o600); }
@@ -132,7 +158,7 @@ test('Claude hook settings retain their fields while the selected account footer
   for (const value of ['not-a-settings-file', '{invalid-json', '[]', '{"statusLine":null}', '{"statusLine":{"type":"command","command":"explicit-footer"}}']) {
     for (const prefix of [[], ['--resume'], ['-r']]) {
       const args = [...prefix, '--settings', value];
-      assert.deepEqual(presentation(a, settings, args, true, process.execPath, resolve('dist-electron')).args, args);
+      assert.deepEqual(presentation(a, [a], settings, args, true, process.execPath, resolve('dist-electron')).args, args);
     }
   }
 });
@@ -150,9 +176,9 @@ test('Claude management arguments and option values share one interactive classi
 test('Codex presentation interprets quoted configuration keys and consumes only parsed command tokens', t => {
   const root = temporary(t), a = account(root, { provider: 'codex' }), settings = new Store(join(root, '.swapdesk')).state.settings;
   const supplied = '"tui"."status_line"=["model-name"]';
-  for (const args of [['-c', supplied], ['--config', supplied], [`--config=${supplied}`], [`-c${supplied}`], [`-c=${supplied}`], ['-c', 'model="owned"', '--config', supplied]]) assert.deepEqual(presentation(a, settings, args, true, process.execPath, resolve('dist-electron')).args, args);
+  for (const args of [['-c', supplied], ['--config', supplied], [`--config=${supplied}`], [`-c${supplied}`], [`-c=${supplied}`], ['-c', 'model="owned"', '--config', supplied]]) assert.deepEqual(presentation(a, [a], settings, args, true, process.execPath, resolve('dist-electron')).args, args);
   for (const args of [['A prompt with tui.status_line=[]'], ['--', '--config', supplied], ['-c', '"tui.status_line"=[]']]) {
-    const actual = presentation(a, settings, args, true, process.execPath, resolve('dist-electron')).args;
+    const actual = presentation(a, [a], settings, args, true, process.execPath, resolve('dist-electron')).args;
     const end = actual.indexOf('--'), inserted = actual.findIndex(arg => arg.startsWith('tui.status_line='));
     assert.ok(inserted >= 0); if (end >= 0) assert.ok(inserted < end);
   }
@@ -234,6 +260,10 @@ test('real external PTY shows the pinned account, applies native footer options,
   const codex = await invoke('codex', ['resume', 'thread-id']); assert.match(codex, /SwapDesk · Codex · Account B/);
   const codexArgs = JSON.parse(codex.split('ARGS:')[1].trim()); assert.deepEqual(codexArgs.slice(0, 2), ['resume', 'thread-id']); assert.match(codexArgs[3], /^tui.status_line=/);
   assert.ok(!(await invoke('codex', ['login', 'status'])).includes('SwapDesk ·'));
+  a.organization = { id: 'korea', name: 'Company Korea' };
+  store.state.accounts.push(account(home, { name: a.name, email: a.email, identity: 'account-c', organization: { id: 'japan', name: 'Company Japan' } })); store.save();
+  assert.match(await invoke('claude', ['--swapdesk-account', a.id]), /SwapDesk · Claude Code · Later renamed · Company Korea <a@example.test>/);
+  store.state.accounts.pop(); store.save();
   store.state.settings.unifiedStatusline = false; store.state.settings.accountBanner = false; store.save();
   assert.equal((await invoke('codex')).trim(), 'ARGS:[]');
   const executions = () => { const ledger = new UsageLedger(store.directory); try { return ledger.executions().length; } finally { ledger.close(); } };
@@ -506,7 +536,7 @@ test('native C --swapdesk-statusline streaming .claude.json theme scanner matche
 
 test('the native status line leaves new limits for the app and keeps the file for repeated values', t => {
   const root = temporary(t), file = join(root, "limits 'a'.json"), a = account(root, { provider: 'claude' });
-  const { args } = presentation(a, { unifiedStatusline: true, accountBanner: false }, [], true, process.execPath, resolve('dist-electron'), undefined, file);
+  const { args } = presentation(a, [a], { unifiedStatusline: true, accountBanner: false }, [], true, process.execPath, resolve('dist-electron'), undefined, file);
   const command = JSON.parse(args[args.indexOf('--settings') + 1]).statusLine.command;
   const draw = (rate_limits?: unknown) => {
     const result = spawnSync('/bin/sh', ['-c', command], { input: JSON.stringify({ rate_limits }), env: { HOME: root, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });

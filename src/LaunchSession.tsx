@@ -1,7 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Account, Command, Snapshot } from '../shared/types';
-import { accountLabels } from '../shared/account-label';
-import { displayEmail } from '../shared/email-display';
+import { accountEmail, accountLabels } from '../shared/account-label';
 import { workStartBlock, workStartReason } from '../shared/work-availability';
 import { Button } from './Button';
 import { accountPageSize } from './AccountPages';
@@ -35,6 +34,11 @@ type Props = {
 
 const preloadTerminal = () => { void loadTerminal(); };
 
+/** A long path shows its last folder until the field is edited. */
+function showPathEnd(input: HTMLInputElement | null) {
+  if (input && document.activeElement !== input) input.scrollLeft = input.scrollWidth;
+}
+
 function typedFolder(raw: string, home: string) {
   const path = raw.trimStart();
   if (path.trimEnd() === '~') return { cwd: home };
@@ -49,6 +53,8 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, hom
   const [chosen, setChosen] = useState(suggested ? undefined : initial);
   const [step, setStep] = useState<Step>();
   const [cwd, setCwd] = useState(initialFolder ?? recentProjects[0]?.cwd ?? '');
+  const cwdInput = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => showPathEnd(cwdInput.current), [cwd, step]);
   const [name, setName] = useState('');
   const [picking, setPicking] = useState(false), [starting, setStarting] = useState(false);
   // A picked folder is used exactly as it is. Its name can end in a space.
@@ -211,7 +217,7 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, hom
           </div>
           {selected && <div className="launch-identity" id={hint}>
             <ProviderMark key={id} decorative provider={selected.provider}/>
-            <span>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'}{selected.email && ` · ${displayEmail(selected.email)}`}
+            <span>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'}{selected.email && ` · ${accountEmail(selected, accounts)}`}
               <code title={selected.directory}>{displayPath(selected.directory, home)}</code>
             </span>
           </div>}
@@ -239,7 +245,8 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, hom
           </label>
           <div className="field"><label htmlFor="launch-cwd">{t("프로젝트 폴더")}</label>
             <div className="input-action">
-              <input id="launch-cwd" className="input-mono" required maxLength={4096} disabled={locked} aria-label={t("프로젝트 폴더")} aria-invalid={!cwd.trim() || undefined} aria-describedby={!cwd.trim() ? cwdHintId : undefined} title={cwd} value={cwd} onChange={event => { setTyped(true); setCwd(event.target.value); }}/>
+              <input id="launch-cwd" ref={cwdInput} className="input-mono" required maxLength={4096} disabled={locked} aria-label={t("프로젝트 폴더")} aria-invalid={!cwd.trim() || undefined} aria-describedby={!cwd.trim() ? cwdHintId : undefined} title={cwd} value={cwd} onChange={event => { setTyped(true); setCwd(event.target.value); }}
+                onBlur={event => { const input = event.currentTarget; requestAnimationFrame(() => showPathEnd(input)); }}/>
               <Button type="button" icon="folder" disabled={locked} onClick={chooseFolder}>{t("선택")}</Button>
             </div>
             {!cwd.trim() && <small id={cwdHintId} role="status">{t("프로젝트 폴더를 먼저 선택하거나 입력하세요.")}</small>}

@@ -96,3 +96,14 @@ for (const partial of [false, true]) test('a queued device reply after a ' + (pa
   assert.equal(sent[1].data.length, partial ? 10_000 : 6);
   assert.equal(pendingTerminalInput('owned'), undefined);
 });
+
+test('a report that the terminal sent by itself is dropped quietly when its work was replaced', async t => {
+  const sent: Input[] = []; let release!: () => void;
+  const ready = new Promise<void>(resolve => { release = resolve; });
+  mockInput(t, async command => { sent.push(command); if (sent.length === 1) await ready; });
+  const paste = writeTerminalInput('owned', 1, 'x'), typed = writeTerminalInput('owned', 1, 'y'), focus = writeTerminalInput('owned', 1, '\x1b[O', true);
+  const settled = Promise.allSettled([paste, typed, focus]);
+  await Promise.resolve(); reconcileTerminalInputs({ owned: 2 }); release();
+  assert.deepEqual((await settled).map(row => row.status), ['fulfilled', 'rejected', 'fulfilled']);
+  assert.deepEqual(sent.map(command => command.data), ['x']);
+});

@@ -1,7 +1,13 @@
 import type { Account, AppState, Schedule } from './types';
+import { quotaWindow } from './usage-windows';
 
+/** Claude leaves the 5-hour limit out for accounts without one, such as a verified Ultra plan. That is normal, not a failure. */
+export function shortResetRefusal({ provider, usage }: Account) {
+  return usage.source === 'claude' && !quotaWindow(provider, usage.windows, 'short')
+    ? '이 계정에는 5시간 한도가 없어 자동 개시가 필요 없습니다.' : '';
+}
 export function scheduleEnableReason(account: Account): string {
-  return account.auth !== 'connected' || !account.subscription ? '구독 계정 연결이 필요합니다.' : '';
+  return account.auth !== 'connected' || !account.subscription ? '구독 계정 연결이 필요합니다.' : shortResetRefusal(account);
 }
 
 /** At its time, a start needs a confirmed login. Without one it stops and turns itself off. */

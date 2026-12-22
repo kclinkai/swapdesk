@@ -17,7 +17,7 @@ const assets = [
     reviewedAdvisories: 'aac30bae27afb9f0290a1bcec876dd453f25734844ac848655965085325205fe' },
   { name: 'esbuild', binary: '@esbuild/darwin-arm64/bin/esbuild', go: '1.26.5',
     binarySha256: '10b6243df618d374bb2d5c9cfbe7052e1405f6aa4e53a6164f11a91b9f2e1384',
-    reviewedAdvisories: 'da02e3d84e59837577b05983d143e58a13e4ad10e9c93dbd83c896fab981c90d' },
+    reviewedAdvisories: '53b4a412e61f3dd34328a464682c3e1c629b98b07366108205d6621dd5c9f5f0' },
 ];
 
 export async function inspectNativeTools({ sourceBytes, jsonSource, sha256, now, reviewExpires, readOsv }) {

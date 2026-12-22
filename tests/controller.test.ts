@@ -1577,10 +1577,18 @@ test('terminal input frames are delivered only to the PTY that accepted the past
   const interrupted = { code: 'conflict', retryable: false, message: /입력을 모두 전달하지 못했습니다/ };
   await assert.rejects(input(first.generation, 'tail after stop\r'), interrupted);
   assert.equal(c.sessions.input(id, 'direct call after stop'), false);
+  // The terminal reports lost focus by itself, so nothing that a person typed is missing.
+  assert.equal(await input(first.generation, '\x1b[O'), null);
   await c.invoke({ type: 'session.restart', id });
   const second = await c.invoke({ type: 'session.buffer', id }) as { generation: number };
   assert.ok(second.generation > first.generation);
   await assert.rejects(input(first.generation, 'tail after restart\r'), interrupted);
+  assert.equal(await input(first.generation, '\x1b[O'), null);
+  const { switching } = c.sessions as unknown as { switching: Set<string> };
+  switching.add(id);
+  await assert.rejects(input(second.generation, 'tail during a switch\r'), /계정 전환 중이라/);
+  assert.equal(await input(second.generation, '\x1b[O'), null);
+  switching.delete(id);
   assert.throws(() => commandSchema.parse({ type: 'session.input', id, data: 'unbound' }));
   assert.throws(() => commandSchema.parse({ type: 'session.input', id, data: 'invalid flag', generation: second.generation, plainMultiline: 'true' }));
   assert.equal(await input(second.generation, 'fresh input\r'), null);
@@ -1829,6 +1837,119 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} work whos
   await waitFor(() => /Conversation resumed/.test(c.sessions.buffers.get(id) ?? ''));
   assert.deepEqual([current().accountId, current().cwd, current().nativeId], [target.id, moved, nativeId]);
   assert.deepEqual(readFileSync(current().transcript!).subarray(0, original.length), original);
+  await c.invoke({ type: 'session.stop', id });
+});
+
+/** Two signed-in accounts and work that really runs in the test CLI. */
+function switchFixture(t: TestContext, provider: Account['provider']) {
+  const { c, root, data } = temporaryController(t);
+  const a = account(root, { provider }), target = account(root, { provider }), project = join(root, 'project');
+  mkdirSync(project); signInFixture(a); signInFixture(target);
+  c.store.state.settings[provider === 'claude' ? 'claudePath' : 'codexPath'] = resolve('tests/fixtures/fake-cli.mjs');
+  c.store.commit({ accounts: [a, target], active: { [provider]: a.id } });
+  if (provider === 'claude') {
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true }));
+    for (const item of [a, target]) writeFileSync(join(item.directory, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: item.email } }));
+  }
+  const waitFor = async (check: () => boolean) => {
+    const end = Date.now() + 15_000;
+    while (!check()) { assert.ok(Date.now() < end, 'Timed out waiting for the owned CLI'); await delay(25); await c.sessions.poll(); }
+  };
+  const say = async (id: string, text: string) => {
+    const current = () => c.sessions.get(id);
+    c.sessions.input(id, `${text}\r`);
+    await waitFor(() => current().state === 'idle' && !!current().transcript && readFileSync(current().transcript!, 'utf8').includes(text));
+  };
+  const start = async (name: string) => {
+    const { id } = await c.invoke({ type: 'session.start', id: a.id, cwd: project, name }) as ManagedSession;
+    await waitFor(() => (c.sessions.buffers.get(id) ?? '').includes('TEST TERMINAL'));
+    return id;
+  };
+  return { c, root, data, a, target, project, waitFor, say, start };
+}
+
+for (const provider of ['claude', 'codex'] as const) for (const action of ['source', 'target', 'retry'] as const) test(`${provider} work whose folder moved during an interrupted switch continues in the new location (${action})`, async t => {
+  const { c, root, a, target, project, waitFor, say, start } = switchFixture(t, provider), moved = join(root, 'moved');
+  const id = await start('Moved'), current = () => c.sessions.get(id);
+  await say(id, 'before the move');
+  const { nativeId } = current(), preview = await c.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [id] }) as SwitchPreview;
+  const steps = c.sessions as unknown as Record<string, () => Promise<void>>;
+  const interrupted = t.mock.method(steps, action === 'retry' ? 'stop' : 'spawn', async () => { throw new Error('fixture switch failure'); });
+  const operation = await c.invoke({ type: 'session.switch.execute', previewId: preview.id, revision: preview.revision }) as SwitchOperation;
+  interrupted.mock.restore();
+  assert.equal(operation.status, action === 'retry' ? 'partial' : 'recovery-required');
+  if (action === 'retry') await c.invoke({ type: 'session.stop', id });
+  renameSync(project, moved);
+  const request = { operationId: operation.id, revision: operation.revision };
+  const recover = () => c.invoke(action === 'retry' ? { type: 'session.switch.retry', ...request, sessionIds: [id] }
+    : { type: 'session.switch.recover', ...request, sessionId: id, action }) as Promise<SwitchOperation>;
+  await assert.rejects(recover(), /새 위치 고르기/);
+  assert.match(current().error!, /새 위치 고르기/, 'the work offers its new location after the recovery was refused');
+  await assert.rejects(c.invoke({ type: 'session.restart', id, cwd: moved }), /계정 전환이 끝나지 않았습니다/);
+  await c.invoke({ type: 'session.relocate', id, cwd: moved });
+  assert.deepEqual([current().cwd, current().error, c.sessions.terminals.size], [moved, undefined, 0]);
+  assert.equal((await recover()).status, 'complete');
+  await waitFor(() => /Conversation resumed/.test(c.sessions.buffers.get(id) ?? ''));
+  assert.deepEqual([current().accountId, current().cwd, current().nativeId], [action === 'source' ? a.id : target.id, moved, nativeId]);
+  await c.invoke({ type: 'session.stop', id });
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} work that started a new conversation after its switch stays switched when the app restarts`, async t => {
+  const { c, root, data, a, target, waitFor, say, start } = switchFixture(t, provider);
+  const id = await start('Switched'), other = await start('Interrupted');
+  await say(id, 'before the switch'); await say(other, 'before the switch');
+  const steps = c.sessions as unknown as Record<string, (session: ManagedSession, ...rest: unknown[]) => Promise<void>>, { spawn } = steps;
+  const interrupted = t.mock.method(steps, 'spawn', async function (this: unknown, session: ManagedSession, ...rest: unknown[]) {
+    if (session.id === other) throw new Error('fixture switch failure');
+    return spawn.call(this, session, ...rest);
+  });
+  const preview = await c.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [id, other] }) as SwitchPreview;
+  const { id: operationId, entries } = await c.invoke({ type: 'session.switch.execute', previewId: preview.id, revision: preview.revision }) as SwitchOperation;
+  interrupted.mock.restore();
+  assert.deepEqual(entries.map(entry => entry.phase), ['completed', 'recovery-required']);
+  const first = c.sessions.get(id).nativeId;
+  c.sessions.input(id, provider === 'claude' ? '/clear\r' : '/new\r');
+  await waitFor(() => /NEW CONVERSATION/.test(c.sessions.buffers.get(id) ?? ''));
+  await say(id, 'a new conversation');
+  const { nativeId } = c.sessions.get(id);
+  assert.notEqual(nativeId, first);
+  await c.shutdown();
+  // Earlier versions already saved this work as an unfinished switch.
+  for (const saved of [false, true]) {
+    if (saved) {
+      const state = readStoredState(data), entry = state.switchOperations![0].entries[0];
+      entry.phase = 'recovery-required'; entry.error = 'interrupted';
+      writeFileSync(join(data, 'state.json'), JSON.stringify(state));
+    }
+    const next = new Controller(root, data, host, () => {});
+    try {
+      const operation = () => next.store.state.switchOperations!.find(item => item.id === operationId)!;
+      assert.deepEqual(operation().entries.map(entry => entry.phase), [saved ? 'recovery-required' : 'completed', 'recovery-required']);
+      if (saved) await next.invoke({ type: 'session.switch.recover', operationId, sessionId: id, action: 'target', revision: operation().revision });
+      else await next.invoke({ type: 'session.restart', id });
+      for (const end = Date.now() + 15_000; !/Conversation resumed/.test(next.sessions.buffers.get(id) ?? ''); await delay(25)) assert.ok(Date.now() < end, 'Timed out waiting for the owned CLI');
+      assert.deepEqual([next.sessions.get(id).accountId, next.sessions.get(id).nativeId, operation().entries[0].phase], [target.id, nativeId, 'completed']);
+      assert.equal(operation().entries[1].source.accountId, a.id);
+    } finally { await next.shutdown(); }
+  }
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} work that kept running and started a new conversation returns to its account after a failed switch`, async t => {
+  const { c, a, target, waitFor, say, start } = switchFixture(t, provider), id = await start('Kept');
+  await say(id, 'before the switch');
+  const failed = t.mock.method(c.sessions as unknown as Record<string, () => Promise<void>>, 'stop', async () => { throw new Error('fixture switch failure'); });
+  const preview = await c.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [id] }) as SwitchPreview;
+  const operation = await c.invoke({ type: 'session.switch.execute', previewId: preview.id, revision: preview.revision }) as SwitchOperation;
+  failed.mock.restore();
+  assert.equal(operation.entries[0].phase, 'failed');
+  c.sessions.input(id, provider === 'claude' ? '/clear\r' : '/new\r');
+  await waitFor(() => /NEW CONVERSATION/.test(c.sessions.buffers.get(id) ?? ''));
+  await say(id, 'a new conversation');
+  const { nativeId } = c.sessions.get(id);
+  await c.invoke({ type: 'session.stop', id });
+  const recovered = await c.invoke({ type: 'session.switch.recover', operationId: operation.id, sessionId: id, action: 'source', revision: operation.revision }) as SwitchOperation;
+  assert.equal(recovered.status, 'complete');
+  assert.deepEqual([c.sessions.get(id).accountId, c.sessions.get(id).nativeId], [a.id, nativeId]);
   await c.invoke({ type: 'session.stop', id });
 });
 
@@ -2289,7 +2410,7 @@ test('failed target confirmation persists through ordinary usage refresh and Con
   c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs');
   const a = account(root); c.store.state.accounts.push(a); let sends = 0, reads = 0;
   c.providers.identity = async () => ({ connected: true, subscription: true, email: null, identity: 'fixture', plan: 'max' });
-  c.providers.usage = async () => ({ windows: ++reads === 1 ? [] : [
+  c.providers.usage = async () => ({ windows: ++reads === 1 ? [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: null }] : [
     { key: 'five_hour', label: '', usedPercent: 1, resetsAt: Date.now() - 1 },
     { key: 'seven_day', label: '', usedPercent: 100, resetsAt: Date.now() + 3600000 },
   ], updatedAt: Date.now(), source: 'claude', resetCount: null, credits: [] });

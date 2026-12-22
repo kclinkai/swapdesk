@@ -258,7 +258,7 @@ test('grapheme deletion handles accents and joined emoji; unsupported editing re
   for (const text of ['e\u0301', '👨‍👩‍👧‍👦', '🇰🇷']) {
     activity.input(text); activity.input('\x7f'); assert.equal(activity.safe, true, text);
   }
-  activity.input('\t'); assert.equal(activity.inputState, 'unknown'); assert.equal(activity.safe, false);
+  activity.input('a\t'); assert.equal(activity.inputState, 'unknown'); assert.equal(activity.safe, false);
   const split = setup(t); split.activity.output('\x1b]0;Ready\x07'); await split.read();
   split.activity.input('\ud83d'); split.activity.input('\ude00'); split.activity.input('\x7f'); assert.equal(split.activity.safe, false);
 });
@@ -926,6 +926,32 @@ test('Claude confirms a request delivered to a running tool only when its own ro
   delivered('steer'); await read(); assert.equal(activity.safe, false);
   delivered('steer two'); await read(); assert.equal(activity.safe, true);
 });
+test('the next request sent from an emptied editor settles unknown input, whatever is typed during the reply', async t => {
+  for (const provider of ['codex', 'claude'] as const) for (const [name, unknown, recorded, afterOne] of [
+    ['nothing was in the editor', ['\x1b[B'], 'question', true], ['an earlier request was cleared', ['\x1b[A', '\x1b[B', '\x15'], 'question', true],
+    ['a draft was still there', ['\x1b[A', '\x1b[B'], 'earlierquestion', false], ['an earlier request was sent', ['\x1b[A'], 'earlier', false],
+  ] as const) {
+    const claude = provider === 'claude' ? await claudeWork(t) : undefined, codex = claude ? undefined : setup(t), { activity, read } = (claude ?? codex)!;
+    if (codex) { activity.output('\x1b]0;Ready\x07'); await read(); }
+    let count = 0;
+    const ask = async (text: string, row = text) => {
+      const id = `${++count}`; activity.input(text); activity.input('\r');
+      if (claude) { claude.title('◐'); claude.request(row); } else { activity.output('\x1b]0;Working\x07'); codex!.event('task_started', id); codex!.message(row, id); }
+      await read(); assert.equal(activity.safe, false); activity.input('ahead'); activity.input('\x7f'.repeat(5));
+      if (claude) { claude.reply(); claude.title('✳'); } else { codex!.event('task_complete', id); activity.output('\x1b]0;Ready\x07'); }
+      await read();
+    };
+    for (const key of unknown) activity.input(key);
+    await ask(recorded === 'earlier' ? '' : 'question', recorded); assert.equal(activity.safe, afterOne, `${provider} ${name}`);
+    await ask('next question'); assert.equal(activity.safe, true, `${provider} ${name}, then another request`);
+  }
+});
+test('a Codex request sent during a reply does not settle the one before it', async t => {
+  const { activity, read, event, message } = setup(t); activity.output('\x1b]0;Ready\x07'); await read();
+  activity.input('\x1b[A'); activity.input('\r'); activity.output('\x1b]0;Working\x07'); activity.input('next'); activity.input('\r');
+  event('task_started', 'one'); message('next', 'one'); event('task_complete', 'one'); activity.output('\x1b]0;Ready\x07'); await read();
+  assert.equal(activity.safe, false, 'the recorded request may be the earlier one');
+});
 test('a later Claude request settles unrecognized input only when the CLI took it directly', async t => {
   for (const mode of ['typed', 'queued', 'waiting', 'earlier', 'other']) {
     const { activity, read, title, request, reply, queue, chained, at } = await claudeWork(t);
@@ -1051,9 +1077,74 @@ test('line editing keys leave the other lines of a draft and never report a wrap
 test('Ctrl+C clears a draft only while the CLI is idle and its editor is known', async t => {
   const { activity, read, title, request } = await claudeWork(t);
   activity.input(pasted('one\ntwo')); activity.input('\x03'); assert.equal(activity.safe, true);
-  activity.input('\x1b[A'); activity.input('\x03'); assert.equal(activity.inputState, 'unknown', 'a recalled request may still be open in a search');
+  activity.input('\x03'); assert.equal(activity.safe, true, 'an empty editor stays empty');
+  activity.input('\x12'); activity.input('\x03'); assert.equal(activity.inputState, 'unknown', 'a recalled request may still be open in a search');
   activity.input('\r'); activity.input('question'); activity.input('\r'); title('◐'); request('question'); await read();
   activity.input('typed ahead'); activity.input('\x03'); assert.equal(activity.inputState, 'unknown', 'the key may have interrupted the request instead');
+});
+// What each key does to an empty editor follows Claude Code 2.1.354 and Codex 0.179.0 against a local server.
+test('keys that leave an empty editor empty do not block a switch', async t => {
+  const codex = setup(t); codex.activity.output('\x1b]0;Ready\x07'); await codex.read(); const claude = await claudeWork(t);
+  for (const [activity, keys] of [[codex.activity, ['\t', '\x1b[Z']], [claude.activity, ['\x1b[Z', '\x03']]] as const)
+    for (const key of keys) { activity.input(key); assert.equal(activity.safe, true, `${activity.provider} ${JSON.stringify(key)}`); }
+  for (const { activity } of [codex, claude]) for (const key of ['\t', '\x1b[Z']) {
+    activity.input('draft'); activity.input(key); assert.equal(activity.safe, false, `${activity.provider} draft ${JSON.stringify(key)}`);
+    activity.input('\x7f'.repeat(4)); assert.equal(activity.safe, false, `${activity.provider} rest of the draft ${JSON.stringify(key)}`);
+    activity.input('\r');
+    if (activity === claude.activity) { claude.title('◐'); claude.request('d'); claude.reply(); claude.title('✳'); await claude.read(); }
+    else { const id = `draft-${key.length}`; codex.event('task_started', id); codex.message('d', id); codex.event('task_complete', id); await codex.read(); }
+    assert.equal(activity.safe, true);
+  }
+});
+test('a menu that may be open keeps blocking a switch after Tab, Shift+Tab or Ctrl+C', async t => {
+  for (const key of ['\t', '\x1b[Z', '\x03']) for (const [name, keys] of [['status', ['/status', '\r']], ['earlier requests', ['\x1b', '\x1b']]] as const) {
+    const { activity, read } = setup(t); activity.output('\x1b]0;Ready\x07'); await read();
+    for (const each of keys) activity.input(each);
+    if (name === 'status') activity.output('Session status');
+    activity.input(key); assert.equal(activity.safe, false, `${name} ${JSON.stringify(key)}`);
+    if (name === 'status' && key !== '\x03') { activity.input('\x1b'); activity.output('\x1b[?25h\x1b[?2026l'); assert.equal(activity.safe, true, 'closed'); }
+  }
+});
+test('an earlier request that Claude puts back from its list blocks a switch until the next request', async t => {
+  for (const move of ['\x1b[H', '\x1b[A', '\x1b[D', '\x01']) {
+    const { activity, title, request, reply, read } = await claudeWork(t), name = JSON.stringify(move);
+    for (const key of ['\x1b', '\x1b', move, '\r', '\r']) activity.input(key);
+    await read(); assert.equal(activity.safe, false, name);
+    const ask = async (text: string, row = text) => { activity.input(text); activity.input('\r'); title('◐'); request(row); reply(); title('✳'); await read(); };
+    await ask(' and more', 'earlier and more'); assert.equal(activity.safe, false, `${name} sent with the draft`);
+    await ask('question'); assert.equal(activity.safe, true, name);
+  }
+});
+test('Esc blocks a switch only while it may start another key or act on something', async t => {
+  const codex = setup(t); codex.activity.output('\x1b]0;Ready\x07'); await codex.read(); const claude = await claudeWork(t);
+  for (const { activity } of [codex, claude]) {
+    activity.input('\x1b'); assert.equal(activity.safe, false, 'the rest of a key may follow'); await delay(600); assert.equal(activity.safe, true, activity.provider);
+    activity.input('\x1b'); await delay(600); assert.equal(activity.safe, false, 'a second Esc opens the list of earlier requests');
+  }
+  const { activity, title, request, reply, read } = await claudeWork(t);
+  activity.input('draft'); activity.input('\x1b'); await delay(600); assert.equal(activity.safe, false); activity.input('\r');
+  title('◐'); request('draft'); activity.input('\x1b'); reply(); title('✳'); await read(); await delay(600); assert.equal(activity.safe, false, 'the key may have stopped a request');
+});
+test('a key that may put text into an empty editor blocks a switch until Ctrl+C clears it', async t => {
+  for (const provider of ['codex', 'claude'] as const) for (const keys of [['\x1b[A'], ['\x1bOA', '\x1b[A'], ...provider === 'claude' ? [['\t'], ['\x1b[C'], ['\x1bOC'], ['\t', '\t']] : []]) {
+    const work = provider === 'claude' ? await claudeWork(t) : setup(t), { activity } = work;
+    if (provider === 'codex') { activity.output('\x1b]0;Ready\x07'); await work.read(); }
+    for (const key of keys) activity.input(key);
+    const name = `${provider} ${JSON.stringify(keys)}`;
+    assert.equal(activity.safe, false, name); assert.equal(activity.clearable, true, name);
+    activity.input('\x7f'); activity.input('\x15'); assert.equal(activity.safe, false, `${name} may hold several lines`);
+    activity.input('x'); assert.equal(activity.clearable, true, name); activity.input('\x03'); assert.equal(activity.safe, true, name);
+  }
+  // ↓ can move the keys to the list of background commands, where Ctrl+C leaves the draft in the editor.
+  // Option and a letter can open a menu, and there the key only closes the menu.
+  for (const keys of [['\x1b[A', '\x1bp'], ['\x1b[A', '\x1b', 'x'], ['\x1b[B'], ['draft', '\x1b[B'], ['\x1b[A', 'x', '\x1b[B'], ['draft', '\x1b[A'], ['draft', '\t']]) {
+    const { activity } = await claudeWork(t); for (const key of keys) activity.input(key);
+    assert.equal(activity.clearable, false, JSON.stringify(keys)); activity.input('\x03'); assert.equal(activity.safe, false, JSON.stringify(keys));
+  }
+  // In a question → moves between the answers.
+  const { activity, title, request, reply, call, result, read } = await claudeWork(t);
+  activity.input('go'); activity.input('\r'); title('◐'); request('go'); call('ask', 'AskUserQuestion'); title('✳'); await read();
+  activity.input('\x1b[C'); activity.input('1'); result('ask'); reply(); await read(); assert.equal(activity.safe, true);
 });
 test('a draft that Claude sets aside with Ctrl+S blocks switching until it is sent or cleared', async t => {
   type Work = Awaited<ReturnType<typeof claudeWork>>;

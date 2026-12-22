@@ -1,6 +1,6 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { createHash } from 'node:crypto';
 import { createConnection } from 'node:net';
@@ -180,12 +180,12 @@ function runAsync(command: string, args: string[], options: { cwd: string; env: 
 }
 
 function runPtyAsync(command: string, args: string[], options: { cwd: string; env: Record<string, string> }) {
-  return new Promise<{ exitCode: number; output: string }>((resolvePty, rejectPty) => {
+  return new Promise<{ exitCode: number; signal?: number; output: string }>((resolvePty, rejectPty) => {
     const term = pty.spawn(command, args, { cwd: options.cwd, cols: 220, rows: 30, env: options.env });
     let output = '';
     const timer = setTimeout(() => { term.kill(); rejectPty(new Error(`PTY timeout: ${output}`)); }, 10_000);
     term.onData(chunk => { output += chunk; });
-    term.onExit(({ exitCode }) => { clearTimeout(timer); resolvePty({ exitCode, output }); });
+    term.onExit(({ exitCode, signal }) => { clearTimeout(timer); resolvePty({ exitCode, signal, output }); });
   });
 }
 
@@ -681,6 +681,23 @@ test('a command started by launcher.cjs keeps its complete output for a slow rea
   assert.deepEqual({ status: result.status, size: Number(result.stdout) }, { status: 0, size });
 });
 
+test('commands started together through launcher.cjs all start, also while another process saves the shared settings', async t => {
+  const home = shortTemp(t), directory = join(home, '.swapdesk'), store = new Store(directory), bin = join(home, 'fast-claude');
+  const target = account(home, { provider: 'claude', email: 'a@example.test', identity: 'claude-id-a' });
+  writeFastShellCli(bin, 'claude', 'a@example.test', 'claude-id-a');
+  store.commit({ accounts: [target], active: { claude: target.id }, settings: { ...store.state.settings, language: 'en', claudePath: bin } });
+  const integration = new TerminalIntegration(home, directory, process.execPath, resolve('dist-electron/launcher.cjs'));
+  t.after(() => integration.terminateOwned());
+  await integration.install('zsh', { claude: bin });
+  const run = async () => { const { status, stdout, stderr } = await runAsync(join(integration.bin, 'claude'), ['-p', 'hello'], { cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 30_000 }); return { status, stderr, args: parseKv(stdout).args }; };
+  const started = { status: 0, stderr: '', args: ['-p', 'hello'] };
+  assert.deepEqual(await run(), started);
+  assert.deepEqual(await Promise.all(Array.from({ length: 6 }, run)), Array(6).fill(started));
+  const saving = openSync(join(directory, 'cli-settings.json.lock'), constants.O_RDONLY | constants.O_NONBLOCK | 0x20 /* O_EXLOCK */);
+  setTimeout(() => closeSync(saving), 1_500);
+  assert.deepEqual(await run(), started);
+});
+
 test('launcher.cjs refuses a Claude login that moved to another organization with the same email', async t => {
   const home = shortTemp(t), directory = join(home, '.swapdesk'), store = new Store(directory), bin = join(home, 'fast-claude'), organization = join(home, 'organization');
   const target = account(home, { provider: 'claude', email: 'a@example.test', identity: 'a@example.test', organization: { id: 'company', name: 'Company Team' } });
@@ -1022,7 +1039,7 @@ test('a launch whose records cannot be saved still starts and says so the same w
   await daemon.prewarmWork();
   const env = { HOME: home, PATH: '/usr/bin:/bin', TERM: 'xterm-256color' }, shim = join(integration.bin, 'claude');
   const work = async () => { const result = await runAsync(shim, ['-p', 'private-prompt'], { cwd: home, env }); assert.equal(result.status, 0, result.stderr); assert.equal(parseKv(result.stdout).fields.CLAUDE_CONFIG_DIR, claudeAccount.directory); return result.stderr; };
-  const interactive = async () => { const result = await runPtyAsync(shim, [], { cwd: home, env }); assert.equal(result.exitCode, 0, result.output); assert.match(result.output, /CLAUDE_CONFIG_DIR/); return result.output.split(/\r?\n/).filter(line => line.startsWith('SwapDesk:')); };
+  const interactive = async () => { const result = await runPtyAsync(shim, [], { cwd: home, env }); assert.deepEqual([result.exitCode, result.signal], [0, 0], result.output); assert.match(result.output, /CLAUDE_CONFIG_DIR/); return result.output.split(/\r?\n/).filter(line => line.startsWith('SwapDesk:')); };
   const queue = join(directory, 'usage-starts.json'), queued = () => existsSync(queue) ? JSON.parse(readFileSync(queue, 'utf8')) as { accountId: string }[] : [];
   const file = join(directory, 'usage.sqlite'), records = join(directory, 'external-sessions');
   writeFileSync(join(directory, 'devices.json'), JSON.stringify({ enabled: true }), { mode: 0o600 });
@@ -1072,7 +1089,8 @@ static int fixture_${call}(${parameters}) { if (!strcmp(name, "${variable}")) { 
     assert.equal(refused.stderr, 'SwapDesk: could not prepare the selected account environment: Cannot allocate memory. Nothing was started.\n');
   }
   assert.equal(connections, 16);
-  copyFileSync(join(fixtures, 'installed'), join(integration.bin, 'swapdesk-native'));
+  // As the app does. macOS kills a signed executable whose file was rewritten in place after a run.
+  renameSync(join(fixtures, 'installed'), join(integration.bin, 'swapdesk-native'));
   await daemon.close();
   assert.deepEqual(await observe(), fast);
   assert.equal(connections, 16);

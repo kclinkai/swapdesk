@@ -1,7 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Account, Activity, Schedule } from '../shared/types';
 import { USAGE_MAX_AGE } from '../shared/usage-status';
-import { assertSubscription, schedulingWindow, blockingWindows, scheduleReadback, resetWithGrace, codexAccessBlockReason } from './domain';
+import { assertSubscription, schedulingWindow, blockingWindows, scheduleReadback, resetNeeded, resetWithGrace, unopenedWindow, codexAccessBlockReason } from './domain';
+import { shortResetRefusal } from '../shared/schedule-change';
 import { safeError } from './runtime';
 import type { Store } from './store';
 import { StatePublicationError } from './state-file';
@@ -39,12 +40,21 @@ export class Scheduler {
   constructor(readonly store: Store, readonly driver: ScheduleDriver, readonly changed: () => void, readonly available: (id: string) => boolean = () => true) {}
   reconcileReadback(account: Account, now = Date.now(), previous = account) {
     const schedule = account.schedule;
-    if (!schedule.enabled || this.running.has(account.id)) return;
+    if (this.running.has(account.id)) return;
+    // Without a 5-hour limit there is no reset to wait for and no earlier start left to check.
+    if (shortResetRefusal(account)) return scheduleReadback(account, now);
+    if (!schedule.enabled) return;
     if (schedule.state === 'scheduled' && (schedule.nextRunAt ?? 0) > now) {
       // A scheduled error other than quota exhaustion reserves a pre-send retry.
       // Preserve its deadline across ordinary refreshes and application restarts.
       if (schedule.error && schedule.error !== quotaResetWait) return;
     } else if (schedule.state !== 'waiting') return;
+    if (schedule.nextRunAt !== null && unopenedWindow(account)) {
+      // The reservation came from an earlier reset, so only an exhausted limit can move it.
+      const releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
+      if (releases.length) waitForQuota(account, [schedule.nextRunAt, ...releases], false);
+      return;
+    }
     const pending = pendingQuotaReset(previous);
     if (pending !== undefined && pending === pendingQuotaReset(account) && !codexAccessBlockReason(account)) {
       const releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
@@ -122,10 +132,13 @@ export class Scheduler {
         commitSchedule(next, { title: '제공자의 사용 허용 확인을 기다립니다.', level: 'info' });
         completed = true; return;
       }
+      const refused = manual && shortResetRefusal(account);
+      if (refused) throw new QuotaWait(refused);
       const current = schedulingWindow(account);
-      if (!manual && resetWithGrace(current?.resetsAt ?? null) === null) {
+      if (!manual && !unopenedWindow(account) && resetWithGrace(current?.resetsAt ?? null) === null) {
         this.readRetries.delete(account);
-        const next: Schedule = { ...account.schedule, nextRunAt: null, state: 'waiting', error: '다음 리셋 시각이 필요합니다. 사용량을 새로고침하거나 첫 개시를 실행하세요.' };
+        const next: Schedule = { ...account.schedule, nextRunAt: null, state: 'waiting' }, error = resetNeeded(account);
+        if (error) next.error = error; else delete next.error;
         commitSchedule(next, { title: '한도 리셋까지 자동 개시를 기다립니다.', level: 'info' });
         completed = true; return;
       }

@@ -39,13 +39,16 @@ const claudeNote = (event: any, text: unknown) => event.isMeta || event.isCompac
 // Wall-clock times are cut to whole milliseconds, so the converted time can be one early.
 const monotonic = (time: number) => performance.now() - (Date.now() - time) + 1;
 type Draft = { line: string[]; cursor: number };
-type Submission = { after: number; text: string | null; revision: number; at: number; line: number; recoveryBlocked?: boolean; returns?: Draft };
+// `text` is null when the editor may have held more than the typed keys. `idle` marks a request that Codex took at once.
+type Submission = { after: number; text: string | null; typed: string; idle: boolean; revision: number; at: number; line: number; recoveryBlocked?: boolean; returns?: Draft };
 type ActiveTurn = { start: number; accepted: boolean; at?: number; uncertain?: Submission; submittedAt?: number; text?: string | null; replied?: boolean; openCalls?: number };
 const claudeWorking = /^[◐◑]/;
 const claudeReplyDelay = 1000;
 const claudeAnswerDelay = 500;
 // Codex redraws within a few milliseconds after a key that changes its dialog or its editor.
 const codexRedrawDelay = 250;
+// The rest of a split key follows an Esc at once.
+const escapeDelay = 500;
 const readBudget = 8 * 1024 * 1024;
 const messageFilterBytes = 64 * 1024;
 type Key = { data: string; edit?: CanonicalEdit; at: number; after: number };
@@ -148,7 +151,10 @@ export class SessionActivity {
   private escape = '';
   private escapeFromMenu = false;
   private escapedAt = -Infinity;
+  // The list of earlier requests may be open from here until the next Enter.
   private escapedTwice = false;
+  // Both CLIs ignore a single Esc in an empty editor while idle.
+  private escapedIdle = false;
   private bracketedPaste = false;
   private pasteStart = 0;
   // Claude keeps one draft aside with Ctrl+S, only in memory. The next request or another Ctrl+S puts it back.
@@ -278,6 +284,8 @@ export class SessionActivity {
     } else if (!empty) { this.aside = { line: this.line, cursor: this.cursor }; this.clearLine(); }
     else if (this.aside) this.placeDraft(this.aside);
   }
+  // Claude shows a dimmed suggestion in its empty editor. Tab or → turns it into a draft. Codex has none.
+  private takeSuggestion() { if (this.provider === 'claude') this.uncertainLine = true; }
   private foldPaste() {
     const text = this.line.slice(this.pasteStart, this.cursor).join(''), plain = text.replace(/\r\n?/g, '\n'), size = Array.from(plain).length;
     if (this.provider === 'codex' ? size <= 1000 : size <= 800 && plain.split('\n').length < 4) return;
@@ -352,6 +360,7 @@ export class SessionActivity {
       return;
     }
     if (this.codexView && data) {
+      if (data === '\t' || data === '\x1b[Z') return;
       const view = this.codexView;
       this.viewTail = '';
       if (view === 'status' || view === 'model') {
@@ -376,7 +385,7 @@ export class SessionActivity {
       this.revision++;
 
       if (this.escape) {
-        if (this.escape === '\x1b' && char !== '[' && char !== 'O') { this.escape = ''; if (this.line.length) this.understood = false; this.escapedTwice ||= char === '\x1b'; }
+        if (this.escape === '\x1b' && char !== '[' && char !== 'O') { this.escape = ''; if (this.line.length || this.uncertainLine) this.understood = false; this.escapedTwice ||= char === '\x1b'; }
         else {
           this.escape += char;
           if (this.escape === '\x1b[' || this.escape === '\x1bO') continue;
@@ -388,12 +397,17 @@ export class SessionActivity {
           else if (!this.modelMenu) {
             const sequence = this.escape;
             if (/^\x1b(?:\[|O)D$/.test(sequence)) this.cursor = Math.max(0, this.cursor - 1);
-            else if (/^\x1b(?:\[|O)C$/.test(sequence)) this.cursor = Math.min(this.line.length, this.cursor + 1);
+            else if (/^\x1b(?:\[|O)C$/.test(sequence)) {
+              this.cursor = Math.min(this.line.length, this.cursor + 1);
+              if (!this.line.length && ![...this.turns.values()].some(turn => turn.openCalls)) this.takeSuggestion();
+            }
+            // In an empty editor ↑ only recalls an earlier request. ↓ can also move the keys away from the editor.
+            else if (/^\x1b(?:\[|O)A$/.test(sequence) && !this.line.length) this.uncertainLine = true;
             else if (/^\x1b(?:\[|O)H$|^\x1b\[(?:1|7)~$/.test(sequence)) this.editLine('start');
             else if (/^\x1b(?:\[|O)F$|^\x1b\[(?:4|8)~$/.test(sequence)) this.editLine('end');
             else if (sequence === '\x1b[3~') this.remove(this.cursor, 1);
-            // Shift+Tab changes Claude's permission mode and leaves the draft as it was.
-            else if (this.provider !== 'claude' || sequence !== '\x1b[Z') this.understood = false;
+            // Shift+Tab changes the mode of both CLIs and leaves the draft as it was.
+            else if (sequence !== '\x1b[Z' || this.provider === 'codex' && this.escapedTwice) this.understood = false;
           }
           this.escape = ''; continue;
         }
@@ -404,6 +418,7 @@ export class SessionActivity {
       }
       if (char === '\x1b') {
         this.escapeFromMenu = this.modelMenu;
+        this.escapedIdle = this.editorState === 'empty' && !this.escapedTwice && !this.busy;
         if (this.modelMenu) { this.modelMenu = false; this.clearLine(); this.understood = true; }
         this.escape = char; if (index === data.length) this.escapedAt = at;
         continue;
@@ -416,9 +431,11 @@ export class SessionActivity {
         }
         // Codex lists earlier requests after a second Esc, with a hidden cursor. Enter puts the chosen one into its editor.
         const rewound = this.provider === 'codex' && this.escapedTwice && this.terminal.frameHidesCursor;
+        // Claude lists them too, asks what to restore and then puts the chosen one into its editor.
+        const restoring = this.provider === 'claude' && this.escapedTwice && !this.line.length;
         this.escapedTwice = false;
         if (rewound) { this.clearLine(); this.uncertainLine = true; continue; }
-        if (this.uncertainLine) this.understood = false;
+        if (this.uncertainLine || restoring) this.understood = false;
         const command = this.line.join('');
         const submitted = this.provider === 'codex' ? codexSubmittedText(command) : command.trimEnd();
         if (this.provider === 'codex' && this.understood && !this.modelMenu && index === data.length) {
@@ -429,7 +446,7 @@ export class SessionActivity {
         const aside = this.aside?.line[0] === '!' ? undefined : this.aside, returns = this.understood && submitted ? aside : undefined;
         if (this.modelMenu && !command) this.modelMenu = false;
         else if (!this.understood || returns || submitted && command !== '/model' && !localCommands[this.provider].has(command)) {
-          this.pending.push({ after: after ?? this.transcriptEnd(), text: this.understood ? submitted : null, revision: this.revision, at, line: this.lineNumber, returns }); this.modelMenu = false;
+          this.pending.push({ after: after ?? this.transcriptEnd(), text: this.understood ? submitted : null, typed: submitted, idle: this.idle, revision: this.revision, at, line: this.lineNumber, returns }); this.modelMenu = false;
         }
         if (this.understood && command === '/model') this.modelMenu = true;
         this.unfinished = undefined;
@@ -444,7 +461,8 @@ export class SessionActivity {
       } else if (!this.bracketedPaste && char === '\x15') this.editLine('killStart');
       else if (!this.bracketedPaste && char === '\x0b') this.editLine('killEnd');
       else if (!this.bracketedPaste && char === '\x13' && this.provider === 'claude') this.setAside();
-      else if (char === '\x03' && this.understood && (this.line.length || this.uncertainLine) && !this.bracketedPaste && !this.modelMenu && !this.busy) this.clearLine();
+      else if (char === '\x03' && this.understood && (this.line.length || this.uncertainLine || this.provider === 'claude' && !this.escapedTwice) && !this.bracketedPaste && !this.modelMenu && !this.busy) this.clearLine();
+      else if (char === '\t' && this.understood && !this.line.length && !this.modelMenu && !this.escapedTwice) this.takeSuggestion();
       else if (!this.bracketedPaste && char === '\x17') {
         const start = this.cursor;
         while (this.cursor > 0 && blank(this.line[this.cursor - 1])) this.cursor--;
@@ -527,8 +545,8 @@ export class SessionActivity {
     this.osc = ''; this.control = 'text';
   }
   // A new Codex conversation has no file before its first request. Look again only after a title change.
-  movedThread(nativeId: string) {
-    if (!this.thread || this.threadChecked || nativeId.startsWith(this.thread)) return;
+  movedThread(nativeId: string, ended = false) {
+    if (!this.thread || this.threadChecked && !ended || nativeId.startsWith(this.thread)) return;
     this.threadChecked = true;
     return { nativeId: this.thread, at: this.threadAt };
   }
@@ -543,9 +561,14 @@ export class SessionActivity {
     return this.unproven ? 'unknown' : this.aside && this.editorState === 'empty' ? 'draft' : this.editorState;
   }
   private get editorState(): 'empty' | 'draft' | 'unknown' {
-    if (this.question?.keys.length || !this.understood || this.uncertainLine || this.escape || this.bracketedPaste || this.modelMenu || this.codexView && this.codexView !== 'await-status') return 'unknown';
-    return this.line.length ? 'draft' : 'empty';
+    return this.obscured || this.uncertainLine ? 'unknown' : this.line.length ? 'draft' : 'empty';
   }
+  private get obscured() {
+    const escaping = this.escape && !(this.escape === '\x1b' && this.escapedIdle && performance.now() - this.escapedAt > escapeDelay);
+    return !!this.question?.keys.length || !this.understood || !!escaping || this.bracketedPaste || this.modelMenu || !!this.codexView && this.codexView !== 'await-status';
+  }
+  /** Only the text of the editor is unknown, so Ctrl+C settles it. Before the CLI has a title, the key can end it instead. */
+  get clearable() { return this.uncertainLine && !this.obscured && !this.unproven && !this.busy && !!this.title; }
   get safe() {
     if (this.inputState !== 'empty' || !this.idle || this.pending.length || !this.path || !this.identity) return false;
     try { const current = lstatSync(this.path); return current.isFile() && same(current, this.identity) && current.size === this.offset; }
@@ -578,11 +601,12 @@ export class SessionActivity {
   private acknowledge(text: unknown, end: number, started?: number, turn?: ActiveTurn, typedAt = NaN) {
     const pending = this.pending[0];
     // Claude records queued requests, its own commands and requests delivered to a running tool out of order, so each row settles one entry.
-    const index = this.pending.findIndex((item, n) => (!n || this.provider === 'claude') && item.text !== null && text === item.text && end > item.after && (started === undefined || started > item.after));
+    // A request recorded exactly as typed also shows that the editor held nothing else.
+    const index = this.pending.findIndex((item, n) => (!n || this.provider === 'claude' || item.idle) && !!text && text === (item.text ?? item.typed) && end > item.after && (started === undefined || started > item.after));
     if (index >= 0) {
-      // Claude handles input in order. Taking this request straight from the editor with nothing queued means it is done with everything before it.
-      const direct = !this.queued && this.pending[index].at <= typedAt;
-      if (direct && this.unproven && this.pending[index].revision > this.unproven.revision && !--this.unproven.requests) this.unproven = undefined;
+      // Both CLIs handle input in order. Taking this request straight from the editor with nothing queued means they are done with everything before it.
+      const item = this.pending[index], direct = this.provider === 'codex' || !this.queued && item.at <= typedAt;
+      if (direct && this.unproven && item.text !== null && item.revision > this.unproven.revision && !--this.unproven.requests) this.unproven = undefined;
       this.confirmSubmission(turn, direct ? 0 : index, direct ? index + 1 : 1);
     }
     else if (pending?.text === null && !pending.recoveryBlocked && this.pending.length === 1 && pending.revision === this.revision && (typeof text === 'string' && text.length > 0 || isActivityLongText(text)) && started !== undefined && started > pending.after && end >= started && turn) turn.uncertain = pending;

@@ -507,14 +507,14 @@ test('a waiting schedule is published with its activity and still saved if eithe
   }
 });
 
-test('a due reservation waits across restart when fresh readback loses the target or its reset', async t => {
+test('a due reservation waits across restart when fresh readback loses the target or the reset of a used or Codex window', async t => {
   const now = Date.parse('2026-10-01T00:00:00+09:00');
   for (const provider of ['claude', 'codex'] as const) for (const missing of ['target', 'reset']) {
     const root = temporary(t), store = new Store(root), a = account(root, { provider });
     const target = a.usage.windows[0]; target.resetsAt = now - 6000;
     a.schedule.nextRunAt = now - 3000; store.commit({ accounts: [a] });
     const driver = { refresh: async (current: Account) => {
-      current.usage.windows = missing === 'target' ? [] : [{ ...target, resetsAt: null }];
+      current.usage.windows = missing === 'target' ? [] : [{ ...target, usedPercent: provider === 'claude' ? 1 : 0, resetsAt: null }];
     }, send: async () => assert.fail('no send without target reset') };
     const scheduler = new Scheduler(store, driver, () => {});
     await Promise.all([scheduler.tick(now), scheduler.tick(now)]);

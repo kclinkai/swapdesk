@@ -10,7 +10,7 @@ export async function chooseCodexGoal(error: CodexGoalConflict, home: string, ta
   const output = process.stderr;
   if (!process.stdin.isTTY || !output.isTTY) throw error;
   const t = (key: string, values?: MessageValues) => translate(key, language, values);
-  output.write(t('\nSwapDesk · 서로 다르게 변경된 Goal이 있습니다.\n선택한 Goal의 상태·예산·누적 사용량을 {0} 계정에서 이어갑니다.\n', [accountLabel(target, language)]));
+  output.write(t('\nSwapDesk · 서로 다르게 변경된 Goal이 있습니다.\n선택한 Goal의 상태·예산·누적 사용량을 {0} 계정에서 이어갑니다.\n', [accountLabel(target, accounts, language)]));
   const labelFor = codexChoiceLabels(home, accounts, language);
   error.choices.forEach((choice, index) => {
     const view = codexGoalView(choice);

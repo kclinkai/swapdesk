@@ -309,7 +309,16 @@ test('different shared agent files require an explicit current choice and preser
   const current = await workspace.inspect(b); await workspace.resolve(b, current.revision);
   assert.equal(realpathSync(join(b.directory, 'agents')), join(work.directory, 'agents'));
   assert.equal(readFileSync(join(b.directory, 'agents/review.md'), 'utf8'), 'changed shared');
-  assert.equal(readFileSync(join(b.directory, `.swapdesk-workspace-originals-${b.id}`, 'agents/review.md'), 'utf8'), b.id);
+  const original = join(b.directory, `.swapdesk-workspace-originals-${b.id}`, 'agents/review.md');
+  assert.equal(readFileSync(original, 'utf8'), b.id);
+  writeFileSync(join(work.directory, 'agents/next.md'), 'edited later'); renameSync(join(work.directory, 'agents/next.md'), join(work.directory, 'agents/review.md'));
+  assert.deepEqual((await workspace.inspect(b)).conflicts, [], 'editing the chosen file keeps the choice');
+  writeFileSync(original, 'another original');
+  const again = await workspace.inspect(b);
+  assert.deepEqual(again.conflicts.map(item => item.path), ['agents/review.md']);
+  await workspace.resolve(b, again.revision, [{ path: 'agents/review.md', use: 'original' }]);
+  appendFileSync(join(work.directory, 'agents/review.md'), ' edited');
+  assert.deepEqual((await workspace.inspect(b)).conflicts, [], 'editing the restored original keeps the choice');
 });
 test('changing an approved ordinary overlap before mutation stops the merge and retains both versions', t => {
   const home = temporary(t), source = join(home, 'source'), target = join(home, 'target');
@@ -758,6 +767,15 @@ for (const provider of ['claude','codex'] as const) for (const use of ['shared',
   const folder = join(common.directory, relative, '..'), preserved = readdirSync(folder).filter(name => name.startsWith('.swapdesk-preserved-'));
   assert.deepEqual(preserved.map(name => readFileSync(join(folder, name), 'utf8')), use === 'shared' ? [] : [first]);
   assert.equal((await workspace.inspect(b)).conflicts.length, 0);
+  const current = join(common.directory, relative), row = history('continued').slice(base.length);
+  appendFileSync(current, row);
+  assert.deepEqual((await workspace.inspect(b)).conflicts, [], 'continuing the chosen conversation keeps the choice');
+  // Another file in its place, or none, needs a new decision.
+  writeFileSync(current + '.next', history('replaced')); renameSync(current + '.next', current);
+  assert.deepEqual((await workspace.inspect(b)).conflicts.map(item => item.path), [relative]);
+  unlinkSync(current);
+  assert.deepEqual((await workspace.inspect(b)).conflicts.map(item => item.missingShared), [true]);
+  assert.equal(readFileSync(join(preview.originals!, relative), 'utf8'), second);
 });
 
 test('an absent shared file requires a restore decision and restores from a retained original', async t => {

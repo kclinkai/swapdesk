@@ -40,7 +40,7 @@ import { localDevicePayload } from './device-local';
 import { ProfileRoots, rebindRevision, type ProfileGuard, type ProfileRebind } from './profile-roots';
 import { prepareFilePublication, rebindRestoredPublications, verifyDirectory, directoryIdentity } from './file-publication';
 import { rebindConversationRecords } from './conversation-job-records';
-import { scheduleMatches, type ScheduleChange } from '../shared/schedule-change';
+import { scheduleMatches, shortResetRefusal, type ScheduleChange } from '../shared/schedule-change';
 import { resetTarget, resetTargetMatches } from '../shared/reset-credits';
 import { usageStatus } from '../shared/usage-status';
 import { timeSchema, parseProviderIdentity, parseProviderUsage } from './state-schema';
@@ -730,6 +730,8 @@ export class Controller {
     const enabled = change.enabled ?? schedule.enabled, model = change.model ?? schedule.model;
     if (enabled === schedule.enabled && model === schedule.model) return false;
     if (enabled) assertSubscription(account);
+    const refused = enabled && !schedule.enabled && shortResetRefusal(account);
+    if (refused) throw new Error(refused);
     if (schedule.state === 'uncertain' && enabled && !change.acknowledgeUncertain) throw new Error('이전 전송 결과를 먼저 확인한 뒤 자동 개시를 다시 켜세요.');
     const previous = { ...account, schedule: { ...schedule } };
     schedule.model = model; schedule.enabled = enabled;
@@ -1249,7 +1251,9 @@ export class Controller {
     });
   }
   private async refreshAccount(account: Account, bulk: boolean, verified?: ProviderAccountRead) {
-    const { combined } = await this.refreshIdentity(account, bulk, verified);
+    // Every check of all accounts would otherwise start Claude Code once more per account for an answer that cannot have changed.
+    const known = bulk && account.auth === 'connected' && !account.authError && !account.usage.error && this.providers.loginConfirmed(account);
+    const combined = known ? undefined : (await this.refreshIdentity(account, bulk, verified)).combined;
     await this.refreshUsage(account, true, combined, bulk);
   }
   private readUsage(result: ProviderAccountRead) {
@@ -1659,7 +1663,7 @@ export class Controller {
     };
     if (command.type === 'account.folders.inspect') {
       const { revision, identity } = await this.inspectRemoved(command.id);
-      return { revision, connected: identity.connected, email: identity.email };
+      return { revision, connected: identity.connected, email: identity.email, ...(identity.organization && { organization: identity.organization }) };
     }
     if (command.type === 'account.add') {
       if (!command.name || !command.provider) throw new Error('계정 이름과 서비스를 선택하세요.');
@@ -1696,6 +1700,7 @@ export class Controller {
             prepareFilePublication(directory, join(directory, settings.filename), Buffer.from(settings.contents), null, [settings.snapshot], this.terminalIntegration.entry, 'config').publish();
           }
         }
+        if (removed || command.existing) { this.cliSettings.reclaim(account); this.workspace.settings.reclaim(account); }
         try { this.store.commit({ accounts: [...this.store.state.accounts, account], activities: this.store.activity(removed ? '제거한 계정의 폴더를 다시 연결했습니다.' : '계정을 등록했습니다.', 'success', account.id, directory) }); }
         finally { this.changed(); }
       } catch (error) {

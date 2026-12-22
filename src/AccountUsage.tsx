@@ -2,9 +2,8 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from '
 import type { Account, UsageWindow } from '../shared/types';
 import { usageStatus, usageStatusLabel, visibleUsageWindows } from '../shared/usage-status';
 import { quotaWindow, type QuotaKind } from '../shared/usage-windows';
-import { startLoginBlock } from '../shared/schedule-change';
+import { shortResetRefusal, startLoginBlock } from '../shared/schedule-change';
 import { accountLabel, sameLogins } from '../shared/account-label';
-import { displayEmail, displayEmails } from '../shared/email-display';
 import { nextAccountUpdate } from './dashboard-model';
 import { Icon } from './icons';
 import { t, displayMessage, formatCompactResetTime, formatShortDateTime } from './i18n';
@@ -41,17 +40,10 @@ export function useNow(explicitNow?: number): number {
 
 export const authLabel = (a: Account) => ({ connected: t("연결됨"), 'signed-out': t("로그인 필요"), error: t("연결 확인 필요"), unknown: t("연결 대기") })[a.auth];
 
-/** Puts the organization first where another account has the same email, because long lines are cut at the end. */
 /** Two accounts with one login share its limits, so switching between them gives no more usage. */
 export function sameLoginNote(account: Account, accounts: readonly Account[]) {
   const same = sameLogins(account, accounts);
   if (same.length) return t("같은 로그인을 쓰는 계정이 있습니다: {0}. 한도를 함께 쓰므로 바꿔도 남은 양은 같습니다.", [same.map(other => accountLabel(other, accounts)).join(', ')]);
-}
-
-export function accountEmail({ provider, email, organization }: Account, accounts: readonly Account[]) {
-  return email && organization?.name && accounts.some(other => other.provider === provider &&
-    other.email?.toLowerCase() === email.toLowerCase() && other.organization?.id !== organization.id)
-    ? `${displayEmails(organization.name)} · ${displayEmail(email)}` : displayEmail(email);
 }
 
 export function relative(timestamp: number | null | undefined, now: number, kind: 'reset' | 'schedule' = 'reset') {
@@ -65,8 +57,9 @@ export function relative(timestamp: number | null | undefined, now: number, kind
   return hours % 24 ? t("{0}일 {1}시간 후", [days, hours % 24]) : t("{0}일 후", [days]);
 }
 
-export function startSummary(account: Pick<Account, 'auth' | 'subscription' | 'schedule'>, now: number): { label: string; text?: string; hint?: string; warning: boolean } | undefined {
-  const { schedule } = account, block = startLoginBlock(account);
+export function startSummary(account: Account, now: number): { label: string; text?: string; hint?: string; warning: boolean } | undefined {
+  const { schedule } = account, block = startLoginBlock(account), unneeded = account.auth === 'connected' && !block && shortResetRefusal(account);
+  if (unneeded && schedule.state !== 'running') return { label: t("필요 없음"), hint: displayMessage(unneeded), warning: false };
   if (schedule.state === 'uncertain') return { label: t("결과 점검"), text: t("결과 확인 필요"), warning: true };
   if (schedule.state === 'error') return { label: t("실행 오류"), text: t("실행 중단"), warning: true };
   if (schedule.state === 'running') return { label: t("전송 중"), text: t("메시지 전송 중"), warning: false };
@@ -99,6 +92,17 @@ export function accountQuotas(account: Account, now: number) {
     fableOffered,
     status,
   };
+}
+
+/** Used percentage of the basic limit that runs out first. Model limits are left out. */
+export function basicUse(short?: UsageWindow, weekly?: UsageWindow) {
+  return short && weekly ? Math.max(short.usedPercent, weekly.usedPercent) : (short ?? weekly)?.usedPercent;
+}
+
+/** The basic limits with nothing left. An old or missing reading does not count as used up. */
+export function usedUpLimits(account: Account, now: number) {
+  const { short, weekly } = accountQuotas(account, now);
+  return [short, weekly].filter((quota): quota is UsageWindow => !!quota && quota.usedPercent >= 100);
 }
 
 /** The last reported limits that are no longer current, and when they were reported. */

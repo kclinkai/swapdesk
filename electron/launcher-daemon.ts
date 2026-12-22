@@ -1351,6 +1351,7 @@ export class LauncherDaemon {
 
     const display = presentation(
       account,
+      state.accounts,
       state.settings,
       args,
       interactive,

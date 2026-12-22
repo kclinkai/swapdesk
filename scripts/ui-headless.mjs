@@ -990,6 +990,49 @@ async function firstScheduleEnable(page, state) {
   await expect(page.getByRole('dialog')).toHaveCount(0);
 }
 
+/** Claude reports no 5-hour limit. That is normal, so nothing about starts looks like a problem. */
+async function unreportedShortReset(page, state) {
+  const { publish } = rendererActions(page, state);
+  const [account] = state.accounts, reason = '이 계정에는 5시간 한도가 없어 자동 개시가 필요 없습니다.';
+  Object.assign(state, { scheduleUsed: true, sessions: [], active: {} });
+  Object.assign(account, { name: 'Unreported reset', provider: 'claude', usage: { ...account.usage, source: 'claude', error: undefined, updatedAt: Date.now(), windows: [{ key: 'seven_day', label: '주간', usedPercent: 56, resetsAt: Date.now() + 172800000 }] } });
+  account.schedule = { ...account.schedule, enabled: false, state: 'off', nextRunAt: null, lastRunAt: null, error: undefined };
+  await publish();
+  await page.keyboard.press('Meta+1');
+  const toggle = selector => page.locator(selector).getByRole('switch', { name: /^Unreported reset/ });
+  await expect(toggle('.table-auto')).toBeDisabled();
+  await expect(toggle('.table-auto')).toHaveAttribute('title', new RegExp(reason));
+  // An earlier start that failed changes nothing here either.
+  for (const left of [{ enabled: false, state: 'off' }, { enabled: false, state: 'uncertain' }, { enabled: false, state: 'error' }, { enabled: true, state: 'waiting' }]) {
+    Object.assign(account.schedule, left); await publish();
+    await page.keyboard.press('Meta+1');
+    const cell = page.locator('tr', { has: page.locator('.table-account', { hasText: account.name }) }).locator('.table-auto');
+    await expect(cell.locator('.start-summary')).toHaveText('필요 없음');
+    await expect(cell.locator('.blocked-action-mark, button.start-summary, .icon')).toHaveCount(0);
+    await page.keyboard.press('Meta+2');
+    const card = page.locator('.account-card', { hasText: account.name });
+    await expect(card.locator('.card-meta')).toContainText('자동 개시 필요 없음');
+    await expect(card.locator('.start-warning')).toHaveCount(0);
+    await page.keyboard.press('Meta+5');
+    const row = page.locator('.automation-row', { hasText: account.name });
+    await expect(row.getByText(reason, { exact: true })).toHaveCount(1);
+    await expect(row.locator('.table-account')).toContainText('5시간 한도 없음');
+    await expect(row).not.toContainText(/확인 필요|실행 중단|대기/);
+    await expect(row.locator('.inline-error')).toHaveCount(0);
+  }
+  Object.assign(account.schedule, { enabled: false, state: 'off' }); await publish();
+  await page.keyboard.press('Meta+5');
+  await expect(toggle('.automation-row')).toBeDisabled();
+  await expect(page.locator('.automation-row')).toContainText(reason);
+  await page.locator('.automation-row .model-chip').click();
+  const details = page.getByRole('dialog', { name: account.name, exact: true });
+  await expect(details).toContainText(reason);
+  await expect(details.getByRole('checkbox', { name: /5시간 자동 개시/ })).toBeDisabled();
+  await expect(button(details, '지금 한 번 개시')).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(details).toHaveCount(0);
+}
+
 async function signedOutAccount(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const [account] = state.accounts, checked = Date.now();
@@ -1579,6 +1622,20 @@ async function dashboardChoices(page, state, commands) {
   assert.deepEqual(await reply({ ...gone, sessions: [{ ...missing, cwd: moved, error: undefined }] }), { type: 'session.relocate', id: failed.id, cwd: moved });
   await expect(move).toHaveCount(0);
   owner.auth = auth;
+  // An interrupted switch continues from its history, also in the new location.
+  await publish({ ...gone, switchOperations: [{
+    id: randomUUID(), previewId: randomUUID(), targetId: preferred.id, provider: failed.provider, revision: 1, createdAt: 1, updatedAt: 1, status: 'recovery-required',
+    entries: [{ sessionId: failed.id, name: failed.name, source: { accountId: failed.accountId, nativeId: null, transcript: null }, phase: 'recovery-required' }],
+  }] });
+  await expect(button(panel, '재접속')).toBeDisabled();
+  await hold('directory.pick');
+  await button(panel, '새 위치 고르기').click();
+  await reply(moved);
+  await expect(move).toContainText('작업 전환 기록에서 계정을 고르면 새 위치에서 이어집니다.');
+  await hold('session.relocate');
+  await button(move, '위치 변경').click();
+  assert.deepEqual(await reply(gone), { type: 'session.relocate', id: failed.id, cwd: moved });
+  await expect(move).toHaveCount(0);
   await publish({ ...state, sessions: [failed] });
   preferred.auth = 'signed-out';
   await publish();
@@ -1820,6 +1877,69 @@ async function noticeActions(page, state) {
   await expect(dialog).toHaveCount(0);
   await expect(bell).toBeFocused();
   await publish();
+}
+
+async function savedSettingsFocus(page, state) {
+  const { publish, hold, reply } = rendererActions(page, state);
+  const refuse = () => page.evaluate(() => { window.replyToAction(undefined, { code: 'failed', message: 'Refused', retryable: true }); });
+  Object.assign(state.settings, { terminalScreenReaderMode: 'auto' });
+  Object.assign(state.appearance, { density: 'comfortable' });
+  await publish();
+  await page.keyboard.press('Meta+8');
+  const mode = label(page, '터미널 화면 읽기'), density = label(page, '화면 밀도'), devices = page.locator('.device-settings');
+  if (!await devices.evaluate(panel => panel.open)) await devices.locator('summary').press('Enter');
+  const forms = [
+    { form: page.locator('form').filter({ has: mode }), save: '설정 저장', type: 'settings.update', result: '설정을 저장했습니다.',
+      edit: () => mode.selectOption('on'), saved: () => { state.settings.terminalScreenReaderMode = 'on'; } },
+    { form: page.locator('.appearance-panel'), save: '화면 설정 저장', type: 'appearance.update', result: '화면 설정을 적용했습니다.',
+      edit: () => density.selectOption('compact'), saved: () => { state.appearance.density = 'compact'; } },
+    { form: devices.locator('form').first(), save: '기기 설정 저장', type: 'devices.configure', result: '기기 연결 설정을 저장했습니다.',
+      edit: () => label(devices, '이 기기 이름').fill('Desk'), saved: () => { state.devices.name = 'Desk'; } },
+  ];
+  for (const { form, save, type, result, edit, saved } of forms) {
+    const submit = button(form, save), message = form.locator('[data-result]').filter({ hasText: result });
+    await edit();
+    // A refused save can be repeated from the same button.
+    await hold(type);
+    await submit.press('Enter');
+    await expect(form.locator('button[aria-busy=true]')).toBeVisible();
+    // The app reads the devices again after a refused device command.
+    if (type === 'devices.configure') await hold('snapshot');
+    await refuse();
+    if (type === 'devices.configure') { await page.waitForFunction(() => !!window.replyToAction); await reply(); }
+    await expect(form.getByRole('alert')).toContainText('Refused');
+    await expect(submit).toBeFocused();
+    // A finished save has nothing left to press, so its result takes focus.
+    await hold(type);
+    await page.keyboard.press('Enter');
+    saved();
+    await publish();
+    await reply();
+    await expect(submit).toBeDisabled();
+    await expect(message).toBeFocused();
+    await expect(message).toBeInViewport({ ratio: 0.99 });
+    // Someone who moved on while it was saving stays where they are.
+    state.settings.terminalScreenReaderMode = 'auto'; state.appearance.density = 'comfortable'; state.devices.name = 'Home';
+    await publish();
+    await edit();
+    await expect(message).toHaveCount(0);
+    await hold(type);
+    await submit.press('Enter');
+    const elsewhere = page.locator('nav [aria-keyshortcuts="Meta+1"]');
+    await elsewhere.focus();
+    saved();
+    await publish();
+    await reply();
+    await expect(submit).toBeDisabled();
+    await expect(elsewhere).toBeFocused();
+  }
+  // A search for the CLI leaves its button enabled again.
+  const search = button(forms[0].form, 'CLI 다시 찾기');
+  await hold('cli.refresh');
+  await search.press('Enter');
+  await expect(search).toBeDisabled();
+  await reply();
+  await expect(search).toBeFocused();
 }
 
 async function settingsReadback(page, state) {
@@ -2642,6 +2762,80 @@ async function folderDefaults(page, state) {
   await page.setViewportSize(size);
 }
 
+async function similarAccounts(page, state) {
+  const { publish } = rendererActions(page, state);
+  const [first] = state.accounts, dialog = page.getByRole('dialog'), viewport = page.viewportSize();
+  const nav = index => page.locator('nav').getByRole('button').nth(index - 1).click();
+  const profile = (name, slug, rest = {}) => ({ ...first, id: randomUUID(), provider: 'claude', name, slug, directory: join(state.home, `.claude-${slug}`), email: `${slug}@example.com`, identity: slug, manualCredits: [], ...rest });
+  const quarter = number => `Company shared account for the frontend checkout renewal project (until 2026 Q${number})`;
+  const organization = name => ({ email: 'kim@example.com', organization: { id: name, name } });
+  state.accounts = [profile('work', 'work', organization('Company Korea')), profile('work', 'work-2', organization('Company Japan')), profile(quarter(3), 'q3'),
+    profile(quarter(4), 'company-shared-account-for-the-frontend-checkout-renewal-project-until-2026-q4'),
+    profile(quarter(4), 'company-shared-account-for-the-frontend-checkout-renewal-project-until-2026-q4', { provider: 'codex', directory: join(state.home, '.codex-company-shared-account-for-the-frontend-checkout-renewal-project-until-2026-q4') })];
+  const [korea, japan, third, fourth] = state.accounts;
+  const cwd = join(state.home, 'dev/customer projects/checkout renewal/frontend repository/packages/web-application');
+  const work = state.sessions.find(session => session.kind === 'work');
+  state.sessions = [korea, japan, third, fourth].map((account, index) => ({ ...work, id: randomUUID(), provider: 'claude', accountId: account.id, name: `Work ${index + 1}`, cwd, state: 'stopped', startedAt: Date.now() - index }));
+  state.terminalGenerations = {}; state.switchOperations = []; state.active = { claude: japan.id }; state.folderAccounts = [];
+  state.recentProjects = [{ cwd, lastUsedAt: Date.now() }]; state.settings.hideEmails = false; state.cli.claude = state.cli.codex;
+  await publish();
+  // Each part of the name that tells it apart is inside the box that cuts the rest off.
+  const readable = async (texts, ...endings) => {
+    await expect(texts).toHaveCount(endings.length);
+    await expect.poll(() => texts.evaluateAll(nodes => nodes.map(node => {
+      const end = node.querySelector('.distinct-text > span:last-child'), box = node.getBoundingClientRect(), part = end?.getBoundingClientRect();
+      return end && end.scrollWidth <= end.clientWidth && part.right <= box.right + 1 && part.left >= box.left ? end.textContent : null;
+    }))).toEqual(endings);
+  };
+  for (const [width, height] of [[980, 700], [1920, 1080]]) {
+    await page.setViewportSize({ width, height });
+    await nav(1);
+    await readable(page.locator('.table-identity strong').filter({ hasText: 'Company shared' }), 'Q3)', 'Q4)', 'Q4)');
+    await nav(2);
+    await readable(page.locator('.account-card-title').filter({ hasText: 'Company shared' }), 'Q3)', 'Q4)', 'Q4)');
+    await nav(5);
+    const rows = page.locator('.automation-row');
+    await readable(rows.locator('strong').filter({ hasText: 'Company shared' }), 'Q3)', 'Q4)', 'Q4)');
+    const heights = await rows.evaluateAll(nodes => nodes.map(node => node.getBoundingClientRect().height));
+    assert.ok(Math.max(...heights) - heights[0] < 2, `Repeated long names made a row taller: ${heights}`);
+    await expect(rows.filter({ hasText: 'Company Korea · kim@example.com' })).toHaveCount(1);
+    await nav(3);
+    const items = page.locator('.session-item');
+    await expect(items.nth(0)).toContainText('work · Company Korea · work · Claude Code');
+    await expect(items.nth(1)).toContainText('work-2 · Company Japan · work · Claude Code');
+    await expect(items.nth(3)).toContainText(`Claude Code · ${quarter(4)}`);
+    await readable(items.filter({ hasText: 'Company shared' }).locator('.session-state > span'), 'Q3)', 'Q4)');
+    if (width === 1920) {
+      await readable(items.locator('small:last-child'), ...Array(4).fill('/web-application'));
+      assert.ok((await items.first().boundingBox()).width > 300, 'The work list kept its narrow width in a wide window.');
+    }
+  }
+  await page.setViewportSize({ width: 980, height: 700 });
+  await nav(1);
+  await page.locator('.work-new').click();
+  await expect(dialog.locator('.launch-identity')).toContainText('Claude Code · Company Japan · kim@example.com');
+  const folder = page.locator('#launch-cwd'), offset = () => folder.evaluate(input => input.scrollLeft + input.clientWidth >= input.scrollWidth - 1 ? 'end' : input.scrollLeft ? 'middle' : 'start');
+  await expect(label(dialog, '세션 이름')).toBeFocused();
+  await expect.poll(offset).toBe('end');
+  await folder.focus();
+  await expect.poll(offset).toBe('end');
+  await page.keyboard.press('ArrowUp');
+  await expect.poll(offset).toBe('start');
+  await folder.press('Tab');
+  await expect.poll(offset).toBe('end');
+  await button(dialog, '계정 비교').click();
+  const cards = dialog.locator('.launch-option');
+  await expect(cards.filter({ hasText: 'Company Korea' }).locator('strong').first()).toHaveText('work');
+  await page.keyboard.press('Escape');
+  await expect.poll(offset).toBe('end');
+  await page.keyboard.press('Escape');
+  await page.locator(`[id="table-account-${fourth.id}"]`).click();
+  await expect(dialog.getByRole('heading', { level: 2 })).toHaveText(quarter(4));
+  await expect(dialog.locator('.modal-heading')).toContainText(`Claude Code · ${fourth.email}`);
+  await page.keyboard.press('Escape');
+  await page.setViewportSize(viewport);
+}
+
 async function hiddenEmails(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const [first] = state.accounts, dialog = page.getByRole('dialog'), now = Date.now();
@@ -3038,10 +3232,16 @@ async function limitedWorkSwitch(page, state) {
   const refusal = '같은 서비스의 다른 계정에 있고 보관하지 않은 작업만 전환할 수 있습니다.';
   const check = async (eligible = true) => {
     await hold('session.switch.preview');
-    await button(dialog, '선택한 작업 전환 확인').click();
+    await button(dialog, '선택한 작업 전환 확인').press('Enter');
     await reply({ id: randomUUID(), revision: 'r1', targetId: target.id, expiresAt: Date.now() + 60000, sessions: [
       { id: work.id, name: work.name, cwd: work.cwd, accountId: source.id, state: work.state, eligible, ...(eligible ? {} : { reason: refusal }) }] });
     await expect(preview).toContainText(eligible ? '전환 가능' : refusal);
+    // The result takes focus, so the next stop is the action it allows.
+    await expect(preview).toBeFocused();
+    await expect(preview).toHaveAccessibleDescription(new RegExp(eligible ? '전환 가능' : refusal));
+    await expect(preview).toBeInViewport({ ratio: 0.99 });
+    await page.keyboard.press('Tab');
+    await expect(button(dialog, eligible ? '확인한 작업 전환 실행' : '닫기').last()).toBeFocused();
   };
   const notice = preview.getByText(/리셋 뒤 자동으로 이어가지 않으니 전환한 뒤 다시 요청하세요/);
   await check();
@@ -3059,6 +3259,56 @@ async function limitedWorkSwitch(page, state) {
   await check(false);
   await expect(notice).toHaveCount(0);
   await page.keyboard.press('Escape');
+  // Ended work says the same before it reconnects, without holding the button.
+  work.state = 'stopped';
+  state.terminalGenerations = {};
+  source.usage = reading(100);
+  await publish();
+  const panel = page.locator('.terminal-panel > div:not([hidden])'), reconnect = button(panel, '재접속');
+  await reconnect.focus();
+  await expect(reconnect).toHaveAccessibleDescription(/^5시간 한도가 소진된 계정입니다\. 재접속해도 리셋 전에는 응답을 받지 못합니다\. 5시간 리셋: \S/);
+  source.usage = reading(100, Date.now() - 3600000);
+  await publish();
+  await expect(panel).not.toContainText('한도가 소진된');
+  // The notice leaves when the limit resets, before any new reading arrives.
+  source.usage = reading(100);
+  source.usage.windows[0].resetsAt = Date.now() + 2500;
+  await publish();
+  await expect(panel).toContainText('5시간 한도가 소진된');
+  await expect(panel).not.toContainText('한도가 소진된');
+  source.usage = reading(100);
+  await publish();
+  await hold('session.restart');
+  await reconnect.press('Enter');
+  assert.deepEqual(await reply(), { type: 'session.restart', id: work.id });
+}
+
+async function spokenNames(page, state) {
+  const [first] = state.accounts, second = { ...first, id: randomUUID(), name: 'Second', email: 'second@example.test', directory: first.directory + '-second' };
+  const signedOut = { ...second, id: randomUUID(), name: 'Signed out', auth: 'signed-out', directory: first.directory + '-out' };
+  state.accounts.push(second, signedOut);
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name: 'Spoken work', state: 'idle' };
+  Object.assign(state, { sessions: [work], sessionCache: { id: randomUUID(), size: 1, omitted: false }, terminalGenerations: { [work.id]: 1 } });
+  const { publish, terminal } = failLater(page, state);
+  await terminal(work.id);
+  await publish();
+  await page.keyboard.press('Meta+2');
+  for (const [account, names] of [[first, ['새 작업', '작업 가져오기']], [second, ['새 작업', '작업 가져오기']], [signedOut, ['로그인 연결']]]) {
+    const card = page.getByRole('article', { name: account.name, exact: true });
+    for (const name of names) await expect(button(card, name)).toHaveAccessibleDescription(new RegExp(`^${account.name}( · |$)`));
+  }
+  await page.keyboard.press('Meta+1');
+  await expect(page.getByRole('table', { name: '계정 사용량 표', exact: true })).toBeVisible();
+  await page.keyboard.press('Meta+3');
+  await page.locator('.session-item').click();
+  const input = page.locator('.terminal-panel > div:not([hidden]) .xterm-helper-textarea');
+  await expect(input).toHaveAccessibleName('터미널 입력');
+  for (const [language, name] of [['zh-CN', '终端输入'], ['en', 'Terminal input']]) {
+    await publish({ ...state, settings: { ...state.settings, language } });
+    await expect(input).toHaveAccessibleName(name);
+  }
+  await publish();
+  await expect(input).toHaveAccessibleName('터미널 입력');
 }
 
 async function limitForecast(page, state) {
@@ -3473,7 +3723,7 @@ async function lostResetReply(page, state) {
     }
     await expect(dialog).toHaveCount(0);
     await expect(search).toHaveValue('');
-    await expect(label(page, '리셋권 페이지')).toHaveValue('1');
+    await expect(label(page, '리셋권 페이지').first()).toHaveValue('1');
     await expect(check).toBeFocused();
     await expect(check).toBeInViewport({ ratio: 1 });
     await expect(page.getByRole('alert')).toHaveCount(1);
@@ -3522,7 +3772,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   }, state.accounts.map(account => account.id));
   await retainedTerminal(page, structuredClone(state));
   await reconnectFocus(page, structuredClone(state), commands);
-  for (const flow of [failureAfterLeaving, failureOfAnotherSession, failureAfterClosingTerminal, overlappingFailures, failureAfterFiltering, terminalCopyFailure, externalResume, limitedWorkSwitch, limitForecast, failedRecoveryCheck])
+  for (const flow of [failureAfterLeaving, failureOfAnotherSession, failureAfterClosingTerminal, overlappingFailures, failureAfterFiltering, terminalCopyFailure, externalResume, limitedWorkSwitch, spokenNames, limitForecast, failedRecoveryCheck])
     await flow(page, structuredClone(state));
   await jumpWorkReadback(page, structuredClone(state));
   await jumpFocusReadback(page, structuredClone(state));
@@ -3530,12 +3780,15 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await jumpRecentProjects(page, structuredClone(state));
   await folderDefaults(page, structuredClone(state));
   await hiddenEmails(page, structuredClone(state));
+  await similarAccounts(page, structuredClone(state));
   await usageReadback(page, structuredClone(state));
+  await savedSettingsFocus(page, structuredClone(state));
   await settingsReadback(page, structuredClone(state));
   await unavailableWorkspace(page, structuredClone(state));
   await noticeActions(page, structuredClone(state));
   await savedTerminalChoice(page, structuredClone(state));
   await firstScheduleEnable(page, structuredClone(state));
+  await unreportedShortReset(page, structuredClone(state));
   await signedOutAccount(page, structuredClone(state));
   await reopenSetupGuide(page, structuredClone(state));
   await wholeTableHeadings(page, structuredClone(state));
@@ -3570,8 +3823,26 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await page.keyboard.press('Meta+2');
   const cards = page.locator('.account-list'), grid = await cards.locator('.account-grid').elementHandle();
   const filters = page.locator('.page[data-page=accounts] > .filter-bar'), search = label(filters, '계정 검색');
-  const pages = label(cards, '계정 페이지');
-  await button(cards, '다음 계정 페이지').click();
+  // The control below a long list opens the next page and leads back to its top.
+  const pageBelow = async (scope, item) => {
+    const [above, below] = [0, 1].map(index => label(scope, '계정 페이지').nth(index));
+    await expect(above).toHaveValue('0');
+    for (const [name, value] of [['다음 계정 페이지', '1'], ['이전 계정 페이지', '0']]) {
+      await button(scope, name).nth(1).press('Enter');
+      await expect(below).toHaveValue(value);
+      await expect(above).toHaveValue(value);
+      await expect(above).toBeFocused();
+      await expect(above).toBeInViewport({ ratio: 1 });
+      await expect(item.first()).toBeInViewport();
+    }
+    await below.selectOption('1');
+    await expect(above).toBeFocused();
+    await above.selectOption('0');
+    await expect(below).toHaveValue('0');
+  };
+  await pageBelow(cards, cards.locator('.account-card'));
+  const pages = label(cards, '계정 페이지').first();
+  await button(cards, '다음 계정 페이지').first().click();
   await expect(pages).toHaveValue('1');
   await search.fill(names.at(-1));
   await expect(cards.locator('.account-card')).toHaveCount(1);
@@ -3579,7 +3850,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await search.clear();
   await expect(pages).toHaveValue('0');
   await expect(search).toBeFocused();
-  await button(cards, '다음 계정 페이지').click();
+  await button(cards, '다음 계정 페이지').first().click();
   await button(filters, 'Codex').press('Enter');
   await expect(pages).toHaveValue('0');
   await expect(button(filters, 'Codex')).toBeFocused();
@@ -3601,9 +3872,10 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   assert.ok(await tableTop() < 0);
   await expect.poll(() => table.locator('thead th').first().evaluate(node => Math.round(node.getBoundingClientRect().top))).toBe(0);
   await dashboardSearch.fill('Separate');
+  await pageBelow(table, table.locator('tbody tr'));
   assert.ok(await scrollDown());
-  await button(table, '다음 계정 페이지').click();
-  await expect(label(table, '계정 페이지')).toHaveValue('1');
+  await button(table, '다음 계정 페이지').first().click();
+  await expect(label(table, '계정 페이지').first()).toHaveValue('1');
   await expect.poll(tableTop).toBeGreaterThanOrEqual(0);
   const pageAccount = state.accounts[24];
   const accountRow = table.getByRole('row', { name: /^Separate 25\b/ });
@@ -3622,7 +3894,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await expect(table.locator('summary')).toBeFocused();
   await publish();
   await dashboardSearch.clear();
-  await expect(label(table, '계정 페이지')).toHaveValue('0');
+  await expect(label(table, '계정 페이지').first()).toHaveValue('0');
   const refresh = page.locator('.refresh-accounts');
   await hold('accounts.refresh');
   await refresh.click();
@@ -3839,7 +4111,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
     await dialog.getByRole('combobox').fill(names.at(-1));
     await page.keyboard.press('Enter');
     await button(dialog, '확인할 리셋권 보기').click();
-    await expect(label(page, '리셋권 페이지')).toHaveValue('1');
+    await expect(label(page, '리셋권 페이지').first()).toHaveValue('1');
   };
   await page.keyboard.press('Meta+1');
   await page.locator('.work-summary .attention').press('Enter');
@@ -4129,6 +4401,8 @@ async function cliInspectionQueue(page, panel, state, view) {
   await page.evaluate(() => { window.invokeController = window.cliReads.host; delete window.cliReads; });
 }
 
+const rowDate = row => row.locator('.session-state').evaluate(node => node.lastChild.textContent);
+
 async function reviewedArchive(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const [first, second, other] = state.accounts;
@@ -4195,6 +4469,32 @@ async function reviewedArchive(page, state) {
     return new Promise(resolve => requestAnimationFrame(() => resolve()));
   });
   await expect(search).toBeFocused();
+  // One Tab passes the list, and coming back finds the row that was used last.
+  const inList = () => page.evaluate(() => !!document.activeElement.closest('.session-list'));
+  for (const count of [history.length, 80]) {
+    await showCount(count);
+    const row = index => page.locator(`.session-item[data-session-id="${history[count - 1 - index].id}"]`);
+    await button(page, `검색 결과에서 ${count}개 정리`).focus();
+    await page.keyboard.press('Tab');
+    assert.ok(await inList());
+    await page.keyboard.press('Home');
+    await expect(row(0)).toBeFocused();
+    for (let step = 1; step < 4; step++) { await page.keyboard.press('ArrowDown'); await expect(row(step)).toBeFocused(); }
+    const third = row(3);
+    await expect(page.locator('.session-item[tabindex="0"]')).toHaveCount(1);
+    await page.keyboard.press('Tab');
+    assert.ok(!await inList());
+    await page.keyboard.press('Shift+Tab');
+    await expect(third).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    assert.ok(!await inList());
+  }
+  await showCount(history.length);
+  // Every phrase on a row finds it, and the cleanup counts the rows on screen.
+  for (const phrase of ['~', await rowDate(entries.first())]) {
+    await search.fill(phrase);
+    await expect(button(page, `검색 결과에서 ${rows.length + history.length}개 정리`)).toBeVisible();
+  }
   state.sessions.splice(-history.length);
   await publish();
   await search.fill('@archive.test');
@@ -4236,7 +4536,7 @@ async function reviewedArchive(page, state) {
 async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   await invoke({ type: 'folder.account.set', id: (await snapshot()).accounts[0].id, cwd: root });
   const state = await snapshot();
-  const { publish } = rendererActions(page, state);
+  const { publish, hold, reply } = rendererActions(page, state);
   const [profile] = state.accounts;
   const dialog = page.getByRole('dialog');
   const webProfile = join(root, '.swapdesk/browser-profiles', profile.id);
@@ -4313,6 +4613,12 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   assert.equal(added(), before);
   await folder.selectOption('new');
   await expect(shown).toHaveText(`생성할 폴더${left}-2`);
+  // The same email can belong to two organizations.
+  await hold('account.folders.inspect');
+  await folder.selectOption(profile.id);
+  await reply({ revision: '0'.repeat(64), connected: true, email: profile.email, organization: { id: 'org', name: 'Company' } });
+  await expect(dialog.getByRole('status')).toHaveText(`로그인된 계정: Company · ${profile.email}. 이 계정이 맞으면 등록하세요.`);
+  await folder.selectOption('new');
   await folder.selectOption(profile.id);
   await expect(shown).toHaveText(`연결할 폴더${left}`);
   await expect(dialog.getByRole('status')).toHaveText(`로그인된 계정: ${profile.email}. 이 계정이 맞으면 등록하세요.`);
@@ -4321,6 +4627,29 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   const { accounts } = await snapshot();
   assert.deepEqual(accounts.map(account => [account.id, account.directory, account.email, account.auth]), [[profile.id, profile.directory, profile.email, 'connected']]);
   assert.ok(!existsSync(`${profile.directory}-2`));
+
+  // Only a folder name that the controller chose is shown.
+  const unnamed = `생성할 폴더~/.${profile.provider}-…`;
+  await button(page.locator('header'), '계정 추가').click();
+  await button(dialog, profile.provider === 'codex' ? 'Codex' : 'Claude Code').click();
+  const name = label(dialog, '계정 이름'), needed = '계정 이름에는 글자나 숫자가 하나 이상 필요합니다.';
+  await expect(shown).toHaveText(unnamed);
+  await expect(dialog.getByRole('status')).toHaveCount(0);
+  await name.fill('🎉🎉');
+  await expect(dialog.getByRole('status')).toHaveText(needed);
+  await expect(name).toHaveAccessibleDescription(needed);
+  await expect(shown).toHaveText(unnamed);
+  await name.press('Enter');
+  await expect(dialog.getByRole('alert')).toHaveText(needed);
+  await expect(name).toBeFocused();
+  await hold('account.folders');
+  await name.fill(profile.slug);
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expect(shown).toHaveText(unnamed);
+  await reply({ create: `${profile.directory}-2`, removed: [] });
+  await expect(shown).toHaveText(`생성할 폴더${left}-2`);
+  await expect(dialog).toContainText(`${left} 폴더가 이미 있어 번호를 붙입니다.`);
+  await button(dialog, '취소').click();
 }
 
 async function concurrentTerminals({ page, root, invoke, commands, detachControllerEvents }) {
@@ -4533,7 +4862,7 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
 
   // Each new line drops the oldest one from a full scrollback. Reading back must
   // move by the wheel steps only, not by the lines that arrive meanwhile.
-  const moved = await viewport.evaluate(async (element, event) => {
+  const [moved, last] = await viewport.evaluate(async (element, event) => {
     const rows = element.closest('.xterm').querySelector('.xterm-rows'), frame = () => new Promise(requestAnimationFrame);
     const settle = async () => { for (let i = 0; i < 20; i++) await frame(); };
     const top = () => Number(/L(\d{5})/.exec(rows.textContent)?.[1]);
@@ -4545,9 +4874,33 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
     send(3400); await settle(); wheel(-600); await settle();
     const before = top();
     for (let i = 0; i < 10; i++) { send(20); await new Promise(done => setTimeout(done)); wheel(-3); await frame(); }
-    await settle(); return top() - before;
+    await settle(); return [top() - before, event.sequence];
   }, { ...gap, sequence: gap.sequence + 1 });
   assert.equal(moved, -30);
+
+  // Widening joins wrapped lines, and the browser moves the shorter scroll area by itself.
+  // Output that arrives around that late scroll event must still be followed to its end.
+  await viewport.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  let sequence = last;
+  for (const [first, next] of [[1, 0], [40, 40]]) {
+    await page.setViewportSize({ width: 980, height: 760 });
+    await expect.poll(width).toBe(narrow);
+    await page.evaluate(event => window.dispatchRelayEvent(event), { ...gap, sequence: ++sequence, data: '\r\n' + ('w'.repeat(80) + '\r\n').repeat(200) + 'NARROW' });
+    await expect.poll(text).toMatch(/NARROW$/);
+    await expect.poll(() => viewport.evaluate(element => element.scrollTop + element.clientHeight - element.scrollHeight)).toBe(0);
+    await viewport.evaluate((element, { event, first, next }) => {
+      let sent = 0;
+      const send = count => window.dispatchRelayEvent({ ...event, sequence: ++event.sequence, data: Array.from({ length: count }, () => '\r\nF' + ++sent).join('') });
+      const observer = new MutationObserver(() => {
+        observer.disconnect(); send(first);
+        if (next) window.addEventListener('scroll', () => setTimeout(() => send(next)), { capture: true, once: true });
+      });
+      observer.observe(element, { attributes: true, subtree: true, attributeFilter: ['style'] });
+    }, { event: { ...gap, sequence }, first, next });
+    await page.setViewportSize({ width: 1320, height: 760 });
+    await expect.poll(text).toMatch(new RegExp('F' + (first + next) + '$'));
+    sequence += next ? 2 : 1;
+  }
   await expect(panel.locator('.terminal-error')).toHaveCount(0);
   await input.press('q');
   await expect.poll(echo).toBe(prefix + draft + 'v한글x' + history + 'q');

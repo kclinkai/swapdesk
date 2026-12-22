@@ -8,11 +8,11 @@ import { Controller } from './controller';
 import { isValidatedAnalyticsReport } from './analytics-service';
 import { TerminalRouting, nativeCliExecutor } from './terminal-routing';
 import { safeError, shutdownChildren } from './runtime';
-import { noticeAccountName } from '../shared/account-label';
+import { noticeAccountName, trayAccountName } from '../shared/account-label';
 import { CreditReminders } from './credit-reminders';
 import { QuotaAlerts, quotaAlertText } from './quota-alerts';
 import { ShownNotices } from './shown-notices';
-import { trayAccountName, trayQuota, trayTitle } from './tray-quota';
+import { trayQuota, trayTitle } from './tray-quota';
 import { backgroundWorkMenu } from './background-menu';
 import { WorkAlerts, workAlertText } from './work-alerts';
 import { publicWorkName } from './work-name';
@@ -522,7 +522,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         integration.routingByProvider?.codex ?? null,
         updateView?.status ?? null,
         updateView?.version ?? null,
-        accounts.map(a => [a.id, a.provider, a.name, a.email, a.slug, a.auth, a.subscription, Boolean(codexAccessBlockReason(a)), quotaSummaries.get(a.id) ?? '']),
+        accounts.map(a => [a.id, a.provider, a.name, a.email, a.organization, a.directory, a.auth, a.subscription, Boolean(codexAccessBlockReason(a)), quotaSummaries.get(a.id) ?? '']),
         activeSessions.map(s => [s.id, publicWorkName(s), s.accountId, s.state, waiting.has(s.id)]),
         running,
       ]);
@@ -531,8 +531,6 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       const providerMenu = (provider: Provider): Electron.MenuItemConstructorOptions => {
         const providerName = provider === 'claude' ? 'Claude Code' : 'Codex';
         const rows = accounts.filter(a => a.provider === provider);
-        const nameCounts = new Map<string, number>();
-        for (const row of rows) nameCounts.set(row.name, (nameCounts.get(row.name) ?? 0) + 1);
         const activeId = active[provider];
         const candidateActive = activeId ? accountsById.get(activeId) : undefined;
         const activeAccount = candidateActive?.provider === provider ? candidateActive : undefined;
@@ -545,10 +543,10 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         const statusLabel = isRecovery ? m('recoveryNeeded')
           : isUninstalled ? m('notInstalled')
           : isNative ? m('defaultCli')
-          : activeAccount ? activeAccount.name : m('unselected');
+          : activeAccount ? trayAccountName(activeAccount, rows, settings.hideEmails) : m('unselected');
         const items: Electron.MenuItemConstructorOptions[] = rows.length
           ? rows.map(row => {
-              const baseLabel = trayAccountName(row, (nameCounts.get(row.name) ?? 0) > 1, settings.hideEmails);
+              const baseLabel = trayAccountName(row, rows, settings.hideEmails);
               const summary = quotaSummaries.get(row.id) ?? '';
               const disabledReason = !managed ? m('cliSeparated')
                 : isRecovery ? m('recoveryNeeded')
@@ -591,7 +589,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           ? activeSessions.slice(0, 15).map(session => {
               const owner = accountsById.get(session.accountId);
               return {
-                label: [publicWorkName(session), owner?.name, waiting.has(session.id) && t('응답 필요')].filter(Boolean).join(' · '),
+                label: [publicWorkName(session), owner && trayAccountName(owner, accounts, settings.hideEmails), waiting.has(session.id) && t('응답 필요')].filter(Boolean).join(' · '),
                 click: () => { void activateAndSendEvent({ type: 'open-session', id: session.id }).catch(() => {}); },
               };
             })

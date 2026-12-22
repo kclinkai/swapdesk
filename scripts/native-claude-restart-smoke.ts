@@ -147,7 +147,7 @@ try {
     const hookMarker = join(root, `${label}-session-start`), quotedMarker = "'" + hookMarker.replace(/'/g, "'\\''") + "'";
     const settings = { disableAllHooks: false, hooks: { SessionStart: [{ hooks: [{ type: 'command', command: `/usr/bin/touch ${quotedMarker}` }] }] } };
     const args = ['--resume', '--settings', JSON.stringify(settings), '--init-only', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--setting-sources', ''];
-    const launch = label === 'wrapped' ? presentation(a, { unifiedStatusline: true, accountBanner: false }, args, true, process.execPath, resolve('dist-electron')).args : args;
+    const launch = label === 'wrapped' ? presentation(a, [a], { unifiedStatusline: true, accountBanner: false }, args, true, process.execPath, resolve('dist-electron')).args : args;
     const env = { ...accountEnv(a, binary, root), HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1', ALL_PROXY: 'http://127.0.0.1:1', NO_PROXY: '', DISABLE_TELEMETRY: '1', DISABLE_AUTOUPDATER: '1', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' };
     const result = await run(binary, launch, env, { cwd: project, timeout: 8000 });
     const evidence = { label, binary, cwd: project, argv: launch, exitCode: result.code, sentinelWritten: existsSync(hookMarker) };

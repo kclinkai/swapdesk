@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parse, stringify, type TomlTable } from 'smol-toml';
 import { Controller } from '../electron/controller';
@@ -167,6 +167,21 @@ test('an account that joins keeps its own marketplace and shares the rest', t =>
   assert.deepEqual(read(first), { extraKnownMarketplaces: { team: github('x/team'), extra: github('x/extra') }, hooks: { Stop: hook('a') } });
   assert.ok(!readFileSync(ledger, 'utf8').includes('synthetic-'));
 });
+test('an empty table recorded by an earlier version does not stop the account that adds the first item', t => {
+  for (const order of ['changed account first', 'other account first'] as const) {
+    const { accounts: [a, b], ledger, read, write, launch } = launches(t, 'claude');
+    const empty = { theme: 'dark', extraKnownMarketplaces: {} }, added = { theme: 'dark', extraKnownMarketplaces: { extra: github('x/extra') } };
+    for (const item of [a, b]) write(item, empty);
+    launch(a); launch(b);
+    const recorded = JSON.parse(readFileSync(ledger, 'utf8')), digest = createHash('sha256').update('{}').digest('hex');
+    recorded.defaults.claude.extraKnownMarketplaces = {};
+    for (const item of [a, b]) recorded.baselines[item.id].extraKnownMarketplaces = digest;
+    writeFileSync(ledger, JSON.stringify(recorded) + '\n');
+    write(a, added);
+    for (const item of order === 'other account first' ? [b, a, b] : [a, b]) launch(item);
+    assert.deepEqual(read(a), added, order); assert.deepEqual(read(b), added, order);
+  }
+});
 test('folders written in another way are the same, and other folders stop the account that joins', t => {
   for (const [common, mine, same] of [
     [['~/x', '/tmp/y'], ['HOME/x', '/tmp/a/../y/'], true], [['HOME/x'], ['~/x/'], true], [['../x'], ['HOME/x'], true], [['HOME/x'], ['../x'], true],
@@ -329,7 +344,7 @@ for (const [provider, text] of [
 });
 for (const [provider, earlier, latest] of [
   ['claude', '{"model":"opus","language":"French"}', '{"model":"haiku"}'], ['codex', 'model = "gpt-6"\nmodel_reasoning_effort = "high"\n', 'model = "gpt-5"\n'],
-] as [Provider, string, string][]) test(`the default ${provider} account added again follows the common model and stops for its own exception`, async t => {
+] as [Provider, string, string][]) test(`the default ${provider} account added again follows the common model and keeps its own exception`, async t => {
   const { home, c, add, remove, work, view } = controller(t), folder = join(home, `.${provider}`), file = (item: Account) => join(item.directory, settingsFile(provider));
   const read = (item: Account) => plain(provider === 'claude' ? JSON.parse(readFileSync(file(item), 'utf8')) : parse(readFileSync(file(item), 'utf8')));
   mkdirSync(folder); writeFileSync(join(folder, settingsFile(provider)), earlier);
@@ -342,8 +357,9 @@ for (const [provider, earlier, latest] of [
   for (const item of [original, other, original]) { await work(item); assert.deepEqual(read(item), read(other)); assert.deepEqual(Object.keys(read(item)), ['model']); }
   await c.invoke({ type: 'cliSettings.account', provider, id: original.id, values: { model: 'mine' }, expected: (await view()).revision });
   await work(original); await remove(original); original = await add(provider);
-  await assert.rejects(work(original), /\(model\)/);
-  assert.equal(read(original).model, 'mine');
+  const shared = read(other);
+  await work(original); await work(other);
+  assert.deepEqual([read(original).model, read(other)], ['mine', shared]);
 });
 for (const choice of ['own', 'shared'] as const) test(`choosing the ${choice} model after a stop ends like an account that never stopped`, async t => {
   const results = [];

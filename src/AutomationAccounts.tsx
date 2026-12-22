@@ -1,16 +1,18 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import type { Account, Command } from '../shared/types';
-import { accountLabels } from '../shared/account-label';
+import { accountEmail, accountLabels, nameKey } from '../shared/account-label';
 import { scheduleEnableReason, scheduleExpectation } from '../shared/schedule-change';
 import { startSummary } from './AccountUsage';
 import { Button } from './Button';
 import { useAccountChoiceFocus } from './LaunchAccounts';
 import { useAccountPages } from './AccountPages';
+import { DistinctText, distinctFrom } from './DistinctText';
 import { accountSearch, scheduleNeedsReview, upcomingStarts } from './dashboard-model';
 import { Icon, ProviderMark } from './icons';
 import { displayMessage, formatCompactResetTime, formatShortDateTime, t, useLocale } from './i18n';
 
 const persistedPausedIds = new Set<string>();
+const folderName = (directory: string) => directory.split('/').filter(Boolean).at(-1) ?? directory;
 
 function prunePersistedPausedIds(accounts: Account[]): boolean {
   if (!persistedPausedIds.size) return false;
@@ -76,6 +78,7 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, m
     if (prunePersistedPausedIds(accounts)) setPausedIds([...persistedPausedIds]);
   }, [accounts, bulkBusy]);
   const labels = useMemo(() => accountLabels(accounts), [accounts]);
+  const names = useMemo(() => accounts.map(a => a.name), [accounts]);
   const scheduled = useMemo(() => managedReason ? [] : upcomingStarts(accounts), [accounts, managedReason]);
   const attention = useMemo(() => accounts.filter(a => scheduleNeedsReview(a)), [accounts]);
   const source = filter === 'scheduled' ? scheduled : filter === 'attention' ? attention : accounts;
@@ -187,19 +190,20 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, m
       {groups[0].accounts.map(a => {
         const label = labels.get(a.id) ?? a.name;
         const identity = label === a.name ? `${a.name} ${a.provider === 'claude' ? 'Claude' : 'Codex'}` : label;
+        const folder = folderName(a.directory), email = accountEmail(a, accounts);
         const { enabled, model, state, nextRunAt, lastRunAt, error } = a.schedule;
         const reason = managedReason || (!enabled ? displayMessage(scheduleEnableReason(a)) : '');
         const start = managedReason ? undefined : startSummary(a, 0);
         const blocked = !!managedReason || !enabled && !!reason;
         return <div className="automation-row" key={a.id} onFocus={rememberSwitch} tabIndex={-1} role="group" aria-label={label}>
-          <button type="button" className="table-account identity-cell" aria-haspopup="dialog" aria-label={t("{0} 계정 상세 보기", [identity])} title={t("{0} 상세 정보", [label])} onClick={() => details(a.id)}><ProviderMark decorative provider={a.provider}/><div><strong>{label}</strong><small>{a.provider === 'claude' ? t("5시간 구간") : t("주간 구간")} · {status[state]}</small></div></button>
+          <button type="button" className="table-account identity-cell" aria-haspopup="dialog" aria-label={t("{0} 계정 상세 보기", [identity])} title={t("{0} 상세 정보", [label])} onClick={() => details(a.id)}><ProviderMark decorative provider={a.provider}/><div><strong><DistinctText text={a.name} from={distinctFrom(a.name, names)}/></strong>{label !== a.name && <>{email && <small className="table-email">{email}</small>}<small className="profile-folder"><DistinctText text={folder} from={distinctFrom(folder, accounts.filter(other => nameKey(other.name) === nameKey(a.name)).map(other => folderName(other.directory)))}/></small></>}<small>{start?.hint && !start.warning ? t("5시간 한도 없음") : <>{a.provider === 'claude' ? t("5시간 구간") : t("주간 구간")} · {status[state]}</>}</small></div></button>
           <button type="button" className="model-chip" title={t("{0} 자동 개시 설정", [label])} onClick={() => details(a.id, 'schedule')}><span>{model}</span><Icon name="chevron"/></button>
           <div>
-            <strong className={!enabled ? 'schedule-off' : undefined}>{managedReason && enabled ? t("일시 정지") : !enabled ? t("예약 없음")
+            <strong className={!enabled ? 'schedule-off' : undefined}>{managedReason && enabled ? t("일시 정지") : !enabled ? start?.hint ? start.label : t("예약 없음")
               : state === 'running' ? status.running : start?.hint ? start.label : nextRunAt !== null ? formatCompactResetTime(nextRunAt) : t("시각 확인 필요")}</strong>
             {lastRunAt !== null && <small className="schedule-reason">{t("최근 개시")} · <time dateTime={new Date(lastRunAt).toISOString()}>{formatShortDateTime(lastRunAt)}</time></small>}
             {reason && <small id={`schedule-reason-${a.id}`} className="schedule-reason">{reason}</small>}
-            {start?.hint && <small className="schedule-reason">{start.hint}</small>}
+            {start?.hint && start.hint !== reason && <small className="schedule-reason">{start.hint}</small>}
             {error && <small className="inline-error">{displayMessage(error)}</small>}
           </div>
           <div className="row-controls">

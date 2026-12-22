@@ -26,7 +26,7 @@ import { canConfirmReset, pendingResetRowId, sameResetRequest, type ResetRequest
 import { calendarDate, calendarTimestamp, CALENDAR_DATE_MIN, CALENDAR_DATE_MAX } from '../shared/calendar-date';
 import { firstSchedule, scheduleExpectation, scheduleMatches, scheduleEnableReason } from '../shared/schedule-change';
 import { AccountCards, type AccountCardSort } from './AccountCards';
-import { ClockProvider, Meter, accountEmail, accountQuotas, authLabel, pastUsage, sameLoginNote, useNow } from './AccountUsage';
+import { ClockProvider, Meter, accountQuotas, authLabel, pastUsage, sameLoginNote, useNow } from './AccountUsage';
 import { Icon, ProviderMark } from './icons';
 import { Navigation, focusPageHeading, navTitle, navigation, type Page } from './Navigation';
 import { Onboarding } from './Onboarding';
@@ -34,7 +34,7 @@ import { useAccountChoiceFocus } from './LaunchAccounts';
 import { SessionWorkspace } from './SessionWorkspace';
 import { GeneralSettings } from './GeneralSettings';
 import { CliSettingsPanel } from './CliSettingsPanel';
-import { accountLabel, accountLabels } from '../shared/account-label';
+import { accountEmail, accountLabel, accountLabels, loginEmail } from '../shared/account-label';
 import { displayEmail, displayEmails, setEmailsHidden } from '../shared/email-display';
 import type { QuotaForecast } from '../shared/quota-forecast';
 import { operationName } from './operation-name';
@@ -44,6 +44,7 @@ import { accountSearch, dashboardAvailability, terminalAccountSelection } from '
 import { DashboardUpdates, FirstConnection, UnfinishedSwitches, WorkOverview } from './DashboardOverview';
 import { DashboardAccounts } from './DashboardAccounts';
 import { DeviceSettings } from './DeviceSettings';
+import { useActionFocus } from './action-focus';
 import { Notifications } from './Notifications';
 import { RefreshBadge, RefreshResults, refreshReview, settleReview } from './RefreshResults';
 import { focusTerminal, prefetchTerminal } from './TerminalLoader';
@@ -1017,7 +1018,7 @@ export function App() {
   const removal = confirm?.command.type === 'account.remove' ? confirm.command : undefined;
   const removalWork = removal ? state.sessions.filter(session => session.accountId === removal.id) : [];
   const destructiveConfirm = !!confirm && ['account.remove', 'reset.remove', 'session.stop', 'session.remove'].includes(confirm.command.type);
-  const clockActive = Boolean(windowVisible && state.accounts.length && (['overview', 'accounts', 'automation', 'resets'].includes(page) || detailId || launch || guidedSession || confirm || recover));
+  const clockActive = Boolean(windowVisible && state.accounts.length && (['overview', 'accounts', 'sessions', 'automation', 'resets'].includes(page) || detailId || launch || guidedSession || confirm || recover));
   return <ConflictContext.Provider value={conflictState}><OperationNoticeContext.Provider value={toast}><OperationNoticeDismissContext.Provider value={dismissToast}><ClockProvider accounts={state.accounts} active={clockActive} snapshotNow={snapshotNow}>{(confirm || recover) && <ResetClockGuard onTick={reconcileResetTimers}/>}<div className={hasToast ? 'app-shell has-toast' : 'app-shell'} data-reduced-motion={state.appearance.reduceMotion || undefined}>
     <Navigation page={page} navigate={setPage} jump={openJump} accounts={state.accounts.length} running={activeSessions.length} version={state.appVersion} onNewSession={onNewSession} onRefreshAll={onRefreshAll}/>
     <main className="main">
@@ -1068,7 +1069,7 @@ export function App() {
       busyAccount={busyAccount} busyDevices={busyFor('devices')} toggleSchedule={toggleSchedule} loginAccount={loginAccount}
       launchAccount={launchAccount} resumeAccount={resumeAccount} openAdd={openAdd} fire={fire} openDevices={openDevices}
       pageVisible={windowVisible && page === 'overview'} pageActive={true}/>}
-    {page === 'accounts' && <><div className="filter-bar"><div className="segmented" role="group" aria-label={t("서비스 필터")}>{(['all', 'claude', 'codex'] as const).map(value => <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>{value === 'all' ? t("전체 계정") : providerName(value)}</button>)}</div><label className="search-input"><Icon name="search"/><input ref={accountSearchInput} type="search" placeholder={t("이름 또는 이메일 검색")} aria-label={t("계정 검색")} value={query} onChange={event => setQuery(event.target.value)}/></label>{accounts.length > 1 && <label className="account-sort-control"><span>{t("정렬")}</span><select aria-label={t("계정 정렬")} value={accountSort} onChange={event => setAccountSort(event.target.value as AccountCardSort)}><option value="default">{t("기본순")}</option><option value="name">{t("이름순")}</option><option value="quota">{t("잔여량 많은 순")}</option><option value="service">{t("서비스별")}</option></select></label>}</div><ErrorBoundary inline resetKey="accounts">{accounts.length ? <AccountCards rememberSettings={rememberSettings} filters={`${filter}:${deferredQuery}`} sort={accountSort} accounts={accounts} state={state} onboardingId={onboardingId} managedReason={managedReason} busyAccount={busyAccount} details={setDetailId} launch={setLaunch} switchTo={openSwitch} select={selectLocalDefault} fire={fire} refresh={refreshAccount}/> : state.accounts.length ? <Empty icon="search" title={t("검색 결과가 없습니다.")} action={<Button onClick={() => { setFilter('all'); setQuery(''); accountSearchInput.current?.focus(); }}>{query && filter === 'all' ? t("검색 지우기") : t("필터 초기화")}</Button>}>{t("조건에 맞는 계정이 없습니다.")}</Empty> : <Empty icon="users" title={t("아직 연결된 계정이 없습니다.")} action={<Button primary icon="plus" disabled={managedUnavailable} title={managedReason} onClick={() => openAdd('choose')}>{t("계정 추가")}</Button>}>{t("계정 이름을 정하고 Claude Code 또는 Codex에 로그인하세요.")}</Empty>}<div className="info-strip"><Icon name="folder"/><p>{t("로그인은 계정별 폴더에 보관하고 설정과 대화는 같은 서비스의 공통 저장소를 사용합니다. 표시 이름을 바꿔도 로그인 폴더 경로는 유지됩니다.")}</p></div></ErrorBoundary></>}
+    {page === 'accounts' && <><div className="filter-bar"><div className="segmented" role="group" aria-label={t("서비스 필터")}>{(['all', 'claude', 'codex'] as const).map(value => <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>{value === 'all' ? t("전체 계정") : providerName(value)}</button>)}</div><label className="search-input"><Icon name="search"/><input ref={accountSearchInput} type="search" placeholder={t("이름 또는 이메일 검색")} aria-label={t("계정 검색")} value={query} onChange={event => setQuery(event.target.value)}/></label>{accounts.length > 1 && <label className="account-sort-control"><span>{t("정렬")}</span><select aria-label={t("계정 정렬")} aria-describedby={accountSort === 'quota' ? 'account-sort-basis' : undefined} value={accountSort} onChange={event => setAccountSort(event.target.value as AccountCardSort)}><option value="default">{t("기본순")}</option><option value="name">{t("이름순")}</option><option value="quota">{t("잔여량 많은 순")}</option><option value="service">{t("서비스별")}</option></select></label>}</div>{accountSort === 'quota' && accounts.length > 1 && <p className="form-help" id="account-sort-basis">{t("두 기본 한도 중 적게 남은 쪽을 기준으로 정렬합니다. 모델별 한도는 제외합니다.")}</p>}<ErrorBoundary inline resetKey="accounts">{accounts.length ? <AccountCards rememberSettings={rememberSettings} filters={`${filter}:${deferredQuery}`} sort={accountSort} accounts={accounts} state={state} onboardingId={onboardingId} managedReason={managedReason} busyAccount={busyAccount} details={setDetailId} launch={setLaunch} switchTo={openSwitch} select={selectLocalDefault} fire={fire} refresh={refreshAccount}/> : state.accounts.length ? <Empty icon="search" title={t("검색 결과가 없습니다.")} action={<Button onClick={() => { setFilter('all'); setQuery(''); accountSearchInput.current?.focus(); }}>{query && filter === 'all' ? t("검색 지우기") : t("필터 초기화")}</Button>}>{t("조건에 맞는 계정이 없습니다.")}</Empty> : <Empty icon="users" title={t("아직 연결된 계정이 없습니다.")} action={<Button primary icon="plus" disabled={managedUnavailable} title={managedReason} onClick={() => openAdd('choose')}>{t("계정 추가")}</Button>}>{t("계정 이름을 정하고 Claude Code 또는 Codex에 로그인하세요.")}</Empty>}<div className="info-strip"><Icon name="folder"/><p>{t("로그인은 계정별 폴더에 보관하고 설정과 대화는 같은 서비스의 공통 저장소를 사용합니다. 표시 이름을 바꿔도 로그인 폴더 경로는 유지됩니다.")}</p></div></ErrorBoundary></>}
     {page === 'automation' && <>
       {managedUnavailable && <p role="status">{managedReason}</p>}
       <ErrorBoundary inline resetKey="automation">{state.accounts.length ? <Suspense fallback={<PageLoading/>}><LazyAutomationAccounts accounts={state.accounts} managedReason={managedReason} busyAccount={busyAccount} details={setDetailId} toggle={toggleSchedule} act={runPanelCommand}/><div className="info-strip"><Icon name="alert"/><p>{t("메시지 전송 후 서버의 다음 리셋 시각을 확인합니다. 결과가 불명확하면 중복 전송 없이 멈추고 알려드립니다. 잠자기 중에는 실행되지 않습니다.")}</p></div></Suspense> : <><Empty icon="clock" title={t("개시할 계정을 먼저 연결하세요.")} action={<Button primary icon="plus" disabled={managedUnavailable} title={managedReason} onClick={() => openAdd('choose')}>{t("계정 연결")}</Button>}>{t("계정마다 개시 모델과 예약을 따로 관리할 수 있습니다.")}</Empty><div className="info-strip"><Icon name="alert"/><p>{t("메시지 전송 후 서버의 다음 리셋 시각을 확인합니다. 결과가 불명확하면 중복 전송 없이 멈추고 알려드립니다. 잠자기 중에는 실행되지 않습니다.")}</p></div></>}</ErrorBoundary>
@@ -1187,9 +1188,10 @@ function AddAccount({ initial, accounts, home, statusline, close, submit, busy, 
   const locked = busy || saving || !!managedReason;
   const labels = accountLabels(accounts);
   const nameInput = useRef<HTMLInputElement>(null);
-  const [invalidName, setInvalidName] = useState(false);
+  const [submittedName, setSubmittedName] = useState<string>();
   let preview = '';
-  try { preview = slugify(name); } catch { /* Show the name error only after submission. */ }
+  try { preview = slugify(name); } catch { /* The field says what a name needs. */ }
+  const unusableName = !preview && !!name.trim(), invalidName = !preview && submittedName === name;
   const [folders, setFolders] = useState<ProfileFolders & { provider: Provider; name: string }>(), [folderReads, setFolderReads] = useState(0);
   const [folder, setFolder] = useState(''), [unchosen, setUnchosen] = useState(false);
   const [login, setLogin] = useState<RemovedLogin>(), [loginError, setLoginError] = useState(''), loginRead = useRef(0);
@@ -1201,13 +1203,14 @@ function AddAccount({ initial, accounts, home, statusline, close, submit, busy, 
       failure => { if (current) setError(failure.message); });
     return () => { current = false; };
   }, [provider, name, managedReason, folderReads]);
-  const own = `${home}/.${provider}-${preview || 'account'}`;
-  const created = folders?.provider === provider && folders.name === name && folders.create || own;
+  const prefix = `${home}/.${provider}-`, own = prefix + preview;
+  // Only the controller sees which folders exist, so no name is shown before its answer.
+  const created = folders?.provider === provider && folders.name === name ? folders.create : undefined;
   const removed = !existing && folders?.provider === provider ? folders.removed : [];
   const reconnect = removed.find(item => item.id === folder);
   // The name alone does not say whether the folder it left or a new one is meant.
   const undecided = !reconnect && folder !== 'new' && !!preview && removed.some(item => item.directory === own);
-  const target = reconnect ? reconnect.directory : undecided ? own : existing ? `${home}/.${provider}` : created;
+  const target = reconnect ? reconnect.directory : undecided ? own : existing ? `${home}/.${provider}` : created ?? `${prefix}…`;
   const readLogin = (id: string) => {
     const request = ++loginRead.current;
     setLogin(undefined); setLoginError('');
@@ -1219,17 +1222,17 @@ function AddAccount({ initial, accounts, home, statusline, close, submit, busy, 
     setFolder(value); setUnchosen(false); setSettingsSource(''); setError('');
     const chosen = removed.find(item => item.id === value);
     if (!chosen) return;
-    if (!name) { setName(chosen.directory.slice(`${home}/.${provider}-`.length)); setInvalidName(false); }
+    if (!name) setName(chosen.directory.slice(prefix.length));
     readLogin(chosen.id);
   };
   return <Modal title={t("계정 연결")} description={t("알아보기 쉬운 이름으로 계정을 관리하세요.")} pending={saving} close={() => { if (!savingRef.current) close(); }}><form noValidate onSubmit={e => {
     e.preventDefault();
     if (saving || savingRef.current || locked) return;
     setError('');
-    if (!preview) { setInvalidName(true); nameInput.current?.focus(); return; }
+    if (!preview) { setSubmittedName(name); nameInput.current?.focus(); return; }
     if (undecided) { setUnchosen(true); folderSelect.current?.focus(); return; }
     if (reconnect && !login) return;
-    const choice = reconnect && login ? { removed: { id: reconnect.id, revision: login.revision } } : existing ? {} : { directory: created };
+    const choice = reconnect && login ? { removed: { id: reconnect.id, revision: login.revision } } : existing ? {} : { directory: created ?? own };
     savingRef.current = true;
     setSaving(true);
     void submit({ provider, name, existing, settingsSource: existing ? undefined : settingsSource || undefined, ...choice }).catch(e => {
@@ -1239,8 +1242,8 @@ function AddAccount({ initial, accounts, home, statusline, close, submit, busy, 
   }}>
     {managedReason && <p className="form-help" role="status">{managedReason}</p>}
     <div className="provider-picker">{(['claude', 'codex'] as const).map(p => <button type="button" key={p} aria-label={providerName(p)} aria-pressed={provider === p} disabled={locked} onClick={() => { if (provider !== p) { setProvider(p); chooseFolder(''); } if (!name) nameInput.current?.focus(); }}><ProviderMark decorative provider={p}/><strong>{providerName(p)}</strong>{provider === p && <Icon name="check"/>}</button>)}</div>
-    <label className="field">{t("계정 이름")}<input ref={nameInput} data-initial-focus required readOnly={saving} disabled={!!managedReason} aria-invalid={invalidName} aria-describedby={invalidName ? 'account-name-error' : undefined} maxLength={80} placeholder={t("예: personal-work")} value={name} onChange={e => { setName(e.target.value); setInvalidName(false); }}/></label>
-    {invalidName && <p id="account-name-error" className="inline-error" role="alert">{t("폴더 이름으로 사용할 수 있는 계정 이름을 입력하세요.")}</p>}
+    <label className="field">{t("계정 이름")}<input ref={nameInput} data-initial-focus required readOnly={saving} disabled={!!managedReason} aria-invalid={invalidName} aria-describedby={invalidName || unusableName ? 'account-name-error' : undefined} maxLength={80} placeholder={t("예: personal-work")} value={name} onChange={e => { setName(e.target.value); setSubmittedName(undefined); }}/></label>
+    {(invalidName || unusableName) && <p key={String(invalidName)} id="account-name-error" className={invalidName ? 'inline-error' : 'form-help'} role={invalidName ? 'alert' : 'status'}>{t("계정 이름에는 글자나 숫자가 하나 이상 필요합니다.")}</p>}
     <label className="checkbox-field"><input type="checkbox" checked={existing} disabled={locked} onChange={e => { setExisting(e.target.checked); chooseFolder(''); }}/><span>{t("현재 기본 CLI 계정 연결")}<small>{t("기존 기본 폴더를 사용합니다.")}</small></span></label>
     {removed.length > 0 && <><label className="field">{t("로그인 폴더")}<select ref={folderSelect} aria-label={t("로그인 폴더")} aria-invalid={unchosen} aria-describedby={unchosen ? 'account-folder-error' : 'account-folder-help'} disabled={locked} value={reconnect?.id ?? (undecided ? '' : 'new')} onChange={e => chooseFolder(e.target.value)}>
       {undecided && <option value="" disabled>{t("선택하세요")}</option>}
@@ -1253,13 +1256,13 @@ function AddAccount({ initial, accounts, home, statusline, close, submit, busy, 
     {reconnect && (loginError ? <><p className="inline-error" role="alert">{displayMessage(loginError)}</p><Button type="button" small icon="refresh" disabled={locked} onClick={() => readLogin(reconnect.id)}>{t("다시 확인")}</Button></>
       : !login ? <p className="form-help" role="status">{t("이 폴더에 로그인된 계정을 확인하고 있습니다.")}</p>
       : <p className="form-help" role="status">{!login.connected ? t("이 폴더는 로그아웃되어 있습니다. 등록한 뒤 다시 로그인하면 대화를 이어 쓸 수 있습니다.")
-        : login.email ? t("로그인된 계정: {0}. 이 계정이 맞으면 등록하세요.", [displayEmail(login.email)]) : t("로그인되어 있지만 이메일을 확인하지 못했습니다. 이 폴더의 계정이 맞는지 확인하고 등록하세요.")}</p>)}
+        : login.email ? t("로그인된 계정: {0}. 이 계정이 맞으면 등록하세요.", [loginEmail(login)]) : t("로그인되어 있지만 이메일을 확인하지 못했습니다. 이 폴더의 계정이 맞는지 확인하고 등록하세요.")}</p>)}
     <p className="form-help">{t("같은 서비스의 계정끼리 대화와 공통 설정을 함께 사용합니다. 다른 계정의 대화도 이 계정에서 이어갈 수 있습니다. 로그인과 Claude 플러그인은 이 계정 폴더에만 저장합니다.")}</p>
     {existing && <p className="form-help">{provider === 'claude'
       ? t("첫 작업을 시작할 때 이 폴더의 대화·에이전트·명령을 {0} 폴더로 옮기고 원래 자리를 링크로 연결합니다. 기본 CLI에서도 그대로 쓸 수 있습니다. ‘터미널 연동 → 완전 분리·삭제 준비’에서 분리하면 {1} 아래로 다시 옮깁니다.", ['~/.swapdesk/workspaces/claude', '~/.claude'])
       : t("첫 작업을 시작할 때 이 폴더의 대화·에이전트·명령 규칙을 {0} 폴더로 옮기고 원래 자리를 링크로 연결합니다. 기본 CLI에서도 그대로 쓸 수 있습니다. ‘터미널 연동 → 완전 분리·삭제 준비’에서 분리하면 {1} 아래로 다시 옮깁니다.", ['~/.swapdesk/workspaces/codex', '~/.codex'])}</p>}
     {existing && statusline && <p className="form-help">{t("새로 실행하는 CLI에는 SwapDesk 상태줄을 표시합니다. 직접 만든 상태줄을 쓰려면 ‘설정 → CLI 표시와 스킬’에서 ‘공통 상태줄 사용’을 끄세요.")}</p>}
-    <p className="form-help">{t("등록 후 로그인과 첫 작업 시작을 안내합니다.")}{target === created && created !== own && <> {t("{0} 폴더가 이미 있어 번호를 붙입니다.", [displayPath(own, home)])}</>}</p>
+    <p className="form-help">{t("등록 후 로그인과 첫 작업 시작을 안내합니다.")}{created && target === created && created !== own && <> {t("{0} 폴더가 이미 있어 번호를 붙입니다.", [displayPath(own, home)])}</>}</p>
     <div className="modal-actions">{error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}<Button type="button" onClick={close}>{t("취소")}</Button><Button type="submit" primary icon="plus" disabled={!!managedReason || saving || !!reconnect && !login} busy={busy || saving}>{t("계정 등록")}</Button></div>
   </form></Modal>;
 }
@@ -1438,7 +1441,7 @@ function AccountDetails({ loginCommand, usageFirst, focusSection, home, reviewRe
     <Button primary type="submit" form={formId} disabled={locked || !dirty} busy={busy || saving}>{t("설정 저장")}</Button>
   </div>;
   const sameLogin = sameLoginNote(a, accounts);
-  return <Modal title={accountLabel(a, accounts)} description={`${providerName(a.provider)} · ${accountEmail(a, accounts) ?? authLabel(a)}`} pending={saving} allowCloseWhilePending dirty={dirty} close={requestClose} wide stickyHeader footer={footer}>
+  return <Modal title={a.name} description={`${providerName(a.provider)} · ${accountEmail(a, accounts) ?? authLabel(a)}`} pending={saving} allowCloseWhilePending dirty={dirty} close={requestClose} wide stickyHeader footer={footer}>
     {a.pendingRedemption && <p className="form-help" role="status">{displayMessage(missingResetOwner(a)) || t("리셋 결과가 확인되지 않았습니다. 등록 이메일과 로그인 폴더를 확인하고 원래 계정과 작업 공간으로 로그인하세요. 리셋권 화면에서 먼저 ‘계정만 조회’를 누르세요.")} <Button small disabled={busy || locked} onClick={() => leave(reviewRedemptions)}>{t("확인할 리셋권 보기")}</Button></p>}
     {sameLogin && <p className="form-help">{sameLogin}</p>}
     {usage}
@@ -1506,7 +1509,8 @@ const AppearancePanel = memo(function AppearancePanel({ state, busy, onDirtyChan
   const options = (value: AppearanceOptions): AppearanceOptions => ({ mode: value.mode, density: value.density, reduceMotion: value.reduceMotion });
   const matches = (first: AppearanceOptions, second: AppearanceOptions) => first.mode === second.mode && first.density === second.density && first.reduceMotion === second.reduceMotion;
   const [draft, setDraft] = useState(() => options(state.appearance));
-  const [dirty, setDirty] = useState(false), [saving, setSaving] = useState(false), [error, setError] = useState('');
+  const [dirty, setDirty] = useState(false), [saving, setSaving] = useState(false), [error, setError] = useState(''), [notice, setNotice] = useState('');
+  const holdFocus = useActionFocus(saving);
   useEffect(() => {
     onDirtyChange?.(dirty);
     return () => { onDirtyChange?.(false); };
@@ -1520,20 +1524,22 @@ const AppearancePanel = memo(function AppearancePanel({ state, busy, onDirtyChan
   useEffect(() => () => { request.current++; }, []);
   const edit = (next: Partial<AppearanceOptions>) => {
     current.current = { ...current.current, ...next }; revision.current++; editing.current = true;
-    setDraft(current.current); setDirty(true); setError('');
+    setDraft(current.current); setDirty(true); setError(''); setNotice('');
   };
   const cancel = () => { current.current = saved.current; revision.current++; editing.current = false; setDraft(saved.current); setDirty(false); setError(''); };
   async function save(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault(); if (submitting.current) return;
     const submitted = { ...current.current }, submittedRevision = revision.current, owner = ++request.current;
     const observed = observedRevision.current;
-    submitting.current = true; setSaving(true); setError('');
+    holdFocus(); submitting.current = true; setSaving(true); setError(''); setNotice('');
     const acknowledge = (committed: Snapshot) => {
       if (request.current !== owner || !matches(committed.appearance, submitted) || committed.appearance.error && !committed.appearance.savedWithWarning) return;
       if (observedRevision.current === observed) saved.current = options(committed.appearance);
-      if (revision.current === submittedRevision) { current.current = saved.current; editing.current = false; setDraft(saved.current); setDirty(false); }
+      if (revision.current !== submittedRevision) return;
+      current.current = saved.current; editing.current = false; setDraft(saved.current); setDirty(false);
+      if (!committed.appearance.error) setNotice(t("화면 설정을 적용했습니다."));
     };
-    try { acknowledge(await act({ type: 'appearance.update', appearance: submitted }, t("화면 설정을 적용했습니다."), true) as Snapshot); }
+    try { acknowledge(await act({ type: 'appearance.update', appearance: submitted }, undefined, true) as Snapshot); }
     catch (failure) {
       const caughtMessage = failure instanceof Error ? failure.message.replace(/^Error invoking remote method '[^']+': Error: /, '') : '';
       try {
@@ -1548,5 +1554,5 @@ const AppearancePanel = memo(function AppearancePanel({ state, busy, onDirtyChan
     } finally { if (request.current === owner) { submitting.current = false; setSaving(false); } }
   }
   const restartRequired = state.appearance.recovery === 'restart';
-  return <form className="settings-panel panel appearance-panel" onSubmit={save}><h2 data-focus="appearance" tabIndex={-1}>{t("화면")}</h2><p>{t("편안하게 머물 수 있는 작업 공간으로 조절하세요.")}</p><div className="form-grid"><label className="field">{t("테마")}<select aria-label={t("테마")} value={draft.mode} onChange={e => edit({ mode: e.target.value as AppearanceOptions['mode'] })}><option value="dark">{t("다크")}</option><option value="light">{t("라이트")}</option><option value="system">{t("시스템 설정")}</option></select></label><label className="field">{t("화면 밀도")}<select aria-label={t("화면 밀도")} value={draft.density} onChange={e => edit({ density: e.target.value as AppearanceOptions['density'] })}><option value="compact">{t("촘촘하게")}</option><option value="comfortable">{t("편안하게")}</option><option value="spacious">{t("여유롭게")}</option></select></label></div><label className="checkbox-field"><input type="checkbox" checked={draft.reduceMotion} onChange={e => edit({ reduceMotion: e.target.checked })}/><span>{t("움직임 줄이기")}</span></label>{dirty && <p className="form-help" role="status">{t("아직 저장하지 않은 화면 설정이 있습니다.")}</p>}{state.appearance.error && <p className="inline-error" role={state.appearance.savedWithWarning ? "status" : "alert"}>{displayMessage(state.appearance.error)}</p>}{error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}{state.appearance.recovery === "save" && <p className="form-help">{t("기본 화면을 적용했습니다. 원하는 화면 설정을 저장하면 복구됩니다.")}</p>}{restartRequired && <div className="detail-section"><p className="form-help">{t("안내된 원본과 저장 폴더를 복구한 뒤 앱을 다시 시작하세요. 다시 시작하면 앱에서 실행한 작업이 종료됩니다.")}</p><Button type="button" small onClick={() => { void act({ type: 'storage.folder' }).catch(() => {}); }}>{t("상태 폴더 열기")}</Button><Button type="button" small onClick={() => { void act({ type: 'app.restart' }).catch(() => {}); }}>{t("앱 다시 시작")}</Button></div>}<div className="modal-actions">{dirty && <Button type="button" disabled={saving} onClick={cancel}>{t("화면 편집 취소")}</Button>}<Button primary type="submit" disabled={restartRequired || (!dirty && state.appearance.recovery !== 'save')} busy={busy || saving}>{t("화면 설정 저장")}</Button></div></form>;
+  return <form className="settings-panel panel appearance-panel" onSubmit={save}><h2 data-focus="appearance" tabIndex={-1}>{t("화면")}</h2><p>{t("편안하게 머물 수 있는 작업 공간으로 조절하세요.")}</p><div className="form-grid"><label className="field">{t("테마")}<select aria-label={t("테마")} value={draft.mode} onChange={e => edit({ mode: e.target.value as AppearanceOptions['mode'] })}><option value="dark">{t("다크")}</option><option value="light">{t("라이트")}</option><option value="system">{t("시스템 설정")}</option></select></label><label className="field">{t("화면 밀도")}<select aria-label={t("화면 밀도")} value={draft.density} onChange={e => edit({ density: e.target.value as AppearanceOptions['density'] })}><option value="compact">{t("촘촘하게")}</option><option value="comfortable">{t("편안하게")}</option><option value="spacious">{t("여유롭게")}</option></select></label></div><label className="checkbox-field"><input type="checkbox" checked={draft.reduceMotion} onChange={e => edit({ reduceMotion: e.target.checked })}/><span>{t("움직임 줄이기")}</span></label>{dirty && <p className="form-help" role="status">{t("아직 저장하지 않은 화면 설정이 있습니다.")}</p>}{state.appearance.error && <p className="inline-error" role={state.appearance.savedWithWarning ? "status" : "alert"} data-result tabIndex={-1}>{displayMessage(state.appearance.error)}</p>}{error && <p className="inline-error" role="alert" data-result tabIndex={-1}>{displayMessage(error)}</p>}{notice && <p className="form-help" role="status" data-result tabIndex={-1}>{displayMessage(notice)}</p>}{state.appearance.recovery === "save" && <p className="form-help">{t("기본 화면을 적용했습니다. 원하는 화면 설정을 저장하면 복구됩니다.")}</p>}{restartRequired && <div className="detail-section"><p className="form-help">{t("안내된 원본과 저장 폴더를 복구한 뒤 앱을 다시 시작하세요. 다시 시작하면 앱에서 실행한 작업이 종료됩니다.")}</p><Button type="button" small onClick={() => { void act({ type: 'storage.folder' }).catch(() => {}); }}>{t("상태 폴더 열기")}</Button><Button type="button" small onClick={() => { void act({ type: 'app.restart' }).catch(() => {}); }}>{t("앱 다시 시작")}</Button></div>}<div className="modal-actions">{dirty && <Button type="button" disabled={saving} onClick={cancel}>{t("화면 편집 취소")}</Button>}<Button primary type="submit" disabled={restartRequired || (!dirty && state.appearance.recovery !== 'save')} busy={busy || saving}>{t("화면 설정 저장")}</Button></div></form>;
 });

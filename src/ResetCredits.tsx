@@ -172,7 +172,7 @@ export const ResetCredits = memo(function ResetCredits({ notice, accounts, now, 
       return !term || matches(row.account) || creditHeading(row, serverTitle).normalize('NFKC').toLocaleLowerCase().includes(term);
     });
   }, [filter, query, summary, serverTitle, now]);
-  const { groups, pager, scroll } = useAccountPages([{ key: 'credits', accounts: visible }], `${filter}:${query}:${routeRevision ?? 0}`, reveal, {
+  const { groups, pager, pagerBelow, scroll } = useAccountPages([{ key: 'credits', accounts: visible }], `${filter}:${query}:${routeRevision ?? 0}`, reveal, {
     previous: t("이전 리셋권 페이지"), page: t("리셋권 페이지"), next: t("다음 리셋권 페이지"),
   });
   const notified = notice && groups[0]?.accounts.find(row =>
@@ -448,5 +448,6 @@ export const ResetCredits = memo(function ResetCredits({ notice, accounts, now, 
       })}
     </div> : summary.rows.length ? <Empty icon="ticket" title={t("이 조건에 맞는 리셋권이 없습니다.")} action={<Button onClick={() => { setFilter('all'); setQuery(''); }}>{t("전체 보기")}</Button>}/>
       : <Empty icon="ticket" title={t("등록된 리셋권이 없습니다.")} action={<Button icon="plus" disabled={busy || !accounts.length} title={!accounts.length ? t("계정을 추가하면 등록할 수 있습니다.") : busy ? t("처리 중…") : undefined} onClick={register}>{t("수동 메모 등록")}</Button>}>{t("Codex 계정의 사용량을 새로고침하거나 Claude 리셋권을 등록하세요.")}</Empty>}
+    {pagerBelow}
   </>;
 });

@@ -15,7 +15,7 @@ import { assertSubscription, organizationChanged } from './domain';
 import { newCodexBinding, validBinding, recoveryHint } from './codex-binding';
 import { continuedClaudeConversation, firstRequest, SessionActivity } from './session-activity';
 import { awaitsWorkName, publicWorkName, requestName } from './work-name';
-import { TerminalControl, terminalBufferLimit } from '../shared/terminal-control';
+import { TerminalControl, terminalBufferLimit, terminalReply } from '../shared/terminal-control';
 import { TerminalBuffers } from './terminal-buffers';
 import { ConversationExecutionChanged, ConversationJobs, type NativeRunner } from './conversation-jobs';
 import type { ConversationJob, ConversationResult } from './conversation-job-records';
@@ -33,10 +33,12 @@ import { OperationError, failureDetail } from './operation-error';
 import { projectUnavailable } from '../shared/operation-error';
 import { canonicalEdit, discardWidths, nextLine, rememberLine, type CanonicalEdit, type TerminalLine } from './terminal-line';
 
+/** A conversation that the CLI opened in place of the saved one. */
+type Conversation = { nativeId: string; at: number; copied?: boolean };
 type Execution = {
   sessionIndex: number; inputHeld?: boolean; awaitingEcho?: boolean; stopRevision?: number; control: TerminalControl; terminal: pty.IPty;
   exited: boolean; finished: Promise<void>; stop?: Promise<void>; switchStop?: boolean; history?: { id: string; nativeId: string | null; settingsRevision: number; movedAt?: number };
-  job?: string; line?: TerminalLine; inputWait?: AbortController; limits?: { file: string; login: Pick<Account, 'identity' | 'organization'>; at?: number };
+  job?: string; opened?: Conversation; line?: TerminalLine; inputWait?: AbortController; limits?: { file: string; login: Pick<Account, 'identity' | 'organization'>; at?: number };
 };
 
 const finishingExit = 'CLI가 종료되었습니다. 세션 종료 처리가 끝날 때까지 잠시 기다려 주세요.';
@@ -379,7 +381,7 @@ export class Sessions {
     const overlays = account.provider === 'claude' && session.kind === 'work' ? new ClaudeSettingsOverlays(this.store.directory, true) : undefined;
     const limitsFile = overlays && this.limitSamples.file();
     let display: ReturnType<typeof presentation>;
-    try { display = presentation(account, this.store.state.settings, args, session.kind === 'work', process.execPath, dirname(this.launcherEntry), overlays, limitsFile); }
+    try { display = presentation(account, this.store.state.accounts, this.store.state.settings, args, session.kind === 'work', process.execPath, dirname(this.launcherEntry), overlays, limitsFile); }
     catch (error) { overlays?.abort(); throw error; }
     const banner = (this.leftModes.get(session.id) ?? '') + (display.banner ?? '');
     this.leftModes.delete(session.id);
@@ -622,8 +624,11 @@ export class Sessions {
   input(id: string, data: string, generation?: number, plainMultiline = false) {
     this.assertOpen();
     const session = this.get(id), execution = this.executions.get(id), current = this.generations.get(id);
-    if (this.switching.has(id) || execution?.inputHeld) throw new Error('계정 전환 중이라 이번 입력이 전달되지 않았습니다. 현재 계정과 터미널 기록을 확인한 뒤 누락된 부분만 다시 입력하세요.');
-    if (!execution || !current || execution.inputWait || this.connectedTerminal(id) !== execution.terminal || this.stopping.has(id) || (generation !== undefined && generation !== current)) return false;
+    // The terminal sends some reports by itself, such as lost focus. Work that ended or is changing account
+    // no longer reads them, and a person has nothing to type again.
+    const report = !!terminalReply(data), held = this.switching.has(id) || !!execution?.inputHeld;
+    if (held && !report) throw new Error('계정 전환 중이라 이번 입력이 전달되지 않았습니다. 현재 계정과 터미널 기록을 확인한 뒤 누락된 부분만 다시 입력하세요.');
+    if (held || !execution || !current || execution.inputWait || this.connectedTerminal(id) !== execution.terminal || this.stopping.has(id) || (generation !== undefined && generation !== current)) return report;
     const plan = inputLine(execution, data, plainMultiline);
     if (plan === null) return this.waitForInput(session, execution, current, data, plainMultiline);
     return this.sendInput(session, execution, data, plan);
@@ -661,6 +666,7 @@ export class Sessions {
     else if (activity?.waiting !== waiting) this.changed();
     execution.awaitingEcho = true;
     execution.terminal.write(data);
+    if (session.kind === 'work' && session.provider === 'claude' && data.includes('\r')) void this.noteConversation(session, execution);
     if (plan?.edit) activity?.input(data, plan.edit);
     if (plan?.line || execution.line) execution.line = rememberLine(execution.line, plan?.line);
     return true;
@@ -745,8 +751,13 @@ export class Sessions {
   }
   assertRestartable(id: string) {
     this.assertOpen();
-    const session = this.get(id); if (session.archivedAt) throw new Error('보관된 작업을 복원한 뒤 다시 접속하세요.');
-    if (switchReferences(this.store.state.switchOperations).pending.has(id)) throw new Error('계정 전환이 끝나지 않았습니다. 작업 전환 기록에서 이어갈 계정을 고르세요.');
+    const session = this.get(id);
+    if (!session.archivedAt && switchReferences(this.store.state.switchOperations).pending.has(id)) throw new Error('계정 전환이 끝나지 않았습니다. 작업 전환 기록에서 이어갈 계정을 고르세요.');
+    return this.assertEnded(session);
+  }
+  private assertEnded(session: ManagedSession) {
+    const { id } = session;
+    if (session.archivedAt) throw new Error('보관된 작업을 복원한 뒤 다시 접속하세요.');
     if (this.terminals.has(id) || this.starting.has(id) || this.stopping.has(id) || this.restarting.has(id) || this.switching.has(id) || this.switchingProviders.has(session.provider)) throw new Error('이미 실행 중이거나 전환 중인 세션입니다.');
     if (session.kind === 'login' && this.store.state.sessions.some(s => s.kind === 'login' && s.provider === session.provider && (this.terminals.has(s.id) || s.loginState === 'checking'))) throw new Error('진행 중인 로그인을 먼저 완료하거나 종료해 주세요.');
     return session;
@@ -756,9 +767,10 @@ export class Sessions {
     return this.reportMissingProject(session, () => chosen === undefined
       ? sessionProjectDirectory(session.cwd, session.kind === 'work', expected) : sessionProjectDirectory(chosen, false, expected));
   }
-  /** Another account can continue ended work whose own account cannot start, so the folder also changes without a restart. */
+  /** Another account or the recovery of an interrupted switch can continue ended work, so the folder also changes without a restart. */
   relocate(id: string, cwd: string) {
-    const session = this.assertRestartable(id);
+    this.assertOpen();
+    const session = this.assertEnded(this.get(id));
     if (session.kind !== 'work') throw new OperationError('invalid', '작업 세션만 프로젝트 폴더를 바꿀 수 있습니다.');
     const project = this.projectFolder(session, cwd);
     this.updateSession(session, { ...session, cwd: project.cwd, error: undefined });
@@ -945,13 +957,23 @@ export class Sessions {
     if (candidate.state !== session.state || candidate.error !== session.error) this.updateSession(session, candidate);
     else if (activity.waiting !== waiting) this.changed();
   }
+  // Claude deletes the record of its conversation when it exits, so each request reads it before the CLI can end.
+  private async noteConversation(session: ManagedSession, execution: Execution) {
+    const account = this.store.state.accounts.find(item => item.id === session.accountId);
+    const opened = account && await movedClaudeConversation(account.directory, execution.terminal.pid, session.startedAt, execution.job)
+      .catch(() => undefined /* The regular check reads the same record and reports why it cannot. A missing or unfinished one is no error. */);
+    if (opened && opened.at >= (execution.opened?.at ?? 0)) execution.opened = opened;
+  }
   // The previous transcript has been read to its end before this process is followed to another one.
   private async followConversation(session: ManagedSession, account: Account, current: () => boolean, mode: Discovery) {
     const terminal = this.terminals.get(session.id), activity = this.activities.get(session.id), execution = this.executions.get(session.id), history = execution?.history;
     if (!session.nativeId) return false;
-    let moved: { nativeId: string; at: number; copied?: boolean } | undefined;
-    if (account.provider === 'codex') moved = terminal && activity?.movedThread(session.nativeId);
-    else if (terminal) moved = await movedClaudeConversation(account.directory, terminal.pid, session.startedAt, execution?.job);
+    let moved: Conversation | undefined;
+    if (account.provider === 'codex') moved = activity?.movedThread(session.nativeId, !terminal);
+    else if (terminal) {
+      moved = await movedClaudeConversation(account.directory, terminal.pid, session.startedAt, execution?.job);
+      if (moved && execution) execution.opened = moved;
+    } else if (execution?.opened && execution.opened.nativeId !== session.nativeId) moved = execution.opened;
     else if (session.transcript) moved = await continuedClaudeConversation((this.workspace?.access(account) ?? account).directory, session.transcript, session.startedAt)
       .catch(() => undefined /* The file can be gone. Resuming or transferring it reports that. */);
     else moved = await startedClaudeConversation(account.directory, session.nativeId);
@@ -1214,7 +1236,7 @@ export class Sessions {
     return project;
   }
   private async prepareTransfers(rows: { session: ManagedSession; source: Account }[], target: Account, guard: () => void, prepareTarget?: () => Promise<void>, retry = false) {
-    for (const { session } of rows) this.workProject(session);
+    for (const { session } of rows) this.reportMissingProject(session, () => this.workProject(session));
     const preflight = async () => {
       guard();
       for (const { session, source } of rows) {
@@ -1394,13 +1416,13 @@ export class Sessions {
     }
     if (action === 'source') assertSubscription(destination);
     if (this.terminals.has(sessionId) || this.executions.has(sessionId)) throw new Error('실행 중인 작업을 먼저 종료한 뒤 복구하세요.');
-    const project = this.workProject(session);
+    const project = this.reportMissingProject(session, () => this.workProject(session));
     this.switchingProviders.add(target.provider); this.startSwitching(sessionId); this.changed();
     try {
       // Both directions are checked for divergent history before changing metadata.
       const current = this.sourceAccount(session.accountId);
       if (current.id !== entry.source.accountId && current.id !== target.id) throw new Error('원본 연결을 먼저 복구하세요.');
-      let descriptor = action === 'source' ? entry.source : entry.target;
+      let descriptor: SessionResumeDescriptor;
       if (current.id !== destination.id) {
         await this.prepareTransfers([{ session, source: current }], destination, () => {
           this.assertOpen(); this.operation(operationId, revision);
@@ -1409,11 +1431,9 @@ export class Sessions {
         const prepared = await this.conversation('transfer', session, current, destination, false, () => this.workProject(session));
         this.assertOpen(); this.operation(operationId, revision);
         descriptor = { accountId: destination.id, nativeId: prepared.nativeId, transcript: prepared.transcript, ...(prepared.codexBinding ? { codexBinding: prepared.codexBinding } : {}) };
-      }
-      if (!descriptor) throw new Error('대상 대화 준비 기록이 없습니다. 남은 작업 재시도를 사용하세요.');
-      if (current.id === destination.id) {
-        if (session.nativeId !== descriptor.nativeId || session.transcript !== descriptor.transcript ||
-            session.codexBinding?.executionId !== descriptor.codexBinding?.executionId) throw new Error('원본 연결을 먼저 복구하세요.');
+      } else {
+        // The account and conversation of a row are saved together. The work can have started another conversation since the switch was recorded.
+        descriptor = this.descriptor(session);
         if (action === 'target' && (!this.workspace?.available(current) || !session.transcript)) this.sourceAccount(entry.source.accountId);
         if (action === 'target' && prepareTarget) await prepareTarget();
         else await this.workspace?.prepare(destination);
@@ -1611,9 +1631,11 @@ export class Sessions {
   private assertInputClear(session: ManagedSession) {
     const wait = this.executions.get(session.id)?.inputWait;
     if (wait && !wait.signal.aborted) throw new Error('터미널 입력을 확인하는 중입니다. 입력이 처리된 뒤 다시 전환하세요.');
-    const state = this.activities.get(session.id)?.inputState;
+    const activity = this.activities.get(session.id), state = activity?.inputState;
     if (state === 'draft') throw new Error(`${publicWorkName(session)}에 아직 전송하지 않은 입력이 있습니다. 입력을 지우거나 제출해 응답이 끝난 뒤 전환하세요.`);
-    if (state === 'unknown') throw new Error(`${publicWorkName(session)}의 입력 상태를 확인하지 못했습니다. 메뉴와 입력을 확인하거나 세션을 종료한 뒤 재접속하세요.`);
+    // On an empty editor Ctrl+C ends Codex, so a letter comes first.
+    if (activity?.clearable) throw new Error(`${publicWorkName(session)}의 입력 줄에 보내지 않은 글이 있을 수 있습니다. 터미널에서 글자를 하나 입력하고 Ctrl+C를 한 번 눌러 입력 줄을 비운 뒤 전환하세요.`);
+    if (state === 'unknown') throw new Error(`${publicWorkName(session)}의 입력 상태를 확인하지 못했습니다. 열린 메뉴를 닫고 입력 줄을 비운 뒤 새 질문을 보내면 응답이 끝난 뒤 전환할 수 있습니다. 세션을 종료한 뒤 재접속해도 됩니다.`);
   }
   private assertSwitchable(session: ManagedSession) {
     if (session.state === 'busy' && !this.activities.get(session.id)?.unreadable) throw new Error(`${publicWorkName(session)}의 응답 또는 도구 실행이 끝난 후 전환하세요.`);

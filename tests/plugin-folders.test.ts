@@ -59,6 +59,28 @@ async function sharedByEarlierVersion({ accounts, workspace, shared, journal }: 
   writeFileSync(journal, JSON.stringify(saved) + '\n');
   save(join(accounts[0].directory, 'settings.json'), { extraKnownMarketplaces: { team: { source: team }, code: { source: code } } });
 }
+// Complete separation in 0.3.32 moved the shared folder and pointed every link, also the one to plugins, at its new place.
+async function separatedByEarlierVersion(state: ReturnType<typeof setup>) {
+  await sharedByEarlierVersion(state);
+  const { home, accounts, open, journal, shared } = state, saved = json(journal), source = saved.roots.claude;
+  const destination = open().status().portableRoots[0].directory, target = (path: string) => path.replace(source.path, destination);
+  mkdirSync(join(home, '.claude'), { mode: 0o700 }); renameSync(dirname(shared), destination);
+  for (const item of accounts) for (const [folder, link] of Object.entries<{ target: { requested: string; path: string } }>(saved.accounts[item.id].links)) {
+    const path = join(item.directory, folder), to = target(readlinkSync(path));
+    unlinkSync(path); symlinkSync(to, path);
+    link.target.requested = link.target.path = target(link.target.path);
+  }
+  const { ino } = lstatSync(join(home, '.claude'), { bigint: true }), root = { ...source, requested: destination, path: destination };
+  saved.roots.claude = root;
+  saved.detach = { phase: 'complete', providers: { claude: { source, destination, root, parent: { requested: dirname(destination), path: dirname(destination), volume: source.volume, ino: String(ino) } } } };
+  writeFileSync(journal, JSON.stringify(saved) + '\n');
+  return destination;
+}
+async function reconnect({ accounts, open }: Pick<ReturnType<typeof setup>, 'accounts' | 'open'>) {
+  const workspace = open(), view = await workspace.inspectReconnect(accounts);
+  assert.deepEqual(view.altered, []);
+  await workspace.reconnect(accounts, view.revision);
+}
 const deadPid = () => spawnSync('/usr/bin/true').pid;
 const prepared = (item: Account) => readdirSync(item.directory).filter(name => name.startsWith('.swapdesk-plugins-'));
 const own = (item: Account) => join(item.directory, 'plugins');
@@ -187,6 +209,39 @@ for (const moved of [false, true]) test(`complete separation gives each account 
   assert.deepEqual(secrets(own(a)), ['synthetic-git', 'synthetic-header']); assert.deepEqual(secrets(own(b)), []);
   assert.equal(json(join(own(b), 'known_marketplaces.json')).open.installLocation, join(own(b), 'marketplaces/open'));
   assert.deepEqual(secrets(join(destination, 'plugins')), ['synthetic-git', 'synthetic-header', 'synthetic-lost']);
+});
+test('accounts that 0.3.32 separated completely receive their own plugins folder after they are connected again', async t => {
+  const state = setup(t, 3), { accounts: [a, b, c], open, shared } = state, destination = await separatedByEarlierVersion(state);
+  assert.equal(readlinkSync(own(a)), join(destination, 'plugins'));
+  const mine = join(state.home, 'elsewhere'); save(join(mine, 'mine'), 'mine'); unlinkSync(own(c)); symlinkSync(mine, own(c));
+  await reconnect(state);
+  for (const item of [a, b]) assert.equal(realpathSync(own(item)), shared, 'the plugins work before the app starts again');
+  await open().separatePlugins(() => state.accounts);
+  for (const item of [a, b]) {
+    assert.ok(lstatSync(own(item)).isDirectory());
+    assert.deepEqual(json(join(own(item), 'data/tool-open/state.json')), { runs: 3 });
+    assert.equal(json(join(own(item), 'known_marketplaces.json')).open.installLocation, join(own(item), 'marketplaces/open'));
+  }
+  assert.deepEqual(secrets(own(a)), ['synthetic-git', 'synthetic-header']); assert.deepEqual(secrets(own(b)), []);
+  assert.equal(readlinkSync(own(c)), mine);
+});
+test('a shared plugins folder that was deleted while separated does not stop the accounts from being connected again', async t => {
+  const state = setup(t), { accounts, open } = state, destination = await separatedByEarlierVersion(state);
+  rmSync(join(destination, 'plugins'), { recursive: true });
+  await reconnect(state); await open().separatePlugins(() => accounts);
+  for (const item of accounts) assert.deepEqual(readdirSync(own(item)), []);
+});
+test('a plugins link that 0.3.33 left without a folder is replaced at the next start', async t => {
+  const state = setup(t), { accounts, open, journal } = state, [a, b] = accounts, destination = await separatedByEarlierVersion(state);
+  await reconnect(state);
+  // That version left the links and then deleted the record of them.
+  const saved = json(journal);
+  for (const item of accounts) { rmSync(own(item)); symlinkSync(join(destination, 'plugins'), own(item)); delete saved.accounts[item.id].links.plugins; }
+  writeFileSync(journal, JSON.stringify(saved) + '\n');
+  assert.equal(existsSync(own(a)), false);
+  await open().separatePlugins(() => accounts);
+  for (const item of accounts) assert.deepEqual(json(join(own(item), 'data/tool-open/state.json')), { runs: 3 });
+  assert.deepEqual(secrets(own(a)), ['synthetic-git', 'synthetic-header']); assert.deepEqual(secrets(own(b)), []);
 });
 test('a plugin file publication that 0.3.31 left unfinished does not block a new account', async t => {
   const state = setup(t, 1), { accounts, workspace, shared } = state, root = dirname(shared);

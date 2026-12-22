@@ -525,7 +525,30 @@ test('clearing a Claude line counts as an empty input only when the draft fits t
   assert.equal((await row()).eligible, true);
   sessions.resize(id, 100, 32);
   for (const key of ['가'.repeat(60), '\x15']) sessions.input(id, key);
-  assert.match((await row()).reason!, /입력 상태/);
+  assert.match((await row()).reason!, /Ctrl\+C/);
+});
+
+test('a refused switch says how to settle the input, and doing so allows it', async t => {
+  for (const provider of ['claude', 'codex'] as const) {
+    const { sessions, store, a, root } = fixture(t, '', provider), target = account(root, { provider });
+    store.state.accounts.push(target);
+    const session = await sessions.start(a, root, 'keyboard only'), { id } = session;
+    const row = async () => { await sessions.poll(); return (await sessions.switchPreview(target, [id])).sessions[0]; };
+    const press = (...keys: string[]) => { for (const key of keys) assert.equal(sessions.input(id, key), true); };
+    const eligible = () => until(async () => (await row()).eligible);
+    await until(() => !!sessions.buffers.get(id)?.includes('TEST TERMINAL'));
+    press('question', '\r'); await eligible();
+    press('\t'); assert.equal((await row()).eligible, provider === 'codex', 'Claude may have accepted its suggestion');
+    press('\x1b[A');
+    assert.match((await row()).reason!, /글자를 하나 입력하고 Ctrl\+C를 한 번/); press('x', '\x03'); assert.equal((await row()).eligible, true, provider);
+    press('\x1b[A', '\x1b[B');
+    assert.match((await row()).reason!, /새 질문을 보내면/); press('\x7f'.repeat(40), 'next question', '\r', 'typed ahead', '\x7f'.repeat(11)); await eligible();
+    const sent = readFileSync(session.transcript!, 'utf8').trim().split('\n').map(line => JSON.parse(line)).flatMap(item => item.type === 'user' ? [item.message.content] : item.payload?.type === 'user_message' ? [item.payload.message] : []);
+    assert.deepEqual(sent, ['question', 'next question']);
+    const preview = await sessions.switchPreview(target, [id]); await sessions.switchExecute(preview.id, preview.revision);
+    assert.equal(sessions.get(id).accountId, target.id);
+    await sessions.stop(id);
+  }
 });
 
 test('a held input cannot cross an account switch or be replayed after shutdown', async t => {
@@ -3184,6 +3207,51 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} work conn
   await until(async () => { await sessions.poll(); return !!sessions['activities'].get(s.id)?.safe && !!s.transcript && readFileSync(s.transcript, 'utf8').includes('current topic'); });
   assert.equal(s.error, undefined); const current = s.transcript;
   await sessions.stop(s.id); await sessions.restart(s.id); await until(async () => { await sessions.poll(); return s.state === 'idle'; }); assert.equal(s.transcript, current);
+});
+
+for (const provider of ['claude', 'codex'] as const) for (const end of ['CLI exits', 'work is stopped', 'app quits'] as const) test(`${provider} work reopens a new conversation when the ${end} right after its first request`, async t => {
+  const { sessions, store, a, root } = fixture(t, '', provider);
+  const s = await sessions.start(a, root, 'quick end'), output = () => sessions.buffers.get(s.id) ?? '';
+  await until(() => /TEST TERMINAL/.test(output()));
+  sessions.input(s.id, 'first topic\r'); await until(async () => { await sessions.poll(); return s.state === 'idle' && !!sessions['activities'].get(s.id)?.safe; });
+  const first = s.nativeId!, history = readdirSync(dirname(s.transcript!)).length;
+  sessions.input(s.id, provider === 'claude' ? '/clear\r' : '/new\r'); await until(() => /NEW CONVERSATION/.test(output()));
+  // No regular check runs between the request and the end.
+  sessions.input(s.id, 'second topic\r');
+  await until(() => readdirSync(dirname(s.transcript!)).length > history && readdirSync(dirname(s.transcript!)).some(name => readFileSync(join(dirname(s.transcript!), name), 'utf8').includes('second topic')));
+  assert.equal(s.nativeId, first);
+  if (end === 'CLI exits') { sessions.input(s.id, '\x03'); await until(() => s.state === 'stopped'); }
+  else if (end === 'work is stopped') await sessions.stop(s.id);
+  else await sessions.shutdown();
+  assert.notEqual(s.nativeId, first); assert.match(readFileSync(s.transcript!, 'utf8'), /second topic/);
+  assert.equal(readState(store).sessions[0].nativeId, s.nativeId); assert.equal(s.error, undefined);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close());
+  const executions = ledger.executions().filter(value => value.workId === s.id).sort((x, y) => x.startedAt - y.startedAt);
+  assert.deepEqual(executions.map(value => value.nativeId), [first, s.nativeId]); assert.ok(executions.every(value => value.endedAt !== null));
+});
+
+test('a Claude conversation record that cannot be read is reported by the regular check and does not stop a request', async t => {
+  if (process.getuid?.() === 0) return t.skip('root can read every file');
+  const { sessions, a, root } = fixture(t, '', 'claude');
+  const s = await sessions.start(a, root, 'unreadable'); await until(() => /TEST TERMINAL/.test(sessions.buffers.get(s.id) ?? ''));
+  const record = join(a.directory, 'sessions', `${sessions.terminals.get(s.id)!.pid}.json`);
+  chmodSync(record, 0);
+  assert.equal(sessions.input(s.id, 'first topic\r'), true);
+  await until(() => !!s.transcript || /OK · test reply/.test(sessions.buffers.get(s.id) ?? ''));
+  await assert.rejects(sessions.poll(), (error: AggregateError) => (error.errors[0] as NodeJS.ErrnoException).code === 'EACCES');
+  chmodSync(record, 0o600); await sessions.poll(); await sessions.stop(s.id);
+});
+
+test('Claude work that returned to an earlier conversation keeps it when the CLI exits', async t => {
+  const { sessions, a, root } = fixture(t, '', 'claude');
+  const s = await sessions.start(a, root, 'returned'), settled = async () => { await sessions.poll(); return s.state === 'idle' && !!sessions['activities'].get(s.id)?.safe; };
+  await until(() => /TEST TERMINAL/.test(sessions.buffers.get(s.id) ?? ''));
+  sessions.input(s.id, 'first topic\r'); await until(settled); const first = s.nativeId!;
+  sessions.input(s.id, '/clear\r'); await until(async () => await settled() && s.nativeId !== first);
+  sessions.input(s.id, 'second topic\r'); await until(settled);
+  sessions.input(s.id, `/resume ${first}\r`); await until(async () => await settled() && s.nativeId === first);
+  sessions.input(s.id, '\x03'); await until(() => s.state === 'stopped');
+  assert.equal(s.nativeId, first);
 });
 
 for (const provider of ['claude', 'codex'] as const) test(`${provider} work without a name takes the start of its first request, and a typed name replaces it`, async t => {

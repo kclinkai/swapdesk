@@ -246,7 +246,8 @@ export class SharedWorkspace extends WorkspaceLinks {
         session: { id: randomUUID(), accountId: account.id, provider: account.provider, kind: 'work', cwd: this.home, nativeId: null, transcript: null }, dryRun: true, folder, workspaceRetained: retained }, guard);
       if (!result.workspaceConflicts) throw changed();
       for (const conflict of result.workspaceConflicts) {
-        if (retained && record?.reviewed?.[conflict.path] === conflict.revision) continue;
+        const reviewed = retained && record?.reviewed?.[conflict.path];
+        if (reviewed && [conflict.revision, conflict.settled].includes(reviewed)) continue;
         const prior = conflicts.find(item => item.path === conflict.path);
         if (!prior) conflicts.push(conflict);
         else if (prior.revision !== conflict.revision) throw changed();
@@ -273,7 +274,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       if (work) throw new Error(`실행 중인 작업이 바꾸려는 공통본을 쓰고 있습니다: ${work}. 작업을 종료한 뒤 다시 선택하세요.`);
       if (!selections && inspected.conflicts.some(item => item.kind === 'goal' || item.kind === 'transcript')) throw new Error('이어갈 대화와 Goal을 명시적으로 선택하세요.');
       if (!selections && inspected.conflicts.some(item => item.missingShared)) throw new Error('공통본이 없습니다. 계정 원본 복원 여부를 선택하세요.');
-      const choices = inspected.conflicts.map(item => ({ path: item.path, revision: item.revision, use: selected.get(item.path) ?? 'shared' as const }));
+      const choices = inspected.conflicts.map(item => ({ path: item.path, revision: item.revision, settled: item.settled, use: selected.get(item.path) ?? 'shared' as const }));
       return this.connect(account, choices);
     })().finally(() => this.pending.delete(account.provider));
     this.pending.set(account.provider, operation); return operation;
@@ -299,8 +300,9 @@ export class SharedWorkspace extends WorkspaceLinks {
   }
   // Gives every linked Claude account its own plugins folder, including accounts removed from the app.
   async separatePlugins(accounts: () => Account[], only?: string) {
-    for (const [id, record] of Object.entries(this.readSnapshot().state.accounts)) {
-      if (!record.links.plugins || only && id !== only || !entryAt(record.directory)) continue;
+    const { state } = this.readSnapshot();
+    for (const [id, record] of Object.entries(state.accounts)) {
+      if (only && id !== only || !entryAt(record.directory) || !record.links.plugins && !this.lostPlugins(state, record)) continue;
       // The account that started it reports its failure.
       while (this.pending.has('claude')) await this.pending.get('claude')!.catch(() => {});
       if (this.closed || this.detaching) return;
@@ -309,6 +311,15 @@ export class SharedWorkspace extends WorkspaceLinks {
       await operation;
     }
   }
+  private pluginsTarget(directory: string) {
+    const path = join(directory, 'plugins');
+    return entryAt(path)?.isSymbolicLink() ? resolve(directory, readlinkSync(path)) : undefined;
+  }
+  // 0.3.33 connected separated accounts again without this link and deleted its record. Only SwapDesk gives a folder that name.
+  private lostPlugins({ roots: { claude } }: WorkspaceState, record: WorkspaceState['accounts'][string]) {
+    const target = claude && record.provider === 'claude' && this.pluginsTarget(record.directory);
+    return !!target && target === join(this.portableDestination('claude', claude), 'plugins') && !entryAt(target);
+  }
   // Work can start with the shared folder. The next start tries again.
   private async separateOrKeepPlugins(id: string, accounts: Account[]) {
     try { await this.separatePluginFolder(id, accounts); }
@@ -316,16 +327,16 @@ export class SharedWorkspace extends WorkspaceLinks {
   }
   private async separatePluginFolder(id: string, accounts: Account[]) {
     const { state } = this.readSnapshot(), record = state.accounts[id];
-    if (!record?.links.plugins) return;
+    if (!record || !record.links.plugins && !this.lostPlugins(state, record)) return;
     const account = accounts.find(item => item.id === id) ?? this.workspaceProfile(id, record) as Account, accountRoot = this.detachVerify(account);
     if (account.provider !== 'claude' || record.provider !== 'claude' || record.directory !== accountRoot.path || !state.roots.claude) throw changed();
-    const root = this.check(state.roots.claude), path = join(accountRoot.path, 'plugins'), stat = entryAt(path);
-    const shared = [root.path, state.detach?.providers.claude?.source.path].map(directory => directory && join(directory, 'plugins'));
+    const root = this.check(state.roots.claude), shared = join(root.path, 'plugins'), target = this.pluginsTarget(accountRoot.path);
+    const places = [root.path, state.detach?.providers.claude?.source.path, this.portableDestination('claude', state.roots.claude)];
     // A folder of its own or a link the user made stays.
-    if (!stat || stat.isSymbolicLink() && shared.includes(resolve(accountRoot.path, readlinkSync(path)))) {
+    if (!entryAt(join(accountRoot.path, 'plugins')) || target && places.some(place => place && target === join(place, 'plugins'))) {
       const { own, copied } = this.settings.ownMarketplaces(account, this.detachVerify);
       const alone = Object.values(state.accounts).filter(item => item.provider === 'claude').length === 1;
-      const { left, failure } = await copySharedPlugins(accountRoot, entryAt(shared[0]!) ? directoryIdentity(shared[0]!) : null, alone ? undefined : own, this.entry, this.inspections);
+      const { left, failure } = await copySharedPlugins(accountRoot, entryAt(shared) ? directoryIdentity(shared) : null, alone ? undefined : own, this.entry, this.inspections);
       // Claude adds a marketplace again when the account's settings still declare it.
       const names = left.filter(name => !Object.hasOwn(own, name) && !copied.includes(name));
       if (failure) await this.reportPlugins(id, emptyPluginFolder, failureDetail(failure), true);
@@ -514,7 +525,7 @@ export class SharedWorkspace extends WorkspaceLinks {
     if (choices.length) {
       guard(); reload();
       const reviewed = state.accounts[account.id].reviewed ??= {};
-      for (const choice of choices) if (choice.use === 'shared') reviewed[choice.path] = choice.revision;
+      for (const choice of choices) if (choice.settled || choice.use === 'shared') reviewed[choice.path] = choice.settled ?? choice.revision;
       this.save(state, bytes);
     }
     guard(); return this.access(account);
@@ -652,14 +663,14 @@ export class SharedWorkspace extends WorkspaceLinks {
   private async assertNoExternalWorkspaceWriter(roots: DirectoryIdentity[]) {
     for (const root of roots) verifyDirectory(root);
     const paths = roots.map(root => root.path);
-    const unavailable = () => new Error(`macOS에서 이동할 공통 폴더의 열린 파일을 확인하지 못했습니다. 해당 폴더의 접근 권한과 열린 CLI·편집기를 확인한 뒤 다시 시도하세요: ${paths.join(', ')}`);
+    const unavailable = (cause?: unknown) => new Error(`macOS에서 이동할 공통 폴더의 열린 파일을 확인하지 못했습니다. 해당 폴더의 접근 권한과 열린 CLI·편집기를 확인한 뒤 다시 시도하세요: ${paths.join(', ')}`, { cause });
     const uid = process.getuid?.();
     if (uid === undefined) throw unavailable();
     let result;
     try {
       result = await run('/usr/sbin/lsof', ['-nP', '-a', '-u', String(uid), ...paths.flatMap(path => ['+D', path]), '-F0pfa'], { LC_ALL: 'C' },
         { scope: this.inspections, timeout: 15000, completeStdoutBytes: 512 * 1024 });
-    } catch { throw unavailable(); }
+    } catch (error) { throw unavailable(error); }
     let pid = 0, numericFd = false, unknownMode = false;
     for (const field of result.stdout.split('\0')) {
       const value = field.replace(/^\n/, '');
@@ -671,7 +682,8 @@ export class SharedWorkspace extends WorkspaceLinks {
       }
     }
     // lsof also exits 1 when its selection contains no open files.
-    if ((result.code !== 0 && result.code !== 1) || result.stderr.trim() || unknownMode) throw unavailable();
+    if ((result.code !== 0 && result.code !== 1) || result.stderr.trim() || unknownMode)
+      throw unavailable(new Error(`lsof exit ${result.code}${unknownMode ? ', unknown access mode' : ''}: ${result.stderr.trim()}`));
     for (const root of roots) verifyDirectory(root);
   }
   async inspectDetach(accounts: Account[], portableSqliteAccountIds?: Set<string>): Promise<WorkspaceDetachInspection> {
@@ -881,7 +893,9 @@ export class SharedWorkspace extends WorkspaceLinks {
           guard(); retargetWorkspaceLink(owner, folder, readlinkSync(link), root, lstatSync(link, { bigint: true }), this.entry);
           if (!this.points(link, join(root.path, folder))) throw changed();
         };
-        for (const [id] of records) for (const folder of [...workspaceFolders[provider], 'skills']) relink(verify(this.workspaceProfile(id, state.accounts[id]) as Account), folder);
+        // Plugins of an account separated by 0.3.32 or earlier are still shared. The next start gives it a folder of its own.
+        const folders = [...workspaceFolders[provider], 'skills', ...(entryAt(join(root.path, 'plugins')) ? ['plugins'] : [])];
+        for (const [id] of records) for (const folder of folders) relink(verify(this.workspaceProfile(id, state.accounts[id]) as Account), folder);
         // An account that never shared conversations can still use the skills kept in this folder.
         for (const account of accounts)
           if (account.provider === provider && !state.accounts[account.id] && entryAt(account.directory) && !inspected.altered.some(item => item.directory === account.directory)) relink(this.detachVerify(account), 'skills');

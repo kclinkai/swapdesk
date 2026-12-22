@@ -10,38 +10,25 @@ import { inspectNativeTools } from './release-security-native.mjs';
 
 const sha256 = value => createHash('sha256').update(value).digest('hex');
 const registry = 'https://registry.npmjs.org';
-const reviewExpires = '2026-12-22T00:00:00Z';
+const reviewExpires = '2026-12-30T00:00:00Z';
 const reviewed = [
-  ...['GHSA-g3hv-75wg-m249', 'GHSA-c859-jr93-m5j4'].map(id => ({
-    asset: 'lock',
-    id, name: 'minimatch', versions: ['9.0.9', '10.2.6'],
-    owner: 'release-toolchain',
-    reason: 'Packaging uses repository-owned glob patterns and the default optimization level (minimatch@11 breaks app-builder-lib ASAR filtering). Track compatible upstream packaging tools.',
-  })),
-  {
-    asset: 'lock',
-    id: 'GHSA-c6wh-w8c3-cv3g', name: 'glob', versions: ['7.2.3'],
-    owner: 'release-toolchain',
-    reason: 'Packaging via @electron/asar uses repository-owned paths without brace characters or untrusted ignore patterns.',
-  },
-  ...[
-    ['host-npm', 'glob', '13.0.7', ['GHSA-c6wh-w8c3-cv3g', 'GHSA-qxr8-q827-836c']],
-    ['host-npm', 'minimatch', '10.2.5', ['GHSA-g3hv-75wg-m249', 'GHSA-c859-jr93-m5j4']],
-    ['host-npm', 'tar', '7.5.22', [
-      'GHSA-25mm-r35j-6hgm', 'GHSA-343g-5v7x-x325', 'GHSA-3wwj-8j6r-q339', 'GHSA-4pf9-5fpx-xmr6',
-      'GHSA-5qxq-cgm8-6j7r', 'GHSA-6wwr-g865-f46r', 'GHSA-72fp-85cc-g945', 'GHSA-7c32-79xj-j3jp',
-      'GHSA-9239-v992-p74f', 'GHSA-98v3-7xjr-fg83', 'GHSA-9hmx-4f52-v64x', 'GHSA-ffhw-4r4q-5cwv',
-      'GHSA-gvrf-jx37-rjv5', 'GHSA-hqgx-p3r3-2cfg', 'GHSA-jmj2-9c5q-vw73', 'GHSA-mhqm-9wj8-w7r4',
-      'GHSA-mpg7-vg3p-wc3m', 'GHSA-p96f-8xj2-g85p', 'GHSA-ph3c-p786-j4rp', 'GHSA-qv2w-fc3h-pm27',
-      'GHSA-rgjp-p5j7-w36x', 'GHSA-wpwg-r92p-fjjh', 'GHSA-xm6h-2993-3ch9',
-    ]],
-  ].flatMap(([asset, name, version, ids]) => ids.map(id => ({
-    asset, id, name, versions: [version], owner: 'release-toolchain',
-    reason: name === 'tar'
-      ? 'Private release npm@12.2.3 bundles tar@7.5.22 (tar@8 has breaking Web Streams API incompatible with npm@12.2.3) and extracts only SHA-512 integrity-verified lockfile tarballs in an isolated checkout.'
-      : 'The release uses npm with a trusted lock and arguments, with no user-supplied glob, braces in cwd, or AbortSignal.',
-  }))),
-];
+  ['host-npm', 'glob', '13.0.7', ['GHSA-qxr8-q827-836c'],
+    'Fixed only in glob@14.0.6, which needs dependencies npm@12.2.3 does not bundle. npm passes ignore patterns only when it maps workspaces, and this repository has none.'],
+  ['host-npm', 'minimatch', '10.2.5', ['GHSA-g3hv-75wg-m249', 'GHSA-c859-jr93-m5j4'],
+    'Fixed only in minimatch@11, which needs a dependency npm@12.2.3 does not bundle. The release passes npm no patterns, workspaces or package queries from outside the repository.'],
+  ['host-npm', 'promzard', '4.0.0', ['GHSA-fc4x-77cm-c82f'],
+    'No fixed release exists. npm loads promzard only for npm init, and the release runs only npm ci, npm run and npm audit.'],
+  ['host-npm', 'tar', '7.5.24', [
+    'GHSA-25mm-r35j-6hgm', 'GHSA-343g-5v7x-x325', 'GHSA-3wwj-8j6r-q339', 'GHSA-4pf9-5fpx-xmr6',
+    'GHSA-5qxq-cgm8-6j7r', 'GHSA-6wwr-g865-f46r', 'GHSA-72fp-85cc-g945', 'GHSA-7c32-79xj-j3jp',
+    'GHSA-9239-v992-p74f', 'GHSA-98v3-7xjr-fg83', 'GHSA-9hmx-4f52-v64x', 'GHSA-ffhw-4r4q-5cwv',
+    'GHSA-gvrf-jx37-rjv5', 'GHSA-hqgx-p3r3-2cfg', 'GHSA-jmj2-9c5q-vw73', 'GHSA-mhqm-9wj8-w7r4',
+    'GHSA-mpg7-vg3p-wc3m', 'GHSA-p96f-8xj2-g85p', 'GHSA-qv2w-fc3h-pm27', 'GHSA-rgjp-p5j7-w36x',
+    'GHSA-wpwg-r92p-fjjh', 'GHSA-xm6h-2993-3ch9',
+  ], 'Fixed only in tar@8, whose extract call returns a promise instead of the stream npm@12.2.3 writes to, so npm ci fails. The release extracts only lockfile archives that match their SHA-512 integrity, in an isolated checkout.'],
+  ['playwright-bundle', 'semver', '6.3.1', ['GHSA-rfgr-cjwv-66j6'],
+    'Playwright 1.66.1 bundles the same copy. Its Babel transform reads version ranges only from this repository.'],
+].flatMap(([asset, name, version, ids, reason]) => ids.map(id => ({ asset, id, name, version, owner: 'release-toolchain', reason })));
 
 function lockedPackages(lock) {
   return Object.entries(lock.packages).filter(([path]) => path).map(([path, pkg]) => ({
@@ -54,7 +41,7 @@ export function assessFindings(findings, now = new Date()) {
     const exception = reviewed.find(item => finding.development && item.asset === (finding.asset ?? 'lock') && item.id === finding.id && item.name === finding.name
       && (!finding.severity || ['low', 'moderate'].includes(finding.severity))
       && (!finding.modified || Date.parse(finding.modified) <= Date.parse(reviewedThrough))
-      && item.versions.includes(finding.version) && now.getTime() < Date.parse(reviewExpires));
+      && item.version === finding.version && now.getTime() < Date.parse(reviewExpires));
     return { ...finding, status: exception ? 'reviewed-development-exposure' : 'needs-review',
       ...(exception && { owner: exception.owner, reason: exception.reason, expires: reviewExpires }) };
   });

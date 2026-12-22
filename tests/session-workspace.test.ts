@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { randomUUID } from 'node:crypto';
-import { mountedSessionIds, reconcileSessionConfirmation, SessionWorkspace } from '../src/SessionWorkspace';
+import { mountedSessionIds, reconcileSessionConfirmation, sessionSearchText, SessionWorkspace } from '../src/SessionWorkspace';
 import { LoginSession } from '../src/LoginSession';
 import { isWorkMarker, sessionDisplayName, sessionLabel, workIdMatcher, workMarkerIds, workMarkers } from '../src/session-label';
 import { displayPath, projectChoices } from '../src/display-path';
@@ -101,6 +101,27 @@ test('ended sessions with the same account and project keep distinct task marker
   assert.ok(html.includes(`<strong>${session.name} <code class="work-id">#${session.id.slice(-8)}</code></strong>`));
   other.id = other.id.slice(0, -8) + session.id.slice(-8);
   for (const task of [session, other]) assert.ok(workspace().includes(`<code class="work-id">#${task.id}</code>`));
+});
+
+test('every phrase shown on a work row finds that work', t => {
+  const { source, target, session, state, workspace } = setup(t), now = Date.now(), day = 86_400_000;
+  target.name = source.name;
+  const claude = account(state.home, { provider: 'claude', name: 'Writer', email: 'writer@example.test' });
+  state.accounts.push(claude);
+  state.cli.claude = { available: true, path: 'fixture' };
+  const work = (patch: Partial<ManagedSession>): ManagedSession => ({ ...session, id: randomUUID(), state: 'stopped', cwd: state.home + '/dev/shop', ...patch });
+  state.sessions = [session, work({ startedAt: now }), work({ startedAt: now - 40 * day, accountId: claude.id, provider: 'claude' }),
+    work({ startedAt: now - 500 * day, cwd: '/outside/shop' }), work({ state: 'error', cwd: state.home }), work({ accountId: randomUUID() })];
+  const text = sessionSearchText(new Map(state.accounts.map(a => [a.id, a])), accountLabels(state.accounts), state.home, now);
+  const html = workspace();
+  for (const row of state.sessions) {
+    const button = html.split(`data-session-id="${row.id}"`)[1].split('</button>')[0];
+    const shown = [...button.matchAll(/<(strong|small)[^>]*>(.*?)<\/\1>/g)].flatMap(match => match[2].replace(/<[^>]+>/g, '').split(' · '));
+    assert.ok(shown.length >= 4, shown.join('|'));
+    // An abbreviated folder is found by the characters it still shows.
+    for (const phrase of shown) assert.ok(text(row).includes(phrase.replaceAll('…', '').toLocaleLowerCase()), `${phrase} is missing from ${text(row)}`);
+  }
+  assert.ok(text(state.sessions[1]).includes(state.home.toLocaleLowerCase() + '/dev/shop'));
 });
 
 test('a login interrupted by closing the app is shown as being checked, not as waiting or failed', t => {
@@ -380,15 +401,22 @@ test('a session warning offers replacement only after the terminal ends and swit
 });
 
 test('work whose folder is missing offers its new location instead of a new conversation', t => {
-  const { source, session, state, workspace } = setup(t);
+  const { source, target, session, state, workspace } = setup(t);
   session.error = projectUnavailable;
   assert.match(workspace(), /기존 프로젝트 폴더가 원래 위치에 없습니다/);
   assert.doesNotMatch(workspace(), /새 위치 고르기<\/span><\/button>/, 'running work is not moved');
   session.state = 'stopped'; state.terminalGenerations = {};
   assert.match(workspace(), /새 위치 고르기<\/span><\/button>/);
   assert.doesNotMatch(workspace(), /새 작업 시작|계정 상세 열기/);
+  const enabled = /<button(?![^>]*disabled)[^>]*>(?:(?!<\/button>).)*새 위치 고르기<\/span><\/button>/;
+  state.switchOperations = [{
+    id: randomUUID(), targetId: target.id, previewId: randomUUID(), revision: 1, createdAt: 1, updatedAt: 1, provider: 'codex', status: 'recovery-required',
+    entries: [{ sessionId: session.id, name: session.name, source: { accountId: source.id, nativeId: null, transcript: null }, phase: 'recovery-required' }],
+  }];
+  assert.match(workspace(), enabled, 'an interrupted switch continues in the new location');
+  state.switchOperations = [];
   source.auth = 'signed-out';
-  assert.match(workspace(), /<button(?![^>]*disabled)[^>]*>(?:(?!<\/button>).)*새 위치 고르기<\/span><\/button>/, 'another account can continue it in the new location');
+  assert.match(workspace(), enabled, 'another account can continue it in the new location');
 });
 
 test('a switch opened from work shows only that work and prefers an account with usage left', t => {
@@ -431,6 +459,34 @@ test('a switch opened from work shows only that work and prefers an account with
   assert.match(workspace(), /다른 계정으로 전환/);
   state.accounts = [source];
   assert.doesNotMatch(workspace(), /다른 계정으로 전환<\/span>|>다른 계정으로 전환</);
+});
+
+test('ended work names a used-up limit before it reconnects, and only from a current reading', t => {
+  const { source, session, state, workspace } = setup(t), now = Date.now();
+  const read = (short: number, weekly: number, patch: Partial<Account['usage']> = {}) => {
+    source.usage = { ...source.usage, source: 'codex', updatedAt: now, error: undefined, windows: [
+      { key: 'codex:primary:300', label: '5시간', usedPercent: short, resetsAt: now + 3_600_000 },
+      { key: 'codex:secondary:10080', label: '주간', usedPercent: weekly, resetsAt: now + 86_400_000 },
+    ], ...patch };
+  };
+  const notice = () => workspace().match(/<p class="form-help" id="([^"]+)">([^<]*재접속해도 리셋 전에는.*?)<\/p>/);
+  Object.assign(session, { state: 'stopped' }); Object.assign(source, { identity: 'source' }); state.terminalGenerations = {};
+  read(100, 100);
+  const both = notice();
+  assert.ok(both);
+  assert.match(both[2], /^5시간 · 주간 한도가 소진된 계정입니다\. .*<br\/>5시간 리셋: .+ · 주간 리셋: /);
+  const buttons = [...workspace().matchAll(/<button([^>]*)>(?:(?!<\/button>).)*(?:재접속|재접속해서 이어가기)<\/span><\/button>/g)].map(match => match[1]);
+  assert.ok(buttons.length > 0);
+  for (const attributes of buttons) { assert.ok(attributes.includes(`aria-describedby="${both[1]}"`)); assert.doesNotMatch(attributes, /disabled/); }
+  read(40, 100);
+  assert.match(notice()![2], /^주간 한도가 소진된 계정입니다\./);
+  // Nothing is claimed below the limit, from an old or failed reading, or where reconnecting is not possible.
+  read(99, 99); assert.equal(notice(), null);
+  read(100, 100, { updatedAt: now - 7 * 86_400_000 }); assert.equal(notice(), null);
+  read(100, 100, { error: 'HTTP 500' }); assert.equal(notice(), null);
+  read(100, 100, { windows: [] }); assert.equal(notice(), null);
+  read(100, 100); session.archivedAt = now; assert.equal(notice(), null);
+  delete session.archivedAt; session.state = 'idle'; assert.equal(notice(), null);
 });
 
 test('bringing work to an account tells work already there from work it can take, and hides removed-account UUIDs', t => {

@@ -4,6 +4,9 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameS
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Controller } from '../electron/controller';
+import { loginEmail } from '../shared/account-label';
+import type { CliSettingsView } from '../shared/cli-settings';
+import { unwrapCommandResult } from '../shared/response-schema';
 import type { Account, ManagedSession, ProfileFolders, Provider, RemovedLogin } from '../shared/types';
 import { removeAccount, temporary, writeFileWithMode } from './helpers';
 
@@ -64,6 +67,21 @@ for (const provider of ['claude', 'codex'] as const) test(`a removed ${provider}
   const saved = controller().store.state.accounts;
   assert.deepEqual(saved.map(item => [item.id, item.directory]), [[again.id, directory]]);
   await work(saved[0]);
+});
+
+test('a removed folder shows the Claude organization it is signed in to before it is connected', async t => {
+  const { open, controller, login, leave, reconnect } = setup(t);
+  await open();
+  const removed = await leave('claude', 'Personal');
+  // The same email can belong to a personal and a company organization.
+  writeFileSync(join(removed.directory, '.fixture-identity-response.json'), JSON.stringify({ code: 0,
+    stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'same@example.test', orgId: 'org-company', orgName: 'Company', subscriptionType: 'max' }) }));
+  const shown = await login(removed.id), organization = { id: 'org-company', name: 'Company' };
+  assert.deepEqual([shown.email, shown.organization], ['same@example.test', organization]);
+  assert.deepEqual(unwrapCommandResult({ type: 'account.folders.inspect', id: removed.id }, { ok: true, value: shown }), shown);
+  assert.equal(loginEmail(shown), 'Company · same@example.test');
+  const again = await reconnect(removed, 'Personal');
+  assert.deepEqual(controller().account(again.id).organization, organization);
 });
 
 test('a new account gets exactly the folder that was shown for it', async t => {
@@ -139,4 +157,75 @@ test('a reconnected folder keeps its own settings until the user settles a diffe
   await assert.rejects(work(again), /\(model\)/);
   assert.equal(readFileSync(file(again), 'utf8'), '{"model":"opus"}');
   assert.equal(controller().store.state.accounts.length, 2);
+});
+
+for (const provider of ['claude', 'codex'] as const) for (const native of [false, true]) for (const kept of ['a choice for each account', 'permissions and model'] as const) test(`${kept} of a ${native ? 'default' : 'separate'} ${provider} account stay there after it is removed and connected again`, async t => {
+  const { home, open, controller, add, signIn, work, reconnect } = setup(t), claude = provider === 'claude';
+  const c = await open(), file = ({ directory }: Pick<Account, 'directory'>) => join(directory, claude ? 'settings.json' : 'config.toml');
+  const read = (item: Account) => existsSync(file(item)) ? readFileSync(file(item), 'utf8') : '';
+  const view = () => c.invoke({ type: 'cliSettings.get' }) as Promise<CliSettingsView>;
+  const defaults = { directory: join(home, `.${provider}`) }; mkdirSync(defaults.directory); signIn(defaults);
+  const connect = () => add(provider, 'Mine', native ? { existing: true } : {});
+  const other = await add(provider, 'Other'); signIn(other); await work(other);
+  const mine = await connect(); signIn(mine); await work(mine);
+  let values = {}, settingsLocal: string[] | undefined;
+  if (kept === 'a choice for each account') {
+    writeFileSync(file(other), claude ? '{"cleanupPeriodDays":10,"permissions":{"defaultMode":"plan"}}' : 'model_verbosity = "low"\napproval_policy = "on-request"\n'); await work(other);
+    writeFileSync(file(mine), claude ? '{"cleanupPeriodDays":20,"permissions":{"defaultMode":"bypassPermissions"}}' : 'model_verbosity = "high"\napproval_policy = "never"\n');
+    const { conflicts, conflictRevision } = await view();
+    await c.invoke({ type: 'cliSettings.resolve', provider, revision: conflictRevision!, choices: Object.fromEntries(conflicts!.map(({ id }) => [id, 'each' as const])) });
+    settingsLocal = [claude ? 'cleanupPeriodDays' : 'model_verbosity'];
+  } else {
+    if (!native) {
+      writeFileSync(file(defaults), claude ? '{"permissions":{"defaultMode":"bypassPermissions"}}' : 'approval_policy = "never"\nsandbox_mode = "danger-full-access"\n');
+      const { revision } = await c.invoke({ type: 'account.permissions.preview', id: mine.id, source: 'default' }) as { revision: string };
+      await c.invoke({ type: 'account.permissions.apply', id: mine.id, source: 'default', revision });
+    }
+    values = claude ? { model: 'opus' } : { model: 'gpt-6-luna', effort: 'high' };
+    await c.invoke({ type: 'cliSettings.account', provider, id: mine.id, values, expected: (await view()).revision });
+  }
+  await work(mine); await work(other);
+  const before = [read(mine), read(other)];
+  assert.notEqual(before[0], before[1]);
+  await removeAccount(c, mine.id); await work(other);
+  // Another login in the same folder still has the settings of that folder.
+  signIn(mine, 'someone@example.test');
+  const again = native ? await connect() : await reconnect(mine, 'Mine');
+  await work(other); await work(controller().store.state.accounts.find(item => item.id === again.id)!); await work(other);
+  assert.deepEqual([read(again), read(other)], before);
+  const row = (await view()).accounts.find(item => item.id === again.id)!;
+  assert.deepEqual([row.overrides, row.settingsLocal, !!row.permissionsLocal], [values, settingsLocal, !native || kept === 'a choice for each account']);
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`a ${provider} folder left by a version that kept no record adds nothing to the other accounts before the user decides`, async t => {
+  const { home, open, add, signIn, work, reconnect } = setup(t), c = await open(), claude = provider === 'claude';
+  const file = (item: Account) => join(item.directory, claude ? 'settings.json' : 'config.toml'), text = claude
+    ? '{"model":"opus","cleanupPeriodDays":20,"permissions":{"defaultMode":"bypassPermissions"}}' : 'model = "gpt-6-luna"\nmodel_verbosity = "high"\napproval_policy = "never"\n';
+  const other = await add(provider, 'Other'); signIn(other); await work(other);
+  const ledgers = ['cli-settings.json', 'shared-profile-settings.json'].map(name => join(home, '.swapdesk', name)), before = ledgers.map(ledger => readFileSync(ledger));
+  const mine = await add(provider, 'Mine'); signIn(mine); writeFileSync(file(mine), text);
+  await removeAccount(c, mine.id); ledgers.forEach((ledger, index) => writeFileSync(ledger, before[index]));
+  const again = await reconnect(mine, 'Mine');
+  await assert.rejects(work(again), /공통 CLI 설정에서 사용할 값을 고르세요/); await work(other);
+  assert.deepEqual([readFileSync(file(again), 'utf8'), existsSync(file(other))], [text, false]);
+  const { conflicts, conflictRevision } = await c.invoke({ type: 'cliSettings.get' }) as CliSettingsView;
+  await c.invoke({ type: 'cliSettings.resolve', provider, revision: conflictRevision!, choices: Object.fromEntries(conflicts!.map(({ id }) => [id, 'each' as const])) });
+  await work(again); await work(other); await work(again);
+  assert.deepEqual([readFileSync(file(again), 'utf8'), existsSync(file(other))], [text, false]);
+});
+
+test('a value of its own that changed while the account was removed is settled by the user', async t => {
+  const { open, add, signIn, work, reconnect } = setup(t), c = await open(), file = (item: Account) => join(item.directory, 'settings.json');
+  const view = () => c.invoke({ type: 'cliSettings.get' }) as Promise<CliSettingsView>;
+  const other = await add('claude', 'Other'), mine = await add('claude', 'Mine');
+  for (const item of [other, mine]) { signIn(item); await work(item); }
+  await c.invoke({ type: 'cliSettings.account', provider: 'claude', id: mine.id, values: { model: 'opus', language: 'French' }, expected: (await view()).revision });
+  await removeAccount(c, mine.id); writeFileSync(file(mine), '{"model":"haiku","language":"French"}');
+  const again = await reconnect(mine, 'Mine');
+  await assert.rejects(work(again)); await work(other);
+  const { conflicts, conflictRevision } = await view();
+  assert.deepEqual(conflicts!.map(({ id, accounts }) => [id, accounts.map(item => item.id)]), [['claude:cli:model', [mine.id]]]);
+  await c.invoke({ type: 'cliSettings.resolve', provider: 'claude', revision: conflictRevision!, choices: { 'claude:cli:model': 'shared' } });
+  await work(again); await work(other);
+  assert.deepEqual([JSON.parse(readFileSync(file(mine), 'utf8')), existsSync(file(other))], [{ language: 'French' }, false]);
 });

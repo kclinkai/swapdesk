@@ -566,6 +566,8 @@ test('account workspace inspection resolves a new Goal, preserves both source DB
   await workspace.resolve(b, fresh.revision, choose);
   assert.deepEqual(row(shared, id), row(a.directory, id));
   assert.deepEqual((await workspace.inspect(b)).conflicts, []);
+  change(shared, 'UPDATE thread_goals SET tokens_used=77 WHERE thread_id=?', id);
+  assert.deepEqual((await workspace.inspect(b)).conflicts, [], 'continuing the chosen Goal keeps the choice');
   const ledger = join(directory, 'shared-workspace.json');
   const previousVersion = JSON.parse(readFileSync(ledger, 'utf8'));
   delete previousVersion.accounts[b.id].reviewed;
@@ -575,6 +577,8 @@ test('account workspace inspection resolves a new Goal, preserves both source DB
   await workspace.resolve(b, history.revision, [{ path: choose[0].path, use: 'original' }]);
   assert.deepEqual(row(shared, id), row(b.directory, id));
   assert.deepEqual([a, b].map(item => readFileSync(join(item.directory, 'goals_1.sqlite'))), before);
+  change(shared, 'UPDATE thread_goals SET tokens_used=78 WHERE thread_id=?', id);
+  assert.deepEqual((await workspace.inspect(b)).conflicts, [], 'continuing the restored Goal keeps the choice');
 });
 
 test('retained Goal inspection excludes an empty profile that never held the Goal', t => {

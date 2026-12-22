@@ -19,8 +19,8 @@ const usage = z.object({
   source: z.enum(['codex', 'claude', 'claude-work', 'manual', 'none']), resetCount: z.number().finite().nullable(), credits: z.array(credit), resetCreditDetailsProvided: z.boolean().optional(),
   codexAccess: z.object({ accountId: text.nullable(), ordinaryUsageAllowed: z.boolean().nullable(), spendControlReached: z.boolean().nullable(), rateLimitReachedType: z.enum(['rate_limit_reached', 'workspace_owner_credits_depleted', 'workspace_member_credits_depleted', 'workspace_owner_usage_limit_reached', 'workspace_member_usage_limit_reached']).nullable() }).strict().optional(),
 }).strict();
-const organization = z.object({ id: text.min(1), name: text.nullable() }).strict().optional();
-const providerIdentity = z.object({ connected: z.boolean(), subscription: z.boolean(), email: text.nullable(), identity: text.nullable(), organization, plan: text.nullable() }).strict();
+export const organizationSchema = z.object({ id: text.min(1), name: text.nullable() }).strict().optional();
+const providerIdentity = z.object({ connected: z.boolean(), subscription: z.boolean(), email: text.nullable(), identity: text.nullable(), organization: organizationSchema, plan: text.nullable() }).strict();
 
 export function parseProviderIdentity(value: unknown) {
   const result = providerIdentity.safeParse(value);
@@ -34,7 +34,7 @@ export function parseProviderUsage(value: unknown): Usage {
 }
 const schedule = z.object({ enabled: z.boolean(), model: text, nextRunAt: nullableTime, lastRunAt: nullableTime, lastWindow: text.nullable(), state: z.enum(['off', 'scheduled', 'running', 'waiting', 'error', 'uncertain']), error: text.optional() }).strict();
 const account = z.object({
-  id, provider, name: text, slug: text, directory: text, owned: z.boolean(), email: text.nullable(), identity: text.nullable(), organization, plan: text.nullable(),
+  id, provider, name: text, slug: text, directory: text, owned: z.boolean(), email: text.nullable(), identity: text.nullable(), organization: organizationSchema, plan: text.nullable(),
   auth: z.enum(['unknown', 'connected', 'signed-out', 'error']), authError: text.optional(), subscription: z.boolean(), createdAt: time, renewalAt: nullableTime,
   usage: usage.extend({ unreportedExhausted: quotaWindowsSchema.refine(windows => windows.every(w => w.usedPercent >= 100)).optional() }),
   schedule, browserProfile: text.optional(), manualCredits: z.array(credit),

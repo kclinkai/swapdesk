@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { checkSettingsSize, CLI_SETTINGS_LEDGER, decodeProfileSettings, differentSettings, editedApart, readProfileSettings } from './profile-settings';
+import { checkSettingsSize, CLI_SETTINGS_LEDGER, decodeProfileSettings, differentSettings, editedApart, formerId, readProfileSettings } from './profile-settings';
 import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { editCodex, parseCodex, settingsTable as object } from './codex-config';
@@ -59,25 +59,30 @@ const unsupportedSettings = '이 앱에서 표현할 수 없는 기존 설정 �
 const edited = () => new Error('프로필 설정이 직접 변경되었습니다. 공통 설정에서 현재 값을 계정 예외로 유지하거나 원래 값으로 정리하세요.');
 // Values removed from the common ones, kept like an account so that earlier versions can read the ledger.
 const removedId: Record<Provider, string> = { claude: '00000000-0000-4000-8000-000000000001', codex: '00000000-0000-4000-8000-000000000002' };
-// The common values the default account had when it was taken off the list. It keeps its folder and can be added again.
-const formerId: Record<Provider, string> = { claude: '00000000-0000-4000-8000-000000000003', codex: '00000000-0000-4000-8000-000000000004' };
 function recordRemoved(state: CliSettingsState, provider: Provider, before: CliValues, after: CliValues) {
   const id = removedId[provider];
   const removed = Object.fromEntries(Object.entries({ ...state.applied[id]?.values, ...before }).filter(([key]) => !Object.hasOwn(after, key)));
   if (Object.keys(removed).length) state.applied[id] = { provider, values: removed, originals: {} }; else delete state.applied[id];
 }
+function copyOverrides(state: CliSettingsState, from: string, to: string) {
+  if (state.overrides[from]) state.overrides[to] = state.overrides[from]; else delete state.overrides[to];
+  state.explicitOverrides = [...state.explicitOverrides?.filter(id => id !== to) ?? [], ...(state.explicitOverrides?.includes(from) ? [to] : [])];
+}
+// A separate account that returns to its folder has a record without values until it joins again.
+const returns = (state: CliSettingsState, account: SettingsProfile) => account.owned && !!state.applied[formerId(account)];
 // Values unchanged since the default account last shared them follow the common ones when it joins again.
-function followed(state: CliSettingsState, { provider, owned }: SettingsProfile, values: CliValues) {
-  const former = !owned && state.applied[formerId[provider]]?.values || {};
+function followed(state: CliSettingsState, account: SettingsProfile, values: CliValues) {
+  const former = state.applied[formerId(account)]?.values ?? {};
   return (Object.keys(former) as Array<keyof CliValues>).filter(key => isDeepStrictEqual(values[key], former[key]));
 }
-// What an account that has not joined yet would lose. A value the common ones never had is added to them instead.
+// What an account that has not joined yet would lose. A value the common ones never had is added to them instead, unless the
+// account returns to its folder, because it may have kept that value for itself.
 function differences(state: CliSettingsState, account: SettingsProfile, values: CliValues) {
   const { id, provider } = account;
   if (!state.sharedProviders?.includes(provider) || state.applied[id]) return [];
   const former = followed(state, account, values);
   const effective: CliValues = { ...state.defaults[provider], ...state.overrides[id] }, removed = state.applied[removedId[provider]]?.values ?? {};
-  return (Object.keys(values) as Array<keyof CliValues>).filter(key => !former.includes(key) && (Object.hasOwn(effective, key) || Object.hasOwn(removed, key)) && !isDeepStrictEqual(values[key], effective[key]));
+  return (Object.keys(values) as Array<keyof CliValues>).filter(key => !former.includes(key) && (returns(state, account) || Object.hasOwn(effective, key) || Object.hasOwn(removed, key)) && !isDeepStrictEqual(values[key], effective[key]));
 }
 const different = (provider: Provider, keys: Array<keyof CliValues>, path: string) => differentSettings(keys.map(key => mappings[provider][key]!.join('.')), [path]);
 type Unsettled = { account: SettingsProfile; key: keyof CliValues; value: CliValues[keyof CliValues] };
@@ -171,7 +176,8 @@ export class CliSettings {
     this.writer.write(next, bytes, { beforeReplace: claim, verified: claim });
     return next;
   }
-  forget({ id, provider, owned }: Pick<Account, 'id' | 'provider' | 'owned'>, unregister?: () => void) {
+  forget(account: Pick<Account, 'id' | 'provider' | 'owned'>, unregister?: () => void) {
+    const { id, provider, owned } = account, former = formerId(account);
     return this.writer.withFileLockSync(claim => {
       // Do not let a concurrent launcher publish settings for an account
       // between removal from the registry and removal from this ledger.
@@ -180,10 +186,21 @@ export class CliSettings {
       if (!state.applied[id] && !state.pending?.[id] && !state.overrides[id] && !state.explicitOverrides?.includes(id) && !state.sharedNative?.includes(id)) return;
       // An exception was the user's choice for this account. It is not a common value to follow later.
       const values = Object.fromEntries(Object.entries(state.applied[id]?.values ?? {}).filter(([key]) => !Object.hasOwn(state.overrides[id] ?? {}, key)));
-      if (!owned && state.applied[id] && state.sharedProviders?.includes(provider)) state.applied[formerId[provider]] = { provider, values, originals: {} };
+      if (!owned && state.applied[id] && state.sharedProviders?.includes(provider)) state.applied[former] = { provider, values, originals: {} };
+      copyOverrides(state, id, former);
       delete state.applied[id]; delete state.pending?.[id]; delete state.overrides[id];
       state.explicitOverrides = state.explicitOverrides?.filter(candidate => candidate !== id);
       state.sharedNative = state.sharedNative?.filter(candidate => candidate !== id);
+      state.revision++; this.save(state, bytes, claim);
+    });
+  }
+  // Before an account returns to its folder. Versions through 0.3.32 left no record when they took an account off the list.
+  reclaim(account: Pick<Account, 'id' | 'provider' | 'owned'>) {
+    return this.writer.withFileLockSync(claim => {
+      const { state, bytes } = this.read(), former = formerId(account);
+      if (!account.owned && !state.overrides[former]) return;
+      copyOverrides(state, former, account.id);
+      if (account.owned) state.applied[former] = { provider: account.provider, values: {}, originals: {} };
       state.revision++; this.save(state, bytes, claim);
     });
   }
@@ -201,7 +218,7 @@ export class CliSettings {
       state.revision++; this.save(state, bytes, claim);
     });
   }
-  prepareShared<A extends SettingsProfile>(accounts: A[], account: A, root: (account: A) => DirectoryIdentity, cli?: { version?: string; selectedOnly?: boolean; validatedDigest?: string | null }, beforeChange?: () => void) {
+  prepareShared<A extends SettingsProfile>(accounts: A[], account: A, root: (account: A) => DirectoryIdentity, cli?: { version?: string; selectedOnly?: boolean; validatedDigest?: string | null; wait?: boolean }, beforeChange?: () => void) {
     return this.writer.withFileLockSync(lock => {
       // The permission is checked once, before the first mutation, outside
       // any pending-to-applied publication that must finish as a unit.
@@ -255,6 +272,7 @@ export class CliSettings {
           try { verifyDirectory(root(candidate)); current = observe(candidate, expected(candidate)); }
           catch (error) { if (candidate.id === account.id) throw error; continue; }
           if (!prior) {
+            if (returns(state, candidate)) continue;
             const known = { ...state.applied[removedId[account.provider]]?.values, ...state.defaults[account.provider], ...state.overrides[candidate.id] };
             for (const key of Object.keys(current.values) as Array<keyof CliValues>) if (!Object.hasOwn(known, key) && !edits.has(key)) edits.set(key, current.values[key]);
             continue;
@@ -321,7 +339,7 @@ export class CliSettings {
         } catch (error) { if (candidate.id === account.id) throw error; }
       }
       return { checked, firstSharing, revision: state.revision };
-    });
+    }, cli?.wait);
   }
   private applyFirstShare<A extends SettingsProfile>(candidates: A[], account: A, selected: string | null,
     root: (account: A) => DirectoryIdentity, claim: () => void, state: CliSettingsState, bytes: Buffer | null) {
@@ -450,15 +468,15 @@ export class CliSettings {
         const defaults = state.defaults[provider], prior = state.applied[id];
         const put = (values: CliValues, key: keyof CliValues, value: unknown) => { if (value === undefined) delete values[key]; else Object.assign(values, { [key]: value }); };
         // An account that joins adds the values that the common ones never had.
-        if (!prior) for (const key of Object.keys(current) as Array<keyof CliValues>)
-          if (!Object.hasOwn({ ...state.applied[removedId[provider]]?.values, ...defaults }, key)) put(defaults, key, current[key]);
+        if (!prior && !returns(state, account)) for (const key of Object.keys(current) as Array<keyof CliValues>)
+          if (!Object.hasOwn({ ...state.applied[removedId[provider]]?.values, ...defaults, ...state.overrides[id] }, key)) put(defaults, key, current[key]);
         for (const { key, value } of rows) {
           const choice = chosen({ account, key, value });
           if (choice === id) put(defaults, key, value);
-          else if (choice === 'each') {
+          if (choice === 'each') {
             put(state.overrides[id] ??= {}, key, value);
             state.explicitOverrides = [...new Set([...state.explicitOverrides ?? [], id])];
-          }
+          } else delete state.overrides[id]?.[key];
           if (prior) put(prior.values, key, value);
         }
         if (!prior) state.applied[id] = { provider, values: { ...current }, originals: {} };
@@ -639,7 +657,7 @@ export class CliSettings {
       delete state.pending[account.id];
     } else if (isDeepStrictEqual(previous, applied)) return { revision: state.revision, unchanged };
     state.applied[account.id] = applied;
-    if (!account.owned) delete state.applied[formerId[account.provider]];
+    delete state.applied[formerId(account)];
     this.save(state, bytes, claim); return { revision: state.revision };
   }
 }

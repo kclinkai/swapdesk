@@ -3,12 +3,15 @@ import assert from 'node:assert/strict';
 import { basename, join, resolve } from 'node:path';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import type { TestContext } from 'node:test';
 import { Controller } from '../electron/controller';
 import { blankUsage, identityCompatible } from '../electron/domain';
 import { CodexRequestError, CodexRpc, CodexTransportError } from '../electron/rpc';
 import { operationError } from '../electron/operation-error';
+import { QuotaAlerts } from '../electron/quota-alerts';
 import type { Account } from '../shared/types';
+import { usageStatus } from '../shared/usage-status';
 import { account, claudeLimit, temporary, readStoredState, removeAccount } from './helpers';
 
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' };
@@ -70,13 +73,13 @@ test('Claude retries a false readback once and restores verified identity and qu
   sequence(signedOutResponse, signedInResponse(a));
   await c.invoke({ type: 'account.refresh', id: a.id });
   assert.equal(a.auth, 'connected'); assert.equal(a.subscription, true); assert.equal(a.authError, undefined); assert.equal(a.usage.error, undefined);
-  assert.equal(usageReads(), 1); assert.equal(requests().length, 3);
+  assert.equal(usageReads(), 1); assert.equal(requests().length, 2);
   for (const read of requests()) assert.deepEqual(read, { profile: a.directory, cwd: realpathSync(a.directory), args: ['auth', 'status', '--json'] });
   await c.shutdown();
   const restarted = create(), recovered = restarted.account(a.id);
   assert.equal(recovered.auth, 'connected'); assert.equal(recovered.identity, 'owned-claude'); assert.equal(recovered.usage.windows[0].usedPercent, 17);
   await restarted.invoke({ type: 'account.refresh', id: a.id });
-  assert.equal(usageReads(), 2); assert.equal(requests().length, 5); assert.equal(recovered.auth, 'connected'); assert.equal(recovered.authError, undefined);
+  assert.equal(usageReads(), 2); assert.equal(requests().length, 3); assert.equal(recovered.auth, 'connected'); assert.equal(recovered.authError, undefined);
   assert.equal(readStoredState(c.store.directory).accounts[0].usage.windows[0].usedPercent, 17);
 });
 
@@ -146,7 +149,13 @@ test('manual Codex kickoff retains the registered account owner while validating
 });
 
 test("Claude public refresh preserves A's last quota when its login changes while Claude Code reports B's quota", async t => {
-  const { c, a, sequence, usageReads } = claudeRecovery(t), before = structuredClone(a.usage);
+  const { c, a, file, sequence, usageReads } = claudeRecovery(t), before = structuredClone(a.usage), cli = join(c.store.directory, 'claude');
+  // Somebody signs in to B in a terminal while the report is on its way.
+  writeFileSync(cli, `#!${process.execPath}
+if (process.argv.includes('/usage')) require('node:fs').writeFileSync(${JSON.stringify(file)}, 'fixture-other-login');
+import(${JSON.stringify(pathToFileURL(resolve('tests/fixtures/fake-cli.mjs')).href)});
+`, { mode: 0o700 });
+  c.store.state.settings.claudePath = cli;
   sequence(signedInResponse(a), signedInResponse({ ...a, identity: 'new-principal' }));
   const states: string[] = [];
   t.mock.method(c.analytics, 'sample', (_current: unknown, state: string) => { states.push(state); });
@@ -155,6 +164,64 @@ test("Claude public refresh preserves A's last quota when its login changes whil
   assert.equal(usageReads(), 1);
   assert.deepEqual(saved.usage.windows, before.windows); assert.equal(saved.usage.updatedAt, before.updatedAt); assert.ok(saved.usage.error);
   assert.deepEqual(states, ['failed']);
+  // The next periodic check looks at the login first and stops before B's limits.
+  await c.refreshAll();
+  assert.equal(usageReads(), 1); assert.equal(a.auth, 'error'); assert.equal(a.identity, 'owned-claude'); assert.deepEqual(a.usage.windows, before.windows);
+});
+
+test('periodic checks ask Claude Code only for limits while the confirmed login stays the same', async t => {
+  const { c, a, file, sequence, requests, usageReads } = claudeRecovery(t), config = join(a.directory, '.claude.json');
+  const use = (percent: number) => writeFileSync(join(a.directory, '.fixture-usage.json'), JSON.stringify({ limits: [claudeLimit('session', percent)], extra_usage: null }));
+  const oauthAccount = { accountUuid: 'owned-claude', emailAddress: a.email };
+  writeFileSync(config, JSON.stringify({ oauthAccount })); sequence(signedInResponse(a)); use(17);
+  await c.refreshAll(); assert.equal(usageReads(), 1); assert.equal(requests().length, 1);
+  // Running work rewrites this file all the time without touching the login.
+  writeFileSync(config, JSON.stringify({ oauthAccount, numStartups: 9 })); use(23);
+  assert.deepEqual((await c.refreshAll()).results, [{ accountId: a.id, status: 'success' }]);
+  assert.equal(a.usage.windows[0].usedPercent, 23); assert.equal(usageReads(), 2); assert.equal(requests().length, 1);
+  // Claude Code renews its login by itself. The renewed one is confirmed once.
+  writeFileSync(file, 'fixture-renewed-login'); await c.refreshAll(); await c.refreshAll();
+  assert.equal(usageReads(), 4); assert.equal(requests().length, 2); assert.equal(a.auth, 'connected');
+  // Checking one account by hand always confirms its login.
+  await c.invoke({ type: 'account.refresh', id: a.id }); assert.equal(requests().length, 3);
+});
+
+for (const [name, change, answer, auth] of [
+  ['another account signed in', ({ file }) => writeFileSync(file, 'fixture-other-login'), a => signedInResponse({ ...a, identity: 'new-principal' }), 'error'],
+  ['the account details changed later than the login', ({ a }) => writeFileSync(join(a.directory, '.claude.json'), JSON.stringify({ oauthAccount: { accountUuid: 'new-principal' } })), a => signedInResponse({ ...a, identity: 'new-principal' }), 'error'],
+  ['the settings named an API key', ({ a }) => writeFileSync(join(a.directory, 'settings.json'), JSON.stringify({ apiKeyHelper: 'fixture' })), () => ({ code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'api_key' }) }), 'error'],
+  ['the account signed out', ({ file }) => unlinkSync(file), () => signedOutResponse, 'signed-out'],
+] as [string, (recovery: ReturnType<typeof claudeRecovery>) => void, (a: Account) => { code: number; stdout: string }, Account['auth']][]) test(`the next periodic check notices outside the app that ${name}`, async t => {
+  const recovery = claudeRecovery(t), { c, a, sequence, usageReads } = recovery;
+  sequence(signedInResponse(a)); await c.refreshAll(); await c.refreshAll();
+  const before = structuredClone(a), reads = usageReads(); assert.equal(before.auth, 'connected');
+  change(recovery); sequence(answer(a)); await c.refreshAll();
+  assertKeptDetails(a, before); assert.equal(a.auth, auth); assert.equal(usageReads(), reads);
+});
+
+test('limits read without asking about the login again still plan the automatic start, send it after the reset and report a low limit', async t => {
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  const { c, a, sequence, requests } = claudeRecovery(t), reset = Math.floor(now / 1000) * 1000 + 3600_000, alerts = new QuotaAlerts(), low: string[] = [];
+  const report = (name: string, percent: number, resetsAt: number) => writeFileSync(join(a.directory, name), JSON.stringify({ limits: [claudeLimit('session', percent, resetsAt)], extra_usage: null }));
+  const check = async () => { await c.refreshAll(); alerts.check(c.store.state.accounts, now, alert => { low.push(...alert.low.map(limit => `${limit.kind} ${limit.remaining}%`)); }); };
+  a.schedule.nextRunAt = null; a.schedule.state = 'waiting'; sequence(signedInResponse(a));
+  report('.fixture-usage.json', 40, reset); await check(); assert.equal(a.schedule.nextRunAt, reset + 3000); assert.deepEqual(low, []);
+  now += 300_000; report('.fixture-usage.json', 95, reset + 600_000); await check();
+  assert.equal(requests().length, 1); assert.equal(usageStatus(a, now), 'ready');
+  assert.equal(a.schedule.nextRunAt, reset + 603_000); assert.deepEqual(low, ['short 5%']);
+  now = reset + 603_000; report('.fixture-started-usage.json', 1, now + 5 * 3600_000); await c.scheduler.tick(now);
+  assert.equal(readFileSync(join(a.directory, '.fixture-kickoff-starts.jsonl'), 'utf8').trim().split('\n').length, 1);
+  assert.equal(a.schedule.state, 'scheduled'); assert.equal(a.schedule.nextRunAt, now + 5 * 3600_000 + 3000);
+});
+
+test('a periodic check without a report asks about the login and then confirms it again before the next one', async t => {
+  const { c, a, sequence, requests, usageReads } = claudeRecovery(t), usage = join(a.directory, '.fixture-usage.json');
+  sequence(signedInResponse(a)); await c.refreshAll(); const before = structuredClone(a);
+  writeFileSync(usage, 'null'); sequence(signedOutResponse); await c.refreshAll();
+  assert.match(a.usage.error!, /인증 저장소를 확인하지 못했습니다/); assert.equal(a.auth, 'connected'); assert.deepEqual(a.usage.windows, before.usage.windows);
+  await c.refreshAll(); assertKeptDetails(a, before); assert.equal(a.auth, 'connected'); assert.equal(usageReads(), 2);
+  unlinkSync(usage); sequence(signedInResponse(a)); const asked = requests().length; await c.refreshAll();
+  assert.equal(requests().length, asked + 1); assert.equal(a.authError, undefined); assert.equal(a.usage.error, undefined); assert.equal(usageReads(), 3);
 });
 
 test('a Claude reservation retries a missing report and stops on a malformed one, with no model send in either case', async t => {

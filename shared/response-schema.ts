@@ -3,7 +3,7 @@ import { workspaceCopySidesSchema } from './workspace-copy';
 import { workspaceGoalSidesSchema } from './workspace-goal';
 import { appUpdateSchema } from './app-updates';
 import * as z from 'zod';
-import { parseStoredState, defaultSettings } from '../electron/state-schema';
+import { parseStoredState, defaultSettings, organizationSchema } from '../electron/state-schema';
 import { DEVICE_LIMITS, deviceWireSchema, deviceWorkSchema } from './devices';
 import { cliSettingsViewSchema } from './cli-settings';
 import { analyticsReportSchema } from './analytics';
@@ -107,7 +107,7 @@ export function unwrapCommandResult<C extends Command>(command: C, response: unk
       case 'analytics.export': text.max(4096).nullable().parse(value); break;
       case 'cliSettings.get': case 'cliSettings.update': case 'cliSettings.account': case 'cliSettings.resolve': case 'cliSettings.follow': cliSettingsViewSchema.parse(value); break;
       case 'account.folders': z.object({ create: text.min(1).optional(), removed: z.array(z.object({ id, directory: text.min(1) }).strict()) }).strict().parse(value); break;
-      case 'account.folders.inspect': z.object({ revision: text.regex(/^[a-f0-9]{64}$/), connected: z.boolean(), email: text.nullable() }).strict().parse(value); break;
+      case 'account.folders.inspect': z.object({ revision: text.regex(/^[a-f0-9]{64}$/), connected: z.boolean(), email: text.nullable(), organization: organizationSchema }).strict().parse(value); break;
       case 'account.add': {
         const { settingsMissing, ...account } = record(value);
         z.literal(true).optional().parse(settingsMissing); validateAccount(account); break;

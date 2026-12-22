@@ -37,14 +37,21 @@ function parseArgs(argv) {
   return args;
 }
 
-function main() {
+// A synchronous read of a pipe fails with EAGAIN when the caller has not written yet.
+async function readStandardInput() {
+  const chunks = [];
+  for await (const chunk of process.stdin) chunks.push(chunk);
+  return Buffer.concat(chunks);
+}
+
+async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.profile && !args.profileStdin) {
     fail("profile-not-declared", {
       hint: "pass --profile <path-to-design-profile.json>; never invent values",
     });
   }
-  const profile = args.profileStdin ? readProfileBytes(fs.readFileSync(0))
+  const profile = args.profileStdin ? readProfileBytes(await readStandardInput())
     : readJsonFile(args.profile, "profile-unreadable", "profile-parse-failed");
   const { css, receipt } = resolveProfile(profile, TOKENS_DIR);
   if (args.emitJson) {
@@ -66,7 +73,7 @@ function main() {
 }
 
 try {
-  main();
+  await main();
 } catch (error) {
   if (error instanceof BundlePublicationError) {
     process.stderr.write(`${JSON.stringify({ ok: false, reason: "bundle-publication-failed", detail: { publication: error.publication, code: error.cause?.code, message: error.cause?.message } })}\n`);

@@ -2,7 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { cpSync, readFileSync, writeFileSync, mkdirSync, readdirSync, symlinkSync, lstatSync, linkSync, chmodSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as delay } from 'node:timers/promises';
 import { AppearanceStore } from '../electron/appearance';
 import { temporary } from './helpers';
 
@@ -160,4 +162,14 @@ fs.readSync = (...args) => { if (descriptors.get(args[0]) === 'dev-os-design.bun
     if (bytes !== before) assert.deepEqual(JSON.parse(bytes), output, phase);
     if (['write', 'write-kill', 'partial-write', 'partial-write-kill', 'file-sync', 'file-sync-kill', 'before-rename', 'before-rename-kill', 'root-swap'].includes(phase)) assert.equal(bytes, before, phase);
   }
+});
+
+test('the resolver waits for a profile that arrives after it started', async t => {
+  const { script, raw } = setup(t);
+  const child = spawn(process.execPath, [script, '--profile-stdin', '--emit-json'], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const output: Buffer[] = []; child.stdout.on('data', chunk => output.push(chunk));
+  const closed = once(child, 'close');
+  await delay(500); child.stdin.end(raw);
+  assert.deepEqual(await closed, [0, null]);
+  assert.ok(JSON.parse(Buffer.concat(output).toString()).receipt.resolutionDigest);
 });

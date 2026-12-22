@@ -227,9 +227,11 @@ if (args[0] === 'app-server') {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   }
-  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '', stashed = '';
+  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '', stashed = '', sent = '';
   process.stdin.on('data', buffer => {
     if (claude && !input && !job && buffer.toString() === '\x1b[D') { background(); console.log('\r\nMOVED TO THE BACKGROUND'); return; }
+    // In an empty editor ↑ recalls the last request, Codex ignores Tab, and Claude turns its suggestion into a draft.
+    if (!input && !answer && ['\x1b[A', '\t'].includes(buffer.toString())) { input = buffer.toString() === '\t' ? claude ? 'suggested request' : '' : sent; process.stdout.write(input); return; }
     for (const char of buffer.toString().replace(/\x1b\[[IO]/g, '')) {
       if (answer) { if (char === 'y') answer(); else if (char === 'j') frame(true); continue; }
       if (char === '\r' || char === '\n') {
@@ -291,10 +293,10 @@ if (args[0] === 'app-server') {
           console.log('\r\nSUBMISSION ACCEPTED');
           const timer = setInterval(() => { if (existsSync(join(home, '.fixture-start-turn'))) { clearInterval(timer); start(); } }, 10);
         } else start();
-        input = stashed; stashed = '';
+        sent = submitted; input = stashed; stashed = '';
       } else if (char === '\u001b') { input = ''; }
       else if (char === '\x7f' || char === '\b') { input = Array.from(input).slice(0, -1).join(''); process.stdout.write('\b \b'); }
-      else if (char === '\u0003') process.exit(0);
+      else if (char === '\u0003') { if (!input) process.exit(0); input = ''; }
       // Ctrl+S sets Claude's draft aside. The next request or another Ctrl+S puts it back.
       else if (claude && char === '\x13') [input, stashed] = input ? ['', input] : [stashed, ''];
       else { input += char; process.stdout.write(char); }

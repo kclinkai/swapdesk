@@ -168,7 +168,7 @@ export type AppEvent =
  | { type: 'open-terminal-integration' };
 /** The folder a new account would get, and the folders that removed accounts left. */
 export type ProfileFolders = { create?: string; removed: { id: string; directory: string }[] };
-export type RemovedLogin = { revision: string; connected: boolean; email: string | null };
+export type RemovedLogin = { revision: string; connected: boolean; email: string | null; organization?: Organization };
 export type CommandResult<C extends Command> = C extends { type: 'account.add' } ? Account & { settingsMissing?: true }
  : C extends { type: 'account.folders' } ? ProfileFolders
  : C extends { type: 'account.folders.inspect' } ? RemovedLogin

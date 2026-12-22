@@ -1,6 +1,7 @@
 import { type Locale } from '../shared/locale';
 import { basename, join } from 'node:path';
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
+import { accountQualifier } from '../shared/account-label';
 import type { Account, Provider, Settings } from '../shared/types';
 import { shellQuote } from '../shared/shell-quote';
 import { parseClaudeArguments, claudeSettingsArgument, claudeChangesLogin } from './claude-arguments';
@@ -12,16 +13,18 @@ export { formatStatusline, terminalText };
 const localized = (language: Locale, ko: string, en: string, zh: string) => language === 'ko' ? ko : language === 'zh-CN' ? zh : en;
 
 const footerItems = ['model-with-reasoning', 'context-remaining', 'five-hour-limit', 'weekly-limit', 'current-dir'];
-export function accountLabel(account: Pick<Account, 'name' | 'email'>, language: Locale = 'ko') {
+export function accountLabel(account: Account, accounts: readonly Account[], language: Locale = 'ko') {
   const name = terminalText(account.name), email = terminalText(account.email);
-  return email && email !== name ? `${name} <${email}>` : name || email || localized(language, '계정 미확인', 'Account unknown', '账号未知');
+  const qualifier = terminalText(accountQualifier(account, accounts, false));
+  const label = [name || email || localized(language, '계정 미확인', 'Account unknown', '账号未知'), qualifier].filter(Boolean).join(' · ');
+  return name && email && email !== name ? `${label} <${email}>` : label;
 }
 export function codexChoiceLabels(home: string, accounts: Account[], language: Locale) {
   const labels = new Map<string, string>();
   for (const account of accounts) {
     if (account.provider !== 'codex') continue;
     const directory = realpathSync(account.directory);
-    labels.set(directory, labels.has(directory) ? localized(language, '공통본', 'Shared version', '共享版本') : accountLabel(account, language));
+    labels.set(directory, labels.has(directory) ? localized(language, '공통본', 'Shared version', '共享版本') : accountLabel(account, accounts, language));
   }
   const defaults = join(realpathSync(home), '.codex');
   return (profile: string) => {
@@ -54,13 +57,13 @@ function nativeStatuslineBinary(bundleDirectory: string): string | null {
   nativeStatuslineCache.set(bundleDirectory, { path, result, stamp });
   return result;
 }
-export function presentation(account: Account, settings: Pick<Settings, 'unifiedStatusline' | 'accountBanner'> & Partial<Pick<Settings,'language'>>, args: string[], interactive: boolean, runtime: string, bundleDirectory: string, overlays?: ClaudeSettingsOverlays, limitsFile?: string) {
+export function presentation(account: Account, accounts: readonly Account[], settings: Pick<Settings, 'unifiedStatusline' | 'accountBanner'> & Partial<Pick<Settings,'language'>>, args: string[], interactive: boolean, runtime: string, bundleDirectory: string, overlays?: ClaudeSettingsOverlays, limitsFile?: string) {
   let result = [...args];
   if (!interactive) return { args: result, banner: '' };
   if (settings.unifiedStatusline !== false) {
     let addition: string[] = [];
     if (account.provider === 'claude') {
-      const label = Buffer.from(accountLabel(account, settings.language ?? 'en')).toString('base64');
+      const label = Buffer.from(accountLabel(account, accounts, settings.language ?? 'en')).toString('base64');
       const nativeCliExec = nativeStatuslineBinary(bundleDirectory);
       const command = nativeCliExec
         ? `exec ${shellQuote(nativeCliExec)} --swapdesk-statusline ${shellQuote(label)}${limitsFile ? ` ${shellQuote(limitsFile)}` : ''}`
@@ -78,7 +81,7 @@ export function presentation(account: Account, settings: Pick<Settings, 'unified
     const end = result.indexOf('--');
     result.splice(end < 0 ? result.length : end, 0, ...addition);
   }
-  return { args: result, banner: settings.accountBanner !== false ? `SwapDesk · ${account.provider === 'claude' ? 'Claude Code' : 'Codex'} · ${accountLabel(account, settings.language ?? 'en')}\r\n` : '' };
+  return { args: result, banner: settings.accountBanner !== false ? `SwapDesk · ${account.provider === 'claude' ? 'Claude Code' : 'Codex'} · ${accountLabel(account, accounts, settings.language ?? 'en')}\r\n` : '' };
 }
 // A launch continues when its records cannot be saved. Report only a bounded error code.
 export function launchRecordNotice(record: 'history' | 'work', error: unknown, language: Locale) {

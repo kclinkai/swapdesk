@@ -225,7 +225,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     }
     const scrollArea = terminal.element?.querySelector<HTMLElement>('.xterm-viewport');
     let lastScrollTop = 0;
-    function syncClampedTail() {
+    function syncClampedTail(event: Event) {
       // A shorter replay can clamp scrollTop without xterm setting it. If
       // another line arrived, sync before xterm treats that delayed scroll
       // as a request to read older output. Leave an actual scroll up alone.
@@ -237,6 +237,9 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       if (buffer.type !== 'normal' || buffer.viewportY !== buffer.baseY || !scrollArea.clientHeight ||
           top + scrollArea.clientHeight < scrollArea.scrollHeight - 1) return;
       viewport?.syncScrollArea?.(true);
+      // Nobody scrolled. Passed on, this event makes xterm stop following the output: it either
+      // reads the clamped position, or uses up its mark to ignore the event of the sync above.
+      event.stopImmediatePropagation();
     }
     scrollArea?.addEventListener('scroll', syncClampedTail, true);
     // xterm 5.5 ignores the next scroll event after moving the thumb itself.
@@ -585,6 +588,11 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
   }, [id, login]);
   useEffect(() => { updateAppearance.current?.(); }, [themeKey, fontOffset]);
   useEffect(() => { if (opened.current) opened.current.options.screenReaderMode = screenReaderMode; }, [screenReaderMode]);
+  const inputLabel = t("터미널 입력"), outputNotice = t("출력이 많아 모두 읽지 않습니다. 줄 단위로 이동해 읽으세요.");
+  useEffect(() => {
+    XTerm.strings.tooMuchOutput = outputNotice;
+    opened.current?.textarea?.setAttribute('aria-label', inputLabel);
+  }, [id, login, inputLabel, outputNotice]);
   const activeFontSize = Math.max(10, Math.min(24, baseFontSize + fontOffset));
   const replaced = !recorded && !writable && blank;
   return <>{inputError && <p className="inline-error terminal-error" role="alert">{displayMessage(inputError)}</p>}{(connecting || connectionError) && <div className="terminal-error" role={connectionError ? 'alert' : 'status'}><p>{connectionError ? displayMessage(connectionError) : t("터미널을 다시 연결하고 있습니다.")}</p>{connectionError && <button type="button" className="button small" disabled={connecting} onClick={() => reconnect.current?.()}>{t("다시 연결")}</button>}</div>}{login && urls.length > 0 && <div className="login-links">{urls.map(url => <button key={url} className="login-url" title={t("클릭하여 로그인 주소 복사")} aria-label={t("로그인 주소 복사")} onClick={() => void copy(url)}><Icon name="link"/><span>{url}</span><small>{t("복사")}</small></button>)}</div>}{login && notice && <p className={`login-feedback ${notice.error ? 'inline-error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}{replaced && <div className="quiet-empty">{blank}</div>}<div ref={ref} hidden={!!replaced} className="terminal-canvas" role="region" aria-label={t("CLI 터미널")} aria-description={[!writable && t("읽기 전용 터미널 기록"), t("터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다.")].filter(Boolean).join(" ")}/>{!replaced && <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 'var(--dos-space-2)', padding: 'var(--dos-space-2) var(--dos-space-5)', borderTop: '1px solid var(--dos-border-hairline)', fontSize: 'var(--dos-text-xs)', color: 'var(--dos-text-secondary)' }}>

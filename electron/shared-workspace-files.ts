@@ -40,8 +40,8 @@ export function workspaceFiles(root: string, folder: string) {
 }
 
 type Decision = { kind: 'keep' | 'unlink' } | { kind: 'compare' | 'publish'; incoming: FileReference; previous: FileReference };
-export type WorkspaceConflict = WorkspaceInspection['conflicts'][number] & { revision: string };
-export type WorkspaceChoice = Pick<WorkspaceConflict, 'path' | 'revision'> & { use?: 'original' | 'shared' };
+export type WorkspaceConflict = WorkspaceInspection['conflicts'][number] & { revision: string; settled?: string };
+export type WorkspaceChoice = Pick<WorkspaceConflict, 'path' | 'revision' | 'settled'> & { use?: 'original' | 'shared' };
 export type WorkspaceCheck = { path: string; target: string; revision: string };
 
 const reserved = (path: string) => basename(path).startsWith('.swapdesk-preserved-');
@@ -51,6 +51,8 @@ function revision(from: FileReference, to: FileReference | null) {
   // The account directory moves to its pinned backup; guard each actual file across that rename.
   return createHash('sha256').update(JSON.stringify([from, to].map(ref => ref && [ref.relative, ref.dev, ref.ino, ref.size, ref.digest]))).digest('hex');
 }
+// What a decision was about. It holds while the account's own copy is the reviewed one, however the shared copy continues.
+const settled = (...reviewed: unknown[]) => createHash('sha256').update(JSON.stringify(['settled', ...reviewed])).digest('hex');
 function pair(source: string, destination: string, relative: string, sharedRelative = relative) {
   const original = join(source, relative), shared = join(destination, sharedRelative), target = entryAt(shared);
   if (!target) return;
@@ -59,6 +61,8 @@ function pair(source: string, destination: string, relative: string, sharedRelat
 }
 function asConflict(from: FileReference, to: FileReference, kind: 'file' | 'transcript'): WorkspaceConflict {
   return { path: from.relative, original: join(from.root.path, from.relative), shared: join(to.root.path, to.relative), revision: revision(from, to), kind,
+    // The CLIs only append to a conversation. Another file in its place is reviewed again.
+    settled: settled(from.relative, from.size, from.digest, ...(kind === 'transcript' ? [to.ino] : [])),
     copies: { original: describeCopy(from, kind === 'transcript'), shared: describeCopy(to, kind === 'transcript') } };
 }
 function sharedTranscripts(destination: string, folder: string) {
@@ -155,7 +159,7 @@ function goalConflict(error: CodexGoalConflict, original: string, shared: string
   };
   const goal = { original: describe(original), shared: describe(shared) };
   return { path: `Goal/${error.id}`, kind: 'goal', goal, original: summary(goal.original), shared: summary(goal.shared),
-    revision: createHash('sha256').update(JSON.stringify(error.expected)).digest('hex') };
+    revision: createHash('sha256').update(JSON.stringify(error.expected)).digest('hex'), settled: settled(error.id, { ...goal.original, path: undefined }) };
 }
 
 export function inspectWorkspaceGoals(home: string, source: string, target: string, folder: string, goalSource: string, retained = false, overlaps: WorkspaceConflict[] = []) {

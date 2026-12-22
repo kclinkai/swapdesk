@@ -281,10 +281,8 @@ export class Store {
       if (switchEntryResolved(entry)) {
         const recorded = entry.phase === 'completed' ? entry.target : entry.source;
         const current = sessions.get(entry.sessionId);
-        if (recorded && current?.kind === 'work' && current.accountId === recorded.accountId &&
-            current.nativeId === recorded.nativeId && current.transcript === recorded.transcript &&
-            (current.provider !== 'codex' || validBinding(current.codexBinding) && current.codexBinding.status === 'verified' &&
-              isDeepStrictEqual(current.codexBinding, recorded.codexBinding))) continue;
+        // The work can start another conversation after its switch, so only its account shows where it is.
+        if (recorded && current?.kind === 'work' && current.accountId === recorded.accountId) continue;
       } else if (['failed', 'not-attempted', 'recovery-required'].includes(entry.phase)) continue;
       entry.phase = 'recovery-required'; entry.error = '전환이 중간에 멈췄습니다. 대화는 남아 있습니다. 이어갈 계정을 고르세요.';
       changed = true;

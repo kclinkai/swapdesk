@@ -3,7 +3,7 @@ import { workStartBlock, workStartReason } from '../shared/work-availability';
 import { USAGE_CLOCK_SKEW, USAGE_MAX_AGE, visibleUsageWindows } from '../shared/usage-status';
 import { CREDIT_REMINDER_WINDOW, creditAvailable } from '../shared/reset-credits';
 import { quotaWindow, quotaWindows } from '../shared/usage-windows';
-import { startLoginBlock } from '../shared/schedule-change';
+import { shortResetRefusal, startLoginBlock } from '../shared/schedule-change';
 import { cachedCollator } from './i18n';
 
 export type DashboardFilters = { query: string; provider: string; auth: string; automation: string; usage: string; sort: string };
@@ -70,7 +70,7 @@ export function accountSearch(text: string) {
 }
 export function scheduleNeedsReview(account: Account) {
   const { enabled, state, error } = account.schedule;
-  return state === 'uncertain' || state === 'error' || state === 'waiting'
+  return !shortResetRefusal(account) && (state === 'uncertain' || state === 'error' || state === 'waiting')
     || enabled && (!!error || !!startLoginBlock(account));
 }
 export function upcomingStarts(accounts: readonly Account[]) {

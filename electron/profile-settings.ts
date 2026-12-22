@@ -4,7 +4,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { stringify, type TomlTable } from 'smol-toml';
 import { StateFileWriter } from './state-file';
 import { editCodex, parseCodex, portableCodex, settingsTable as object } from './codex-config';
-import type { Provider, PermissionPreview } from '../shared/types';
+import type { Account, Provider, PermissionPreview } from '../shared/types';
 import { directoryIdentity, verifyDirectory, readFileSnapshot, readProfileConfiguration, unchangedSnapshot, prepareFilePublication, type DirectoryIdentity } from './file-publication';
 
 const codexPermissionKeys = ['approval_policy', 'approvals_reviewer', 'sandbox_mode', 'sandbox_workspace_write', 'default_permissions', 'permissions'];
@@ -17,6 +17,10 @@ export const permissionKeys = { codex: codexPermissionKeys, claude: ['permission
 export const PROFILE_SETTINGS_BYTES = 4 * 1024 * 1024;
 
 export const CLI_SETTINGS_LEDGER = 'cli-settings.json';
+// Where a ledger keeps what an account leaves when it is taken off the list. Its folder can be added again, the default one
+// under a new id. Account ids are UUID version 4, so version 8 of the same id is free.
+const defaultFormerId: Record<Provider, string> = { claude: '00000000-0000-4000-8000-000000000003', codex: '00000000-0000-4000-8000-000000000004' };
+export const formerId = ({ id, provider, owned }: Pick<Account, 'id' | 'provider' | 'owned'>) => owned ? id.slice(0, 14) + '8' + id.slice(15) : defaultFormerId[provider];
 export function readProfileSettings<A extends { directory: string; provider: Provider }>(
   account: A, entry: string | undefined, owner: StateFileWriter, verify?: (account: A) => DirectoryIdentity,
   claim?: () => void, beforeChange?: () => void,

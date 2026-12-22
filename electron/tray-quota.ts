@@ -14,11 +14,6 @@ function mainWindows(account: Account, now: number) {
   });
 }
 
-/** Accounts with the same name also show their email, or their folder while emails are hidden. */
-export function trayAccountName(account: Account, repeated: boolean, hideEmails: boolean) {
-  return repeated ? `${account.name} (${!hideEmails && account.email || account.slug})` : account.name;
-}
-
 /** The remaining limits of one account in the tray menu, or the reason they are not known. */
 export function trayQuota(account: Account, now: number, language: Locale) {
   const windows = mainWindows(account, now);

@@ -2,6 +2,7 @@ import { canStartCodexRedemption } from '../shared/reset-credits';
 import { isDeepStrictEqual } from 'node:util';
 import { claudeModelLimit, codexMainWindow, quotaWindow, RESET_DRIFT } from '../shared/usage-windows';
 import { codexAccessBlockReason } from '../shared/codex-access';
+import { shortResetRefusal } from '../shared/schedule-change';
 import { usageStatus } from '../shared/usage-status';
 import * as z from 'zod';
 import type { Account, Usage, UsageWindow } from '../shared/types';
@@ -206,18 +207,27 @@ export function nextSchedule(account: Account, now = Date.now()) {
   const next = Math.max(now, ...(resets as number[]));
   return Number.isFinite(new Date(next).getTime()) ? next : null;
 }
+/** Claude names no reset until a message opens the next 5-hour window. */
+export function unopenedWindow(account: Account) {
+  const window = schedulingWindow(account);
+  return account.provider === 'claude' && window?.usedPercent === 0 && window.resetsAt === null;
+}
 export function resetWithGrace(reset: number | null) {
   if (reset === null || reset < 0 || !Number.isFinite(reset)) return null;
   const next = reset + 3000;
   return next >= 0 && Number.isFinite(new Date(next).getTime()) ? next : null;
 }
+export function resetNeeded(account: Account) {
+  return shortResetRefusal(account) ? undefined : '다음 리셋 시각이 필요합니다. 사용량을 새로고침하거나 첫 개시를 실행하세요.';
+}
 export function scheduleReadback(account: Account, now = Date.now()) {
   account.schedule.nextRunAt = nextSchedule(account, now);
   account.schedule.state = !account.schedule.enabled ? 'off' : account.schedule.nextRunAt === null ? 'waiting' : 'scheduled';
   delete account.schedule.error;
-  if (account.schedule.enabled && account.schedule.nextRunAt === null) account.schedule.error = codexAccessBlockReason(account) ?? (blockingWindows(account, now).some(w => w.resetsAt === null)
+  const issue = !account.schedule.enabled || account.schedule.nextRunAt !== null ? undefined : codexAccessBlockReason(account) ?? (blockingWindows(account, now).some(w => w.resetsAt === null)
     ? '소진된 한도의 리셋 시각을 확인할 수 없습니다. 사용량을 새로고침한 뒤 다시 확인합니다.'
-    : '다음 리셋 시각이 필요합니다. 사용량을 새로고침하거나 첫 개시를 실행하세요.');
+    : resetNeeded(account));
+  if (issue) account.schedule.error = issue;
 }
 export function assertSubscription(account: Account) {
   if (account.auth !== 'connected' || !account.subscription) throw new OperationError('auth', '구독 계정으로 로그인 상태를 확인한 후 사용할 수 있습니다.');

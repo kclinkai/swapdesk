@@ -9,7 +9,7 @@ export async function chooseCodexHistory(error: CodexHistoryConflict, home: stri
   const output = process.stderr;
   if (!process.stdin.isTTY || !output.isTTY) throw error;
   const t = (key: string, values?: MessageValues) => translate(key, language, values);
-  output.write(t('\nSwapDesk · 같은 세션의 대화가 서로 다르게 이어졌습니다.\n{0} 계정에서 이어갈 기록을 선택하세요. 다른 원본은 보존합니다.\n', [accountLabel(target, language)]));
+  output.write(t('\nSwapDesk · 같은 세션의 대화가 서로 다르게 이어졌습니다.\n{0} 계정에서 이어갈 기록을 선택하세요. 다른 원본은 보존합니다.\n', [accountLabel(target, accounts, language)]));
   const choices = [...error.choices].sort((a, b) => (b.timestamp ? Date.parse(b.timestamp) : 0) - (a.timestamp ? Date.parse(a.timestamp) : 0));
   const latest = choices[0]?.timestamp;
   const labelFor = codexChoiceLabels(home, accounts, language);

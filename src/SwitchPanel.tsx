@@ -1,11 +1,11 @@
 import { formatShortDateTime, t, displayMessage } from './i18n';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import type { Account, Command, Snapshot, SwitchOperation, SwitchPhase, SwitchPreview } from '../shared/types';
 import { codexAccessBlockReason } from '../shared/codex-access';
 import { workStartBlock } from '../shared/work-availability';
 import { terminalAccountSelection } from './dashboard-model';
 import { accountLabels } from '../shared/account-label';
-import { accountQuotas, quotaReading } from './AccountUsage';
+import { accountQuotas, quotaReading, usedUpLimits } from './AccountUsage';
 import { displayPath } from './display-path';
 import { LaunchQuota, rankLaunchAccounts } from './LaunchAccounts';
 import { sessionDisplayName, sessionLabel } from './session-label';
@@ -43,14 +43,10 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
   finish?: (sessionId: string, message: string) => void; openTerminal?: () => void; openAccount?: (id: string) => void;
   act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>;
 }) {
-  const generation = useRef(0);
+  const generation = useRef(0), resultId = useId();
   const work = useMemo(() => sessionId ? state.sessions.find(session => session.id === sessionId) : undefined, [state.sessions, sessionId]);
   const provider = target?.provider ?? work?.provider;
   const now = Date.now();
-  const usedUp = (account: Account) => {
-    const { short, weekly } = accountQuotas(account, now);
-    return [short, weekly].filter(quota => quota && quota.usedPercent >= 100).map(quota => quota!.label);
-  };
   const [chosenId, setChosenId] = useState(target?.id);
   // The state can show the new account before the reply to the switch arrives.
   const [sourceId] = useState(work?.accountId);
@@ -60,7 +56,7 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
     if (!work) return able;
     // An account whose limit was not read can still have usage left.
     const { accounts } = rankLaunchAccounts(able, now, state.cli);
-    return [...accounts.filter(account => !usedUp(account).length), ...accounts.filter(account => usedUp(account).length)];
+    return [...accounts.filter(account => !usedUpLimits(account, now).length), ...accounts.filter(account => usedUpLimits(account, now).length)];
   }, [peers, chosenId, state.cli, state.settings, !work]);
   const activeTarget = targetChoices.find(account => account.id === chosenId) ?? target ?? targetChoices[0] ?? null;
   // Keep the first choice while later readings reorder the list.
@@ -220,17 +216,17 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
       })}
     </article>)}
   </section>;
-  const messages = <>{error && <p className="inline-error" role="alert">{displayMessage(error.message)} <ConflictAction {...error}/></p>}{notice && <p role="status">{displayMessage(notice)}</p>}</>;
+  const messages = <>{error && <p className="inline-error" role="alert" data-result tabIndex={-1}>{displayMessage(error.message)} <ConflictAction {...error}/></p>}{notice && <p role="status" data-result tabIndex={-1}>{displayMessage(notice)}</p>}</>;
   if (!provider) return <>{messages}{operationSummary}</>;
   const targetUnavailableReason = activeTarget ? targetBlock(activeTarget, state.cli) || undefined : undefined;
   // Claude Code continues limited work at its reset only from the process that met the limit.
   const stopsWaiting = (id: string, accountId: string) => {
     const source = provider === 'claude' && !!state.terminalGenerations?.[id] && state.accounts.find(account => account.id === accountId);
-    return !!source && usedUp(source).length > 0;
+    return !!source && usedUpLimits(source, now).length > 0;
   };
   const targetNote = (account: Account) => {
-    const limits = usedUp(account), { short, weekly } = accountQuotas(account, now);
-    if (limits.length) return t("{0} 한도가 소진된 계정입니다. 전환해도 리셋 전에는 응답을 받지 못합니다.", [limits.map(displayMessage).join(' · ')]);
+    const limits = usedUpLimits(account, now), { short, weekly } = accountQuotas(account, now);
+    if (limits.length) return t("{0} 한도가 소진된 계정입니다. 전환해도 리셋 전에는 응답을 받지 못합니다.", [limits.map(limit => displayMessage(limit.label)).join(' · ')]);
     if (!short && !weekly) return t("남은 한도를 확인하지 못한 계정입니다.");
   };
   const formatTargetOption = (account: Account) => {
@@ -242,8 +238,8 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
   const checkHelp = t("전환할 작업을 선택하고 가능 여부를 확인하세요. 실행 전 대화 기록과 작업 상태를 다시 확인합니다.");
   const switching = activeTarget && <>
     <Button type="button" busy={request?.type === 'session.switch.preview'} disabled={blocked || !!targetUnavailableReason || !selected.length} title={targetUnavailableReason || (!selected.length ? checkHelp : undefined)} onClick={() => void submit({ type: 'session.switch.preview', targetId: activeTarget.id, sessionIds: selected }, '')}>{t("선택한 작업 전환 확인")}</Button>
-    {preview?.targetId === activeTarget.id && <div role="region" aria-label={t("전환 미리보기")} style={{ marginTop: 'var(--dos-space-5)' }}>
-      {preview.sessions.map(session => <p key={session.id}><strong>{session.name}</strong> · {projects.get(session.id) ?? displayPath(session.cwd, state.home)}<br/>{accountName(session.accountId)} → {accountName(activeTarget.id)}<br/>{session.eligible ? t("전환 가능") : displayMessage(session.reason) || t("현재 상태에서 전환할 수 없습니다.")} <ConflictAction message={session.reason} accountId={activeTarget.id}/>{session.eligible && targetNote(activeTarget) && <><br/>{targetNote(activeTarget)}</>}{session.eligible && stopsWaiting(session.id, session.accountId) && <><br/>{t("현재 계정의 한도가 소진됐습니다. 전환하면 리셋 뒤 자동으로 이어가지 않으니 전환한 뒤 다시 요청하세요.")}</>}</p>)}
+    {preview?.targetId === activeTarget.id && <div role="region" aria-label={t("전환 미리보기")} aria-describedby={resultId} data-result tabIndex={-1} style={{ marginTop: 'var(--dos-space-5)' }}>
+      <div id={resultId}>{preview.sessions.map(session => <p key={session.id}><strong>{session.name}</strong> · {projects.get(session.id) ?? displayPath(session.cwd, state.home)}<br/>{accountName(session.accountId)} → {accountName(activeTarget.id)}<br/>{session.eligible ? t("전환 가능") : displayMessage(session.reason) || t("현재 상태에서 전환할 수 없습니다.")} <ConflictAction message={session.reason} accountId={activeTarget.id}/>{session.eligible && targetNote(activeTarget) && <><br/>{targetNote(activeTarget)}</>}{session.eligible && stopsWaiting(session.id, session.accountId) && <><br/>{t("현재 계정의 한도가 소진됐습니다. 전환하면 리셋 뒤 자동으로 이어가지 않으니 전환한 뒤 다시 요청하세요.")}</>}</p>)}</div>
       {provider === 'claude' && <p>{t("선택한 작업의 전체 대화 기록과 Claude가 읽은 파일 내용이 {0} 계정과 그 조직에 전달됩니다.", [accountName(activeTarget.id)])}</p>}
       <p className="form-help">{t("작업 상태가 바뀌면 다시 확인해야 합니다.")}</p>
       {expired && <p className="inline-error" role="status">{t("전환 미리보기가 만료되거나 변경되었습니다. 다시 확인하세요.")}</p>}
