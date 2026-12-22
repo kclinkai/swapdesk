@@ -17,7 +17,7 @@ let ownerBirth: string | undefined;
 
 type Request = Omit<ConversationJob, 'version' | 'id'>;
 export class ConversationExecutionChanged extends Error {
-  constructor() { super('세션 실행이 변경됐습니다. 대화 준비 결과를 반영하지 않았습니다.'); }
+  constructor() { super('작업 실행이 변경됐습니다. 대화 준비 결과를 반영하지 않았습니다.'); }
 }
 function refusal(cause: unknown, fallback: string): NativeResponse {
   if (cause instanceof StatePublicationError && cause.publication === 'not-published') cause = cause.cause;

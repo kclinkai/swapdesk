@@ -5,8 +5,7 @@ import { accountEmail, accountLabels } from '../shared/account-label';
 import { usageStatus, visibleUsageWindows } from '../shared/usage-status';
 import { codexAccessBlockReason } from '../shared/codex-access';
 import { workStartReason } from '../shared/work-availability';
-import { accountQuotas, authLabel, basicUse, Meter, startSummary, useNow } from './AccountUsage';
-import { FableHint } from './DashboardAccounts';
+import { accountQuotas, authLabel, basicLimits, FableHint, LimitHint, Meter, shortLimitNote, startSummary, useNow } from './AccountUsage';
 import { useAccountPages } from './AccountPages';
 import { DistinctText, distinctFrom } from './DistinctText';
 import { Button } from './Button';
@@ -77,10 +76,7 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
       return accounts.slice().sort((a, b) => a.provider.localeCompare(b.provider) || collator.compare(a.name, b.name));
     }
     const used = new Map<string, number>();
-    for (const account of accounts) {
-      const { short, weekly } = accountQuotas(account, now);
-      used.set(account.id, basicUse(short, weekly) ?? Infinity);
-    }
+    for (const account of accounts) used.set(account.id, basicLimits(account, now)?.used ?? Infinity);
     return accounts.slice().sort((a, b) => {
       const left = used.get(a.id)!, right = used.get(b.id)!;
       return left === right ? collator.compare(a.name, b.name) : left - right;
@@ -124,7 +120,7 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
       const problem = account.authError ?? account.usage.error;
       // The note above the actions already says that this account needs a sign-in.
       const issue = loginHint && problem === '로그인이 필요합니다.' ? '' : displayMessage(problem);
-      const start = startSummary(account, now);
+      const start = startSummary(account, now, state.cli);
       const startLabel = start ? t("자동 개시 {0}", [start.text ?? start.label]) : t("자동 개시 꺼짐");
       const checking = request?.id === id && request.checkedAt === undefined;
       const refreshed = request?.id === id && request.checkedAt === account.usage.updatedAt && usageStatus(account, now) === 'ready';
@@ -154,7 +150,7 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
         </div>
         {loginHint && <p className="card-connection-note"><Icon name="link"/><span>{loginHint}{loginCommand && <><br/><code>{loginCommand}</code></>}</span></p>}
         {connected && <div className="meters">
-          {(provider === 'claude' || short) && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} now={now} absent={absent.short} status={quotaStatus}/>}
+          {(provider === 'claude' || short) && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} labelNode={!short && <LimitHint label={t("5시간")} tip={shortLimitNote(account, now)}/>} now={now} absent={absent.short} status={quotaStatus}/>}
           <Meter window={weekly} label={displayMessage(weekly?.label) || t("주간")} now={now} absent={absent.weekly} status={quotaStatus}/>
           {provider === 'claude' && <Meter window={fable} label="Fable" labelNode={<FableHint/>} labelTitle={t("Claude 일부 요금제에서 제공되는 추가 한도입니다.")} now={now} absent={absent.fable} status={fableOffered ? quotaStatus : 'unknown'}/>}
         </div>}

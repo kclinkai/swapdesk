@@ -30,9 +30,9 @@ async function submit(button, type) {
   return receipt;
 }
 async function started(name) {
-  await page.getByRole('dialog').getByLabel('세션 이름', { exact: true }).fill(name);
+  await page.getByRole('dialog').getByLabel('작업 이름', { exact: true }).fill(name);
   await page.getByRole('dialog').getByLabel('프로젝트 폴더', { exact: true }).fill(project);
-  const receipt = await submit(page.getByRole('dialog').getByRole('button', { name: '세션 시작', exact: true }), 'session.start');
+  const receipt = await submit(page.getByRole('dialog').getByRole('button', { name: '작업 시작', exact: true }), 'session.start');
   assert.equal(receipt.status, 'fulfilled', receipt.message);
   await expect(page.locator('.xterm-helper-textarea:visible')).toBeAttached();
   await expect.poll(async () => (await snapshot()).sessions.find(session => session.name === name)?.state).toBe('idle');
@@ -79,7 +79,7 @@ try {
   await onboarding.getByRole('button', { name: '사용량 확인', exact: true }).click();
   await expect(onboarding.getByRole('status').filter({ hasText: /조회 실패/ })).toBeVisible();
   const launch = onboarding.getByRole('button', { name: '프로젝트 선택하고 작업 시작', exact: true });
-  await expect(launch).toBeEnabled(); await launch.click();
+  await expect(launch).toBeEnabled(); await expect(onboarding).toContainText('터미널에 /resume을 입력하세요.'); await launch.click();
   const first = await started('First work');
   const paste = await page.locator('.xterm-helper-textarea:visible').evaluate(async element => {
     const transfer = new DataTransfer(); transfer.setData('text/plain', 'x'.repeat(10_000));
@@ -166,16 +166,16 @@ try {
   writeFileSync(join(target.directory, 'agents', 'review.md'), 'account agent');
   await targetCard.getByRole('button', { name: '새 작업', exact: true }).click();
   const blockedLaunch = page.getByRole('dialog');
-  await blockedLaunch.getByLabel('세션 이름', { exact: true }).fill('Conflicted work');
+  await blockedLaunch.getByLabel('작업 이름', { exact: true }).fill('Conflicted work');
   await blockedLaunch.getByLabel('프로젝트 폴더', { exact: true }).fill(project);
-  await blockedLaunch.getByRole('button', { name: '세션 시작', exact: true }).click();
+  await blockedLaunch.getByRole('button', { name: '작업 시작', exact: true }).click();
   await expect(blockedLaunch.getByRole('alert')).toContainText('공통 작업 파일의 내용이 다릅니다');
   assert.equal((await snapshot()).sessions.some(session => session.name === 'Conflicted work'), false);
   await blockedLaunch.getByRole('button', { name: `${target.name} 계정의 충돌 확인`, exact: true }).click();
   const openedConflict = page.getByRole('dialog', { name: target.name, exact: true });
   await expect(openedConflict.getByRole('region', { name: '공통 파일 충돌', exact: true })).toContainText('agents/review.md');
   await openedConflict.getByRole('button', { name: '닫기', exact: true }).first().click();
-  await expect(blockedLaunch.getByLabel('세션 이름', { exact: true })).toHaveValue('Conflicted work');
+  await expect(blockedLaunch.getByLabel('작업 이름', { exact: true })).toHaveValue('Conflicted work');
   await blockedLaunch.getByRole('button', { name: '취소', exact: true }).click();
   await targetCard.getByRole('button', { name: `${target.name} 설정`, exact: true }).click();
   const fileChoice = page.getByRole('dialog');
@@ -252,11 +252,11 @@ try {
   // One notice brings back everything the bulk action archived.
   await invoke({ type: 'session.stop', id: first.id });
   const archivedCount = async () => (await snapshot()).sessions.filter(session => session.archivedAt).length;
-  await page.getByRole('button', { name: '종료된 세션 모두 보관 (2)', exact: true }).click();
-  await expect(page.locator('.toast')).toContainText('종료된 세션 2개를 보관했습니다.');
+  await page.getByRole('button', { name: '종료된 작업 모두 보관 (2)', exact: true }).click();
+  await expect(page.locator('.toast')).toContainText('종료된 작업 2개를 보관했습니다.');
   assert.equal(await archivedCount(), 2);
   await page.locator('.toast').getByRole('button', { name: '되돌리기', exact: true }).click();
-  await expect(page.locator('.toast')).toContainText('세션 2개를 보관함에서 꺼냈습니다.');
+  await expect(page.locator('.toast')).toContainText('작업 2개를 보관 해제했습니다.');
   assert.equal(await archivedCount(), 0);
   await page.getByRole('button', { name: '목록에서 제거', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: '확인', exact: true }).click();

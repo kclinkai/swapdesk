@@ -1,6 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import type { AccountNotification, AppState } from '../shared/types';
+import type { Account, AccountNotification, AppState } from '../shared/types';
 import { codexAccessBlockReason } from '../shared/codex-access';
+import { claudeUsageFailure } from '../shared/operation-error';
+
+/** A start keeps its copy of a failed Claude check until it retries, but the account already shows the result of its last check. */
+function scheduleMessage({ schedule, usage }: Account) {
+  // Limits from running work hide that failure on the account, so only the start reports it.
+  const shown = usage.error || usage.source !== 'claude-work';
+  return shown && claudeUsageFailure(schedule.error) ? undefined : schedule.error;
+}
 
 export function reconcileNotifications(state: AppState): AccountNotification[] {
   const previous = new Map((state.notifications ?? []).map(item => [`${item.accountId}:${item.kind}`, item]));
@@ -10,7 +18,7 @@ export function reconcileNotifications(state: AppState): AccountNotification[] {
       access: codexAccessBlockReason(account),
       auth: account.authError,
       usage: account.usage.error,
-      schedule: account.schedule.error,
+      schedule: scheduleMessage(account),
     };
     const seen = new Set<string>();
     for (const kind of ['access', 'auth', 'usage', 'schedule'] as const) {

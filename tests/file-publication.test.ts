@@ -1,8 +1,9 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
+import fs, { appendFileSync, chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import { buildSync } from 'esbuild';
 import { TerminalFileNative } from '../electron/integration-files';
@@ -377,6 +378,29 @@ test('native publication streams a reference, retains its destination inode, and
   appendFileSync(source, 'later');
   assert.throws(() => prepareFilePublication(f.root, join(f.root, 'new'), incoming, null).publish(), /변경/);
   assert.equal(existsSync(join(f.root, 'new')), false);
+});
+test('saved contents reach the native tool as a private file without a name, never as a socket', t => {
+  const f = fixture(t), tools = temporary(t), log = join(tools, 'stdin.log'), helper = join(tools, 'file-publication');
+  writeFileSync(helper, `#!/bin/sh\nprintf '%s ' "$1" >> '${log}'\n/usr/bin/stat -f '%HT %Lp %l' >> '${log}'\nexec '${publicationBinary()}' "$@"\n`, { mode: 0o700 });
+  const previous = process.umask(0);
+  let receipt: string;
+  try { receipt = prepareFilePublication(f.root, f.path, f.bytes, f.previous, [], undefined, 'transcript', helper).publish()!; }
+  finally { process.umask(previous); }
+  invalidatePublication(f.root, receipt, undefined, helper);
+  const saved = readFileSync(log, 'utf8').split('\n').filter(line => /^(publish|record) /.test(line));
+  assert.deepEqual(saved, ['publish Regular File 600 0', 'record Regular File 600 0']);
+  assert.deepEqual(readFileSync(f.path), f.bytes);
+  assert.deepEqual(readdirSync(f.root, { recursive: true }).filter(path => String(path).includes('.swapdesk-input-')), []);
+});
+test('contents that cannot be handed to the native tool are a failed save and leave nothing behind', t => {
+  const f = fixture(t), prepared = prepareFilePublication(f.root, f.path, f.bytes, f.previous), before = readdirSync(f.root, { recursive: true }).sort();
+  const full = t.mock.method(fs, 'writeSync', () => { throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' }); });
+  syncBuiltinESMExports();
+  try { assert.throws(() => prepared.publish(), /파일 저장을 완료하지 못했습니다/); }
+  finally { full.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal(readFileSync(f.path, 'utf8'), 'common\n');
+  assert.deepEqual(readdirSync(f.root, { recursive: true }).sort(), before);
+  prepared.publish(); assert.deepEqual(readFileSync(f.path), f.bytes);
 });
 test('cancellation after native publication still marks its receipt as conflicted', t => {
   const f = fixture(t);

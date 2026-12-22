@@ -1,7 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { WorkAlerts, workAlertText, type WorkAlert } from '../electron/work-alerts';
-import { publicWorkName } from '../electron/work-name';
+import { publicWorkName } from '../shared/work-name';
+import { localeSchema } from '../shared/locale';
+import { translate } from '../shared/localization';
 import type { ManagedSession } from '../shared/types';
 
 const work = (id: string, state: ManagedSession['state'], kind: ManagedSession['kind'] = 'work') => ({ id, kind, state }) as ManagedSession;
@@ -55,6 +57,6 @@ test('the notification names the work and the account in every language', () => 
 test('a name that came from a request never reaches the lock screen or the menu bar', () => {
   const named = (name: string, autoName?: boolean) => publicWorkName({ kind: 'work', name, autoName, cwd: '/Users/example/dev/shop' } as ManagedSession);
   assert.equal(named('비밀번호는 1234야', true), 'shop');
-  for (const unnamed of ['새 작업', 'New work', '新建工作']) assert.equal(named(unnamed), 'shop');
+  for (const unnamed of localeSchema.options.map(language => translate('새 작업', language))) assert.equal(named(unnamed), 'shop');
   assert.equal(named('결제 화면'), '결제 화면'); assert.equal(named('결제 화면', false), '결제 화면');
 });

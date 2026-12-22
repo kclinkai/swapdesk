@@ -1,4 +1,4 @@
-import type { Provider, UsageWindow } from './types';
+import type { Provider, Usage, UsageWindow } from './types';
 
 // Provider IDs, display names and CLI aliases can use different separators and date suffixes.
 function modelKey(value: string) {
@@ -25,6 +25,11 @@ export function codexMainWindow(window: UsageWindow) {
 
 // Providers report the same reset a few seconds apart on each read.
 export const RESET_DRIFT = 10 * 60_000;
+
+/** The limits of the last report, and the exhausted limits that it left out. */
+export function observedWindows({ windows, unreportedExhausted }: Usage) {
+  return unreportedExhausted ? windows.concat(unreportedExhausted) : windows;
+}
 
 export type QuotaKind = 'short' | 'weekly' | 'fable';
 export function quotaWindow(provider: Provider, windows: UsageWindow[], kind: QuotaKind): UsageWindow | undefined {

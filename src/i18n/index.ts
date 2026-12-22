@@ -10,6 +10,7 @@ import {
   type LocaleCatalog,
   type MessageValues,
 } from '../../shared/localization-runtime';
+import { displayPaths } from '../display-path';
 
 let language: Locale = 'en';
 let revision = 0;
@@ -135,7 +136,7 @@ export const t = (source: string, values?: MessageValues): string => {
 
 export const displayMessage = (message: string | undefined | null): string => {
   if (language !== 'ko' && !loadedLocales.has(language)) loadLocaleSyncInNode(language);
-  return displayEmails(localizeMessageWithCatalog(message, language));
+  return displayEmails(displayPaths(localizeMessageWithCatalog(message, language)));
 };
 
 export const localizeMessage = (message: string | undefined | null, targetLocale: Locale = language): string => {

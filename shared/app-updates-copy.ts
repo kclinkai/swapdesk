@@ -50,7 +50,7 @@ export const updateUnavailableMessages: Record<UpdateUnavailableReason, string> 
 };
 
 export const updateBlockerMessages: Record<UpdateBlocker, string> = {
-  sessions: '열린 앱 세션을 종료한 뒤 업데이트하세요.',
+  sessions: '앱에서 실행 중인 작업과 로그인을 끝낸 뒤 업데이트하세요.',
   operations: '진행 중인 작업이 끝난 뒤 업데이트하세요.',
   'recovery-checking': '터미널 복구 상태를 확인하는 동안 설치를 보류합니다.',
   recovery: '계정 전환 또는 터미널 복구를 완료한 뒤 업데이트하세요.',

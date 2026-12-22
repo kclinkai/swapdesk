@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -7,7 +7,7 @@ import { collectUsage, type UsageSource } from '../electron/usage-collector';
 import { UsageLedger, usageKey } from '../electron/usage-ledger';
 import { directoryIdentity } from '../electron/file-publication';
 import { temporary } from './helpers';
-import { currentFiles, profile, restore, storedCases, writeFiles } from './stored-usage';
+import { currentFiles, profile, restore, stored, storedCases, writeFiles } from './stored-usage';
 
 const everything = { from: 0, to: Number.MAX_SAFE_INTEGER };
 function read(path: string) {
@@ -34,10 +34,8 @@ function fresh(root: string, name: string) {
   finish(root, () => ({ id: profile, name: 'Profile', provider: value.provider, root: directoryIdentity(directory) }));
   return read(root);
 }
-const readable = Object.keys(storedCases).filter(name => !storedCases[name].unverifiable);
-
-for (const name of readable) test(`a ledger from 0.3.31 is corrected: ${name}`, t => {
-  const expected = fresh(temporary(t), name), { ledger, source } = restore(temporary(t), name);
+for (const version of ['0.3.31', '0.3.34'] as const) for (const name of Object.keys(stored[version])) if (!storedCases[name].unverifiable) test(`a ledger from ${version} is corrected: ${name}`, t => {
+  const expected = fresh(temporary(t), name), { ledger, source } = restore(temporary(t), name, version);
   let { rows, loss, requests } = read(ledger);
   assert.notDeepEqual({ rows, loss }, { rows: expected.rows, loss: expected.loss });
   finish(ledger, source, () => {
@@ -51,6 +49,30 @@ for (const name of readable) test(`a ledger from 0.3.31 is corrected: ${name}`, 
   assert.equal(read(ledger).revision, corrected.revision);
 });
 
+test('files that moved or were deleted before the correction give back the requests they still have', t => {
+  const [before, after] = ['requests are missing from before a conversation went back to an earlier request', 'requests are missing after a conversation went back to an earlier request'];
+  const archive = (profile: string, files = readdirSync(join(profile, 'sessions'))) => { mkdirSync(join(profile, 'archived_sessions'), { recursive: true }); for (const file of files) renameSync(join(profile, 'sessions', file), join(profile, 'archived_sessions', file)); };
+  const later = (profile: string) => readdirSync(join(profile, 'sessions')).filter(file => file.at(-43) === '_');
+  const moves: Record<string, (profile: string) => void> = {
+    'later files archived': profile => archive(profile, later(profile)), 'all files archived': profile => archive(profile),
+    'folder archived': profile => { archive(profile); rmSync(join(profile, 'sessions'), { recursive: true }); },
+  };
+  for (const version of ['0.3.31', '0.3.34'] as const) for (const name of [before, after]) for (const [label, move] of Object.entries(moves)) {
+    const expected = fresh(temporary(t), name), root = temporary(t), { ledger, source } = restore(root, name, version);
+    move(join(root, 'profile')); finish(ledger, source);
+    const corrected = read(ledger); assert.deepEqual({ rows: corrected.rows, loss: corrected.loss }, { rows: expected.rows, loss: expected.loss }, `${version}, ${name}, ${label}`);
+  }
+  const all = fresh(temporary(t), before).rows;
+  for (const running of [false, true]) {
+    const root = temporary(t), { ledger, source } = restore(root, before, '0.3.34'), profile = join(root, 'profile'), stored = read(ledger).rows;
+    // While 0.3.34 runs, it also drops what it stored about a deleted file. Only its shared checkpoint is left.
+    if (running) { const old = new UsageLedger(ledger); old.db.exec("DELETE FROM scan_files WHERE substr(path,-43,1)='_'"); old.close(); }
+    for (const file of later(profile)) rmSync(join(profile, 'sessions', file));
+    finish(ledger, source);
+    assert.deepEqual(read(ledger).rows, all.filter(row => stored.includes(row) || [1100, 2000].includes(Number(row.split(' ')[2]))), `running: ${running}`);
+  }
+});
+
 test('a correction that stops after any commit finishes the next time', t => {
   const commit = DatabaseSync.prototype.exec;
   let left = Infinity;
@@ -58,16 +80,18 @@ test('a correction that stops after any commit finishes the next time', t => {
     commit.call(this, sql);
     if (sql === 'COMMIT' && --left === 0) throw new Error('stopped');
   });
-  for (const name of ['a Claude fork repeats the responses of its source', 'a source read after its Codex forks lacks its own requests', 'a failed first request repeats a request from two forks before']) {
+  const wentBack = 'requests are missing from before a conversation went back to an earlier request';
+  for (const [name, version] of [['a Claude fork repeats the responses of its source', '0.3.31'], ['a source read after its Codex forks lacks its own requests', '0.3.31'], ['a failed first request repeats a request from two forks before', '0.3.31'], [wentBack, '0.3.31'], [wentBack, '0.3.34']] as const) {
     const expected = fresh(temporary(t), name).rows;
     for (let stop = 1, stopped = true; stopped; stop++) {
-      const { ledger, source } = restore(temporary(t), name);
+      const root = temporary(t), { ledger, source } = restore(root, name, version);
       new UsageLedger(ledger).close();
+      if (version === '0.3.34') renameSync(join(root, 'profile/sessions'), join(root, 'profile/archived_sessions'));
       stopped = false; left = stop;
       try { finish(ledger, source); } catch (error) { assert.equal((error as Error).message, 'stopped'); stopped = true; }
       left = Infinity;
       finish(ledger, source);
-      assert.deepEqual(read(ledger).rows, expected, `${name}, commit ${stop}`);
+      assert.deepEqual(read(ledger).rows, expected, `${version}, ${name}, commit ${stop}`);
     }
   }
 });

@@ -1,6 +1,6 @@
 import { canStartCodexRedemption } from '../shared/reset-credits';
 import { isDeepStrictEqual } from 'node:util';
-import { claudeModelLimit, codexMainWindow, quotaWindow, RESET_DRIFT } from '../shared/usage-windows';
+import { claudeModelLimit, codexMainWindow, observedWindows, quotaWindow, RESET_DRIFT } from '../shared/usage-windows';
 import { codexAccessBlockReason } from '../shared/codex-access';
 import { shortResetRefusal } from '../shared/schedule-change';
 import { usageStatus } from '../shared/usage-status';
@@ -149,7 +149,7 @@ export function sampledUsage(account: Pick<Account, 'auth' | 'authError' | 'usag
   return { ...rest, windows, ...(report ? {} : { updatedAt: at }), ...(missing?.length ? { unreportedExhausted: missing } : {}) };
 }
 export function schedulingWindow(account: Account): UsageWindow | undefined {
-  const window = quotaWindow(account.provider, account.usage.windows, account.provider === 'claude' ? 'short' : 'weekly');
+  const window = account.provider === 'claude' ? quotaWindow('claude', observedWindows(account.usage), 'short') : quotaWindow('codex', account.usage.windows, 'weekly');
   // A delayed read can repeat the reset that already triggered a verified send.
   if (window?.resetsAt != null && account.schedule.lastRunAt !== null && window.resetsAt <= account.schedule.lastRunAt) return;
   return account.provider === 'codex' && (!window || codexMainWindow(window)?.minutes !== '10080') ? undefined : window;
@@ -166,9 +166,6 @@ export function mergeCodexAccess(previous: Usage, next: Usage): Usage {
     spendControlReached: access.spendControlReached ?? (before.spendControlReached === true ? true : null),
     rateLimitReachedType: access.rateLimitReachedType ?? (access.ordinaryUsageAllowed === true || before.ordinaryUsageAllowed === true ? null : before.rateLimitReachedType),
   } };
-}
-function observedWindows(usage: Usage) {
-  return usage.unreportedExhausted ? usage.windows.concat(usage.unreportedExhausted) : usage.windows;
 }
 export function blockingWindows(account: Account, now = Date.now(), models: 'selected' | 'all' = 'selected') {
   return observedWindows(account.usage).filter(w => {

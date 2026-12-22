@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, writeFileSync, appendFileSync, readFileSync, statSync, renameSync, symlinkSync } from 'node:fs';
+import { mkdirSync, writeFileSync, appendFileSync, readFileSync, statSync, renameSync, symlinkSync, copyFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
@@ -234,10 +234,10 @@ const codexMeta=(id:string,at:number,extra={})=>({type:'session_meta',timestamp:
 const codexCount=(at:number,total:number,last:number)=>({type:'event_msg',timestamp:iso(at),payload:{type:'token_count',info:{total_token_usage:codexUsage(total),last_token_usage:codexUsage(last)}}});
 const codexTurn=(at:number,turn=v7(at))=>[{type:'event_msg',timestamp:iso(at),payload:{type:'task_started',turn_id:turn}},{type:'turn_context',timestamp:iso(at),payload:{turn_id:turn,model:'gpt-6.1-sol'}}];
 const codexRequest=(thread:string,at:number,total:number,last:number,turn=v7(at))=>[...codexTurn(at,turn),{type:'token_usage_record',timestamp:iso(at),payload:{thread_id:thread,turn_id:turn,usage:codexUsage(last)}},codexCount(at,total,last)];
-function codexTotals(t:Parameters<typeof temporary>[0],files:Record<string,unknown[]>) {
+function codexTotals(t:Parameters<typeof temporary>[0],files:Record<string,unknown[]>,ids=Object.keys(files)) {
   const root=temporary(t),a=account(root,{provider:'codex'}),folder=join(a.directory,'sessions');mkdirSync(folder);
   for(const [id,rows] of Object.entries(files))writeFileSync(join(folder,`rollout-${id}.jsonl`),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
-  const collect=()=>{collectUsage(root,[{id:a.id,name:a.name,provider:a.provider,root:directoryIdentity(a.directory)}]);const ledger=new UsageLedger(root),events=ledger.events(query),partial=ledger.metadata('partial');ledger.close();return {partial,input:Object.fromEntries(Object.keys(files).map(id=>[id,events.filter(e=>e.nativeId===id).map(e=>e.input)]))};};
+  const collect=()=>{collectUsage(root,[{id:a.id,name:a.name,provider:a.provider,root:directoryIdentity(a.directory)}]);const ledger=new UsageLedger(root),events=ledger.events(query),partial=ledger.metadata('partial');ledger.close();return {partial,input:Object.fromEntries(ids.map(id=>[id,events.filter(e=>e.nativeId===id).map(e=>e.input)]))};};
   return {collect,folder};
 }
 test('a Codex fork that continues its source counters is charged for each of its own requests',t=>{
@@ -259,6 +259,44 @@ test('Codex forks and subagents do not charge again for the source rows they cop
     [agent]:[codexMeta(agent,5500,{forked_from_id:parent,parent_thread_id:parent}),{...header,timestamp:iso(5510)},...codexTurn(5520,turns[0]),codexCount(5530,1000,1000),...codexRequest(agent,5600,3000,2000)],
   });
   assert.deepEqual(collect(),{partial:'false',input:{[parent]:[1000,2000],[child]:[500],[agent]:[2000]}});
+});
+// Going back to an earlier request (Esc twice) continues the conversation in `<conversation>_<file>`. The header names the
+// file that has the rows before that request, or none before the first one, and the totals go on from there.
+const codexBack=(id:string,at:number,file?:string)=>codexMeta(id,at,{history_mode:'paginated',...(file?{history_base:{thread_id:file,end_ordinal_exclusive:15,end_byte_offset:900}}:{})});
+test('a Codex conversation that goes back to earlier requests is charged once for each request in any reading order',t=>{
+  const id=v7(1000),[one,two,three]=[v7(4000),v7(7000),v7(9000)],expected={partial:'false',input:{[id]:[1000,1020,1030,1040,1050,1060,1070,1080]}};
+  const files:Array<[string,unknown[]]>=[
+    [id,[codexMeta(id,1000,{history_mode:'paginated'}),...codexRequest(id,1100,1000,1000),...codexRequest(id,2000,2020,1020),...codexRequest(id,3000,3050,1030)]],
+    [`${id}_${one}`,[codexBack(id,4000,id),...codexRequest(id,5000,2040,1040),...codexRequest(id,6000,3090,1050)]],
+    // The first request failed, so Codex only repeated the totals.
+    [`${id}_${two}`,[codexBack(id,7000,one),...codexTurn(7100),codexCount(7200,2040,1040),...codexRequest(id,8000,3100,1060)]],
+    [`${id}_${three}`,[codexBack(id,9000),...codexRequest(id,9100,1070,1070),...codexRequest(id,9200,2150,1080)]],
+  ];
+  for(const order of [files,[...files].reverse(),[files[2],files[0],files[3],files[1]]]){
+    const {collect,folder}=codexTotals(t,{},[id]),path=(name:string)=>join(folder,`rollout-${name}.jsonl`),write=(name:string,rows:unknown[])=>writeFileSync(path(name),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+    for(const [name,rows] of order){write(name,rows);collect();}
+    assert.deepEqual(collect(),expected);
+    // The same rows in a new, a shortened or a second file are the same requests.
+    for(const [name,rows] of files){renameSync(path(name),path(name)+'.retained');write(name,rows);}
+    assert.deepEqual(collect(),expected);
+    write(files[1][0],files[1][1].slice(0,5));assert.deepEqual(collect(),expected);
+    write(files[1][0],files[1][1]);mkdirSync(join(folder,'copy'));for(const [name] of files)copyFileSync(path(name),join(folder,'copy',`rollout-${name}.jsonl`));
+    assert.deepEqual(collect(),expected);
+  }
+});
+test('Codex totals that decrease without a file for the earlier request are not charged',t=>{
+  const id=v7(1000),turns=[v7(1100),v7(2000)],first=[codexMeta(id,1000),...codexRequest(id,1100,1000,1000,turns[0]),...codexRequest(id,2000,3000,2000,turns[1])];
+  assert.deepEqual(codexTotals(t,{[id]:[...first,...codexRequest(id,3000,2500,1500)]}).collect(),{partial:'true',input:{[id]:[1000,2000]}});
+});
+test('rows of an earlier file that a Codex conversation writes again are not charged again',t=>{
+  // Their turns are older than the file.
+  const id=v7(1000),turns=[v7(1100),v7(2000)],rows=(at:number)=>[...codexRequest(id,at,1000,1000,turns[0]),...codexRequest(id,at+10,3000,2000,turns[1])];
+  const files:Array<[string,unknown[]]>=[[id,[codexMeta(id,1000),...rows(1100)]],[`${id}_${v7(4000)}`,[codexBack(id,4000),...rows(4100),...codexRequest(id,5000,3500,500)]]];
+  for(const [[first,firstRows],[second,secondRows]] of [files,[...files].reverse()]){
+    const {collect,folder}=codexTotals(t,{[first]:firstRows},[id]);collect();
+    writeFileSync(join(folder,`rollout-${second}.jsonl`),secondRows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+    assert.deepEqual(collect(),{partial:'false',input:{[id]:[1000,2000,500]}});
+  }
 });
 test('Codex requests after a context overflow are charged once even when the file is read again',t=>{
   const native=v7(1000),rows=[codexMeta(native,1000),...codexRequest(native,1100,1000,1000),...codexRequest(native,2000,3000,2000),...codexTurn(3000),codexCount(3100,3000,2000),codexCount(3200,0,0),codexCount(3300,0,0),...codexRequest(native,4000,400,400),...codexRequest(native,5000,900,500)];

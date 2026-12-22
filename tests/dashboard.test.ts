@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CREDIT_REMINDER_WINDOW, resetCredits } from '../shared/reset-credits';
 import { USAGE_MAX_AGE } from '../shared/usage-status';
-import { serverUnreachable } from '../shared/operation-error';
+import { claudeUnreadable, claudeUnreported, serverUnreachable } from '../shared/operation-error';
 import { groupNotifications } from '../src/notification-groups';
 import { refreshReview, settleReview } from '../src/RefreshResults';
 
@@ -69,6 +69,41 @@ test('a scheduled start that needs a sign-in says so instead of promising its ti
   assert.equal(startSummary(left, Date.now()), undefined);
 });
 
+test('a scheduled start whose CLI is missing says so instead of promising its time', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), now = Date.now(), at = now + 4 * 86_400_000;
+  const [codex, claude] = (['codex', 'claude'] as const).map(provider => { const a = account(root, { provider, name: provider }); a.schedule.nextRunAt = at; return a; });
+  const all = [codex, claude], found = { available: true, path: 'fixture' };
+  const cli = (status: Snapshot['cli']['codex']): Snapshot['cli'] => ({ claude: found, codex: status });
+  const views = (status: Snapshot['cli']['codex']) => {
+    const state = { ...new Store(root).state, accounts: all, cliSeparation: { status: 'connected' }, cli: cli(status) } as unknown as Snapshot;
+    const none = () => {};
+    return {
+      dashboard: renderToStaticMarkup(createElement(DashboardUpdates, { state, now, automation: none, activity: none })),
+      table: renderToStaticMarkup(createElement(DashboardAccounts, { accounts: all, active: {}, now, busy: false, sessions: [], cli: state.cli, select: none, details: none, toggle: none, login: none, launch: none, resume: none })),
+      automation: renderToStaticMarkup(createElement(AutomationAccounts, { accounts: all, cli: state.cli, busyAccount: () => false, details: none, toggle: none })),
+    };
+  };
+  const missing = { available: false, path: '', reason: 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.' };
+  for (const view of Object.values(views(missing))) {
+    assert.match(view, /CLI 연결 확인/);
+    assert.match(view, /전에 설정에서 사용할 수 있는 CLI를 연결하면 예약대로 실행합니다\. 연결하지 않으면 자동 개시가 꺼집니다\./);
+  }
+  assert.deepEqual(upcomingStarts(all, cli(missing)), [claude]);
+  assert.deepEqual(all.filter(a => scheduleNeedsReview(a, cli(missing))), [codex]);
+  // Before the first check ends, the CLI is not known to be missing.
+  for (const status of [found, { available: false, path: '' }]) {
+    for (const view of Object.values(views(status))) assert.doesNotMatch(view, /사용할 수 있는 CLI를 연결/);
+    assert.deepEqual(upcomingStarts(all, cli(status)).length, 2);
+  }
+  // An account without a 5-hour limit needs no starts, so a missing CLI changes nothing for it.
+  claude.usage = { ...claude.usage, source: 'claude', error: undefined, updatedAt: now, windows: [{ key: 'weekly_all', label: '주간', usedPercent: 10, resetsAt: at }] };
+  claude.schedule.nextRunAt = null;
+  const both = { claude: missing, codex: found };
+  assert.deepEqual(startSummary(claude, now, both), { label: '필요 없음', hint: '이 계정에는 5시간 한도가 없어 자동 개시가 필요 없습니다.', warning: false });
+  assert.equal(scheduleNeedsReview(claude, both), false);
+});
+
 test('local reset summaries exclude stale, failed and invalid server counts while retaining manual credits', t => {
   const a = account(temporary(t), { provider: 'codex' }), now = Date.now();
   a.usage.resetCount = 3; a.usage.updatedAt = now - 7 * 60_000;
@@ -121,7 +156,8 @@ import { normalizeCodexUsage, nextSchedule } from '../electron/domain';
 import { quotaWindow, quotaWindows } from '../shared/usage-windows';
 import { accountQuotas, Meter, quotaLevel, startSummary } from '../src/AccountUsage';
 import { DashboardAccounts, Quota, sortGroupsByShort } from '../src/DashboardAccounts';
-import { DashboardUpdates } from '../src/DashboardOverview';
+import { DashboardUpdates, WorkOverview } from '../src/DashboardOverview';
+import { AutomationAccounts } from '../src/AutomationAccounts';
 import { cachedCollator, cachedDateFormat, setLocale, t } from '../src/i18n';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -497,6 +533,21 @@ test('resume follows latest start per account across restarts, ignores archived 
   assert.equal(recentAccountWork([first, { ...second, startedAt: first.startedAt }]).get('a')?.id, 'two');
 });
 
+test('resume skips work that is known to have no conversation', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), a = account(root, { provider: 'claude', auth: 'connected', identity: 'me@example.test' });
+  const used: ManagedSession = { id: randomUUID(), kind: 'work', name: '결제 화면', accountId: a.id, provider: 'claude', state: 'stopped', startedAt: 2, cwd: root, nativeId: null, transcript: null };
+  const unused = { ...used, id: randomUUID(), name: '빈 작업', startedAt: 3 };
+  const state = { home: root, active: {}, accounts: [a], sessions: [used, unused], cli: { claude: { available: true } }, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
+  const card = (emptySessions?: string[]) => renderToStaticMarkup(createElement(WorkOverview, { state: { ...state, emptySessions }, active: [], selected: null, readyOnly: false,
+    toggleReady() {}, openSession() {}, launch() {}, login() {}, details() {}, resets() {}, usage() {}, cliSettings() {} }));
+  assert.match(card(), /<strong>빈 작업<\/strong>/, 'work that was not checked is not taken for empty');
+  assert.match(card([unused.id]), /<strong>결제 화면<\/strong>/); assert.equal(recentAccountWork(state.sessions, [unused.id]).get(a.id)?.id, used.id);
+  assert.doesNotMatch(card([used.id, unused.id]), /이어가기|결제 화면|빈 작업/); assert.equal(recentAccountWork(state.sessions, [used.id, unused.id]).size, 0);
+  used.name = '새 작업';
+  assert.ok(card([unused.id]).includes(`<strong>${root.split('/').at(-1)}</strong>`), 'unnamed work is told apart from the action that starts new work');
+});
+
 test('5-hour sorting orders remaining short quota while leaving missing readings last', t => {
   const root = temporary(t), now = Date.now();
   const make = (name: string, used: number | null, provider: 'claude' | 'codex' = 'codex') => {
@@ -612,6 +663,10 @@ test('one lost connection or missing CLI is one alert, and each login keeps its 
   assert.deepEqual(summary([signedOut, signedOut, serverUnreachable, serverUnreachable]), [[undefined, ['alert-0']], [undefined, ['alert-1']], ['connection', ['alert-2', 'alert-3']]]);
   const lost = { available: false, path: '', reason: missing };
   assert.deepEqual(summary([missing, missing, missing, signedOut], { claude: lost, codex: lost }), [['cli', ['alert-0', 'alert-1']], ['cli', ['alert-2']], [undefined, ['alert-3']]]);
+  // Claude Code gives no reason, so its failed checks join in one alert that does not claim a lost connection.
+  assert.deepEqual(summary([claudeUnreported, claudeUnreadable, signedOut, signedOut]), [['usage', ['alert-0', 'alert-1']], [undefined, ['alert-2']], [undefined, ['alert-3']]]);
+  assert.deepEqual(summary([claudeUnreported, claudeUnreadable, serverUnreachable, serverUnreachable]), [['usage', ['alert-0', 'alert-1', 'alert-2', 'alert-3']]]);
+  assert.deepEqual(summary([claudeUnreported, signedOut, signedOut, signedOut])[0], [undefined, ['alert-0']]);
 });
 
 test('the refresh result drops a failure when a later check clears it', t => {

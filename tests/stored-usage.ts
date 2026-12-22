@@ -10,7 +10,7 @@ type Provider = 'claude' | 'codex';
 type Files = Record<string, unknown[]>;
 /** Transcripts in the order that version 0.3.31 read them. A later entry of the same file replaces it. */
 export type StoredCase = { provider: Provider; read: Files[]; deleted?: string[]; unverifiable?: true };
-export type Stored = { events: Array<[native: string, request: string, at: number, model: string | null, input: number, output: number]>; cursors: Record<string, { offset: number; state: unknown }>; coverage: Record<string, unknown>; loss: boolean };
+export type Stored = { events: Array<[native: string, request: string, at: number, model: string | null, input: number, output: number]>; cursors: Record<string, { offset: number; reader?: number; state: unknown }>; coverage: Record<string, unknown>; loss: boolean };
 
 const iso = (at: number) => new Date(at).toISOString();
 const uuid = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
@@ -28,6 +28,8 @@ const ask = (native: string, at: number, total: number, last: number) => [...tur
 const copy = (rows: object[], at: number) => rows.map(row => ({ ...row, timestamp: iso(at) }));
 const forked = (id: string, at: number, from: string) => meta(id, at, { forked_from_id: from });
 const continued = (id: string, at: number, from: string) => meta(id, at, { forked_from_id: from, history_base: { thread_id: from, end_ordinal_exclusive: 9, end_byte_offset: 900 } });
+// Going back to an earlier request continues the conversation in another file, which names the file with the rows before it.
+const back = (id: string, at: number, file?: string) => meta(id, at, { history_mode: 'paginated', ...(file ? { history_base: { thread_id: file, end_ordinal_exclusive: 9, end_byte_offset: 900 } } : {}) });
 const rollout = (id: string) => `sessions/rollout-2026-12-22T00-00-00-${id}.jsonl`;
 const chat = (id: string) => `projects/project/${id}.jsonl`;
 
@@ -40,6 +42,8 @@ function cases(): Record<string, StoredCase> {
   const later = [...source, ...ask(p, 6000, 6000, 3000)];
   const longer = [forked(c, 5000, p), ...copy(source, 5002), ...ask(c, 5200, 9000, 6000)];
   const single = [meta(p, 1000), ...ask(p, 1100, 1000, 1000)];
+  const second = { [rollout(`${p}_${v7(4000, 4)}`)]: [back(p, 4000, p), ...ask(p, 5000, 2500, 1500), ...ask(p, 6000, 3100, 600)] };
+  const third = { [rollout(`${p}_${v7(7000, 5)}`)]: [back(p, 7000), ...ask(p, 7100, 700, 700), ...ask(p, 7200, 1500, 800)] };
   return {
     'a Claude fork repeats the responses of its source': { provider: 'claude', read: [{ [chat(a)]: history(a) }, { [chat(b)]: [...history(b, { forkedFrom: { sessionId: a } }), ...claude(b, 'msg_4', 9000)] }] },
     'Claude notices count as requests': { provider: 'claude', read: [{ [chat(a)]: [...history(a), notice(a, uuid(8), 3500), notice(a, uuid(9), 3700)] }] },
@@ -54,6 +58,8 @@ function cases(): Record<string, StoredCase> {
     'a failed first request repeats a request from two forks before': { provider: 'codex', read: [{ [rollout(p)]: single }, { [rollout(c)]: [forked(c, 5000, p), ...copy(single, 5002)] }, { [rollout(g)]: [continued(g, 8000, c), ...turn(8100), count(8200, 1000, 1000), ...ask(g, 8300, 1500, 500)] }] },
     'a source and its fork pass the same totals': { provider: 'codex', read: [{ [rollout(p)]: single }, { [rollout(c)]: [forked(c, 5000, p), ...copy(single, 5002), ...ask(c, 5200, 3000, 2000), ...ask(c, 5300, 6000, 3000)] }, { [rollout(p)]: later }] },
     'a deleted fork left its time on the requests of its source': { provider: 'codex', read: [{ [rollout(c)]: child.slice(0, -4) }, { [rollout(p)]: later }], deleted: [rollout(c)] },
+    'requests are missing after a conversation went back to an earlier request': { provider: 'codex', read: [{ [rollout(p)]: source }, second, third] },
+    'requests are missing from before a conversation went back to an earlier request': { provider: 'codex', read: [second, { [rollout(p)]: source }, third] },
     'the fork that took the requests of its source was deleted': { provider: 'codex', read: [{ [rollout(c)]: longer }, { [rollout(p)]: later }], deleted: [rollout(c)], unverifiable: true },
   };
 }
@@ -65,12 +71,13 @@ export function writeFiles(directory: string, files: Files) {
 }
 export const currentFiles = ({ read, deleted }: StoredCase): Files => Object.fromEntries(Object.entries(Object.assign({}, ...read) as Files).filter(([path]) => !deleted?.includes(path)));
 
-// The rows, cursors and checkpoints that the released 0.3.31 collector stored for the cases above.
-const stored = JSON.parse(readFileSync(join(import.meta.dirname, 'fixtures/usage-0.3.31.json'), 'utf8')) as Record<string, Stored>;
+// The rows, cursors and checkpoints that the released collectors stored for the cases above. 0.3.34 stored only these wrongly.
+const read = (version: string) => JSON.parse(readFileSync(join(import.meta.dirname, `fixtures/usage-${version}.json`), 'utf8')) as Record<string, Stored>;
+export const stored = { '0.3.31': read('0.3.31'), '0.3.34': read('0.3.34') };
 
-/** A profile with the current transcripts, and a ledger in the format and state that 0.3.31 left behind. */
-export function restore(root: string, name: string): { ledger: string; source: () => UsageSource } {
-  const { provider } = storedCases[name], { events, cursors, coverage, loss } = stored[name];
+/** A profile with the current transcripts, and a ledger in the format and state that this version left behind. */
+export function restore(root: string, name: string, version: keyof typeof stored = '0.3.31'): { ledger: string; source: () => UsageSource } {
+  const { provider } = storedCases[name], { events, cursors, coverage, loss } = stored[version][name];
   const directory = join(root, 'profile'), path = join(root, 'ledger');
   mkdirSync(directory); mkdirSync(path);
   writeFiles(directory, currentFiles(storedCases[name]));
@@ -79,17 +86,17 @@ export function restore(root: string, name: string): { ledger: string; source: (
     id: usageKey(`${provider}:${nativeId}:${requestId}`), origin: ledger.origin, provider, nativeId, parentNativeId: null, requestId, at, model, accountId: null, accountName: '계정 미확인',
     projectId: usageKey(`${ledger.origin}:/owned/project`), project: 'project', workId: null, executionId: null, input, output, cacheRead: 0, cacheWrite: 0, cacheWrite5m: 0, cacheWrite1h: 0, cacheWriteUnknown: 0, contextTokens: input, attribution: 'unknown',
   })));
-  for (const [file, { offset, state }] of Object.entries(cursors)) {
+  for (const [file, { offset, reader, state }] of Object.entries(cursors)) {
     // The cursor of a deleted file goes with it.
     if (storedCases[name].deleted?.includes(file)) continue;
     const id = usageKey(`${profile}:${file}`), { dev, ino, mtimeMs, size } = statSync(join(directory, file));
-    ledger.saveSource(id, { dev: String(dev), ino: String(ino), offset, skip: false, state, modified: mtimeMs, size });
+    ledger.saveSource(id, { dev: String(dev), ino: String(ino), offset, skip: false, ...(reader ? { reader } : {}), state, modified: mtimeMs, size });
     ledger.db.prepare('INSERT INTO scan_files(id,source,path,pending,modified,loss) VALUES(?,?,?,0,?,?)').run(id, profile, file, mtimeMs, Number((state as { partial?: boolean }).partial === true));
   }
   for (const [native, value] of Object.entries(coverage)) ledger.setMetadata(`coverage:${usageKey(native)}`, JSON.stringify(value));
   ledger.setMetadata('collection-loss', String(loss));
-  ledger.db.exec("DELETE FROM metadata WHERE key='claude-copies'");
-  storeAsLegacy(ledger.db, 6);
+  if (version === '0.3.31') { ledger.db.exec("DELETE FROM metadata WHERE key='claude-copies'"); storeAsLegacy(ledger.db, 6); }
+  else ledger.setMetadata('reader', '1');
   ledger.close();
   return { ledger: path, source: () => ({ id: profile, name: 'Profile', provider, root: directoryIdentity(directory) }) };
 }

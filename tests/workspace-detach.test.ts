@@ -232,13 +232,35 @@ test('a separate editor holding a shared file for writing blocks separation and 
   assert.equal(readFileSync(join(a.directory, 'agents', 'open.md'), 'utf8'), 'owned fixture still open');
 });
 
+test('an open file whose access is unknown stops separation and names its process in the cause', async t => {
+  const { a, accounts, workspace } = setup(t), work = await workspace.prepare(a);
+  // O_SEARCH opens a folder for neither reading nor writing.
+  const child = spawn(process.execPath, ['-e', "require('node:fs').openSync(process.argv[1],0x40100000);process.stdout.write('opened');process.stdin.resume()",
+    join(work.directory, 'agents')], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const exited = once(child, 'close');
+  try {
+    await once(child.stdout, 'data');
+    await assert.rejects(workspace.inspectDetach(accounts), (error: Error) => {
+      assert.match(error.message, /열린 파일을 확인하지 못했습니다/);
+      assert.match(String((error.cause as Error).message), new RegExp(`unknown access mode \\(PID ${child.pid}\\)`));
+      return true;
+    });
+    assert.equal(workspace.status().status, 'connected');
+  } finally { child.stdin.end(); await exited; }
+  await workspace.inspectDetach(accounts);
+});
+
 test('an unreadable subtree reports an unavailable writer inspection without moving the workspace', { skip: process.getuid?.() === 0 }, async t => {
   const { a, accounts, workspace } = setup(t), work = await workspace.prepare(a);
   const inaccessible = join(work.directory, 'agents', 'restricted'); mkdirSync(inaccessible, { mode: 0o700 });
   writeFileSync(join(inaccessible, 'review.md'), 'preserve');
   chmodSync(inaccessible, 0);
   try {
-    await assert.rejects(workspace.inspectDetach(accounts), /macOS에서.*열린 파일을 확인하지 못했습니다/);
+    await assert.rejects(workspace.inspectDetach(accounts), (error: Error) => {
+      assert.match(error.message, /macOS에서.*열린 파일을 확인하지 못했습니다/);
+      assert.match(String((error.cause as Error).message), /^lsof exit 1: .*restricted/s);
+      return true;
+    });
     assert.equal(workspace.status().status, 'connected'); assert.ok(existsSync(work.directory));
   } finally { chmodSync(inaccessible, 0o700); }
   assert.equal(readFileSync(join(inaccessible, 'review.md'), 'utf8'), 'preserve');

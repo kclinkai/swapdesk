@@ -3,7 +3,7 @@ import type { Account, ManagedSession, Provider, Snapshot } from '../shared/type
 import { accountLabels } from '../shared/account-label';
 import { dashboardAvailability, reservedStarts } from './dashboard-model';
 import { displayMessage, formatShortDateTime, intlLocale, t } from './i18n';
-import { sessionLabel, workMarkers } from './session-label';
+import { sessionDisplayName, sessionLabel, switchedWorkName, workMarkers } from './session-label';
 import { startSummary, usedUpLimits, useNow } from './AccountUsage';
 import { LaunchTarget, useAccountChoiceFocus } from './LaunchAccounts';
 import { folderAccount } from './folder-account';
@@ -59,10 +59,11 @@ export function FirstConnection({ cli, add, unavailable }: {
   </section>;
 }
 
-function latestWork(sessions: readonly ManagedSession[]) {
+function latestWork({ sessions, emptySessions }: Pick<Snapshot, 'sessions' | 'emptySessions'>) {
+  const empty = new Set(emptySessions);
   let recent: ManagedSession | undefined;
   for (const session of sessions) {
-    if (session.kind !== 'work' || session.archivedAt != null) continue;
+    if (session.kind !== 'work' || session.archivedAt != null || empty.has(session.id)) continue;
     if (!recent || recent.startedAt <= session.startedAt) recent = session;
   }
   return recent;
@@ -85,8 +86,8 @@ export const WorkOverview = memo(function WorkOverview({ state, now: explicitNow
     const live = active.find(s => s.id === (focusedWork ?? selected));
     if (live) return live;
     const focused = focusedWork && state.sessions.find(s => s.id === focusedWork && s.archivedAt == null);
-    return focused || latestWork(active.length ? active : state.sessions);
-  }, [active, selected, focusedWork, state.sessions]);
+    return focused || latestWork(active.length ? { sessions: active } : state);
+  }, [active, selected, focusedWork, state.sessions, state.emptySessions]);
   useLayoutEffect(() => {
     if (!focusedWork || current?.id === focusedWork) return;
     setFocusedWork(undefined);
@@ -111,7 +112,7 @@ export const WorkOverview = memo(function WorkOverview({ state, now: explicitNow
   const target = first ?? accounts[0];
   const targetLabel = labels.get(target.id) ?? target.name;
   const subject = current ? labels.get(current.accountId) ?? t("제거된 계정") : targetLabel;
-  const title = current ? current.name || sessionLabel(current, state.waitingSessions) : first ? t("새 작업") : task;
+  const title = current ? sessionDisplayName(current) || sessionLabel(current, state.waitingSessions) : first ? t("새 작업") : task;
   const context = current && sessionLabel(current, state.waitingSessions);
   const action = current ? () => openSession(current.id) : proposed ? () => launch(proposed.id, undefined, true) : resolve;
   const suggested = current && first;
@@ -152,7 +153,7 @@ export const WorkOverview = memo(function WorkOverview({ state, now: explicitNow
         {showPicker && <label className="work-others">
           <select aria-label={t("실행 중인 작업")} value="" onFocus={() => setChoosing(true)} onBlur={() => setChoosing(false)} onChange={e => { if (e.target.value) openSession(e.target.value); }}>
             <option disabled value="">{t("실행 중인 작업 {0}개", [active.length])}</option>
-            {active.map(s => <option key={s.id} value={s.id}>{[markers.get(s.id)?.detail, s.name, labels.get(s.accountId), sessionLabel(s, state.waitingSessions), s.cwd].filter(Boolean).join(' · ')}</option>)}
+            {active.map(s => <option key={s.id} value={s.id}>{[markers.get(s.id)?.detail, sessionDisplayName(s), labels.get(s.accountId), sessionLabel(s, state.waitingSessions), s.cwd].filter(Boolean).join(' · ')}</option>)}
           </select>
         </label>}
       </div>}
@@ -184,7 +185,7 @@ export const UnfinishedSwitches = memo(function UnfinishedSwitches({ state, open
   const [{ targetId, entry }] = unfinished, name = (id: string) => labels.get(id) ?? t("제거된 계정");
   return <section className="info-strip warning" role="status" style={{ marginBottom: 'var(--dos-space-8)' }}><Icon name="alert"/>
     <p>{unfinished.length > 1 ? t("계정 전환이 끝나지 않은 작업이 {0}개 있습니다. 작업마다 이어갈 계정을 고르세요.", [unfinished.length])
-      : t("‘{0}’ 작업의 계정 전환이 끝나지 않았습니다. 대화는 남아 있습니다. {1} 또는 {2} 중에서 이어갈 계정을 고르세요.", [entry.name, name(entry.source.accountId), name(targetId)])}</p>
+      : t("‘{0}’ 작업의 계정 전환이 끝나지 않았습니다. 대화는 남아 있습니다. {1} 또는 {2} 중에서 이어갈 계정을 고르세요.", [switchedWorkName(entry.name, state.sessions.find(({ id }) => id === entry.sessionId)), name(entry.source.accountId), name(targetId)])}</p>
     <Button onClick={open}>{t("이어갈 계정 고르기")}</Button>
   </section>;
 });
@@ -199,9 +200,9 @@ export const DashboardUpdates = memo(function DashboardUpdates({ state, now: exp
   return <div className="bottom-grid">
     {state.accounts.length > 0 && <section className="panel">
       <div className="section-heading"><h2>{t("자동 개시 일정")}</h2><button className="text-button" onClick={automation}>{t("일정 관리")}<Icon name="arrow-right"/></button></div>
-      {upcoming.length ? <div className="schedule-preview">{upcoming.map(a => <div className="list-row" key={a.id}>
+      {upcoming.length ? <div className="schedule-preview">{upcoming.map(a => ({ a, start: startSummary(a, now, state.cli) })).map(({ a, start }) => <div className="list-row" key={a.id}>
         <span className="timeline-dot" aria-hidden="true"/><div><strong>{labels.get(a.id)}</strong><p>{providerName(a.provider)} · {a.schedule.model}</p></div>
-        <span className="right-label" title={startSummary(a, now)?.hint}>{startSummary(a, now)?.label}</span>
+        <span className="right-label" title={start?.hint}>{start?.label}</span>
       </div>)}</div> : <div className="quiet-empty"><Icon name="clock"/><p>{t("예정된 자동 개시가 없습니다.")}</p>
         <button className="text-button" onClick={automation}>{t("자동 개시 알아보기")}<Icon name="arrow-right"/></button></div>}
     </section>}

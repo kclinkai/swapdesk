@@ -20,6 +20,7 @@ type Props = {
   /** The app proposed `initial`. The user did not open this window from an account. */
   suggested?: boolean;
   initialFolder?: string;
+  visible?: boolean;
   home: string;
   close: () => void;
   busyAccount: (id: string) => boolean;
@@ -49,7 +50,7 @@ function typedFolder(raw: string, home: string) {
 type Comparison = 'compare' | 'alternatives';
 type Step = Comparison | { focus: Comparison; changed: boolean; pickedFolder?: boolean };
 
-export function LaunchSession({ accounts, initial, suggested, initialFolder, home, close, busyAccount, act, recentProjects, folderAccounts, cli, settings, terminalIntegration, now }: Props) {
+export function LaunchSession({ accounts, initial, suggested, initialFolder, visible, home, close, busyAccount, act, recentProjects, folderAccounts, cli, settings, terminalIntegration, now }: Props) {
   const [chosen, setChosen] = useState(suggested ? undefined : initial);
   const [step, setStep] = useState<Step>();
   const [cwd, setCwd] = useState(initialFolder ?? recentProjects[0]?.cwd ?? '');
@@ -173,7 +174,7 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, hom
   const returnToAlternatives = step?.focus === 'alternatives' && !!alternatives;
   const returnToCompare = !!step && !returnToAlternatives && accounts.length > 1;
   const selectedLabel = labels.get(id) ?? t("제거된 계정");
-  return <Modal title={t("새 작업")} description={<>
+  return <Modal visible={visible} title={t("새 작업")} description={<>
     <span className="launch-intro">{t("실제 CLI를 앱 안의 터미널에서 실행합니다.")}</span>
     <LaunchTarget label={selectedLabel} account={selected} accounts={accounts}/>
   </>} close={close}>
@@ -227,7 +228,7 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, hom
             aria-description={t("선택한 계정 · {0}", [remainingLimits(alternatives.current)])}
             onClick={() => setStep('alternatives')}>
             <strong>{t("다른 {0} 계정 비교", [selected.provider === 'claude' ? 'Claude Code' : 'Codex'])}</strong>
-            <span>{t("첫 후보 · {0}", [remainingLimits(alternatives.best)])}</span><Icon name="arrow-right"/>
+            <span>{t("첫 후보 · {0}", [`${labels.get(alternatives.best.account.id)} · ${remainingLimits(alternatives.best)}`])}</span><Icon name="arrow-right"/>
           </button>}
           {selectedCli && !selectedCli.available && <div className="field"><MissingCli key={id} provider={selected.provider} cli={selectedCli} reasonId={reasonId} busy={busy} act={act} settings={settings}/></div>}
           {startReason && selectedCli?.available !== false && <div className="field"><div>
@@ -240,7 +241,7 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, hom
                 {selected.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}</Button>
             </div>}
           </div></div>}
-          <label className="field">{t("세션 이름")}
+          <label className="field">{t("작업 이름")}
             <input data-initial-focus={!returnToCompare && !returnToAlternatives || undefined} disabled={locked} maxLength={80} placeholder={t("예: 웹사이트 작업")} value={name} onChange={event => setName(event.target.value)}/>
           </label>
           <div className="field"><label htmlFor="launch-cwd">{t("프로젝트 폴더")}</label>
@@ -292,14 +293,14 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, hom
           </div>
         </div>}
       </div>
-      {!startReason && busy && !starting && <p id={reasonId} role="status" className="form-help">{t("이 계정의 작업이 끝나면 세션을 시작할 수 있습니다.")}</p>}
-      {starting && <p ref={startStatus} tabIndex={-1} role="status" className="form-help">{t("창을 닫아도 세션 시작은 계속됩니다.")}</p>}
+      {!startReason && busy && !starting && <p id={reasonId} role="status" className="form-help">{t("이 계정의 다른 처리가 끝나면 작업을 시작할 수 있습니다.")}</p>}
+      {starting && <p ref={startStatus} tabIndex={-1} role="status" className="form-help">{t("창을 닫아도 작업 시작은 계속됩니다.")}</p>}
       <div className="modal-actions">
         <Button type="button" onClick={close}>{starting ? t("창만 닫기") : t("취소")}</Button>
         <Button primary type="submit" icon="terminal" disabled={!!startReason || busy || picking || !cwd.trim()}
           onPointerEnter={preloadTerminal} onFocus={preloadTerminal}
           title={!cwd.trim() ? t("프로젝트 폴더를 먼저 선택하거나 입력하세요.") : undefined}
-          aria-describedby={startReason || busy && !starting ? reasonId : !cwd.trim() ? cwdHintId : undefined} busy={starting}>{t("세션 시작")}</Button>
+          aria-describedby={startReason || busy && !starting ? reasonId : !cwd.trim() ? cwdHintId : undefined} busy={starting}>{t("작업 시작")}</Button>
       </div>
     </form>
   </Modal>;

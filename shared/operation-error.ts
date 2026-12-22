@@ -8,6 +8,12 @@ export class OperationError extends Error {
 
 /** Only for a request that never reached the server. The app also uses it to show one alert for every account. */
 export const serverUnreachable = '서버에 연결하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 조회하세요.';
+/** Claude Code answered without limits, or did not answer. Neither tells a lost connection from a problem of one account. */
+export const claudeUnreported = 'Claude Code가 지금 사용 한도를 알려 주지 않았습니다. 인터넷 연결을 확인하고 잠시 후 다시 조회하세요. 계속되면 이 계정으로 다시 로그인하세요.';
+export const claudeUnreadable = 'Claude Code로 사용 한도를 확인하지 못했습니다. 잠시 후 다시 조회하세요.';
+/** While macOS asks whether SwapDesk may use a disk or folder, Claude Code waits for the answer to open its files. */
+export const claudeUnanswered = 'Claude Code가 제시간에 답하지 않아 사용 한도를 확인하지 못했습니다. SwapDesk의 접근 권한을 묻는 macOS 창이 떠 있으면 허용하고 다시 조회하세요.';
+export const claudeUsageFailure = (message?: string) => message === claudeUnreported || message === claudeUnreadable || message === claudeUnanswered;
 
 export class RelayOperationError extends Error {
   readonly code: OperationErrorData['code']; readonly retryable: boolean;

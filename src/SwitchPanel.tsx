@@ -8,7 +8,7 @@ import { accountLabels } from '../shared/account-label';
 import { accountQuotas, quotaReading, usedUpLimits } from './AccountUsage';
 import { displayPath } from './display-path';
 import { LaunchQuota, rankLaunchAccounts } from './LaunchAccounts';
-import { sessionDisplayName, sessionLabel } from './session-label';
+import { sessionDisplayName, sessionLabel, switchedWorkName } from './session-label';
 import { switchReferences } from '../shared/switch-operation';
 import { Button } from './Button';
 import { ConflictAction } from './ConflictAction';
@@ -88,11 +88,12 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
   const selected = work ? candidates.map(session => session.id) : checked;
   const projects = useMemo(() => {
     const paths = new Map<string, string>(), groups = new Map<string, string[]>();
-    const include = ({ id, name, cwd }: Snapshot['sessions'][number]) => {
+    const include = (session: Snapshot['sessions'][number]) => {
+      const { id, cwd } = session;
       if (paths.has(id)) return;
       const path = displayPath(cwd, state.home);
       paths.set(id, path);
-      const key = (name + '\0' + path).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
+      const key = (sessionDisplayName(session) + '\0' + path).normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
       const group = groups.get(key);
       if (group) group.push(id);
       else groups.set(key, [id]);
@@ -171,7 +172,7 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
       <h4>{operationTitle(operation, accountName(operation.targetId))}</h4>
       <time dateTime={new Date(operation.createdAt).toISOString()}>{formatShortDateTime(operation.createdAt)}</time>
       {operation.entries.map(entry => {
-        const session = sessions?.get(entry.sessionId);
+        const session = sessions?.get(entry.sessionId), name = switchedWorkName(entry.name, session);
         const project = projects.get(entry.sessionId) ?? entry.sessionId;
         const resultAccount = entry.phase === 'source-restored' ? entry.source.accountId : entry.phase === 'completed' ? operation.targetId : undefined;
         const failed = ['failed', 'not-attempted'].includes(entry.phase);
@@ -196,19 +197,19 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
           const result = reason ?? (keep && accountId === entry.source.accountId ? t("실행 중인 작업을 {0}에서 그대로 계속합니다.", [accountName(accountId)])
             : t("{0}에서 CLI를 다시 열어 이 대화를 이어갑니다.", [accountName(accountId)]));
           return <div className="terminal-resume">
-            <Button type="button" small busy={active} aria-label={[label, entry.name, project].join(' · ')} aria-description={result} disabled={blocked || operation.status === 'running' || !!reason} title={reason} onClick={() => void submit(command, done)}>{label}</Button>
+            <Button type="button" small busy={active} aria-label={[label, name, project].join(' · ')} aria-description={result} disabled={blocked || operation.status === 'running' || !!reason} title={reason} onClick={() => void submit(command, done)}>{label}</Button>
             <p className="form-help">{result}</p>
           </div>;
         };
         return <div className="folder-preview" key={entry.sessionId}>
-          <div><strong>{entry.name}</strong><span>{project}</span><span>{t("현재 계정: ")}{session ? accountName(session.accountId) : t("작업 기록 없음")} · {session ? sessionLabel(session) : t("제거됨")}</span><span>{t(phases[entry.phase])}{resultAccount && <> · {accountName(resultAccount)}</>}</span>
+          <div><strong>{name}</strong><span>{project}</span><span>{t("현재 계정: ")}{session ? accountName(session.accountId) : t("작업 기록 없음")} · {session ? sessionLabel(session) : t("제거됨")}</span><span>{t(phases[entry.phase])}{resultAccount && <> · {accountName(resultAccount)}</>}</span>
             {entry.error && <p className="inline-error">{displayMessage(entry.error)} <ConflictAction message={entry.error} accountId={operation.targetId}/></p>}
             {recovering && <p className="form-help" role="status">{t("계정 상태를 확인하고 작업 복구를 준비하고 있습니다.")}</p>}
             <div className="row-controls" style={{ flexWrap: 'wrap', marginTop: 'var(--dos-space-4)' }}>
               {retryable && choice(t("이 작업 다시 전환"), operation.targetId, { type: 'session.switch.retry', ...step, sessionIds: [entry.sessionId] }, t("전환 결과를 갱신했습니다."), retrying, targetReason)}
               {(failed || entry.phase === 'recovery-required') && <>
-                {choice(keep ? t("기존 계정에서 계속") : t("기존 계정으로 복구"), entry.source.accountId, { type: 'session.switch.recover', ...step, sessionId: entry.sessionId, action: 'source' }, t("‘{0}’ 작업을 {1}에서 이어갑니다.", [entry.name, accountName(entry.source.accountId)]), recovering && request.action === 'source', sourceReason)}
-                {(entry.target || prepareAgain) && choice(prepareAgain ? t("새 계정으로 전환 재시도") : t("새 계정으로 복구"), operation.targetId, { type: 'session.switch.recover', ...step, sessionId: entry.sessionId, action: 'target' }, t("‘{0}’ 작업을 {1}에서 이어갑니다.", [entry.name, accountName(operation.targetId)]), recovering && request.action === 'target', running ? t("실행 중인 작업을 먼저 종료한 뒤 복구하세요.") : targetReason)}
+                {choice(keep ? t("기존 계정에서 계속") : t("기존 계정으로 복구"), entry.source.accountId, { type: 'session.switch.recover', ...step, sessionId: entry.sessionId, action: 'source' }, t("‘{0}’ 작업을 {1}에서 이어갑니다.", [name, accountName(entry.source.accountId)]), recovering && request.action === 'source', sourceReason)}
+                {(entry.target || prepareAgain) && choice(prepareAgain ? t("새 계정으로 전환 재시도") : t("새 계정으로 복구"), operation.targetId, { type: 'session.switch.recover', ...step, sessionId: entry.sessionId, action: 'target' }, t("‘{0}’ 작업을 {1}에서 이어갑니다.", [name, accountName(operation.targetId)]), recovering && request.action === 'target', running ? t("실행 중인 작업을 먼저 종료한 뒤 복구하세요.") : targetReason)}
               </>}
             </div>
           </div>
@@ -239,7 +240,7 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
   const switching = activeTarget && <>
     <Button type="button" busy={request?.type === 'session.switch.preview'} disabled={blocked || !!targetUnavailableReason || !selected.length} title={targetUnavailableReason || (!selected.length ? checkHelp : undefined)} onClick={() => void submit({ type: 'session.switch.preview', targetId: activeTarget.id, sessionIds: selected }, '')}>{t("선택한 작업 전환 확인")}</Button>
     {preview?.targetId === activeTarget.id && <div role="region" aria-label={t("전환 미리보기")} aria-describedby={resultId} data-result tabIndex={-1} style={{ marginTop: 'var(--dos-space-5)' }}>
-      <div id={resultId}>{preview.sessions.map(session => <p key={session.id}><strong>{session.name}</strong> · {projects.get(session.id) ?? displayPath(session.cwd, state.home)}<br/>{accountName(session.accountId)} → {accountName(activeTarget.id)}<br/>{session.eligible ? t("전환 가능") : displayMessage(session.reason) || t("현재 상태에서 전환할 수 없습니다.")} <ConflictAction message={session.reason} accountId={activeTarget.id}/>{session.eligible && targetNote(activeTarget) && <><br/>{targetNote(activeTarget)}</>}{session.eligible && stopsWaiting(session.id, session.accountId) && <><br/>{t("현재 계정의 한도가 소진됐습니다. 전환하면 리셋 뒤 자동으로 이어가지 않으니 전환한 뒤 다시 요청하세요.")}</>}</p>)}</div>
+      <div id={resultId}>{preview.sessions.map(session => <p key={session.id}><strong>{switchedWorkName(session.name, candidates.find(({ id }) => id === session.id))}</strong> · {projects.get(session.id) ?? displayPath(session.cwd, state.home)}<br/>{accountName(session.accountId)} → {accountName(activeTarget.id)}<br/>{session.eligible ? t("전환 가능") : displayMessage(session.reason) || t("현재 상태에서 전환할 수 없습니다.")} <ConflictAction message={session.reason} accountId={activeTarget.id}/>{session.eligible && targetNote(activeTarget) && <><br/>{targetNote(activeTarget)}</>}{session.eligible && stopsWaiting(session.id, session.accountId) && <><br/>{t("현재 계정의 한도가 소진됐습니다. 전환하면 리셋 뒤 자동으로 이어가지 않으니 전환한 뒤 다시 요청하세요.")}</>}</p>)}</div>
       {provider === 'claude' && <p>{t("선택한 작업의 전체 대화 기록과 Claude가 읽은 파일 내용이 {0} 계정과 그 조직에 전달됩니다.", [accountName(activeTarget.id)])}</p>}
       <p className="form-help">{t("작업 상태가 바뀌면 다시 확인해야 합니다.")}</p>
       {expired && <p className="inline-error" role="status">{t("전환 미리보기가 만료되거나 변경되었습니다. 다시 확인하세요.")}</p>}
@@ -286,9 +287,11 @@ export function SwitchPanel({ state, target, sessionId, close, finish, openTermi
       {targetField}
       <section className="detail-section"><h3>{t("작업 가져오기")}</h3><p className="form-help">{checkHelp}</p>
         {candidates.length > 64 && <p role="status">{selected.length} / 64 · {t("전환할 작업을 중복 없이 64개 이하로 선택하세요.")}</p>}
-        {candidates.map(session => <label className="checkbox-field" key={session.id}><input type="checkbox" disabled={blocked || selected.length >= 64 && !selected.includes(session.id)} checked={selected.includes(session.id)} onChange={event => { setChecked(ids => event.target.checked ? [...ids, session.id] : ids.filter(id => id !== session.id)); setPreview(null); }}/><span>{session.name}<small>{accountName(session.accountId)} · {sessionLabel(session)} · {projects.get(session.id)}</small></span></label>)}
-        {!candidates.length && <p className="form-help">{t("다른 {0} 계정에서 실행 중인 작업이 없습니다. 종료된 작업은 작업 세션에서 ‘다른 계정으로 전환’을 누르세요.", [provider === 'claude' ? 'Claude Code' : 'Codex'])}</p>}
-        {present > 0 && <p className="form-help">{t("이미 이 계정에서 실행 중인 작업 {0}개는 가져올 필요가 없습니다. 다른 계정으로 옮기려면 작업 세션에서 ‘다른 계정으로 전환’을 누르세요.", [present])}</p>}
+        {candidates.map(session => <label className="checkbox-field" key={session.id}><input type="checkbox" disabled={blocked || selected.length >= 64 && !selected.includes(session.id)} checked={selected.includes(session.id)} onChange={event => { setChecked(ids => event.target.checked ? [...ids, session.id] : ids.filter(id => id !== session.id)); setPreview(null); }}/><span>{sessionDisplayName(session)}<small>{accountName(session.accountId)} · {sessionLabel(session)} · {projects.get(session.id)}</small></span></label>)}
+        {peers.length < 2 ? <p className="form-help">{t("대화를 유지한 채 다른 계정에서 이어가려면 같은 서비스의 계정을 하나 더 추가하세요.")}</p> : <>
+          {!candidates.length && <p className="form-help">{t("다른 {0} 계정에서 실행 중인 작업이 없습니다. 종료된 작업은 작업 세션에서 ‘다른 계정으로 전환’을 누르세요.", [provider === 'claude' ? 'Claude Code' : 'Codex'])}</p>}
+          {present > 0 && <p className="form-help">{t("이미 이 계정에서 실행 중인 작업 {0}개는 가져올 필요가 없습니다. 다른 계정으로 옮기려면 작업 세션에서 ‘다른 계정으로 전환’을 누르세요.", [present])}</p>}
+        </>}
         {switching}
       </section>
       <section className="detail-section compact"><h3>{t("다음 CLI 실행")}</h3><p className="form-help">{t("이미 실행 중인 앱 작업과 외부 터미널 작업은 유지됩니다.")}</p>

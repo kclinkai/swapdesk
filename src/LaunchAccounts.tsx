@@ -1,11 +1,10 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
-import type { Account, Snapshot, UsageWindow } from '../shared/types';
+import type { Account, Snapshot } from '../shared/types';
 import { accountEmail, accountFolderHint, loginWorkspace } from '../shared/account-label';
-import { visibleUsageWindows } from '../shared/usage-status';
-import { codexMainWindow, quotaWindow } from '../shared/usage-windows';
+import { codexMainWindow } from '../shared/usage-windows';
 import { workStartReason } from '../shared/work-availability';
 import { useAccountPages } from './AccountPages';
-import { accountQuotas, basicUse, Meter, quotaReading } from './AccountUsage';
+import { accountQuotas, basicLimits, LimitHint, Meter, quotaReading, shortLimitNote, type BasicLimits } from './AccountUsage';
 import { Button } from './Button';
 import { displayPath } from './display-path';
 import { DistinctText, distinctFrom } from './DistinctText';
@@ -65,32 +64,24 @@ export function LaunchTarget({ account, accounts, label, compact }: { account?: 
   </span>;
 }
 
-export function LaunchQuota({ account, now }: { account: Account; now: number }) {
+export function LaunchQuota({ account, now, listed }: { account: Account; now: number; listed?: boolean }) {
   const { short, weekly, fable, absent, status } = accountQuotas(account, now);
   if (!short && !weekly && !fable) {
     return <p className="launch-reading">{t("남은 사용량 · {0}", [absent.weekly])}</p>;
   }
   return <div className="launch-quotas">
-    {(short || account.provider === 'claude') && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} now={now} absent={absent.short} status={status}/>}
+    {(short || account.provider === 'claude') && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} labelNode={!short && !listed && <LimitHint label={t("5시간")} tip={shortLimitNote(account, now)}/>} now={now} absent={absent.short} status={status}/>}
     <Meter window={weekly} label={displayMessage(weekly?.label) || t("주간")} now={now} absent={absent.weekly} status={status}/>
     {fable && <Meter window={fable} label="Fable" now={now} status={status}/>}
   </div>;
 }
 
-type Limits = { short: UsageWindow; weekly: UsageWindow; used: number };
-
-function launchLimits(account: Account, now: number, cli?: Snapshot['cli']): Limits | undefined {
-  const windows = visibleUsageWindows(account, now);
-  if (windows.length < 2 || workStartReason(account, cli)) return;
-  const short = quotaWindow(account.provider, windows, 'short');
-  const weekly = quotaWindow(account.provider, windows, 'weekly');
-  if (short && weekly) return { short, weekly, used: basicUse(short, weekly)! };
-}
+const given = ({ short, weekly }: BasicLimits) => [short, weekly].filter(window => !!window);
 
 export function rankLaunchAccounts(accounts: Account[], now: number, cli?: Snapshot['cli']) {
   const ranked: { account: Account; used: number }[] = [], rest: Account[] = [];
   for (const account of accounts) {
-    const limits = launchLimits(account, now, cli);
+    const limits = workStartReason(account, cli) ? undefined : basicLimits(account, now);
     if (limits) ranked.push({ account, used: limits.used });
     else rest.push(account);
   }
@@ -98,36 +89,39 @@ export function rankLaunchAccounts(accounts: Account[], now: number, cli?: Snaps
   return { count: ranked.length, accounts: ranked.map(entry => entry.account).concat(rest) };
 }
 
+// Codex plans have limits of different lengths. Those of Claude always have the same ones.
+function comparablePeriods(limits: BasicLimits) {
+  const minutes = given(limits).map(window => codexMainWindow(window)?.minutes);
+  return minutes.includes(undefined) || new Set(minutes).size < minutes.length ? undefined : minutes.join();
+}
+
 export function launchAlternatives(selected: Account, accounts: Account[], now: number, cli: Snapshot['cli'], busy: (id: string) => boolean) {
-  const codex = selected.provider === 'codex';
   const read = (account: Account) => {
-    if (account.pendingRedemption || ['manual', 'none'].includes(account.usage.source) || busy(account.id)) return;
-    const limits = launchLimits(account, now, cli);
-    if (limits && limits.short.resetsAt !== null && limits.weekly.resetsAt !== null && limits.short.usedPercent >= 0 &&
-        limits.weekly.usedPercent >= 0 && limits.used <= 100) return limits;
+    if (account.pendingRedemption || ['manual', 'none'].includes(account.usage.source) || busy(account.id) || workStartReason(account, cli)) return;
+    const limits = basicLimits(account, now);
+    if (limits && limits.used <= 100 && given(limits).every(window => window.resetsAt !== null && window.usedPercent >= 0)) return limits;
   };
   const current = read(selected);
   if (!current || current.used < 80) return;
-  const short = codexMainWindow(current.short)?.minutes, weekly = codexMainWindow(current.weekly)?.minutes;
-  if (codex && (!short || !weekly || short === weekly)) return;
+  const periods = selected.provider === 'codex' ? comparablePeriods(current) : '';
+  if (periods === undefined) return;
   const workspace = loginWorkspace(selected);
   const peers: Account[] = [];
-  let best: Limits | undefined;
+  let best: BasicLimits & { account: Account } | undefined;
   for (const account of accounts) {
     if (account.id === selected.id || account.provider !== selected.provider) continue;
     const other = loginWorkspace(account);
     if (account.identity === selected.identity && !(workspace && other && workspace !== other)) continue;
-    const pair = read(account);
-    if (!pair || pair.used >= 80) continue;
-    if (codex && (codexMainWindow(pair.short)?.minutes !== short || codexMainWindow(pair.weekly)?.minutes !== weekly)) continue;
+    const limits = read(account);
+    if (!limits || limits.used >= 80 || periods && comparablePeriods(limits) !== periods) continue;
     peers.push(account);
-    if (!best || pair.used < best.used) best = pair;
+    if (!best || limits.used < best.used) best = { ...limits, account };
   }
   if (best) return { current, best, peers };
 }
 
-export function remainingLimits({ short, weekly }: Limits) {
-  return [short, weekly].map(w => t("{0} {1} 남음", [displayMessage(w.label), quotaReading(w.usedPercent).percent])).join(' · ');
+export function remainingLimits(limits: BasicLimits) {
+  return given(limits).map(w => t("{0} {1} 남음", [displayMessage(w.label), quotaReading(w.usedPercent).percent])).join(' · ');
 }
 
 type Props = {
@@ -136,7 +130,7 @@ type Props = {
   cli: Snapshot['cli'];
   now: number;
   current: string;
-  alternatives?: { selected?: Account; limits?: Limits };
+  alternatives?: { selected?: Account; limits?: BasicLimits };
   home: string;
   cancel: () => void;
   choose: (id: string) => void;
@@ -211,11 +205,11 @@ export function LaunchAccounts({ accounts, labels, cli, now, current, alternativ
         {pager}
       </div>
       {alternatives && matches.length > 0 ? <p role="status" className="launch-reading">
-        {t("같은 서비스·기간에서 두 기본 한도가 모두 20% 넘게 남은 계정입니다. 요금제마다 총량이 다르며 모델별 한도는 제외합니다.")}
+        {t("같은 서비스에서 제공된 기본 한도가 모두 20% 넘게 남은 계정입니다. 요금제마다 총량이 다르며 모델별 한도는 제외합니다.")}
       </p> : comparison && matches.length > 0 && <p role="status" className="launch-reading">
         {comparison.count
-          ? t("비교 대상 {0}개 · 두 한도가 80%와 30% 남으면 30%를 기준으로 정렬합니다. 모델별 한도는 제외합니다.", [comparison.count])
-          : t("두 기본 한도를 모두 확인한 실행 가능 계정이 없어 기존 순서를 유지합니다.")}
+          ? t("비교 대상 {0}개 · 제공된 기본 한도 중 가장 적게 남은 비율로 정렬합니다(80%와 30%가 남으면 30%). 모델별 한도는 제외합니다.", [comparison.count])
+          : t("기본 한도를 확인한 실행 가능 계정이 없어 기존 순서를 유지합니다.")}
       </p>}
       <div className="launch-results" ref={scroll} onFocus={trackChoice} onScroll={trackChoice}>
         {!matches.length && <p className="form-help" role="status">{alternatives && !accounts.length
@@ -233,7 +227,7 @@ export function LaunchAccounts({ accounts, labels, cli, now, current, alternativ
                   <code id={`${info}-folder`}>{displayPath(account.directory, home)}</code>
                 </span>
               </div>
-              <div id={info}>{reason ? <p className="launch-reading">{displayMessage(reason)}</p> : <LaunchQuota account={account} now={now}/>}</div>
+              <div id={info}>{reason ? <p className="launch-reading">{displayMessage(reason)}</p> : <LaunchQuota listed account={account} now={now}/>}</div>
             </div>
             <Button type="button" small icon={selected ? 'check' : 'arrow-right'} disabled={!!reason}
               aria-pressed={selected} aria-label={t("{0} 작업 계정 선택", [label])}

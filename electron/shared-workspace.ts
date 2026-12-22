@@ -671,19 +671,19 @@ export class SharedWorkspace extends WorkspaceLinks {
       result = await run('/usr/sbin/lsof', ['-nP', '-a', '-u', String(uid), ...paths.flatMap(path => ['+D', path]), '-F0pfa'], { LC_ALL: 'C' },
         { scope: this.inspections, timeout: 15000, completeStdoutBytes: 512 * 1024 });
     } catch (error) { throw unavailable(error); }
-    let pid = 0, numericFd = false, unknownMode = false;
+    let pid = 0, numericFd = false, unknownMode = 0;
     for (const field of result.stdout.split('\0')) {
       const value = field.replace(/^\n/, '');
       if (value.startsWith('p')) { pid = Number(value.slice(1)); numericFd = false; }
       else if (value.startsWith('f')) numericFd = /^f\d+$/.test(value);
       else if (numericFd && pid > 0 && pid !== process.pid && value.startsWith('a') && value !== 'ar') {
-        if (value !== 'aw' && value !== 'au') { unknownMode = true; continue; }
+        if (value !== 'aw' && value !== 'au') { unknownMode = pid; continue; }
         throw new Error(`다른 프로세스(PID ${pid})가 공통 폴더의 파일을 쓰기용으로 열었습니다. 해당 CLI 또는 편집기를 닫은 뒤 다시 시도하세요: ${paths.join(', ')}`);
       }
     }
     // lsof also exits 1 when its selection contains no open files.
     if ((result.code !== 0 && result.code !== 1) || result.stderr.trim() || unknownMode)
-      throw unavailable(new Error(`lsof exit ${result.code}${unknownMode ? ', unknown access mode' : ''}: ${result.stderr.trim()}`));
+      throw unavailable(new Error(`lsof exit ${result.code}${unknownMode ? `, unknown access mode (PID ${unknownMode})` : ''}: ${result.stderr.trim()}`));
     for (const root of roots) verifyDirectory(root);
   }
   async inspectDetach(accounts: Account[], portableSqliteAccountIds?: Set<string>): Promise<WorkspaceDetachInspection> {

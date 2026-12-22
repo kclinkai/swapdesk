@@ -151,7 +151,7 @@ try {
   await expect.poll(recoveryRequired).toBe(true);
   await repair.click();
   const cause = page.locator('.terminal-recovery').getByRole('alert');
-  await expect(cause).toContainText(damaged);
+  await expect(cause).toContainText('~/.swapdesk/terminal-routing-claude');
   await page.screenshot({ animations: 'disabled', path: join(output, 'unreadable-route.png') });
   renameSync(damaged, `${damaged}.moved`);
   await expect.poll(recoveryRequired).toBe(false);

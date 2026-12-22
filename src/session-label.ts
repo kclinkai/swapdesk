@@ -1,11 +1,15 @@
 import type { ManagedSession } from '../shared/types';
+import { awaitsWorkName, workFolderName } from '../shared/work-name';
 import { t } from './i18n';
 
 const loginSuffix = ' 로그인';
+const workName = (session: ManagedSession) => awaitsWorkName(session) ? workFolderName(session.cwd) : session.name;
 export function sessionDisplayName(session: ManagedSession) {
-  if (session.kind !== 'login' || !session.name.endsWith(loginSuffix)) return session.name;
+  if (session.kind !== 'login' || !session.name.endsWith(loginSuffix)) return workName(session);
   return t("{0} 로그인", [session.name.slice(0, -loginSuffix.length)]);
 }
+/** A saved switch keeps the name the work had then. */
+export const switchedWorkName = (saved: string, session?: ManagedSession) => session?.name === saved ? sessionDisplayName(session) : saved;
 
 /** When the user last started this work or sent it a request. */
 export const lastUsed = ({ startedAt, usedAt = 0 }: ManagedSession) => Math.max(startedAt, usedAt);
@@ -37,12 +41,13 @@ export function workIdMatcher(marker?: string) {
 // Match the two fields shared by the compact card and workspace, even when project paths differ.
 export function workMarkerIds(sessions: readonly ManagedSession[]) {
   let last: string | undefined, normalized = '';
-  const key = ({ accountId, name }: ManagedSession) => {
+  const key = (session: ManagedSession) => {
+    const name = workName(session);
     if (name !== last) {
       last = name;
       normalized = name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
     }
-    return accountId + '\0' + normalized;
+    return session.accountId + '\0' + normalized;
   };
   // A suffix collision requires full IDs for everyone in that group.
   // Most names are unique. Allocate a suffix set only on the second occurrence.

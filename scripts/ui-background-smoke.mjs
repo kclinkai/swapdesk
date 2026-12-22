@@ -1,5 +1,6 @@
 import { _electron as electron, expect } from '@playwright/test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -67,6 +68,20 @@ try {
   const metrics = () => app.evaluate(({ app }) => app.getAppMetrics().map(({ pid, type, cpu, memory }) => ({ pid, type, cpuPercent: cpu.percentCPUUsage, workingSetKB: memory.workingSetSize })));
   await metrics();
   for (let index = 0; index < 4; index++) { await delay(15000); samples.push({ at: Date.now(), processes: await metrics() }); }
+  if (process.platform === 'darwin') {
+    // The drawing process must stay small while the screen keeps changing, as it does during terminal output.
+    const gpu = samples.at(-1).processes.find(item => item.type === 'GPU').pid, used = [];
+    await page.evaluate(() => {
+      const line = Object.assign(document.createElement('p'), { id: 'fixture-redraw' }); document.querySelector('.page-heading').append(line);
+      line.dataset.timer = String(setInterval(() => { line.textContent = String(performance.now()); }, 100));
+    });
+    for (let index = 0; index < 20; index++) {
+      await delay(150);
+      used.push(Number(/phys_footprint:\s*(\d+)/.exec(execFileSync('/usr/bin/footprint', ['-p', String(gpu), '-f', 'bytes'], { encoding: 'utf8' }))?.[1]) / 1048576);
+    }
+    await page.evaluate(() => { const line = document.querySelector('#fixture-redraw'); clearInterval(Number(line.dataset.timer)); line.remove(); });
+    assert.ok(used.every(value => value > 0 && value < 300), `Redrawing one line kept ${Math.max(...used).toFixed(0)} MB in the GPU process`);
+  }
   const invoke = command => page.evaluate(command => window.relay.invoke(command), command);
   const account = await invoke({ type: 'account.add', provider: 'codex', name: 'Window recovery' });
   writeFileSync(join(account.directory, '.fixture-auth.json'), '{}');

@@ -36,7 +36,7 @@ export function RemovalImpact({ state, id, webProfile }: { state: Snapshot; id: 
   return <section className="removal-impact">
     <h3>{t("앱에서 함께 지워지는 기록")}</h3>
     <ul>
-      <li>{t("작업 세션 {0}개(보관 포함) · 로그인 기록 {1}개 · 전환 기록 {2}개", [workCount, removed.length - workCount, removedSwitchEntries.length])}</li>
+      <li>{t("작업 {0}개(보관 포함) · 로그인 기록 {1}개 · 전환 기록 {2}개", [workCount, removed.length - workCount, removedSwitchEntries.length])}</li>
       <li>{t("리셋권 수동 메모 {0}개 · 알림 {1}개 · 자동 개시 설정", [account.manualCredits.length, alerts])}</li>
       {['inactive', 'saved'].includes(terminalAccountSelection(account, state.active, state.terminalIntegration)) && <li>{t("새 터미널에서 사용할 기본 계정 선택")}</li>}
       {removedFolders.length > 0 && <li>{t("폴더 기본 계정 지정 {0}개", [removedFolders.length])}</li>}

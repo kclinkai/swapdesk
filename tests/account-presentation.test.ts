@@ -3,11 +3,13 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { account, temporary } from './helpers';
+import type { Account, UsageWindow } from '../shared/types';
 import { accountEmail, accountFolderHint, accountLabel, accountLabels } from '../shared/account-label';
 import { accountQuotas, pastUsage, Meter, quotaReading } from '../src/AccountUsage';
 import { accountPages } from '../src/AccountPages';
 import { AccountCards } from '../src/AccountCards';
-import { launchAlternatives, rankLaunchAccounts } from '../src/LaunchAccounts';
+import { launchAlternatives, LaunchAccounts, LaunchQuota, rankLaunchAccounts } from '../src/LaunchAccounts';
+import { LaunchSession } from '../src/LaunchSession';
 import { DashboardAccounts, Quota } from '../src/DashboardAccounts';
 import { dashboardGroups, defaultFilters } from '../src/dashboard-model';
 import { distinctFrom } from '../src/DistinctText';
@@ -73,6 +75,15 @@ test('fractional balances agree in the dashboard, card, details and low-usage fi
     assert.ok(card.includes('>' + escaped + '</strong>'));
     assert.ok(card.includes(`aria-valuetext="${escaped}"`));
     assert.equal(Number(/--segments:([\d.e+-]+)/.exec(table)?.[1]), (100 - used) / 10);
+  }
+});
+
+test('a reset time in English reads as one sentence', t => {
+  const now = Date.now(), minute = 60_000;
+  setLocale('en'); t.after(() => setLocale('en'));
+  for (const [minutes, expected] of [[20, 'Resets in 20 min'], [180, 'Resets in 3 hr'], [200, 'Resets in 3 hr 20 min'], [1440, 'Resets in 1 d'], [1560, 'Resets in 1 d 2 hr']] as const) {
+    const window = { key: 'five_hour', label: '5시간', usedPercent: 10, resetsAt: now + minutes * minute };
+    assert.ok(renderToStaticMarkup(createElement(Meter, { window, now, label: window.label })).includes(`</svg>${expected}</div>`), expected);
   }
 });
 
@@ -170,7 +181,7 @@ test('account cards sorted by remaining usage follow the basic limit that runs o
   const root = temporary(t), now = Date.now();
   const profile = (name: string, short: number | null, weekly: number | null) => {
     const item = account(root, { provider: 'codex', name, identity: name });
-    item.usage.updatedAt = now;
+    item.usage.source = 'codex'; item.usage.updatedAt = now;
     item.usage.windows = [
       ...short === null ? [] : [{ key: 'codex:primary:300', label: '5시간', usedPercent: short, resetsAt: now + 3600_000 }],
       ...weekly === null ? [] : [{ key: 'codex:secondary:10080', label: '주간', usedPercent: weekly, resetsAt: now + 7200_000 }],
@@ -185,7 +196,71 @@ test('account cards sorted by remaining usage follow the basic limit that runs o
   const shown = [...markup.matchAll(/<article aria-label="([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(shown, ['even', 'weekly only', 'week low', 'spent', 'unread']);
   const ranked = rankLaunchAccounts(accounts, now, cli);
-  assert.deepEqual(ranked.accounts.slice(0, ranked.count).map(a => a.name), shown.filter(name => ['even', 'week low', 'spent'].includes(name)));
+  assert.deepEqual(ranked.accounts.slice(0, ranked.count).map(a => a.name), shown.filter(name => name !== 'unread'));
+});
+
+test('accounts without a 5-hour limit are compared by the limits their provider gives, and unconfirmed ones stay behind', t => {
+  const root = temporary(t), now = Date.now(), hour = 3600_000;
+  const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
+  const five = (used: number, resetsAt = now + hour) => ({ key: 'five_hour', label: '5시간', usedPercent: used, resetsAt });
+  const week = (used: number) => ({ key: 'seven_day', label: '주간', usedPercent: used, resetsAt: now + 72 * hour });
+  const profile = (name: string, windows: UsageWindow[], usage: Partial<Account['usage']> = {}) =>
+    account(root, { name, identity: name, usage: { ...account(root).usage, source: 'claude', updatedAt: now, windows, ...usage } });
+  const spent = profile('week 0%', [week(100)]), good = profile('week 90%', [week(10)]), both = profile('both 1%', [five(10), week(99)]);
+  const unconfirmed = [
+    profile('a failed check', [week(0)], { error: 'offline' }),
+    profile('an old check', [week(0)], { updatedAt: now - hour }),
+    profile('a passed reset', [five(50, now), week(0)]),
+    profile('a response of running work', [five(0)], { source: 'claude-work' }),
+    // A used-up limit that a report leaves out is not known to be available again.
+    profile('a used-up limit that disappeared', [week(0)], { unreportedExhausted: [five(100)] }),
+  ];
+  const accounts = [...unconfirmed, spent, both, good], names = (list: Account[]) => list.map(item => item.name);
+  const ranked = rankLaunchAccounts(accounts, now, cli);
+  assert.equal(ranked.count, 3);
+  assert.deepEqual(names(ranked.accounts), ['week 90%', 'both 1%', 'week 0%', ...names(unconfirmed)]);
+  const alternatives = (selected: Account, list = accounts) => launchAlternatives(selected, list, now, cli, () => false);
+  for (const selected of [spent, both, profile('five 0%', [five(100), week(5)])]) assert.deepEqual(names(alternatives(selected)!.peers), ['week 90%']);
+  assert.equal(accountQuotas(spent, now).absent.short, 'No 5-hour limit');
+  assert.equal(accountQuotas(unconfirmed[4], now).absent.short, 'Check needed');
+  // Codex can also give one limit. Its plans differ in the length of their limits, so an alternative needs the same ones.
+  const codex = (name: string, windows: UsageWindow[]) => account(root, { provider: 'codex', name, identity: name, usage: { ...account(root).usage, source: 'codex', updatedAt: now, windows } });
+  const main = (role: string, minutes: number, used: number) => ({ key: `codex:${role}:${minutes}`, label: String(minutes), usedPercent: used, resetsAt: now + hour });
+  const low = codex('low', [main('primary', 10080, 100)]), high = codex('high', [main('primary', 10080, 10)]), two = codex('two', [main('primary', 300, 0), main('secondary', 10080, 0)]);
+  assert.deepEqual(names(rankLaunchAccounts([low, high, two], now, cli).accounts), ['two', 'high', 'low']);
+  assert.deepEqual(names(alternatives(low, [low, two, high])!.peers), ['high']);
+});
+
+test('an account without a 5-hour limit says so in plain words, never as a problem, and only when the report left it out', t => {
+  const root = temporary(t), now = Date.now(); setLocale('ko'); t.after(() => setLocale('en'));
+  const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
+  const a = account(root, { identity: 'a', usage: { ...account(root).usage, source: 'claude', updatedAt: now, windows: [{ key: 'seven_day', label: '주간', usedPercent: 40, resetsAt: now + 72 * 3600_000 }] } });
+  const other = account(root, { name: 'Other', identity: 'b', usage: a.usage });
+  const idle = { select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {} };
+  const views = () => [
+    renderToStaticMarkup(createElement(LaunchQuota, { account: a, now })),
+    renderToStaticMarkup(createElement(DashboardAccounts, { accounts: [a, other], active: {}, now, busy: false, sessions: [], ...idle })),
+    renderToStaticMarkup(createElement(LaunchAccounts, { accounts: [a, other], labels: new Map(), cli, now, current: a.id, home: root, cancel() {}, choose() {} } as never)),
+  ];
+  const [selected, table, list] = views();
+  assert.match(selected, /<button type="button" class="limit-hint-btn" aria-label="5시간 · 안내"[^>]*>.*role="tooltip"[^>]*>이 계정에는 5시간 한도가 없습니다\./);
+  assert.match(table, /aria-label="5시간 · 안내".*role="tooltip"[^>]*>5시간 한도가 없는 계정은 있는 한도만 표시하고 비교합니다\./);
+  // The list moves between its choices with the arrow keys, so it has no other buttons.
+  assert.doesNotMatch(list, /limit-hint-btn/);
+  for (const view of [selected, list]) assert.match(view, /<em>5시간 한도 없음<\/em>/);
+  assert.match(table, /<span class="table-unknown">5시간 한도 없음<\/span>/);
+  for (const view of [selected, table, list]) assert.doesNotMatch(view, /danger|warning|inline-error|quota-urgency-icon/);
+  for (const usage of [{ ...a.usage, error: 'offline' }, { ...a.usage, windows: [{ key: 'five_hour', label: '5시간', usedPercent: 1, resetsAt: now + 1000 }, ...a.usage.windows] }]) {
+    a.usage = other.usage = usage;
+    for (const view of views()) assert.doesNotMatch(view, /5시간 · 안내|5시간 한도 없음/);
+  }
+});
+
+test('the filter for unread weekly limits leaves out accounts whose provider gives none', t => {
+  const root = temporary(t), now = Date.now(), read = { ...account(root).usage, source: 'codex' as const, updatedAt: now };
+  const monthly = account(root, { provider: 'codex', name: 'Monthly', usage: { ...read, windows: [{ key: 'codex:primary:43200', label: '720시간', usedPercent: 5, resetsAt: now + 1000 }] } });
+  const failed = account(root, { provider: 'codex', name: 'Failed', usage: { ...read, error: 'offline' } });
+  assert.deepEqual(dashboardGroups([monthly, failed], { ...defaultFilters, usage: 'unknown' }, { now }).map(group => group.key), ['failed']);
 });
 
 test('low balance in a new session offers other eligible logins for the same provider and periods only', t => {
@@ -231,6 +306,15 @@ test('low balance in a new session offers other eligible logins for the same pro
   assert.equal(compare()?.current.used, 100);
   selected.usage.windows[0].resetsAt = now;
   assert.equal(compare(), undefined);
+});
+
+test('the link to other accounts names the first one with its remaining limits', t => {
+  const root = temporary(t), now = Date.now(); setLocale('ko'); t.after(() => setLocale('en'));
+  const profile = (name: string, used: number) => account(root, { name, identity: name, usage: { ...account(root).usage, source: 'claude', updatedAt: now, windows: [{ key: 'seven_day', label: '주간', usedPercent: used, resetsAt: now + 1000 }] } });
+  const accounts = [profile('회사', 100), profile('예비', 60), profile('개인', 12)], cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
+  const markup = renderToStaticMarkup(createElement(LaunchSession, { accounts, initial: accounts[0].id, home: root, close() {}, busyAccount: () => false, act: async () => {},
+    recentProjects: [], folderAccounts: [], cli, now, settings: {}, terminalIntegration: undefined } as never));
+  assert.match(markup, /다른 Claude Code 계정 비교<\/strong><span>첫 후보 · 개인 · 주간 88% 남음</);
 });
 
 test('Claude comparisons use only the two main limits', t => {

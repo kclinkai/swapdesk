@@ -1136,7 +1136,7 @@ test('missing primary state preserves both migration inputs and identifies backu
   writeFileSync(store.file, JSON.stringify(first)); new Store(directory);
   first.accounts.push(account(directory)); writeFileSync(store.file, JSON.stringify(first)); new Store(directory);
   renameSync(store.file, store.file + '.moved');
-  assert.throws(() => new Store(directory), /계정\/세션 수: state-v1-backup-\w{64}\.json \(1\/0\), state-v1-backup\.json \(0\/0\)$/);
+  assert.throws(() => new Store(directory), /계정\/작업 수: state-v1-backup-\w{64}\.json \(1\/0\), state-v1-backup\.json \(0\/0\)$/);
   assert.equal(lstatSync(store.file, { throwIfNoEntry: false }), undefined);
 });
 

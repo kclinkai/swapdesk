@@ -2,7 +2,7 @@ import type { MenuItemConstructorOptions } from 'electron';
 import type { Locale } from '../shared/locale';
 import { translate } from '../shared/localization';
 import type { Account, BackgroundWork, ManagedSession } from '../shared/types';
-import { publicWorkName } from './work-name';
+import { publicWorkName } from '../shared/work-name';
 
 /** What keeps running after Quit. The app did not start these jobs, so it offers their stop commands instead of ending them. */
 export function backgroundWorkMenu(work: BackgroundWork | undefined, accounts: readonly Account[], sessions: readonly ManagedSession[], language: Locale,

@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { Socket } from 'node:net';
 import { join, resolve } from 'node:path';
@@ -12,8 +12,9 @@ import { blankUsage, sampledUsage } from '../electron/domain';
 import { scheduleEnableReason, scheduleExpectation } from '../shared/schedule-change';
 import type { Account } from '../shared/types';
 import { usageStatus } from '../shared/usage-status';
-import { accountQuotas, pastUsage } from '../src/AccountUsage';
-import { scheduleNeedsReview } from '../src/dashboard-model';
+import { accountQuotas, pastUsage, startSummary } from '../src/AccountUsage';
+import { reservedStarts, scheduleNeedsReview } from '../src/dashboard-model';
+import { groupNotifications } from '../src/notification-groups';
 import { account, claudeLimit, readStoredState, temporary } from './helpers';
 
 const fixture = resolve('tests/fixtures/fake-cli.mjs');
@@ -70,6 +71,16 @@ function signedIn(t: TestContext, overrides: Partial<Account> = {}, claudePath =
   c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, language: 'ko', claudePath } });
   return { root, c, a };
 }
+
+test('a check that Claude Code cannot finish in time points to a waiting macOS permission', async t => {
+  const { c, a } = signedIn(t);
+  // Opening this file waits, as every open of an external disk does until the macOS question is answered.
+  assert.equal(childProcess.spawnSync('/usr/bin/mkfifo', [join(a.directory, '.fixture-usage.json')]).status, 0);
+  const wait = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', ((run: () => void, ms?: number, ...rest: []) => wait(run, ms === 30_000 ? 2000 : ms, ...rest)) as typeof setTimeout);
+  await c.invoke({ type: 'account.refresh', id: a.id }).catch(() => {});
+  assert.match(a.usage.error!, /접근 권한을 묻는 macOS 창이 떠 있으면 허용하고/);
+});
 
 test('screens and periodic work never read a stored Claude login or contact Anthropic', async t => {
   let c!: Controller;
@@ -193,6 +204,16 @@ test('an automatic start sends one message and plans the next one from the limit
   assert.equal(reads(), before + 1);
 });
 
+test('a start whose CLI is gone at its time sends nothing and turns itself off', async t => {
+  const cli = join(temporary(t), 'claude'); writeFileSync(cli, `#!${process.execPath}\nimport(${JSON.stringify(pathToFileURL(fixture).href)});\n`, { mode: 0o700 });
+  const { c, a } = signedIn(t, {}, cli); report(a, '.fixture-usage.json', [claudeLimit('session', 60, Date.now() - 5000)]);
+  await c.invoke({ type: 'cli.refresh' }); assert.equal(c.snapshot().cli.claude.available, true); assert.equal(a.schedule.enabled, true);
+  unlinkSync(cli);
+  await c.scheduler.tick();
+  assert.deepEqual(lines(a, '.fixture-kickoff-starts.jsonl'), []);
+  assert.equal(a.schedule.enabled, false); assert.equal(a.schedule.state, 'error'); assert.equal(a.schedule.nextRunAt, null);
+});
+
 test('a start whose next reset cannot be confirmed stops instead of sending again', async t => {
   const { c, a } = signedIn(t); report(a, '.fixture-usage.json', [claudeLimit('session', 60, Date.now() - 5000)]); writeFileSync(join(a.directory, '.fixture-started-usage.json'), 'null');
   await c.scheduler.tick();
@@ -216,7 +237,8 @@ function restartable(t: TestContext, schedule: Account['schedule']) {
   return {
     app: () => c, current: () => c.account(a.id), restart: async () => { await c.shutdown(); open(); },
     refresh: () => c.invoke({ type: 'account.refresh', id: a.id }),
-    turnOn: () => c.invoke({ type: 'schedule.update', enabled: true, ...change() }), runOnce: () => c.invoke({ type: 'schedule.run', ...change() }),
+    turnOn: () => c.invoke({ type: 'schedule.update', enabled: true, ...change() }), turnOff: () => c.invoke({ type: 'schedule.update', enabled: false, ...change() }),
+    useModel: (model: string) => c.invoke({ type: 'schedule.update', model, ...change() }), runOnce: () => c.invoke({ type: 'schedule.run', ...change() }),
     /** The status line of running work gives the limits of a response. */
     work: (used: number, resetsAt: number) => { const saved = c.account(a.id); saved.usage = sampledUsage(saved, { at: Date.now(), limits: { five_hour: { used, resetsAt } } }); c.scheduler.reconcileReadback(saved); c.store.save(); },
   };
@@ -311,4 +333,144 @@ test('an unused 5-hour window alone never starts an account that has no reservat
   const app = restartable(t, { ...off }); report(app.current(), '.fixture-usage.json', unopened()); await app.refresh(); await app.turnOn();
   for (const hours of [0, 6, 12]) { await app.refresh(); await app.app().scheduler.tick(Date.now() + hours * HOUR); }
   assert.equal(starts(app.current()), 0); assert.equal(app.current().schedule.state, 'waiting'); assert.equal(app.current().schedule.nextRunAt, null);
+});
+
+/** A reserved start whose first 5-hour window ends in an hour. */
+async function reserved(t: TestContext, options: { model?: string; limits?: object[]; used?: number } = {}) {
+  let now = Date.now(); t.mock.method(Date, 'now', () => now);
+  const app = restartable(t, { ...off, model: options.model ?? 'haiku' }), base = Math.floor(now / 1000) * 1000, first = base + HOUR, week = claudeLimit('weekly_all', 56, base + 48 * HOUR);
+  const limits = (...rows: object[]) => report(app.current(), '.fixture-usage.json', rows), opened = (reset: number) => report(app.current(), '.fixture-started-usage.json', [claudeLimit('session', 1, reset), week]);
+  limits(claudeLimit('session', options.used ?? 30, first), ...(options.limits ?? [week])); await app.refresh(); await app.turnOn();
+  const plan = () => { const { enabled, state, nextRunAt, error } = app.current().schedule; return { enabled, state, nextRunAt, error, sent: starts(app.current()) }; };
+  return { ...app, base, first, week, limits, opened, plan, at: (time: number) => { now = time; }, tick: () => app.app().scheduler.tick(now),
+    scheduled: (nextRunAt: number, sent = 0) => assert.deepEqual(plan(), { enabled: true, state: 'scheduled', nextRunAt, error: undefined, sent }) };
+}
+/** An account without a 5-hour limit is normal: nothing is planned, warned about or read again for a start. */
+async function unneeded(app: Awaited<ReturnType<typeof reserved>>, sent = 0) {
+  const current = app.current(), reads = lines(current, '.fixture-usage-reads.jsonl').length, { enabled, state, error, sent: messages } = app.plan();
+  assert.deepEqual([enabled, state, error, messages], [true, 'waiting', undefined, sent]);
+  assert.match(scheduleEnableReason(current), /5시간 한도가 없어/); assert.equal(startSummary(current, Date.now())!.warning, false); assert.ok(startSummary(current, Date.now())!.hint);
+  assert.equal(scheduleNeedsReview(current), false); assert.deepEqual(reservedStarts([current]), []); assert.deepEqual(app.app().store.state.notifications!.filter(item => item.kind === 'schedule'), []);
+  await app.tick(); assert.equal(lines(current, '.fixture-usage-reads.jsonl').length, reads); assert.equal(starts(current), sent);
+}
+
+test('a reserved start continues when a 5-hour limit that one report left out is back', async t => {
+  for (const missed of ['a refresh before its time', 'the check at its time'] as const) await t.test(missed, async t => {
+    const app = await reserved(t), { first, week } = app, second = first + 6 * HOUR; app.scheduled(first + 3000);
+    app.limits(week); app.at(missed === 'the check at its time' ? first + 60_000 : app.base + 300_000);
+    if (missed === 'the check at its time') await app.tick(); else await app.refresh();
+    await unneeded(app);
+    // The app can close or the Mac can sleep past the time of the start.
+    await app.restart(); app.at(first + 10 * 60_000); await app.app().refreshAll('startup'); await unneeded(app);
+    app.limits(claudeLimit('session', 0), week); app.opened(second);
+    await app.refresh(); app.scheduled(first + 3000);
+    await Promise.all([app.tick(), app.tick()]); app.scheduled(second + 3000, 1);
+    app.at(second); await app.refresh(); await app.tick(); app.scheduled(second + 3000, 1);
+  });
+});
+
+test('a limit that is back before the reserved time or already in use does not start early', async t => {
+  const app = await reserved(t), { first, week } = app;
+  app.limits(week); app.at(app.base + 300_000); await app.refresh(); await unneeded(app);
+  app.limits(claudeLimit('session', 0), week); app.at(app.base + 600_000); await app.refresh(); await app.tick(); app.scheduled(first + 3000);
+  app.limits(week); app.at(first + 60_000); await app.refresh(); await unneeded(app);
+  app.limits(claudeLimit('session', 4, first + 4 * HOUR), week); await app.refresh(); await app.tick(); app.scheduled(first + 4 * HOUR + 3000);
+});
+
+test('an account whose 5-hour limit stays away never starts, and turning starts off drops the reservation', async t => {
+  const app = await reserved(t), { first, week } = app; app.limits(week);
+  for (const hours of [0, 1, 6, 30, 47]) { app.at(app.base + hours * HOUR + 60_000); await app.refresh(); await unneeded(app); await app.useModel(hours % 2 ? 'haiku' : 'sonnet'); await unneeded(app); }
+  await app.turnOff(); assert.deepEqual(app.plan(), { enabled: false, state: 'off', nextRunAt: null, error: undefined, sent: 0 });
+  await assert.rejects(app.turnOn(), /5시간 한도가 없어/);
+  app.limits(claudeLimit('session', 0), week); await app.refresh(); await app.turnOn(); await app.tick();
+  assert.equal(app.plan().state, 'waiting'); assert.equal(app.plan().nextRunAt, null); assert.equal(app.plan().sent, 0);
+  app.limits(claudeLimit('session', 2, first + 60 * HOUR), week); await app.refresh(); app.scheduled(first + 60 * HOUR + 3000);
+});
+
+test('a signed-out account without a 5-hour limit is not told that a start is planned', async t => {
+  const app = await reserved(t); app.limits(app.week); app.at(app.base + 300_000); await app.refresh();
+  const shown = (nextRunAt: number | null) => startSummary({ ...app.current(), auth: 'signed-out', schedule: { ...app.current().schedule, nextRunAt } }, Date.now());
+  assert.deepEqual(shown(app.first + 3000), shown(null));
+});
+
+test('an exhausted 5-hour limit that a report leaves out keeps its reset for the start', async t => {
+  const app = await reserved(t, { used: 100 }), { first, week } = app; app.scheduled(first + 3000);
+  app.limits(week); app.at(app.base + 300_000); await app.refresh(); app.scheduled(first + 3000);
+  assert.equal(app.current().usage.unreportedExhausted![0].key, 'five_hour'); assert.equal(scheduleEnableReason(app.current()), '');
+  await assert.rejects(app.runOnce(), /소진된 한도의 리셋까지/); assert.equal(app.plan().nextRunAt, first + 3000);
+  await app.turnOff(); await app.turnOn(); app.scheduled(first + 3000);
+  await app.restart(); await app.refresh(); await app.tick(); app.scheduled(first + 3000);
+  // Its reset has passed, so only the account without a limit is left.
+  app.at(first + 3000); await app.tick(); await unneeded(app);
+  app.limits(claudeLimit('session', 0), week); app.opened(first + 5 * HOUR); app.at(first + 300_000); await app.refresh(); await app.tick(); app.scheduled(first + 5 * HOUR + 3000, 1);
+});
+
+const fable = (percent: number, reset: number) => claudeLimit({ model: 'Fable' }, percent, reset);
+test('a start that waits only for an exhausted model limit follows a change of the model', async t => {
+  const release = Date.now() + 72 * HOUR, limits = [claudeLimit('weekly_all', 56, release), fable(100, Math.floor(release / 1000) * 1000)], wait = Math.floor(release / 1000) * 1000 + 3000;
+  const app = await reserved(t, { model: 'fable', limits }), { first } = app; app.scheduled(wait);
+  // The model can change before the 5-hour reset too.
+  await app.useModel('haiku'); app.scheduled(first + 3000); await app.useModel('fable'); app.scheduled(wait);
+  app.limits(claudeLimit('session', 0), ...limits); app.at(first + HOUR); await app.refresh(); await app.tick();
+  assert.equal(app.plan().nextRunAt, wait); await app.restart(); await app.refresh(); await app.tick(); assert.equal(app.plan().nextRunAt, wait); assert.equal(app.plan().sent, 0);
+  // A refused start by hand leaves the reservation.
+  await assert.rejects(app.runOnce(), /소진된 한도의 리셋까지/); assert.equal(app.plan().nextRunAt, wait); assert.equal(app.plan().state, 'scheduled');
+  await app.useModel('haiku'); app.scheduled(Date.now()); await app.useModel('fable'); assert.equal(app.plan().nextRunAt, Date.now());
+  await app.tick(); assert.equal(app.plan().nextRunAt, wait); assert.equal(app.plan().sent, 0);
+  await app.useModel('haiku'); app.opened(first + 6 * HOUR); await Promise.all([app.tick(), app.tick()]); app.scheduled(first + 6 * HOUR + 3000, 1);
+});
+
+test('a start that waits for an exhausted weekly limit runs when that limit is back early', async t => {
+  for (const seen of ['together with the unused window', 'after a restart in between', 'after a report without the 5-hour limit', 'after a report without its reset'] as const) await t.test(seen, async t => {
+    const app = await reserved(t, { limits: [claudeLimit('weekly_all', 100, Math.floor(Date.now() / 1000) * 1000 + 72 * HOUR)] }), { base, first } = app, unused = claudeLimit('session', 0), week = claudeLimit('weekly_all', 0, base + 200 * HOUR);
+    app.scheduled(base + 72 * HOUR + 3000);
+    if (seen === 'after a report without the 5-hour limit') { app.limits(claudeLimit('weekly_all', 100, base + 72 * HOUR)); app.at(base + 300_000); await app.refresh(); await unneeded(app); }
+    if (seen !== 'together with the unused window') {
+      app.limits(unused, claudeLimit('weekly_all', 100, seen === 'after a report without its reset' ? null : base + 72 * HOUR));
+      app.at(first + 300_000); await app.refresh(); await app.tick(); await app.restart(); await app.refresh(); await app.tick(); assert.equal(app.plan().sent, 0);
+    }
+    app.limits(unused, week); app.opened(first + 7 * HOUR); app.at(first + HOUR); await app.refresh(); await app.tick(); await app.tick();
+    app.scheduled(first + 7 * HOUR + 3000, 1);
+  });
+});
+
+test('a report that loses the reset of an open window never brings its next start forward', async t => {
+  const release = Math.floor(Date.now() / 1000) * 1000 + 72 * HOUR, exhausted = [claudeLimit('weekly_all', 56, release), fable(100, release)];
+  const app = await reserved(t, { model: 'fable', limits: exhausted }), { first } = app;
+  app.limits(claudeLimit('session', 0), ...exhausted); app.at(app.base + 300_000); await app.refresh(); await app.useModel('haiku'); await app.tick();
+  assert.equal(app.plan().sent, 0); assert.ok(app.plan().nextRunAt! >= first + 3000);
+  app.limits(claudeLimit('session', 0), claudeLimit('weekly_all', 0, release)); await app.refresh(); await app.tick(); assert.equal(app.plan().sent, 0); assert.ok(app.plan().nextRunAt! >= first + 3000);
+  app.limits(claudeLimit('session', 31, first), claudeLimit('weekly_all', 0, release)); await app.refresh(); app.scheduled(first + 3000);
+});
+
+test('one failed round of checks is one alert, each account keeps its reason, and nothing stays after recovery', async t => {
+  let c!: Controller;
+  const root = temporary(t, () => c.shutdown());
+  // Two accounts start automatically, and a start keeps its own copy of the failure until it retries.
+  const accounts = Array.from({ length: 5 }, (_, i) => account(root, { email: `${i}@example.test`, identity: `login-${i}`,
+    schedule: { ...off, ...(i < 2 && { enabled: true, state: 'scheduled' as const, nextRunAt: Date.now() + HOUR }) } }));
+  accounts.forEach(signIn);
+  c = new Controller(root, join(root, '.swapdesk'), host, () => {});
+  c.store.commit({ accounts, settings: { ...c.store.state.settings, language: 'ko', claudePath: fixture } });
+  const alerts = () => groupNotifications(c.store.state.notifications!.filter(item => !item.dismissed), c.snapshot()).map(group => [group.cause, group.items.length]);
+  const fail = (failing: Account[]) => { for (const a of accounts) report(a, '.fixture-usage.json', failing.includes(a) ? null : [claudeLimit('session', 12, Date.now() + HOUR)]); };
+  fail([]); await c.refreshAll(); assert.deepEqual(alerts(), []);
+  fail(accounts.slice(4)); await c.refreshAll(); assert.deepEqual(alerts(), [[undefined, 1]]);
+  fail(accounts);
+  for (let round = 0; round < 2; round++) { await c.refreshAll(); assert.deepEqual(alerts(), [['usage', 5]]); }
+  await c.scheduler.tick(Date.now() + 2 * HOUR);
+  assert.deepEqual(accounts.map(a => a.schedule.error), [accounts[0].usage.error, accounts[1].usage.error, undefined, undefined, undefined]);
+  assert.deepEqual(alerts(), [['usage', 5]]);
+  for (const a of accounts) { assert.equal(usageStatus(a), 'failed'); assert.match(a.usage.error!, /사용 한도를 알려 주지 않았습니다/); }
+  fail([]); await c.refreshAll();
+  assert.ok(accounts.every(a => usageStatus(a) === 'ready')); assert.deepEqual(alerts(), []);
+  assert.deepEqual(readStoredState(c.dataDirectory).notifications, []);
+});
+
+test('a failed check before an automatic start still alerts while limits from running work stay in use', async t => {
+  const app = restartable(t, { ...off, enabled: true, state: 'scheduled', nextRunAt: Date.now() + HOUR });
+  report(app.current(), '.fixture-usage.json', null); app.work(41, Date.now() + HOUR);
+  app.current().schedule.nextRunAt = Date.now() - 1000; await app.app().scheduler.tick();
+  assert.equal(app.current().usage.error, undefined);
+  assert.deepEqual(app.app().store.state.notifications!.map(item => [item.kind, item.message]), [['schedule', app.current().schedule.error]]);
 });

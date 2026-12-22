@@ -17,7 +17,7 @@ export function LoginSession({ session, guided, generation, account, accounts, c
   restart: () => void; cancel: () => void; openAccounts: () => void; launch: () => void;
 }) {
   const startReason = managedReason || displayMessage(workStartReason(account, cli));
-  const retryReason = managedReason || (account.owned && session.archivedAt ? t("보관된 작업을 복원한 뒤 다시 접속하세요.") : undefined);
+  const retryReason = managedReason || (account.owned && session.archivedAt ? t("보관함에 있어 시작할 수 없습니다. 먼저 ‘보관 해제’를 누르세요.") : undefined);
   const connected = account.auth === 'connected';
   const complete = session.loginState === 'complete' || (!session.loginState && session.state === 'stopped' && connected && !session.error);
   const interrupted = interruptedLogin(session), checking = interrupted || session.loginState === 'checking';

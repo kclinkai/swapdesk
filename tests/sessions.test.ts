@@ -389,7 +389,7 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} PTY resta
   await sessions.stop(session.id);
   store.commit({ sessions: store.state.sessions.filter(s => s !== session) }, () => { store.state.sessions = store.state.sessions.filter(s => s !== session); sessions.forget([session]); });
   assert.equal((sessions as any).dimensions.has(session.id), false);
-  assert.throws(() => sessions.resize(session.id, 90, 30), /세션/); assert.equal((sessions as any).dimensions.has(session.id), false);
+  assert.throws(() => sessions.resize(session.id, 90, 30), /작업을 찾을 수 없/); assert.equal((sessions as any).dimensions.has(session.id), false);
 });
 
 test('Codex work is ready as soon as the CLI says so, before its conversation is read', async t => {
@@ -922,8 +922,12 @@ test('a session whose conversation file became unreadable reports it instead of 
   assert.equal(s.error, undefined);
 });
 
-test('a project folder without read permission is not reported as missing', t => {
+test('a project folder without read permission is not reported as missing', async t => {
   if (process.getuid?.() === 0) return t.skip('root ignores folder permissions');
+  const { sessions, a, root } = fixture(t), locked = join(root, 'locked'); mkdirSync(locked); chmodSync(locked, 0);
+  try { await assert.rejects(sessions.start(a, locked, 'locked'), /프로젝트 폴더를 읽을 수 없습니다\..*열 권한이 없습니다\./); }
+  finally { chmodSync(locked, 0o700); }
+  assert.deepEqual(sessions['store'].state.sessions, [], 'nothing opens a terminal that can only close again');
   const parent = join(realpathSync(temporary(t)), 'parent'), project = join(parent, 'project'); mkdirSync(project, { recursive: true });
   chmodSync(parent, 0);
   try { assert.throws(() => sessionProjectDirectory(project, true), /읽을 수 없습니다\..*열 권한이 없습니다\./); }
@@ -1485,7 +1489,7 @@ test('archived work requires explicit restore before restart and metadata remova
   const { sessions, store, a, root } = fixture(t), session = await sessions.start(a, root, 'archive');
   await until(async () => { await sessions.poll(); return session.state === 'idle'; }); await sessions.stop(session.id);
   const path = session.transcript!, bytes = readFileSync(path);
-  sessions.archive(session.id); await assert.rejects(sessions.restart(session.id), /복원/); assert.equal(sessions.terminals.has(session.id), false);
+  sessions.archive(session.id); await assert.rejects(sessions.restart(session.id), /보관 해제/); assert.equal(sessions.terminals.has(session.id), false);
   sessions.restore(session.id); assert.equal(session.archivedAt, undefined); await sessions.restart(session.id); await sessions.stop(session.id);
   sessions.remove(session.id); assert.equal(store.state.sessions.some(item => item.id === session.id), false); assert.deepEqual(readFileSync(path), bytes);
 });
@@ -2233,7 +2237,7 @@ for (const mode of ['delayed exit', 'restored but still running', 'still interac
       const results = await done;
       for (const result of results) {
         assert.equal(result.status, mode === 'delayed exit' ? 'fulfilled' : 'rejected');
-        if (result.status === 'rejected') assert.match(result.reason.message, /세션 종료를 확인하지/);
+        if (result.status === 'rejected') assert.match(result.reason.message, /작업 종료를 확인하지/);
       }
       assert.equal(signals, 1);
     } finally {
@@ -2260,10 +2264,10 @@ test('a switch timeout after PTY exit waits for final discovery before permittin
   try {
     const operation = (await sessions.switchExecute(preview.id, preview.revision))!;
     assert.equal(operation.status, 'partial');
-    assert.match(operation.entries[0].error!, /세션 종료 처리/);
+    assert.match(operation.entries[0].error!, /작업 종료 처리/);
     const retry = () => sessions.switchRetry(operation.id, [id], operation.revision);
-    await assert.rejects(retry(), /세션 종료 처리/);
-    await assert.rejects(sessions.switchRecover(operation.id, id, 'source', operation.revision), /세션 종료 처리/);
+    await assert.rejects(retry(), /작업 종료 처리/);
+    await assert.rejects(sessions.switchRecover(operation.id, id, 'source', operation.revision), /작업 종료 처리/);
     await assert.rejects(sessions.restart(id), /계정 전환이 끝나지 않았습니다/);
     assert.throws(() => sessions.remove(id), /처리가 끝난/);
     assert.throws(() => sessions.assertRemovable(a.id), /전환 복구/);
@@ -2306,7 +2310,7 @@ setInterval(() => { if (existsSync(${JSON.stringify(failure)})) process.exit(17)
   const preview = await sessions.switchPreview(target, [id]);
   const operation = (await sessions.switchExecute(preview.id, preview.revision))!;
   assert.equal(operation.status, 'partial');
-  assert.match(operation.entries[0].error!, /세션 종료를 확인하지/);
+  assert.match(operation.entries[0].error!, /작업 종료를 확인하지/);
   const kept = await sessions.switchRecover(operation.id, id, 'source', operation.revision);
   assert.equal(kept.entries[0].phase, 'source-restored');
   await turn('second');
@@ -2336,7 +2340,7 @@ for (const receipt of ['new', 'old input', 'draft', 'duplicate', 'after exit', '
   if (receipt === 'old input') assert.equal(sessions.input(id, 'again\r', 1), true);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
-    const stop = assert.rejects(sessions.stop(id), /세션 종료를 확인하지/);
+    const stop = assert.rejects(sessions.stop(id), /작업 종료를 확인하지/);
     assert.equal(sessions.input(id, 'blocked\r', 1), false);
     t.mock.timers.tick(5000); await stop;
   } finally { t.mock.timers.reset(); }
@@ -3197,6 +3201,75 @@ test('Codex work follows /new once the new conversation has a request and keeps 
   assert.deepEqual(executions.map(value => value.nativeId), [first.id, second, second]); assert.ok(executions.every(value => value.endedAt !== null));
 });
 
+test('Codex work follows its conversation after going back to an earlier request, also when it reconnects or changes accounts', async t => {
+  const { sessions, store, a, root } = fixture(t), b = account(root, { provider: 'codex' }); store.state.accounts.push(b);
+  const s = await sessions.start(a, root, 'back'), output = () => sessions.buffers.get(s.id) ?? '', settled = async () => { await sessions.poll(); return !!sessions['activities'].get(s.id)?.safe; };
+  const requests = () => readFileSync(s.transcript!, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(row => row.payload?.type === 'user_message').map(row => row.payload.message);
+  const say = async (text: string) => { sessions.input(s.id, `${text}\r`); await until(settled); assert.equal(requests().at(-1), text); };
+  const back = async () => { for (const key of ['\x1b', '\x1b']) { sessions.input(s.id, key); await delay(50); } const seen = output().split('CONVERSATION REVERTED').length; sessions.input(s.id, '\r'); await until(() => output().split('CONVERSATION REVERTED').length > seen); sessions.input(s.id, 'x'); sessions.input(s.id, '\x03'); };
+  await until(() => /TEST TERMINAL/.test(output())); await say('first'); await say('second');
+  const native = s.nativeId, first = s.transcript!, original = readFileSync(first);
+  await back(); await say('third'); assert.notEqual(s.transcript, first); assert.deepEqual(requests(), ['third']); assert.equal(s.nativeId, native);
+  const second = s.transcript!; await back(); await say('fourth'); assert.notEqual(s.transcript, second); await say('fifth'); assert.deepEqual(requests(), ['fourth', 'fifth']);
+  const current = s.transcript!; await sessions.stop(s.id); await sessions.restart(s.id); await until(() => settled()); assert.equal(s.transcript, current); await say('sixth');
+  // Nothing was asked after this one, so only the reconnection can notice it.
+  await back(); await sessions.stop(s.id); assert.equal(s.transcript, current); await sessions.restart(s.id); await until(() => settled()); assert.notEqual(s.transcript, current); await say('seventh');
+  const last = s.transcript!, bytes = readFileSync(last), preview = await sessions.switchPreview(b, [s.id]); assert.equal(preview.sessions[0].reason, undefined);
+  const operation = await sessions.switchExecute(preview.id, preview.revision); assert.equal(operation?.status, 'complete', JSON.stringify(operation));
+  assert.equal(s.accountId, b.id); assert.equal(s.nativeId, native); assert.deepEqual(readFileSync(s.transcript!).subarray(0, bytes.length), bytes); assert.deepEqual(readFileSync(first), original);
+  await until(settled); await say('eighth'); await sessions.stop(s.id);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close());
+  assert.ok(ledger.executions().filter(value => value.workId === s.id).every(value => value.nativeId === native && value.endedAt !== null));
+});
+
+/** The official Codex saves here which file of a conversation it wrote last. */
+function codexState(directory: string, id: string, path: string) {
+  const db = new DatabaseSync(join(directory, 'state_5.sqlite'));
+  try {
+    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)');
+    db.prepare('INSERT INTO threads VALUES (?,?) ON CONFLICT(id) DO UPDATE SET rollout_path=excluded.rollout_path').run(id, path);
+  } finally { db.close(); }
+}
+
+test('Codex work reconnects to the file that Codex saved as current, not to one that another terminal started later', async t => {
+  const { sessions, a, root } = fixture(t), s = await sessions.start(a, root, 'kept'), settled = async () => { await sessions.poll(); return !!sessions['activities'].get(s.id)?.safe; };
+  const say = async (text: string) => { sessions.input(s.id, `${text}\r`); await until(settled); assert.ok(readFileSync(s.transcript!, 'utf8').includes(text)); };
+  await until(() => /TEST TERMINAL/.test(sessions.buffers.get(s.id) ?? '')); await say('first');
+  const kept = s.transcript!, header = JSON.parse(readFileSync(kept, 'utf8').split('\n', 1)[0]);
+  const other = join(dirname(kept), `rollout-${s.nativeId}_ffffffff-0000-7000-8000-000000000001.jsonl`);
+  writeFileSync(other, JSON.stringify({ ...header, payload: { ...header.payload, history_base: { thread_id: s.nativeId, end_ordinal_exclusive: 1, end_byte_offset: 1 } } }) + '\n');
+  await say('second'); codexState(a.directory, s.nativeId!, kept);
+  await sessions.stop(s.id); await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, kept); await say('third');
+  codexState(a.directory, s.nativeId!, other); await sessions.stop(s.id); await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, other); await say('fourth');
+  codexState(a.directory, s.nativeId!, kept); await sessions.stop(s.id); await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, kept);
+  codexState(a.directory, s.nativeId!, join(dirname(kept), 'removed.jsonl')); await sessions.stop(s.id); await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, other);
+});
+
+test('a switch is refused when Codex in the selected account would open an earlier file of the conversation', async t => {
+  const { sessions, store, a, root } = fixture(t), b = account(root, { provider: 'codex' }), c = account(root, { provider: 'codex' }); store.state.accounts.push(b, c);
+  const s = await sessions.start(a, root, 'separate'), output = () => sessions.buffers.get(s.id) ?? '', settled = async () => { await sessions.poll(); return !!sessions['activities'].get(s.id)?.safe; };
+  const say = async (text: string) => { sessions.input(s.id, `${text}\r`); await until(settled); };
+  const move = async (to: Account) => { const preview = await sessions.switchPreview(to, [s.id]); assert.equal(preview.sessions[0].reason, undefined); assert.equal((await sessions.switchExecute(preview.id, preview.revision))?.status, 'complete'); await until(settled); };
+  await until(() => /TEST TERMINAL/.test(output())); await say('first'); await move(b); codexState(b.directory, s.nativeId!, s.transcript!); const earlier = s.transcript!, bytes = readFileSync(earlier);
+  await move(a); await say('second');
+  for (const key of ['\x1b', '\x1b']) { sessions.input(s.id, key); await delay(50); } sessions.input(s.id, '\r'); await until(() => output().includes('CONVERSATION REVERTED'));
+  sessions.input(s.id, 'x'); sessions.input(s.id, '\x03'); await say('second again'); const current = s.transcript!;
+  const refused = await sessions.switchPreview(b, [s.id]); assert.match(refused.sessions[0].reason ?? '', /이전 기록/);
+  assert.deepEqual(readFileSync(earlier), bytes); assert.equal(s.accountId, a.id); assert.equal(s.transcript, current);
+  // Codex has not saved this conversation in the third account, so it opens the file that arrives.
+  await move(c); assert.equal(basename(s.transcript!), basename(current)); await say('third'); assert.match(readFileSync(s.transcript!, 'utf8'), /second again[^]*third/);
+});
+
+test('Codex work connects the newest file of a conversation that went back to an earlier request before the first check', async t => {
+  const { sessions, a, root } = fixture(t), s = await sessions.start(a, root, 'early'), folder = join(a.directory, 'sessions');
+  const answered = (text: string) => readdirSync(folder).some(name => { const file = readFileSync(join(folder, name), 'utf8'); return file.includes(text) && file.includes('task_complete'); });
+  await until(() => /TEST TERMINAL/.test(sessions.buffers.get(s.id) ?? '')); sessions.input(s.id, 'first topic\r'); await until(() => answered('first topic'));
+  for (const key of ['\x1b', '\x1b']) { sessions.input(s.id, key); await delay(50); } sessions.input(s.id, '\r');
+  await until(() => readdirSync(folder).length === 2); sessions.input(s.id, 'x'); sessions.input(s.id, '\x03'); sessions.input(s.id, 'current topic\r'); await until(() => answered('current topic'));
+  await sessions.poll(); assert.equal(s.error, undefined); assert.equal(s.codexBinding?.status, 'verified'); assert.match(readFileSync(s.transcript!, 'utf8'), /current topic/);
+  sessions.input(s.id, 'next topic\r'); await until(async () => { await sessions.poll(); return !!sessions['activities'].get(s.id)?.safe; }); assert.match(readFileSync(s.transcript!, 'utf8'), /next topic/);
+});
+
 for (const provider of ['claude', 'codex'] as const) test(`${provider} work connects the current conversation when a new one was opened before the first check`, async t => {
   const { sessions, a, root } = fixture(t, '', provider), output = () => sessions.buffers.get(s.id) ?? '';
   const s = await sessions.start(a, root, 'early'), submit = async (text: string, seen: RegExp) => { sessions.input(s.id, `${text}\r`); await until(() => seen.test(output())); };
@@ -3288,9 +3361,46 @@ test('work saved without a name is named from its conversation once, without tou
     row('Checkout', [user('private text')]), row('새 작업', null), row('새 작업', [user('note', { rowSource: 'local' })]),
   ];
   store.state.sessions = rows; store.save();
-  await sessions.nameSavedWork();
+  await sessions.checkSavedWork();
   assert.deepEqual(rows.map(item => item.name), ['fix the login page', '/review 12', 'Checkout', '새 작업', '새 작업']);
   assert.deepEqual(readState(store).sessions.map(item => item.name), rows.map(item => item.name));
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} work that ended before its first request is reported as having no conversation`, async t => {
+  const { sessions, a, root } = fixture(t, 'unsaved', provider), output = (s: ManagedSession) => sessions.buffers.get(s.id) ?? '';
+  const [unused, used] = [await sessions.start(a, root, 'unused'), await sessions.start(a, root, 'used')];
+  await until(() => [unused, used].every(s => /TEST TERMINAL/.test(output(s)))); await sessions.poll();
+  assert.deepEqual(sessions.emptySessions(), [], 'running work can still get its first request');
+  sessions.input(used.id, 'hello\r'); await until(() => /OK · test reply/.test(output(used)));
+  await sessions.stop(unused.id); await sessions.stop(used.id);
+  assert.deepEqual(sessions.emptySessions(), [unused.id]);
+  sessions['withoutConversation'].clear(); await sessions.checkSavedWork(); assert.deepEqual(sessions.emptySessions(), [unused.id], 'the next app start finds it again');
+  unused.archivedAt = 1; sessions['withoutConversation'].clear(); await sessions.checkSavedWork(); assert.deepEqual(sessions.emptySessions(), [], 'archived work is not offered, and an archive can hold thousands of rows');
+  delete unused.archivedAt; await sessions.checkSavedWork();
+  await assert.rejects(sessions.restart(unused.id)); assert.deepEqual(sessions.emptySessions(), [unused.id]);
+  await sessions.restart(used.id); await sessions.stop(used.id); assert.deepEqual(sessions.emptySessions(), [unused.id]);
+  sessions.remove(unused.id); assert.deepEqual(sessions.emptySessions(), []);
+});
+
+test('saved work is reported as having no conversation only after its files were read', async t => {
+  const { sessions, store, a, root } = fixture(t, '', 'claude');
+  const directory = join(a.directory, 'projects', 'saved'); mkdirSync(directory, { recursive: true });
+  const row = (name: string, rows: string | null, extra: Partial<ManagedSession> = {}): ManagedSession => {
+    const nativeId = randomUUID(), transcript = join(directory, `${nativeId}.jsonl`);
+    if (rows !== null) writeFileSync(transcript, rows.replaceAll('ID', nativeId));
+    return { id: randomUUID(), kind: 'work', provider: 'claude', accountId: a.id, name, cwd: root, nativeId, transcript, state: 'stopped', startedAt: 1, ...extra };
+  };
+  const opened = '{"type":"system","sessionId":"ID"}\n', asked = '{"type":"user","sessionId":"ID","message":{"role":"user","content":"hello"}}\n';
+  const empty = [
+    row('opened only', opened), row('renamed', opened, { autoName: false }), row('never saved', null, { transcript: null }),
+  ], other = [
+    row('asked', opened + asked), row('found without a saved path', opened + asked, { transcript: null }), row('/clear only', '{"type":"user","sessionId":"ID","message":{"role":"user","content":"/clear"}}\n'),
+    row('deleted', null), row('cut off', opened.trimEnd()), row('damaged', '{"type":\n'),
+    row('archived, so not offered and not read', opened, { archivedAt: 2 }),
+  ];
+  store.state.sessions = [...empty, ...other]; store.save();
+  await sessions.checkSavedWork();
+  assert.deepEqual(sessions.emptySessions(), empty.map(item => item.id));
 });
 
 test('quitting saves the conversation of every running work, beyond the preparation queue', async t => {

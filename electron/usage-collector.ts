@@ -5,6 +5,7 @@ import * as z from 'zod';
 import { UsageLedger, usageKey, type CodexRow } from './usage-ledger';
 import { parseUsage, nativeKey, skipLargeRow, skipUsage, type RecordedUsage } from './usage-parser';
 import { verifyDirectory, type DirectoryIdentity } from './file-publication';
+import { rolloutCopyId } from './codex-rollout';
 import { safeError } from './runtime';
 import type { UsageEvent, UsageProblem } from '../shared/analytics';
 import type { Provider } from '../shared/types';
@@ -16,7 +17,8 @@ const cursorSchema=z.object({dev:z.string(),ino:z.string(),offset:z.number().int
 type Cursor=z.infer<typeof cursorSchema>;
 type Coverage=z.infer<typeof counterSchema>;
 // Cursors from versions up to 0.3.31 have no reader. Those versions misread some files.
-const reader=1;
+// Reader 1 took all files of a Codex conversation for copies of one file.
+const reader=2;
 const fromStart=({dev,ino}:{dev:number|string;ino:number|string}):Cursor=>({dev:String(dev),ino:String(ino),offset:0,skip:false,reader,state:{}});
 const fastResponse=Buffer.from('"speed":"fast"');
 function includesFastResponse(path:string,size:number) {
@@ -34,12 +36,12 @@ const coverageKey=(id:string)=>`coverage:${usageKey(id)}`;
 function readCoverage(ledger:UsageLedger,id:string) {
   const raw=ledger.metadata(coverageKey(id));return raw?counterSchema.parse(JSON.parse(raw)):undefined;
 }
-function recoverGap(ledger:UsageLedger,cursor:Cursor){
+function recoverGap(ledger:UsageLedger,cursor:Cursor,path:string){
   const state=cursor.state;
   if(!state.nativeId)return;
   if(!state.gap&&!state.inheritedRequest){if(state.loss)state.partial=true;return;}
   if(state.gap&&state.gapAt!==undefined) {
-    const coverage=readCoverage(ledger,state.nativeId);
+    const coverage=readCoverage(ledger,rolloutCopyId(path,state.nativeId));
     if(coverage&&coverage.checkpointAt>=state.gapAt&&state.gap.every((v,i)=>v<=(coverage.totals[i]??0))){
       delete state.gap;delete state.gapAt;
     }
@@ -67,24 +69,26 @@ function fileAttribution(ledger:UsageLedger,source:UsageSource,path:string) {
 }
 // Shared checkpoints describe contiguous coverage only. Keep partial and loss
 // flags local to each cursor even when several files describe one conversation.
-function saveCoverage(ledger:UsageLedger,records:RecordedUsage[],state:Cursor['state']) {
+// Copies of a Codex file share its checkpoint. A conversation that went back to an
+// earlier request continues in another file, where its totals go on from that request.
+function saveCoverage(ledger:UsageLedger,records:RecordedUsage[],state:Cursor['state'],path:string) {
   const counters=new Map<string,Coverage|undefined>(),changed=new Set<string>();
   function current(id:string){
     if(!counters.has(id))counters.set(id,readCoverage(ledger,id));
     return counters.get(id);
   }
   if(state.nativeId&&state.inheritedTotals&&state.inheritedAt!==undefined){
-    const saved=current(state.nativeId);
+    const id=rolloutCopyId(path,state.nativeId),saved=current(id);
     if(!saved||saved.totals.every((v,i)=>v<=state.inheritedTotals![i])&&saved.checkpointAt<state.inheritedAt){
-      counters.set(state.nativeId,{totals:state.inheritedTotals,checkpointAt:state.inheritedAt,partial:false});changed.add(state.nativeId);
+      counters.set(id,{totals:state.inheritedTotals,checkpointAt:state.inheritedAt,partial:false});changed.add(id);
     }
   }
   for(const {nativeId,checkpoint} of records){
     if(!checkpoint)continue;
-    const previous=current(nativeId);
+    const id=rolloutCopyId(path,nativeId),previous=current(id);
     if(checkpoint.previous.every((v,i)=>v===(previous?.totals[i]??0))){
-      counters.set(nativeId,{totals:checkpoint.totals,checkpointAt:Math.max(previous?.checkpointAt??0,checkpoint.at),partial:false});
-      changed.add(nativeId);
+      counters.set(id,{totals:checkpoint.totals,checkpointAt:Math.max(previous?.checkpointAt??0,checkpoint.at),partial:false});
+      changed.add(id);
     }
   }
   for(const id of changed)ledger.setMetadata(coverageKey(id),JSON.stringify(counters.get(id)));
@@ -114,6 +118,37 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
     const decoder=new TextDecoder('utf-8',{fatal:true});
     const valid=new Map<string,UsageSource>();
     for(const source of sources){try{verifyDirectory(source.root);valid.set(source.id,source);}catch(error){fail(source.root.path,error);}}
+    const conversationFiles=(native:string)=>sql(`SELECT f.id,s.data FROM scan_files f INDEXED BY scan_native_hint LEFT JOIN sources s ON s.id=f.id
+      WHERE lower(substr(f.path,-42,36))=?`).all(native).map(row=>({id:String(row.id),cursor:row.data?cursorSchema.safeParse(JSON.parse(String(row.data))).data:undefined}));
+    // No file reached the shared checkpoint, so it also counted a file that is not among them.
+    const pastFiles=(native:string)=>{
+      const totals=readCoverage(ledger,native)?.totals;
+      return !!totals&&!conversationFiles(native).some(({cursor})=>cursor?.state.totals?.every((v,i)=>v===(totals[i]??0)));
+    };
+    // The shared checkpoint would leave out requests that the previous reading missed.
+    const readAgain=(native:string)=>{
+      const files=conversationFiles(native);
+      if(files.length)sql('DELETE FROM metadata WHERE key=?').run(coverageKey(native));
+      for(const {id,cursor} of files){
+        if(cursor)ledger.saveSource(id,fromStart(cursor));
+        sql('UPDATE scan_files SET pending=1 WHERE id=?').run(id);
+      }
+    };
+    // Reader 1 left out requests of conversations that went back to an earlier request. Only its stored paths and
+    // checkpoints show which ones, and the inventory below drops the paths of files that moved or are gone.
+    if(ledger.metadata('reader')!==String(reader)&&sql("SELECT 1 FROM sources WHERE json_extract(data,'$.reader')=1 LIMIT 1").get())ledger.transaction(()=>{
+      const misread=new Set<string>();
+      const rows=sql(`SELECT f.path,json_extract(s.data,'$.state.nativeId') AS native FROM sources s JOIN scan_files f ON f.id=s.id
+        WHERE json_extract(s.data,'$.reader')=1 AND (substr(f.path,-43,1)='_' OR json_extract(s.data,'$.state.totals') IS NOT NULL)`).all() as Array<{path:string;native:string|null}>;
+      for(const {path,native} of rows){
+        if(!native)continue;
+        const copy=rolloutCopyId(path,native);
+        if(copy!==native)misread.add(native).add(copy);
+        else if(pastFiles(native))misread.add(native);
+      }
+      sql(`UPDATE sources SET data=json_set(data,'$.reader',${reader}) WHERE json_extract(data,'$.reader')=1`).run();
+      for(const native of misread)readAgain(native);
+    });
     let directoryBudget=256,entryBudget=4096;
     const ordered=[...valid.values()],sourceIndex=(Number(ledger.metadata('discovery-source-index'))||0)%Math.max(1,ordered.length);
     // Discovery and inventory progress take effect together with the collection
@@ -217,23 +252,9 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
     if(completed.length)ledger.transaction(()=>{for(const update of completed)update();});
     if(nextSource===sourceIndex&&ordered.length>1&&(!directoryBudget||!entryBudget))nextSource=(sourceIndex+1)%ordered.length;
     if(nextSource!==sourceIndex)progress.set('discovery-source-index',String(nextSource));
-    const conversationFiles=(native:string)=>sql(`SELECT f.id,s.data FROM scan_files f INDEXED BY scan_native_hint LEFT JOIN sources s ON s.id=f.id
-      WHERE lower(substr(f.path,-42,36))=?`).all(native).map(row=>({id:String(row.id),cursor:row.data?cursorSchema.safeParse(JSON.parse(String(row.data))).data:undefined}));
     // Versions up to 0.3.31 read a fork with copied rows as its source, also when that file is gone now.
     // The shared checkpoint then went past the source, or the source has the copies.
-    const mixedWithFork=(native:string,{state}:Cursor)=>{
-      const totals=readCoverage(ledger,native)?.totals;
-      return !!totals&&!conversationFiles(native).some(({cursor})=>cursor?.state.totals?.every((v,i)=>v===(totals[i]??0)))||ledger.hasCopiedTimes(native,state.parentNativeId);
-    };
-    // The shared checkpoint would leave out requests that the previous reading missed.
-    const readAgain=(native:string)=>{
-      const files=conversationFiles(native);
-      if(files.length)sql('DELETE FROM metadata WHERE key=?').run(coverageKey(native));
-      for(const {id,cursor} of files){
-        if(cursor)ledger.saveSource(id,fromStart(cursor));
-        sql('UPDATE scan_files SET pending=1 WHERE id=?').run(id);
-      }
-    };
+    const mixedWithFork=(native:string,{state}:Cursor)=>pastFiles(native)||ledger.hasCopiedTimes(native,state.parentNativeId);
     // A fork without requests of its own can repeat a request of any earlier source.
     const sourcesOf=(native:string)=>{
       const found=new Set([native]);
@@ -269,6 +290,7 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
           if(realpathSync(dirname(path))!==dirname(path))throw moved();
           const {offset,state}=cursor,native=nativeKey(item.path.slice(-42,-6));let reviewed=true;
           if(source.provider==='codex'){
+            if(state.nativeId&&rolloutCopyId(item.path,state.nativeId)!==state.nativeId)misread.add(state.nativeId);
             if(state.partial||state.loss||state.inheritedBefore!==undefined||state.nativeId&&state.nativeId!==native||mixedWithFork(native,cursor))misread.add(native);
           }else if(state.partial||state.loss)cursor=fromStart(cursor);
           else if(reviewBudget>0){reviewBudget-=offset;if(includesFastResponse(path,offset))cursor=fromStart(cursor);}
@@ -292,7 +314,7 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
           if(complete&&!recovery&&next===1&&!item.pending)changed={...item,modified:stat.mtimeMs};
           if(recovery||next!==item.pending||stat.mtimeMs!==item.modified||loss()!==item.loss||item.error)refresh.push(()=>{
             if(recovery&&cursor){
-              recoverGap(ledger,cursor);
+              recoverGap(ledger,cursor,item.path);
               if(JSON.stringify(cursor)!==item.data)ledger.saveSource(item.id,cursor);
             }
             if(next!==item.pending||stat.mtimeMs!==item.modified||loss()!==item.loss||item.error)
@@ -323,7 +345,7 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
           .all(JSON.stringify(active.map(item=>item.id))) as Inventory[];
         priority=[...running,...recent.sort((a,b)=>a.checked-b.checked)];
       }
-      const ambiguous=new Map<string,Cursor>();
+      const ambiguous=new Map<Inventory,Cursor>();
       let auditBuffer:Buffer|undefined;
       const visited=new Set<string>(),half=Math.max(1,Math.floor(budget/2));
       for(const [index,item] of [...priority,...history].entries()){
@@ -403,6 +425,7 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
           const events:UsageEvent[]=[],enrichOnly=new Set<string>();
           const copies:RecordedUsage[]=[],own:CodexRow[]=[];
           const attributed=fileAttribution(ledger,source,path);
+          let rollout:string|undefined;
           let begin=0,committed=initial;
           const flush=(final:boolean)=>{
             const after=fstatSync(fd!),current=lstatSync(path);
@@ -432,12 +455,12 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
                 const {existing,affected,unproven}=ledger.correctCopies(own,copies.map(record=>({event:attributed(record),header:record.header})),sources,enrichOnly);
                 if(unproven)forkCopies.set(cursor.state.nativeId!,forkCopies.get(cursor.state.nativeId!)??false);
                 ledger.localEvents(events,existing,enrichOnly);
-                saveCoverage(ledger,records,cursor.state);
+                saveCoverage(ledger,records,cursor.state,path);
                 for(const native of affected)readAgain(native);
                 if(unproven)saveForkCopies();
               }
-              recoverGap(ledger,cursor);
-              if(cursor.state.inheritedRequest)ambiguous.set(item.id,cursor);
+              recoverGap(ledger,cursor,path);
+              if(cursor.state.inheritedRequest)ambiguous.set(item,cursor);
               if(!final&&committed===initial)ledger.setMetadata('collection-pending','true');
               ledger.saveSource(item.id,cursor);
               const pending=cursor.audit?1:cursor.waitingSize!==undefined?2:cursor.offset<after.size?1:0;
@@ -457,17 +480,17 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
               if(!cursor.skip){
                 if(end-begin>1024*1024)skipLargeRow(source.provider,cursor.state,buffer.toString('latin1',begin,begin+4096));
                 else {
-                  const native=cursor.state.nativeId;
-                  if(source.provider==='codex'&&native&&!cursor.state.totals&&!coverage.has(native))coverage.set(native,readCoverage(ledger,native));
+                  if(source.provider==='codex'&&cursor.state.nativeId)rollout??=rolloutCopyId(path,cursor.state.nativeId);
+                  if(rollout&&!cursor.state.totals&&!coverage.has(rollout))coverage.set(rollout,readCoverage(ledger,rollout));
                   let record:RecordedUsage|null=null;
                   try{
-                    record=parseUsage(source.provider,JSON.parse(decoder.decode(buffer.subarray(begin,end))),cursor.state,native?coverage.get(native):undefined,copies);
+                    record=parseUsage(source.provider,JSON.parse(decoder.decode(buffer.subarray(begin,end))),cursor.state,rollout?coverage.get(rollout):undefined,copies,rollout);
                   }catch{skipUsage(source.provider,cursor.state);}
                   if(record){
                     const event=attributed(record);events.push(event);
                     if(source.provider==='codex'){
                       own.push({event,header:record.header});
-                      const saved=coverage.get(record.nativeId);
+                      const saved=coverage.get(rollout!);
                       // Covered requests can clarify an exact charge but must
                       // never manufacture a new one from a retimestamped copy.
                       if(record.enrichOnly||saved&&record.checkpoint?.totals.every((v,i)=>v<=(saved.totals[i]??0)))enrichOnly.add(event.id);
@@ -505,8 +528,8 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
         }finally{if(fd!==undefined)closeSync(fd);}
       }
       if(ambiguous.size)ledger.transaction(()=>{
-        for(const [id,cursor] of ambiguous) {
-          recoverGap(ledger,cursor);
+        for(const [{id,path},cursor] of ambiguous) {
+          recoverGap(ledger,cursor,path);
           if(!cursor.state.inheritedRequest){
             ledger.saveSource(id,cursor);
             sql('UPDATE scan_files SET loss=? WHERE id=?').run(cursor.state.partial?1:0,id);

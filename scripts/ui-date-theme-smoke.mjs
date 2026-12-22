@@ -90,7 +90,7 @@ try {
     await expect.poll(async () => (await snapshot()).accounts.find(a => a.id === codex.id).auth).toBe('connected');
     await expect(page.locator('.account-card')).toBeVisible();
     await page.locator('.account-card').getByRole('button', { name: '새 작업', exact: true }).click(); await page.getByLabel('프로젝트 폴더').fill(root);
-    await page.getByRole('button', { name: '세션 시작', exact: true }).click(); await expect.poll(async () => (await snapshot()).sessions.at(-1).state).toBe('idle');
+    await page.getByRole('button', { name: '작업 시작', exact: true }).click(); await expect.poll(async () => (await snapshot()).sessions.at(-1).state).toBe('idle');
     // Codex reports its conversation after the session is ready.
     await expect.poll(async () => (await snapshot()).sessions.at(-1).nativeId, { timeout: 15000 }).not.toBeNull();
     await themeCheck('work');

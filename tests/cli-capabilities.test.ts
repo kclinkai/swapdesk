@@ -13,7 +13,8 @@ import { ChildScope, missingCliReason } from '../electron/runtime';
 import { Controller } from '../electron/controller';
 import { Store } from '../electron/store';
 import { operationError } from '../electron/operation-error';
-import { localizeMessage } from '../shared/localization';
+import { localeSchema } from '../shared/locale';
+import { localizeMessage, translate } from '../shared/localization';
 import { temporary, account, readStoredState } from './helpers';
 import type { ManagedSession, Snapshot, SwitchPreview } from '../shared/types';
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin() {}, copyText: async () => {}, readText: async () => '' };
@@ -154,7 +155,7 @@ test('probe setup failure skips the CLI and failed cleanup cannot cache a succes
   const scope = new ChildScope(); t.after(() => scope.shutdown());
   const probe = () => probeCliCapabilities('codex', binary, root, scope, false, undefined, 'codex-rpc');
   const { rm } = fs;
-  const create = t.mock.method(fs, 'mkdtemp', async () => { throw new Error('setup failed'); });
+  const create = t.mock.method(fs, 'mkdtemp', async () => { throw Object.assign(new Error('setup failed'), { code: 'ENOSPC' }); });
   const remove = t.mock.method(fs, 'rm', async (path: string, options: Parameters<typeof rm>[1]) => {
     await rm(path, options);
     throw new Error('cleanup failed');
@@ -162,7 +163,10 @@ test('probe setup failure skips the CLI and failed cleanup cannot cache a succes
   syncBuiltinESMExports();
   try {
     const failed = await probe();
-    assert.equal(failed.available, false); assert.match(failed.reason!, /setup failed/);
+    assert.equal(failed.available, false); assert.match(failed.reason!, /디스크에 남은 공간이 없습니다/);
+    // Work stays blocked after the cause is gone until this action checks the CLI again.
+    for (const language of localeSchema.options)
+      assert.ok(localizeMessage(failed.reason, language).includes(translate('CLI 다시 찾기', language)), language);
     assert.equal(existsSync(requests), false);
     assert.equal(remove.mock.callCount(), 0);
     create.mock.restore(); syncBuiltinESMExports();

@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, realpathSy
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { ownedUIEnvironment, observeOwnedCommands, captureOwnedUIFailure } from './owned-ui-harness.mjs';
+import { ownedUIEnvironment, observeOwnedCommands, captureOwnedUIFailure, sendOwnedInput } from './owned-ui-harness.mjs';
 import { installOwnedClipboard, cleanupOwnedResources } from './owned-clipboard.mjs';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-common-settings-ui-'))), output = 'artifacts/ui/common-cli-settings';
@@ -156,12 +156,14 @@ try {
   assert.deepEqual(partial.accounts.find(row => row.id === a.id).overrides, { subagentPromptCacheTtl: '5m' });
   assert.equal(config(a).subagentPromptCacheTtl, '5m');
   assert.equal(config(b).subagentPromptCacheTtl, '1h');
-  const work = async account => {
+  const work = async (account, request) => {
     const started = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Edited settings' });
+    const shows = text => expect.poll(async () => (await invoke({ type: 'session.buffer', id: started.id })).data).toContain(text);
+    if (request) { await shows('TEST TERMINAL'); await sendOwnedInput(invoke, started.id, `${request}\r`); await shows('OK · test reply'); }
     await invoke({ type: 'session.stop', id: started.id });
   };
   const edit = (account, value) => writeFileSync(join(account.directory, 'settings.json'), JSON.stringify({ ...config(account), ...value }));
-  await work(a); await work(b);
+  await work(a); await work(b, 'work to reconnect');
   edit(a, { cleanupPeriodDays: 10, outputStyle: 'Explanatory' }); await work(a);
   edit(b, { cleanupPeriodDays: 20, outputStyle: 'Learning' });
   await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
@@ -174,9 +176,28 @@ try {
   await page.locator('nav').getByRole('button', { name: '대시보드', exact: true }).click();
   await page.locator('tr', { hasText: b.name }).getByRole('button', { name: /새 작업/ }).click();
   const stopped = page.getByRole('dialog', { name: '새 작업', exact: true });
-  await stopped.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
-  await stopped.getByRole('button', { name: '세션 시작', exact: true }).click();
-  await expect(stopped.getByRole('alert')).toContainText('cleanupPeriodDays');
+  const project = join(root, 'typed project'); mkdirSync(project);
+  const refusedStart = async () => {
+    await stopped.getByLabel('작업 이름', { exact: true }).fill('Typed work'); await stopped.getByLabel('프로젝트 폴더', { exact: true }).fill(project);
+    await stopped.getByRole('button', { name: '작업 시작', exact: true }).click();
+    await expect(stopped.getByRole('alert')).toContainText('cleanupPeriodDays');
+    await stopped.getByRole('button', { name: '설정에서 값 고르기', exact: true }).click();
+  };
+  await refusedStart();
+  // A project chosen meanwhile opens as chosen, not as the window that was put aside.
+  await page.getByRole('button', { name: '빠른 이동', exact: true }).click(); await page.getByRole('dialog').getByRole('combobox').fill('최근 프로젝트');
+  await page.locator('[data-project]').first().click();
+  await expect(stopped.getByLabel('프로젝트 폴더', { exact: true })).toHaveValue(root); await expect(stopped.getByLabel('작업 이름', { exact: true })).toHaveValue('');
+  await stopped.getByRole('combobox', { name: '계정', exact: true }).selectOption(b.id);
+  await refusedStart();
+  // The window is only put aside, whether the user opens it again or finishes the choice.
+  const entered = async () => {
+    await expect(stopped.getByLabel('작업 이름', { exact: true })).toHaveValue('Typed work'); await expect(stopped.getByLabel('프로젝트 폴더', { exact: true })).toHaveValue(project);
+    await expect(stopped.getByRole('combobox', { name: '계정', exact: true })).toHaveValue(b.id);
+  };
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click(); await page.locator('header').getByRole('button', { name: '새 작업', exact: true }).click();
+  await entered(); await stopped.getByRole('button', { name: '작업 시작', exact: true }).click();
   await stopped.getByRole('button', { name: '설정에서 값 고르기', exact: true }).click();
   const choice = name => resumed.getByRole('group', { name: `${name} · settings.json`, exact: true }), proceed = resumed.getByRole('button', { name: '선택한 내용으로 계속', exact: true });
   await expect(choice('cleanupPeriodDays').getByRole('radio')).toHaveCount(3);
@@ -186,7 +207,9 @@ try {
   await expect(resumed.getByText(/^현재 적용 값: /)).toContainText('모델 opus');
   await choice('outputStyle').getByRole('radio', { name: /^계정마다 지금 값 유지/ }).check();
   await proceed.click();
-  await expect(resumed.getByRole('status').filter({ hasText: '설정을 저장했습니다.' })).toBeFocused();
+  await entered(); await page.screenshot({ path: join(output, 'returned-new-work.png'), animations: 'disabled' });
+  await stopped.getByRole('button', { name: '취소', exact: true }).click();
+  await expect(resumed.getByRole('status').filter({ hasText: '설정을 저장했습니다.' })).toBeVisible();
   await expect(choice('cleanupPeriodDays')).toHaveCount(0);
   await expect(resumed.getByText('이 계정에서만 유지하는 항목: outputStyle', { exact: true })).toBeVisible();
   await work(b); await work(a);

@@ -27,7 +27,7 @@ export function writeTerminalInput(id: string, generation: number, data: string,
       if (end < data.length && /[\uD800-\uDBFF]/.test(data[end - 1])) end--;
       try {
         if (queues.get(id) !== queue && deviceReply) return;
-        if (queues.get(id) !== queue) throw new Error('세션 상태가 변경되어 입력을 모두 전달하지 못했습니다. 터미널 기록을 확인하세요.');
+        if (queues.get(id) !== queue) throw new Error('작업 상태가 변경되어 입력을 모두 전달하지 못했습니다. 터미널 기록을 확인하세요.');
         await window.relay.invoke({ type: 'session.input', id, data: data.slice(offset, end), generation, ...(plainMultiline && { plainMultiline }) });
       } catch (error) {
         if (offset) throw new PartialInputError('입력의 앞부분이 이미 전송됐을 수 있습니다. 터미널 기록을 확인한 뒤 누락된 부분만 다시 입력하세요.');

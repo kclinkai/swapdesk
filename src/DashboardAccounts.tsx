@@ -1,14 +1,14 @@
 import { cachedCollator, formatCompactResetTime, formatFullDateTime, t, displayMessage, useLocale } from './i18n';
-import { memo, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
+import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import type { Account, AppState, Snapshot, TerminalIntegrationStatus, UsageWindow } from '../shared/types';
 import { Icon, ProviderMark } from './icons';
 import { dashboardGroups, defaultFilters, recentAccountWork, terminalAccountSelection } from './dashboard-model';
-import { accountQuotas, pastUsage, quotaLevel, quotaReading, startSummary, useNow, type QuotaDisplayStatus } from './AccountUsage';
+import { accountQuotas, FableHint, LimitHint, pastUsage, quotaLevel, quotaReading, shortLimitsNote, startSummary, useNow, type QuotaDisplayStatus } from './AccountUsage';
 import { useAccountChoiceFocus } from './LaunchAccounts';
 import { useAccountPages } from './AccountPages';
 import { DistinctText, distinctFrom } from './DistinctText';
 import { accountEmail, accountLabels } from '../shared/account-label';
-import { sessionLabel } from './session-label';
+import { sessionDisplayName, sessionLabel } from './session-label';
 import { resetCredits } from '../shared/reset-credits';
 import { scheduleEnableReason } from '../shared/schedule-change';
 import { workStartReason } from '../shared/work-availability';
@@ -94,25 +94,6 @@ function BlockedActionHint({ id, label, reason, children }: { id: string; label:
     onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) hide(); }} onClick={show}>
     {children}<span className="blocked-action-mark" aria-hidden="true"><Icon name="alert"/></span>
     <div ref={tooltip} id={id} className="blocked-action-tooltip" role="tooltip" popover="hint" style={{ positionAnchor: anchor }}>{reason}</div>
-  </span>;
-}
-
-export function FableHint() {
-  const id = useId();
-  const tooltip = useRef<HTMLDivElement>(null);
-  const anchor = `--fable-hint-${id.replace(/[^a-zA-Z0-9_-]/g, '')}`;
-  const tip = t("Fable은 Claude 계정에서 별도로 제공되는 추가 사용량 한도입니다.");
-  const show = () => tooltip.current?.showPopover();
-  const hide = () => tooltip.current?.hidePopover();
-  return <span className="fable-heading">
-    <span>Fable</span>
-    <button type="button" className="fable-hint-btn" aria-label={`Fable · ${t("안내")}`} aria-describedby={id}
-      style={{ anchorName: anchor } as React.CSSProperties}
-      onMouseEnter={show} onMouseLeave={event => { if (document.activeElement !== event.currentTarget) hide(); }}
-      onFocus={show} onBlur={hide} onClick={show}>
-      <Icon name="help"/>
-    </button>
-    <div ref={tooltip} id={id} className="blocked-action-tooltip" role="tooltip" popover="hint" style={{ positionAnchor: anchor } as React.CSSProperties}>{tip}</div>
   </span>;
 }
 
@@ -212,14 +193,14 @@ const fields: { key: 'auth' | 'automation' | 'usage' | 'sort'; label: string; na
   { key: 'sort', label: '정렬', name: '계정 정렬', options: sortLabels },
 ];
 
-export const DashboardAccounts = memo(function DashboardAccounts({ overview, readyOnly: readyOnlyProp, onReadyOnlyChange, pageActive, accounts, active, select, now: explicitNow, busy, details, toggle, login, launch, resume, sessions, cli, busyAccount, managedReason, terminalIntegration }: {
+export const DashboardAccounts = memo(function DashboardAccounts({ overview, readyOnly: readyOnlyProp, onReadyOnlyChange, pageActive, accounts, active, select, now: explicitNow, busy, details, toggle, login, launch, resume, sessions, emptySessions, cli, busyAccount, managedReason, terminalIntegration }: {
   overview?: (readyOnly: boolean, toggleReady: () => void) => React.ReactNode;
   readyOnly?: boolean;
   onReadyOnlyChange?: (value: boolean) => void;
   pageActive?: boolean;
   accounts: Account[]; managedReason?: string; cli?: Snapshot['cli']; busyAccount?: (id: string) => boolean; now?: number; busy: boolean;
   active: AppState['active']; select: (account: Account) => void; terminalIntegration?: TerminalIntegrationStatus;
-  details: (id: string, focusSection?: 'usage' | 'schedule') => void; toggle: (a: Account) => void; login: (a: Account) => void; launch: (a: Account) => void; resume: (a: Account, sessionId: string) => void; sessions: import('../shared/types').ManagedSession[];
+  details: (id: string, focusSection?: 'usage' | 'schedule') => void; toggle: (a: Account) => void; login: (a: Account) => void; launch: (a: Account) => void; resume: (a: Account, sessionId: string) => void; sessions: import('../shared/types').ManagedSession[]; emptySessions?: string[];
 }) {
   useLocale();
   const now = useNow(explicitNow);
@@ -255,9 +236,10 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
   const { groups, count, pager, pagerBelow, scroll } = useAccountPages(sorted, effectiveFilters);
   // Use the full filter result so the columns stay aligned across pages.
   const showFable = sorted.some(group => group.accounts.some(a => a.provider === 'claude'));
+  const shortNote = shortLimitsNote(accounts, now);
   const labels = useMemo(() => accountLabels(accounts, 'provider'), [accounts]);
   const names = useMemo(() => accounts.map(account => account.name), [accounts]);
-  const recentWork = useMemo(() => recentAccountWork(sessions), [sessions]);
+  const recentWork = useMemo(() => recentAccountWork(sessions, emptySessions), [sessions, emptySessions]);
   const timeZone = resolvedDashboardTimeZone();
   const set = (key: keyof typeof filters, value: string) => {
     if (key === 'auth') {
@@ -371,9 +353,11 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
         const nearest = { block: 'nearest', inline: 'nearest', container: 'nearest' } as const;
         event.target.scrollIntoView(nearest);
       }}><table className="quota-table" role="table" aria-label={t("계정 사용량 표")}><colgroup><col className="account-column"/><col className="work-column"/><col className="cli-column"/><col className="credits-column"/><col className="auto-column"/><col className="quota-column"/><col className="quota-column"/>{showFable && <col className="quota-column"/>}</colgroup><thead><tr><th scope="col">{t("계정")}</th><th scope="col">{t("작업")}</th><th scope="col">{t("새 CLI 기본 계정")}</th><th scope="col">{t("리셋권")}</th><th scope="col">{t("자동 개시")}</th><th scope="col" aria-sort={shortOrder}>
-        <button type="button" className="short-order" aria-label={shortSortAction} title={shortSortAction} onClick={() => set('sort', nextShortSort)}>
-          {t("5시간")}<span aria-hidden="true" className={!shortOrder ? 'sort-arrow-idle' : undefined}><Icon name={shortOrder === 'descending' ? 'arrow-down' : shortOrder === 'ascending' ? 'arrow-up' : 'sort'}/></span>
-        </button>
+        <LimitHint label={t("5시간")} tip={shortNote}>
+          <button type="button" className="short-order" aria-label={shortSortAction} title={shortSortAction} onClick={() => set('sort', nextShortSort)}>
+            {t("5시간")}<span aria-hidden="true" className={!shortOrder ? 'sort-arrow-idle' : undefined}><Icon name={shortOrder === 'descending' ? 'arrow-down' : shortOrder === 'ascending' ? 'arrow-up' : 'sort'}/></span>
+          </button>
+        </LimitHint>
       </th><th scope="col" aria-sort={weekOrder}>
         <button type="button" className="weekly-order" aria-label={sortAction} title={sortAction} onClick={() => set('sort', nextSort)}>
           {t("주간")}<span aria-hidden="true" className={!weekOrder ? 'sort-arrow-idle' : undefined}><Icon name={filters.sort === 'reset' ? 'clock' : weekOrder === 'descending' ? 'arrow-down' : weekOrder === 'ascending' ? 'arrow-up' : 'sort'}/></span>
@@ -386,7 +370,7 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
       const connected = !reason, rowBusy = busy || !!busyAccount?.(a.id);
       const selection = terminalAccountSelection(a, active, terminalIntegration), selected = selection === 'selected';
       const { short, weekly, fable, absent, fableOffered, status: quotaStatus } = accountQuotas(a, now);
-      const start = startSummary(a, now);
+      const start = startSummary(a, now, cli);
       const disabledReason = managedReason || displayMessage(scheduleEnableReason(a));
       const unneeded = !!start?.hint && !start.warning;
       const startDescription = [start && `auto-state-${a.id}`, !a.schedule.enabled && disabledReason && !unneeded && `auto-reason-${a.id}`].filter(Boolean).join(' ');
@@ -398,7 +382,7 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
       const workAction = <button className="button small table-new" aria-haspopup="dialog" disabled={rowBusy || !!reason} aria-description={identity} aria-describedby={reason ? `work-reason-${a.id}` : undefined}
         onClick={() => launch(a)}>{t("새 작업")}</button>;
       const workControl = reason ? <BlockedActionHint id={`work-reason-${a.id}`} label={t("새 작업")} reason={reason}>{workAction}</BlockedActionHint> : workAction;
-      const resumeControl = recent && <button key={recent.id} className="button small" disabled={!!managedReason} title={managedReason || `${recent.name} · ${sessionLabel(recent)} · ${recent.cwd} · #${recent.id}`} onClick={() => resume(a, recent.id)}>{t("이어가기")}</button>;
+      const resumeControl = recent && <button key={recent.id} className="button small" disabled={!!managedReason} title={managedReason || `${sessionDisplayName(recent)} · ${sessionLabel(recent)} · ${recent.cwd} · #${recent.id}`} onClick={() => resume(a, recent.id)}>{t("이어가기")}</button>;
       const recentRunning = !!recent && recent.state !== 'stopped' && recent.state !== 'error';
       const autoAction = <button key={String(a.schedule.enabled)} onKeyDown={preventScheduleRepeat} className="toggle" role="switch" aria-label={t("{0} 자동 개시", [identity])} aria-checked={a.schedule.enabled} aria-describedby={startDescription || undefined} disabled={rowBusy || !!managedReason || (!a.schedule.enabled && !!disabledReason)} title={a.schedule.enabled ? t("자동 개시 끄기") : disabledReason || t("리셋 후 자동 개시 켜기")} onClick={event => { if (event.detail <= 1) toggle(a); }}><span/></button>;
         const email = accountEmail(a, accounts);

@@ -87,7 +87,7 @@ try {
     const session = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Owned update work' });
     await page.getByRole('button', { name: /^설정 v/ }).click();
     await expect(panel.getByRole('button', { name: '재시작하여 업데이트', exact: true })).toBeDisabled();
-    await expect(panel.getByText('열린 앱 세션을 종료한 뒤 업데이트하세요.', { exact: false })).toBeVisible();
+    await expect(panel.getByText('앱에서 실행 중인 작업과 로그인을 끝낸 뒤 업데이트하세요.', { exact: false })).toBeVisible();
     await panel.getByRole('button', { name: 'Owned update work 작업 열기', exact: true }).click();
     await expect(page.locator('main')).toContainText('작업 세션');
     await page.getByRole('button', { name: /^설정 v/ }).click();

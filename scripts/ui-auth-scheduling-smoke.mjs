@@ -59,7 +59,7 @@ async function close() {
 async function authenticate(a) { writeFileSync(join(a.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: a.id }); await expect.poll(async () => (await current(a.id)).auth).toBe('connected'); }
 async function uiStart(a) {
   await accountsPage(); await card(a.name).getByRole('button', { name: '새 작업', exact: true }).click();
-  await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root); await page.getByRole('button', { name: '세션 시작', exact: true }).click();
+  await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root); await page.getByRole('button', { name: '작업 시작', exact: true }).click();
   await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea')).toBeAttached();
   const work = (await snapshot()).sessions.at(-1);
   await expect.poll(async () => (await invoke({ type: 'session.buffer', id: work.id })).data.includes('TEST TERMINAL')).toBe(true);
@@ -123,6 +123,15 @@ try {
   await switchOwnedSessions(invoke, target.id); await expect.poll(async () => (await sessionNow(work.id)).accountId).toBe(target.id); await expect.poll(async () => (await sessionNow(work.id)).state).toBe('idle'); await sameTerminal();
   const targetStarts = rows(join(target.directory, '.fixture-session-starts.jsonl')); assert.ok(targetStarts.length); pty.switchStartup = { cols: targetStarts.at(-1).cols, rows: targetStarts.at(-1).rows }; assert.deepEqual(pty.switchStartup, before); assert.deepEqual(await terminalSize(target, work.nativeId), before); assert.equal((await sessionNow(work.id)).nativeId, work.nativeId);
   await stopThroughUI(work.id); await sameTerminal(); await page.screenshot({ animations: 'disabled', path: join(output, 'same-terminal-dimensions.png') });
+  // Signing in from ended work comes back to it, also after a first try that failed.
+  unlinkSync(join(target.directory, '.fixture-auth.json')); await invoke({ type: 'account.refresh', id: target.id });
+  const reconnect = page.getByRole('button', { name: '재접속', exact: true }); await expect(reconnect).toBeDisabled();
+  const loginMode = join(target.directory, '.fixture-login-mode'); writeFileSync(loginMode, 'false-success');
+  await page.locator('.terminal-panel > div:not([hidden])').getByRole('button', { name: '로그인 연결', exact: true }).click();
+  const retryLogin = page.getByRole('button', { name: '다시 로그인', exact: true }); await expect(retryLogin).toBeEnabled(); unlinkSync(loginMode); await retryLogin.click();
+  await expect(page.getByText(`${target.name} 로그인 완료`, { exact: true })).toBeVisible();
+  await expect(page.locator('.session-item.selected')).toHaveAttribute('data-session-id', work.id); await expect(reconnect).toBeEnabled();
+  await page.screenshot({ animations: 'disabled', path: join(output, 'returned-after-login.png') });
 
   const auto = await invoke({ type: 'account.add', provider: 'codex', name: 'H Authloss automation' }), detail = await invoke({ type: 'account.add', provider: 'codex', name: 'H Authloss detail' }), error = await invoke({ type: 'account.add', provider: 'codex', name: 'H Identity error' });
   for (const a of [auto, detail, error]) { await authenticate(a); await schedule(a.id, true); }

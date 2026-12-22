@@ -111,7 +111,7 @@ async function startWork(a) {
   const deadline = Date.now() + 30000; let session;
   while (!session) {
     try { session = await invoke({ type: 'session.start', id: a.id, cwd: root, name: 'Owned G conversation' }); }
-    catch (error) { if (!error.message.includes('세션 준비 또는 계정 작업이 진행 중입니다. 잠시 기다려 주세요.') || Date.now() > deadline) throw error; await delay(100); }
+    catch (error) { if (!error.message.includes('작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.') || Date.now() > deadline) throw error; await delay(100); }
   }
   await expect.poll(async () => (await invoke({ type: 'session.buffer', id: session.id })).data.includes('TEST TERMINAL')).toBe(true);
   await sendOwnedInput(invoke, session.id, 'synthetic completed turn\r');
@@ -201,7 +201,7 @@ try {
     await delay(2100); await release(); assert.equal((await resume).status, 'complete'); await expect.poll(async () => (await sessionNow(session.id)).state).toBe('idle'); await invoke({ type: 'session.stop', id: session.id }); const current = await sessionNow(session.id); assert.equal(current.nativeId, session.nativeId); assert.equal(realpathSync(current.transcript), realpathSync(source)); assert.equal(await digest(current.transcript, statSync(source).size), await digest(source)); assert.deepEqual(readFileSync(privateGoalPath), privateGoalBytes); const goal = new DatabaseSync(join(sharedCodexRoot, 'goals_1.sqlite'), { readOnly: true }); try { const saved = goal.prepare('SELECT status,tokens_used,time_used_seconds FROM thread_goals WHERE thread_id=?').get(session.nativeId); assert.equal(saved.status, 'paused'); assert.equal(saved.tokens_used, 23456); assert.equal(saved.time_used_seconds, 345); assert.equal(goal.prepare('SELECT count(*) n FROM thread_goal_continuation_deferrals WHERE thread_id=?').get(session.nativeId).n, 1); } finally { goal.close(); }
   }
   await page.locator('nav').getByRole('button', { name: /작업 세션/ }).click(); await page.locator('.session-list button').filter({ has: page.getByText(session.name, { exact: true }) }).click(); await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea')).toBeAttached();
-  await invoke((await prepareAccountRemoval(await snapshot(), a.id)).command); await expect(page.getByRole('button', { name: '새 작업 시작', exact: true })).toBeVisible(); await expect(page.getByText('목록에서 작업을 선택해 주세요.', { exact: true })).toBeVisible(); assert.match(await rejected({ type: 'session.buffer', id: session.id }), /세션/); await overview(); await expect(page.getByRole('row', { name: 'Retained candidate Codex', exact: true })).toHaveCount(0); assert.ok(existsSync(a.directory));
+  await invoke((await prepareAccountRemoval(await snapshot(), a.id)).command); await expect(page.getByRole('button', { name: '새 작업 시작', exact: true })).toBeVisible(); await expect(page.getByText('목록에서 작업을 선택해 주세요.', { exact: true })).toBeVisible(); assert.match(await rejected({ type: 'session.buffer', id: session.id }), /작업을 찾을 수 없/); await overview(); await expect(page.getByRole('row', { name: 'Retained candidate Codex', exact: true })).toHaveCount(0); assert.ok(existsSync(a.directory));
   const claude = (await snapshot()).accounts.find(account => account.provider === 'claude'), claudeTarget = await invoke({ type: 'account.add', provider: 'claude', name: 'G Claude target' });
   for (const account of [claude, claudeTarget]) { writeFileSync(join(account.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: account.id }); }
   const claudeWork = await invoke({ type: 'session.start', id: claude.id, cwd: root, name: 'Large Claude UI' });
@@ -247,7 +247,7 @@ try {
       const error = await rejected({ type: 'session.restart', id: work.id });
       assert.deepEqual(startsBytes(), startsBefore);
       const message = error.split('\n', 1)[0].replace(/^Error invoking remote method 'relay:command': Error: /, '');
-      if (message === '세션 준비 또는 계정 작업이 진행 중입니다. 잠시 기다려 주세요.') { busyRefusals++; return false; }
+      if (message === '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.') { busyRefusals++; return false; }
       restartError = error; return true;
     }, { timeout: 5000 }).toBe(true);
     assert.match(restartError, /계정 전환이 끝나지 않았습니다\. 작업 전환 기록에서 이어갈 계정을 고르세요\./);

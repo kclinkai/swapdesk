@@ -1,0 +1,108 @@
+{
+ "requests are missing after a conversation went back to an earlier request": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:02.000Z:3000:0:300:0", 2000, "gpt-6.1-sol", 2000, 200]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 1717,
+    "reader": 1,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [3000, 0, 300, 0],
+     "checkpointAt": 2000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001_01a29b30-eaa0-7000-8000-000000000004.jsonl": {
+    "offset": 1856,
+    "reader": 1,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "inheritedBefore": 4000,
+     "model": "gpt-6.1-sol",
+     "cwd": "/owned/project",
+     "totals": [3100, 0, 310, 0],
+     "checkpointAt": 6000,
+     "partial": true,
+     "loss": true,
+     "gap": [3100, 0, 310, 0],
+     "gapAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001_01a29b30-f658-7000-8000-000000000005.jsonl": {
+    "offset": 1734,
+    "reader": 1,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [1500, 0, 150, 0],
+     "checkpointAt": 7200
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [3000, 0, 300, 0],
+    "checkpointAt": 2000,
+    "partial": false
+   }
+  },
+  "loss": true
+ },
+ "requests are missing from before a conversation went back to an earlier request": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.000Z:2500:0:250:0", 5000, "gpt-6.1-sol", 1500, 150],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:06.000Z:3100:0:310:0", 6000, "gpt-6.1-sol", 600, 60]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 1717,
+    "reader": 1,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [3000, 0, 300, 0],
+     "checkpointAt": 2000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001_01a29b30-eaa0-7000-8000-000000000004.jsonl": {
+    "offset": 1856,
+    "reader": 1,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "inheritedBefore": 4000,
+     "model": "gpt-6.1-sol",
+     "inheritedTotals": [1000, 0, 100, 0],
+     "totals": [3100, 0, 310, 0],
+     "inheritedAt": 4000,
+     "checkpointAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001_01a29b30-f658-7000-8000-000000000005.jsonl": {
+    "offset": 1734,
+    "reader": 1,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [1500, 0, 150, 0],
+     "checkpointAt": 7200
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [3100, 0, 310, 0],
+    "checkpointAt": 6000,
+    "partial": false
+   }
+  },
+  "loss": false
+ }
+}

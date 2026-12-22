@@ -26,7 +26,7 @@ export function directoryVolumeIdentity(root: DirectoryIdentity, binary = defaul
     verifyDirectory(root);
     return volumeIdentitySchema.parse(volume);
   }
-  const result = spawnSync(binary, ['identity', root.path, root.dev, root.ino], { encoding: 'utf8', timeout: 30_000, maxBuffer: 128 * 1024 });
+  const result = spawnSync(binary, ['identity', root.path, root.dev, root.ino], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30_000, maxBuffer: 128 * 1024 });
   if (result.error || result.status !== 0) throw unidentified(root, result.error ?? new Error(result.stderr));
   const identity = z.object({ ok: z.literal(true), volume: volumeIdentitySchema }).strict().parse(JSON.parse(result.stdout));
   verifyDirectory(root); return identity.volume;

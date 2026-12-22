@@ -6,7 +6,8 @@ import { historySelection, type HistoryResolutions } from './codex-history';
 import { assertPublicationHistory, assertResumeFiles, directoryIdentity, fileReferenceExtends, matchingFilePrefixes, prepareFilePublication, unchangedSnapshot, verifyDirectory, type FileReference } from './file-publication';
 import { assertConversationJobs, beforeConversationMutation, directConversationJob } from './conversation-job-records';
 import { codexArguments } from './codex-arguments';
-import { codexRolloutLookup, physicalRolloutId, readCodexRolloutReference, verifyCodexRolloutHeader, type CodexHistoryBase, type CodexHeaderReference, type CodexExecution } from './codex-rollout';
+import { resumedRolloutCopy, savedRolloutCopy } from './codex-state';
+import { codexRolloutLookup, physicalRolloutId, readCodexRolloutReference, rolloutCopyId, verifyCodexRolloutHeader, type CodexHistoryBase, type CodexHeaderReference, type CodexExecution } from './codex-rollout';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // A requested ID can require preservation even when it is not the resumed
@@ -63,7 +64,8 @@ type ResumeContext = {
 
 export function prepareCodexResume(home: string, account: Pick<Account, 'provider' | 'directory'>, accounts: Pick<Account, 'provider' | 'directory'>[], args: string[], dryRun = false, goalResolution?: GoalResolution, historyResolutions: HistoryResolutions = {}, entry?: string, lookupScope: 'global' | 'owned' = 'global', context: ResumeContext = {}) {
   if (account.provider !== 'codex') return null;
-  const id = codexResumeId(args); if (!id) return null;
+  const requested = codexResumeId(args); if (!requested) return null;
+  const id: string = requested;
   assertCodexGoalStorage(account.directory, args);
   assertConversationJobs(account.directory, id);
   const registered = [...new Set([account.directory, ...accounts.filter(a => a.provider === 'codex').map(a => a.directory)].map(p => resolve(p)))];
@@ -88,21 +90,27 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
   const lookup = () => {
     const profiles = roots.map(root => {
       verifyDirectory(root);
-      return { root, find: codexRolloutLookup(root.requested, compared) };
+      return { root, files: codexRolloutLookup(root.requested, compared) };
     });
-    return (rolloutId: string, physical: boolean) => profiles.flatMap(({ root, find }) => {
+    const find = (rolloutId: string, physical: boolean) => profiles.flatMap(({ root, files: { find } }) => {
       const profile = root.requested;
       const paths = find(rolloutId, true);
       // The saved binding identifies a file by its header, which can have a
       // different UUID from the physical rollout filename.
       if (!physical && aliases.size) {
         const all = new Set(paths);
-        for (const path of aliases.get(profile) ?? []) all.add(path);
-        for (const key of physicalIds) for (const path of find(key, true)) all.add(path);
+        for (const path of aliases.get(profile) ?? []) if (rolloutCopyId(path, id) === rolloutId) all.add(path);
+        for (const key of physicalIds) for (const path of find(key, true)) if (rolloutCopyId(path, id) === rolloutId) all.add(path);
         return [...all].map(path => ({ path, profile }));
       }
       return paths.map(path => ({ path, profile }));
     });
+    // This account opens the file that its own Codex saved, whatever the other accounts hold.
+    const resumed = () => {
+      const copy = profiles.map(({ root, files }) => resumedRolloutCopy(root.requested, files, id)).filter(copy => copy !== id).sort().at(-1);
+      return copy ? savedRolloutCopy(target, id) ?? copy : id;
+    };
+    return { find, resumed };
   };
   const initial = lookup();
   const selection = historySelection(home, id);
@@ -117,14 +125,14 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
       verifyDirectory(root);
       assertConversationJobs(root.requested, rolloutId);
     }
-    const paths = initial(rolloutId, physical);
+    const conversation = physical ? rolloutId : id, paths = initial.find(rolloutId, physical);
     const eligible = ({ path, profile }: { path: string; profile: string }) =>
       physical || profile === target || !inside(join(profile, 'archived_sessions'), path);
     if (!paths.some(eligible)) {
       if (physical) throw new Error(`대화가 참조하는 원본 기록 ${rolloutId}을 찾을 수 없습니다. 원본 계정 폴더를 복원하거나 SwapDesk에 연결하세요.`);
       return null;
     }
-    const records = paths.map(({ path, profile }) => readRollout(path, profile, rolloutId, physical, recover,
+    const records = paths.map(({ path, profile }) => readRollout(path, profile, conversation, physical, recover,
       !physical && bound && path === resolve(bound.path) && profile === resolve(bound.profile) ? bound.execution : undefined));
     records.sort((a, b) => b.size - a.size);
     const targetRecords = records.filter(record => record.profile === target);
@@ -136,7 +144,7 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
       const archive = targetRecords.find(record => record.snapshot.relative.startsWith('archived_sessions/'));
       if (targetRecords.length !== 2 || !active || !archive || !physicalRolloutId(active.path)
         || physicalRolloutId(active.path) !== physicalRolloutId(archive.path) || !fileReferenceExtends(active.snapshot, archive.snapshot)
-        || historyResolutions[rolloutId]?.replaceDivergent) throw new Error('선택 계정에 같은 ID의 대화 파일이 여러 개 있습니다. 원본을 보존하기 위해 재개를 중단했습니다.');
+        || historyResolutions[conversation]?.replaceDivergent) throw new Error('선택 계정에 같은 ID의 대화 파일이 여러 개 있습니다. 원본을 보존하기 위해 재개를 중단했습니다.');
       previous = active;
     }
     // An archive outside the destination can prove that a branch is stale,
@@ -151,12 +159,12 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
       unmatched = unmatched.filter(record => !prefixes.has(record.snapshot));
     }
     if (unmatched.length) throw new Error(`다른 저장소의 보관 대화에 현재 기록에 없는 내용이 있습니다. 원래 Codex 프로필에서 대화를 보관 해제한 뒤 다시 시도하세요. 보관 파일: ${unmatched[0].path}`);
-    const compatible = selection.select(rolloutId, candidates, previous, historyResolutions[rolloutId]), newest = compatible[0];
+    const compatible = selection.select(conversation, candidates, previous, historyResolutions[conversation]), newest = compatible[0];
     const destination = previous?.path ?? join(account.directory, relative(newest.profile, newest.path));
     destinationInside(account, destination);
     return { lookupId: rolloutId, physical, records, compatible, newest, previous, destination };
   }
-  const root = prepare(id); if (!root) return null;
+  const root = prepare(bound ? rolloutCopyId(bound.path, id) : initial.resumed()); if (!root) return null;
   if (bound) {
     const pinned = root.records.find(record => record.path === resolve(bound.path) && record.profile === resolve(bound.profile));
     if (!pinned || !root.compatible.includes(pinned)) throw new Error('저장된 원본 대화와 현재 기록이 일치하지 않습니다.');
@@ -184,7 +192,7 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
       const owned = published.get(plan.lookupId);
       const expected = new Set(plan.records.map(record => canonical(record.snapshot)));
       if (owned) expected.add(canonical(owned));
-      const current = new Set(currentPaths(plan.lookupId, plan.physical).map(({ path, profile }) => join(rootsByPath.get(profile)!.path, relative(profile, path))));
+      const current = new Set(currentPaths.find(plan.lookupId, plan.physical).map(({ path, profile }) => join(rootsByPath.get(profile)!.path, relative(profile, path))));
       if (owned && physicalRolloutId(owned.relative) !== plan.lookupId) current.add(canonical(owned));
       if (current.size !== expected.size || [...current].some(path => !expected.has(path))) throw new Error('대화의 원본 파일 목록이 준비 중 변경됐습니다. 기존 CLI를 종료한 뒤 다시 실행하세요.');
       for (const record of plan.records) {

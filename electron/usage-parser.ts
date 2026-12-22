@@ -30,7 +30,8 @@ const time = (value: unknown) => {
   return Number.isFinite(at)&&at>=0?at:null;
 };
 // Returns the row's own request. A request that a fork only copied from its source goes to copies.
-export function parseUsage(provider: Provider, raw: unknown, state: ParserState, coverage?: {totals:number[];checkpointAt:number}, copies?: RecordedUsage[]): RecordedUsage | null {
+// A file that continues its conversation has a rollout ID of its own, and older turns were copied into it.
+export function parseUsage(provider: Provider, raw: unknown, state: ParserState, coverage?: {totals:number[];checkpointAt:number}, copies?: RecordedUsage[], rollout?: string): RecordedUsage | null {
   const row=object(raw); if(!row)return null;
   if(provider==='claude') {
     const native=text(row.sessionId); if(native&&native!==state.nativeId)state.nativeId=nativeKey(native);
@@ -56,7 +57,7 @@ export function parseUsage(provider: Provider, raw: unknown, state: ParserState,
   const payload=object(row.payload);
   if(!payload){if(row.type==='turn_context')skipUsage(provider,state);return null;}
   const turn=text(payload.turn_id);
-  if(turn&&state.nativeId){if(predates(turn,state.nativeId))state.copied=true;else delete state.copied;}
+  if(turn&&state.nativeId){if(predates(turn,rollout??state.nativeId))state.copied=true;else delete state.copied;}
   if(row.type==='session_meta') {
     const id=text(payload.id),native=id&&nativeKey(id),cwd=text(payload.cwd,4096);
     // Forks and subagents can copy their source's rows, including its header.

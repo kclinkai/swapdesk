@@ -4,6 +4,9 @@ const malformed = () => new Error('Claude 대화 기록의 형식이 올바르�
 const incomplete = () => new Error('Claude 대화 기록이 작성 중이거나 완전하지 않습니다. 기존 CLI를 종료한 뒤 다시 실행하세요.');
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** The whole file was read and holds no message. */
+export class EmptyClaudeConversation extends Error {}
+
 type Context = { kind: 'object' | 'array'; phase: 'keyOrEnd' | 'key' | 'colon' | 'valueOrEnd' | 'value' | 'commaOrEnd'; root: boolean; key: string };
 type Field = 'key' | 'type' | 'sessionId' | null;
 type NumberPhase = 'sign' | 'zero' | 'integer' | 'fractionStart' | 'fraction' | 'exponentStart' | 'exponentSign' | 'exponent';
@@ -126,8 +129,8 @@ export class ClaudeJsonlScanner {
     catch { throw new Error('Claude 대화 기록의 UTF-8 인코딩이 올바르지 않습니다. 원본은 변경하지 않았습니다.'); }
     if (!this.ended || this.token || this.contexts.length || this.root !== 'value') throw incomplete();
     if (!this.requireConversation || this.found) return;
-    throw new Error(this.messages ? 'Claude 대화 기록에서 해당 세션을 확인하지 못했습니다.'
-      : '아직 메시지를 보내지 않아 이어갈 대화가 없습니다. 첫 메시지를 보낸 뒤 다시 시도하거나 새 작업에서 계정을 골라 시작하세요.');
+    if (this.messages) throw new Error('Claude 대화 기록에서 해당 세션을 확인하지 못했습니다.');
+    throw new EmptyClaudeConversation('아직 메시지를 보내지 않아 이어갈 대화가 없습니다. 첫 메시지를 보낸 뒤 다시 시도하거나 새 작업에서 계정을 골라 시작하세요.');
   }
 
   private startString(field: Field, capture: boolean) { this.token = 'string'; this.field = field; this.string.start(capture); }

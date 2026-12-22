@@ -160,7 +160,7 @@ export function TerminalLoader({ describedBy, ...props }: Omit<ComponentProps<Vi
   }
   return <div ref={panel} tabIndex={-1} role="group" aria-label={t("CLI 터미널")} aria-describedby={describedBy}>
     {typeof Terminal !== 'string' ? <Terminal {...props} takeInput={takeInput} resumeFocus={resumeFocus}/> :
-      Terminal === 'unavailable' ? <div className="terminal-error" role="alert">{t("터미널 화면을 다시 불러오지 못했습니다. 앱을 다시 열면 실행 중인 세션이 끊길 수 있습니다. 작업을 저장하고 세션을 마친 뒤 앱을 다시 열어 주세요.")}</div> :
+      Terminal === 'unavailable' ? <div className="terminal-error" role="alert">{t("터미널 화면을 다시 불러오지 못했습니다. 앱을 다시 열면 실행 중인 작업이 끊길 수 있습니다. 변경 내용을 저장하고 작업을 마친 뒤 앱을 다시 열어 주세요.")}</div> :
       Terminal === 'failed' ? <div className="terminal-error" role="alert"><p>{t("터미널 화면을 불러오지 못했습니다.")}</p>
         <button type="button" className="button small" onClick={retry}>{t("다시 불러오기")}</button></div> :
         <div className="quiet-empty terminal-loading" role="status" aria-live="polite"><Icon name="refresh"/><span>{t("터미널을 여는 중입니다.")}</span></div>}

@@ -231,7 +231,7 @@ async function restart(value) {
     const deadline = Date.now() + 20000;
     while (true) {
       try { await invoke({ type: 'session.restart', id: value.session.id }); break; }
-      catch (error) { if (!/작업.*진행 중|세션 준비/.test(error.message) || Date.now() >= deadline) throw error; await delay(100); }
+      catch (error) { if (!/작업.*진행 중/.test(error.message) || Date.now() >= deadline) throw error; await delay(100); }
     }
   });
 }
@@ -241,7 +241,7 @@ async function switchAccount(account) {
     try { await switchOwnedSessions(invoke, account.id); return; }
     catch (error) {
       const message = error.message.replace(/^page\.evaluate: Error: /, '').replace(/^Error invoking remote method 'relay:command': Error: /, '');
-      if ((message !== '작업 상태가 변경되었습니다. 전환 영향을 다시 확인하세요.' && !/작업 완료를 확인하지 못했습니다|작업.*진행 중|세션 준비/.test(error.message)) || Date.now() >= deadline) throw error;
+      if ((message !== '작업 상태가 변경되었습니다. 전환 영향을 다시 확인하세요.' && !/작업 완료를 확인하지 못했습니다|작업.*진행 중/.test(error.message)) || Date.now() >= deadline) throw error;
       await delay(100);
     }
   }

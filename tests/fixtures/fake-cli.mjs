@@ -5,6 +5,7 @@ import { join, basename } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
 const args = process.argv.slice(2);
 if (args.includes('--version')) { console.log('2.1.354 (SwapDesk test CLI)'); process.exit(0); }
 // Capability probes must be read-only and work before profile initialization.
@@ -162,8 +163,12 @@ if (args[0] === 'app-server') {
     file = resume;
     nativeId = readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).find(row => row.sessionId)?.sessionId;
   } else if (resume) {
-    const name = readdirSync(root).find(name => name.includes(resume));
-    if (name) file = join(root, name);
+    // The official Codex opens the file saved in its database, and the newest one without that record.
+    const state = join(home, 'state_5.sqlite'), db = !claude && existsSync(state) ? new DatabaseSync(state, { readOnly: true }) : undefined;
+    const saved = db?.prepare('SELECT rollout_path FROM threads WHERE id=?').get(resume)?.rollout_path; db?.close();
+    const name = readdirSync(root).filter(name => name.includes(resume)).sort().at(-1);
+    if (saved && existsSync(saved)) file = saved;
+    else if (name) file = join(root, name);
   }
   const holder = claude && resume && jobs().find(record => record.sessionId === nativeId);
   if (holder) { console.error(`That session is running in the background (${holder.jobId}).`); process.exit(1); }
@@ -174,7 +179,7 @@ if (args[0] === 'app-server') {
   const begin = () => {
     if (existsSync(file)) return;
     if (original && existsSync(original)) writeFileSync(file, readFileSync(original, 'utf8').split('\n').filter(line => line && !line.includes('"continued-in"')).map(line => JSON.stringify({ ...JSON.parse(line), sessionId: nativeId }) + '\n').join(''));
-    else event(claude ? { type: 'system', subtype: 'fixture_init', sessionId: nativeId } : { type: 'session_meta', payload: { id: nativeId, cwd: process.cwd(), source: 'cli', originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? 'codex_cli_rs', base_instructions: mode === 'long' ? '가'.repeat(24000) : '' } });
+    else event(claude ? { type: 'system', subtype: 'fixture_init', sessionId: nativeId } : { type: 'session_meta', payload: { id: nativeId, cwd: process.cwd(), source: 'cli', history_mode: 'paginated', originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? 'codex_cli_rs', base_instructions: mode === 'long' ? '가'.repeat(24000) : '' } });
   };
   // The official Claude creates the file with the first request.
   if (mode !== 'unsaved') begin();
@@ -227,8 +232,19 @@ if (args[0] === 'app-server') {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   }
-  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '', stashed = '', sent = '';
+  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '', stashed = '', sent = '', escaped = 0;
   process.stdin.on('data', buffer => {
+    // The official Codex lists earlier requests after a second Esc. Enter puts one back into the editor and continues in another file.
+    escaped = !claude && !input && buffer.toString() === '\x1b' ? escaped + 1 : escaped > 1 && buffer.toString() === '\r' ? -1 : 0;
+    if (escaped > 1) { frame(true); return; }
+    if (escaped < 0) {
+      const base = { thread_id: file.match(/([0-9a-f-]{36})\.jsonl$/)[1], end_ordinal_exclusive: 1, end_byte_offset: readFileSync(file).indexOf(10) + 1 };
+      const header = JSON.parse(readFileSync(file, 'utf8').split('\n', 1)[0]).payload;
+      const time = Date.now().toString(16).padStart(12, '0');
+      file = join(root, `rollout-${nativeId}_${time.slice(0, 8)}-${time.slice(8)}-7000-8000-${randomUUID().slice(-12)}.jsonl`);
+      event({ type: 'session_meta', payload: { ...header, history_base: base } });
+      input = sent; frame(false); console.log('\r\nCONVERSATION REVERTED'); return;
+    }
     if (claude && !input && !job && buffer.toString() === '\x1b[D') { background(); console.log('\r\nMOVED TO THE BACKGROUND'); return; }
     // In an empty editor ↑ recalls the last request, Codex ignores Tab, and Claude turns its suggestion into a draft.
     if (!input && !answer && ['\x1b[A', '\t'].includes(buffer.toString())) { input = buffer.toString() === '\t' ? claude ? 'suggested request' : '' : sent; process.stdout.write(input); return; }

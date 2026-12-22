@@ -46,7 +46,7 @@ import { usageStatus } from '../shared/usage-status';
 import { timeSchema, parseProviderIdentity, parseProviderUsage } from './state-schema';
 import { StateFileBusyError, StatePublicationError } from './state-file';
 import { systemErrorMessage } from './system-error';
-import { publicWorkName } from './work-name';
+import { publicWorkName } from '../shared/work-name';
 import type { DirectoryIdentity } from './file-publication';
 import type { NativeRunner } from './conversation-jobs';
 import { TERMINAL_MIN_DIMENSION, TERMINAL_MAX_DIMENSION } from '../shared/terminal-size';
@@ -440,7 +440,7 @@ export class Controller {
       portableRoots: rawSeparation.portableRoots.map(root => ({ ...root })),
       ...(rawSeparation.warnings ? { warnings: rawSeparation.warnings.map(warning => ({ ...warning })) } : {}),
     };
-    const externalWork = this.externalSessions.work, waitingSessions = this.sessions.waitingSessions();
+    const externalWork = this.externalSessions.work, waitingSessions = this.sessions.waitingSessions(), emptySessions = this.sessions.emptySessions();
     return {
       updates, storageCapacity: this.store.capacity(), storageError: this.store.storageError ?? (this.unsavedUsage?.saved === this.store.saved ? this.unsavedUsage.message : undefined),
       refreshingAccountIds: [...this.refreshFlights.keys()], refreshProgress: this.refreshProgress && { ...this.refreshProgress },
@@ -451,6 +451,7 @@ export class Controller {
       terminalAccessibilitySupported: this.host.terminalAccessibilitySupported?.() ?? false,
       ...(this.analytics?.converting ? { convertingUsage: true as const } : {}),
       ...(waitingSessions.length ? { waitingSessions } : {}),
+      ...(emptySessions.length ? { emptySessions } : {}),
       ...(this.backgroundWork ? { backgroundWork: this.backgroundWork } : {}),
       ...(externalWork.length ? { externalWork: externalWork.map(item => ({ ...item })) } : {}),
     };
@@ -790,7 +791,7 @@ export class Controller {
     this.startLauncherDaemon();
     void this.launcherDaemon?.prewarmWork().catch(() => {});
     for (const session of this.store.activityCandidates()) if (pendingLogin(session)) void this.finishLogin(session).catch(() => {});
-    void this.background('work-names', '이전 작업의 이름을 저장하지 못했습니다.', () => this.sessions.nameSavedWork());
+    void this.background('work-names', '이전 작업의 이름을 저장하지 못했습니다.', () => this.sessions.checkSavedWork());
   }
   private startLauncherDaemon() {
     if (this.closing || this.launcherDaemon || this.isSeparated() || !this.store.writable) return;
@@ -1388,7 +1389,7 @@ export class Controller {
   }
   private async executeCommand(raw: unknown, knownSessions?: unknown): Promise<unknown> {
     const requested = sessionCacheId.safeParse(knownSessions);
-    if (!requested.success) throw new OperationError('invalid', '세션 목록을 다시 확인하세요.');
+    if (!requested.success) throw new OperationError('invalid', '작업 목록을 다시 확인하세요.');
     const reuse = requested.data;
     const result = commandSchema.safeParse(raw);
     if (!result.success) throw new OperationError('invalid', `요청 형식을 확인하세요 (${result.error.issues[0]?.path.join('.') || 'command'}).`);
@@ -1731,7 +1732,7 @@ export class Controller {
     }
     if (command.type === 'session.removeMany') {
       this.sessions.removeMany(command.ids, session => {
-        if (this.locks.has(session.accountId) || this.preparing.has(session.accountId) || this.providerLocks.has(session.provider)) throw new OperationError('conflict', '세션 준비 또는 계정 작업이 진행 중입니다. 잠시 기다려 주세요.', true);
+        if (this.locks.has(session.accountId) || this.preparing.has(session.accountId) || this.providerLocks.has(session.provider)) throw new OperationError('conflict', '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.', true);
       });
       return this.snapshot(reuse);
     }
@@ -1743,7 +1744,7 @@ export class Controller {
       return null;
     }
     if (command.type.startsWith('session.')) {
-      if (!('id' in command) || !command.id) throw new Error('세션 ID가 필요합니다.');
+      if (!('id' in command) || !command.id) throw new Error('작업 ID가 필요합니다.');
       if (command.type === 'session.start') {
         const dimensions = command.cols !== undefined && command.rows !== undefined ? { cols: command.cols, rows: command.rows } : undefined;
         const project = sessionProjectDirectory(command.cwd, false, queuedProject);
@@ -1756,7 +1757,7 @@ export class Controller {
       if (command.type === 'session.relocate') { this.sessions.relocate(command.id, command.cwd); return this.snapshot(reuse); }
       if (command.type === 'session.remove') { this.sessions.remove(command.id); return this.snapshot(reuse); }
       if (command.type === 'session.input') {
-        if (!await this.sessions.input(command.id, command.data, command.generation, command.plainMultiline)) throw new OperationError('conflict', '세션 상태가 변경되어 입력을 모두 전달하지 못했습니다. 터미널 기록을 확인하세요.');
+        if (!await this.sessions.input(command.id, command.data, command.generation, command.plainMultiline)) throw new OperationError('conflict', '작업 상태가 변경되어 입력을 모두 전달하지 못했습니다. 터미널 기록을 확인하세요.');
         return null;
       }
       if (command.type === 'session.loginCode') { this.sessions.submitLoginCode(command.id, command.code, command.generation); return null; }
@@ -2054,7 +2055,7 @@ export class Controller {
   private async withSwitchTarget<T>(account: Account, task: (prepare: () => Promise<void>) => Promise<T>, mode?: 'recovery'): Promise<T> {
     const provider = account.provider, directory = account.directory;
     const reads: Promise<void>[] = [];
-    const busy = () => new OperationError('conflict', '같은 서비스의 계정 작업 또는 세션 준비가 진행 중입니다. 잠시 기다려 주세요.', true);
+    const busy = () => new OperationError('conflict', '같은 서비스의 계정 처리 또는 작업 준비가 진행 중입니다. 잠시 기다려 주세요.', true);
     const loggingIn = () => this.store.state.sessions.some(session => session.provider === provider && session.kind === 'login' &&
       (this.sessions.terminals.has(session.id) || session.loginState === 'checking' || session.loginState === 'waiting'));
     if (this.providerLocks.has(provider) || [...this.preparing.values()].includes(provider) || loggingIn()) throw busy();
@@ -2206,7 +2207,7 @@ export class Controller {
   private async prepareSession<T>(id: string, work: boolean, start: (account: Account, settingsRevision?: number) => T | Promise<T>) {
     const account = this.account(id);
     const { provider, directory } = account;
-    if (this.locks.has(id) || this.refreshFlights.has(id) || this.scheduler.isRunning(id) || this.providerLocks.has(account.provider)) throw new OperationError('conflict', '세션 준비 또는 계정 작업이 진행 중입니다. 잠시 기다려 주세요.', true);
+    if (this.locks.has(id) || this.refreshFlights.has(id) || this.scheduler.isRunning(id) || this.providerLocks.has(account.provider)) throw new OperationError('conflict', '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.', true);
     if (work) assertWorkAllowed(account);
     else if (!account.owned) throw new OperationError('auth', '기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.');
     this.locks.add(id); this.preparing.set(id, account.provider);

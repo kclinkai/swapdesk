@@ -1077,7 +1077,7 @@ for (const publication of ['failed', 'saved', 'published-warning'] as const) tes
     assert.equal(c.store.state.accounts[0], a); assert.equal(c.store.state.sessions[0], s); assert.deepEqual(await c.invoke({ type: 'session.buffer', id: s.id }), buffer);
   } else {
     assert.equal(c.store.state.accounts.length, 0); assert.equal(c.store.state.sessions.length, 0);
-    await assert.rejects(c.invoke({ type: 'session.buffer', id: s.id }), /세션/);
+    await assert.rejects(c.invoke({ type: 'session.buffer', id: s.id }), /작업을 찾을 수 없/);
     for (const key of ['buffers', 'sequences', 'generations', 'activities', 'discoveries', 'executions', 'restarting', 'switching', 'stopping']) assert.equal((c.sessions as any)[key].has(s.id), false, key);
     assert.equal(readStoredState(c.store.directory).sessions.length, 0); assert.ok(existsSync(a.directory));
   }
@@ -1858,7 +1858,7 @@ function switchFixture(t: TestContext, provider: Account['provider']) {
   const say = async (id: string, text: string) => {
     const current = () => c.sessions.get(id);
     c.sessions.input(id, `${text}\r`);
-    await waitFor(() => current().state === 'idle' && !!current().transcript && readFileSync(current().transcript!, 'utf8').includes(text));
+    await waitFor(() => !!c.sessions['activities'].get(id)?.safe && !!current().transcript && readFileSync(current().transcript!, 'utf8').includes(text));
   };
   const start = async (name: string) => {
     const { id } = await c.invoke({ type: 'session.start', id: a.id, cwd: project, name }) as ManagedSession;
@@ -2551,7 +2551,7 @@ test('manual reset update/remove, session rename, and per-provider terminal.nati
   const renamed = unwrapCommandResult(renameCmd, { ok: true, value: await c.invoke(renameCmd) });
   assert.equal(renamed.sessions.find(s => s.id === work.id)?.name, 'Focused session');
   assert.equal(readStoredState(c.dataDirectory).sessions.find(s => s.id === work.id)?.name, 'Focused session');
-  await assert.rejects(c.invoke({ type: 'session.rename', id: login.id, name: 'Not work' }), /작업 세션/);
+  await assert.rejects(c.invoke({ type: 'session.rename', id: login.id, name: 'Not work' }), /작업만 이름을/);
   assert.equal(commandSchema.safeParse({ type: 'session.rename', id: work.id, name: '   ' }).success, false);
 
   // terminal.native with optional provider

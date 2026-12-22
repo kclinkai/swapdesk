@@ -151,7 +151,7 @@ export function Onboarding({ state, now: explicitNow, session, accountId, busy, 
       {displayMessage(account.authError) && <p className="inline-error" role="status">{displayMessage(account.authError)}</p>}
     </> : <>
       <div className="onboarding-caption">
-        {!accessReason && <p>{t("프로젝트 폴더를 선택한 뒤 ‘세션 시작’을 누르세요.")}</p>}
+        {!accessReason && <p>{t("프로젝트 폴더를 선택한 뒤 ‘작업 시작’을 누르세요.")}</p>}
         {(refreshing || !account.usage.error && (checked || account.usage.updatedAt != null)) &&
           <p className="form-help" role="status">{refreshing ? t("사용량을 확인하고 있습니다.") : account.usage.updatedAt == null
             ? t("사용량을 아직 확인하지 못했습니다. 새로고침으로 조회하세요.")
@@ -165,6 +165,7 @@ export function Onboarding({ state, now: explicitNow, session, accountId, busy, 
           onKeyDown={e => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); }} onClick={() => void run(refresh)}>{t("사용량 확인")}</Button>
         <Button type="button" primary icon="folder" disabled={disabled || !!accessReason} title={accessReason ? displayMessage(accessReason) : undefined} onClick={() => launch(account.id)}>{t("프로젝트 선택하고 작업 시작")}</Button>
       </div>
+      {!accessReason && <p className="form-help">{t("예전 대화를 이어가려면 그 대화를 하던 폴더에서 새 작업을 시작하고 터미널에 /resume을 입력하세요.")}</p>}
       <p className="form-help">{t("사용량을 확인해도 작업은 시작되지 않습니다. 자동 개시와 리셋권은 별도로 설정합니다.")}</p>
     </>}
     {error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}

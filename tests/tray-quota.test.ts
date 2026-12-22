@@ -31,5 +31,7 @@ test('the menu bar shows the tighter limit of each selected account and no numbe
   codex.usage = { ...codex.usage, source: 'codex', updatedAt: now, windows: [{ key: 'codex:primary:300', label: '5시간', usedPercent: 100, resetsAt: now + hour }] };
   assert.equal(trayTitle([claude, codex], now), 'Claude 28%  Codex 0%');
   assert.equal(trayTitle([codex], now), 'Codex 0%');
+  claude.usage.windows.shift();
+  assert.equal(trayTitle([claude], now), 'Claude 28%', 'an account without a 5-hour limit');
   assert.equal(trayTitle([], now), '');
 });

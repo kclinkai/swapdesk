@@ -1,4 +1,4 @@
-import { clickOwnedCommand, installOwnedNetwork, ownedUIEnvironment, observeOwnedCommands, captureOwnedUIFailure, openOwnedDetails, previewOwnedSwitch } from './owned-ui-harness.mjs';
+import { clickOwnedCommand, installOwnedNetwork, ownedUIEnvironment, observeOwnedCommands, captureOwnedUIFailure, openOwnedDetails, previewOwnedSwitch, sendOwnedInput } from './owned-ui-harness.mjs';
 import { _electron as electron, expect } from '@playwright/test';
 import { installOwnedClipboard, cleanupOwnedResources } from './owned-clipboard.mjs';
 import assert from 'node:assert/strict';
@@ -82,6 +82,10 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   const reset = Math.floor(Date.now() / 1000) + 3600;
   writeFileSync(variableLimits, JSON.stringify({ codex: { primary: { usedPercent: 42, windowDurationMins: 60, resetsAt: reset }, secondary: { usedPercent: 85, windowDurationMins: 1440, resetsAt: reset } } }));
   const layoutSession = await invoke({ type: 'session.start', id: source.id, cwd: root, name: 'Owned compact table' });
+  // Only work with a conversation offers to continue it.
+  await expect.poll(async () => (await snapshot()).sessions[0].state).toBe('idle');
+  await sendOwnedInput(invoke, layoutSession.id, 'kept conversation\r');
+  await expect.poll(async () => { const [work] = (await snapshot()).sessions; return work.state === 'idle' && !!work.nativeId; }).toBe(true);
   await invoke({ type: 'session.stop', id: layoutSession.id });
   targetConfig = readFileSync(join(target.directory, 'config.toml'));
   await invoke({ type: 'account.refresh', id: source.id }); await overview();
@@ -113,7 +117,7 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
     assert.ok(geometry.action.left >= geometry.cell.left && geometry.resume.right <= geometry.cell.right);
   };
   const blockedInlineGeometry = await inlineGeometry(); assertInline(blockedInlineGeometry);
-  await expect(workTooltip).toBeHidden(); await workHint.hover(); await expect(workTooltip).toBeVisible(); await expect(workTooltip).toHaveText(unavailableReason);
+  await expect(workTooltip).toBeHidden(); await workHint.hover(); await expect(workTooltip).toBeVisible(); await expect(workTooltip).toHaveText(unavailableReason.replace(root + '/', '~/'));
   const blockedGeometry = await tableGeometry(); assert.deepEqual(blockedGeometry, availableGeometry);
   const tooltipBounds = await workTooltip.boundingBox(), viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   assert.ok(tooltipBounds.x >= 0 && tooltipBounds.y >= 0 && tooltipBounds.x + tooltipBounds.width <= viewport.width && tooltipBounds.y + tooltipBounds.height <= viewport.height);
@@ -178,7 +182,7 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
 
   await accountPage(); await card('Codex Source').getByRole('button', { name: '새 작업', exact: true }).click();
-  await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root); await page.getByRole('button', { name: '세션 시작', exact: true }).click();
+  await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root); await page.getByRole('button', { name: '작업 시작', exact: true }).click();
   await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea')).toBeAttached();
   await page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea').focus(); await page.keyboard.type('synthetic completed turn'); await page.keyboard.press('Enter');
   await expect.poll(async () => (await snapshot()).sessions.find(s => s.kind === 'work' && s.nativeId)?.state).toBe('idle');

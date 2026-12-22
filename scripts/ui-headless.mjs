@@ -6,7 +6,7 @@ import { expect } from '@playwright/test';
 import { calendarTimestamp } from '../shared/calendar-date.ts';
 import { unconfirmedResetMessage } from '../shared/reset-credits.ts';
 import { scheduleExpectation } from '../shared/schedule-change.ts';
-import { projectUnavailable } from '../shared/operation-error.ts';
+import { claudeUnanswered, claudeUnreported, projectUnavailable } from '../shared/operation-error.ts';
 import { withHeadlessUI } from './owned-headless-ui.mjs';
 import { storageSelection } from './owned-storage-flow.mjs';
 
@@ -468,10 +468,10 @@ async function quickJump({ page, snapshot, commands }) {
   await page.keyboard.down('Meta');
   await page.keyboard.down('Enter');
   await page.keyboard.up('Meta');
-  await expect(label(dialog, '세션 이름')).toBeFocused();
+  await expect(label(dialog, '작업 이름')).toBeFocused();
   await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
-  await expect(label(dialog, '세션 이름')).toBeFocused();
+  await expect(label(dialog, '작업 이름')).toBeFocused();
   await expect(dialog.locator('.launch-identity code')).toHaveText('~/.codex-headless');
   await page.keyboard.press('Escape');
   assert.ok(!commands.slice(initialCalls).some(type => type === 'session.start' || type === 'terminal.select'));
@@ -549,7 +549,7 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   const size = page.viewportSize();
   await page.setViewportSize({ width: 490, height: 350 });
   await launch.press('Enter');
-  const name = label(dialog, '세션 이름');
+  const name = label(dialog, '작업 이름');
   await expect(name).toBeFocused();
   await expect(name).toBeInViewport({ ratio: 1 });
   const close = dialog.locator('.modal-heading button');
@@ -571,17 +571,17 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   await page.setViewportSize(size);
   await launch.click();
   await expect(dialog.locator('.launch-identity code')).toHaveText('~/.codex-headless');
-  await expect(label(dialog, '세션 이름')).toBeFocused();
-  await label(dialog, '세션 이름').fill('Headless work');
+  await expect(label(dialog, '작업 이름')).toBeFocused();
+  await label(dialog, '작업 이름').fill('Headless work');
   // A folder name can end in a space. A picked one is sent as it is.
   const folder = label(dialog, '프로젝트 폴더'), { hold, reply } = rendererActions(page);
   // Without a recent project, the first work never starts in the whole home folder by itself.
   await expect(folder).toHaveValue('');
   await expect(dialog).toContainText('프로젝트 폴더를 먼저 선택하거나 입력하세요.');
-  await expect(button(dialog, '세션 시작')).toBeDisabled();
+  await expect(button(dialog, '작업 시작')).toBeDisabled();
   const requested = async () => {
     await hold('session.start');
-    await button(dialog, '세션 시작').click();
+    await button(dialog, '작업 시작').click();
     const { cwd, typedCwd } = await page.evaluate(() => window.replyToAction(null, { code: 'failed', message: 'Not started', retryable: true }));
     return { cwd, typedCwd };
   };
@@ -595,7 +595,7 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   await folder.fill(join(root, 'unselected'));
   await button(dialog, '선택').click();
   await expect(label(dialog, '프로젝트 폴더')).toHaveValue(root);
-  await button(dialog, '세션 시작').click();
+  await button(dialog, '작업 시작').click();
   await expect(dialog).toHaveCount(0, wait);
   const panel = page.locator('.terminal-panel:visible > div:not([hidden])');
   await expect(search).toHaveValue('');
@@ -818,7 +818,7 @@ async function removeRecentProject({ page, root, snapshot, commands }) {
   await expect(dialog.getByRole('listitem')).toHaveCount(0);
   await expect(cwd).toBeFocused();
   const from = commands.length;
-  await secondClick(button(dialog, '세션 시작'));
+  await secondClick(button(dialog, '작업 시작'));
   await expect(cwd).toBeFocused();
   assert.ok(!commands.slice(from).includes('session.start'));
   await publish();
@@ -1131,7 +1131,7 @@ async function focusAfterReadback(page, state) {
   await expect(search).toBeFocused();
   await page.keyboard.press('Escape');
   await expect(compare).toBeFocused();
-  await expect(button(dialog, '세션 시작')).toBeDisabled();
+  await expect(button(dialog, '작업 시작')).toBeDisabled();
   const accounts = state.accounts;
   state.accounts = [accounts.at(-1)]; await publish();
   await expect(label(dialog, '계정')).toBeFocused();
@@ -1314,7 +1314,7 @@ async function dashboardChoices(page, state, commands) {
   const rows = table.locator('tbody tr');
   await expect(rows).toHaveCount(2);
   await expect(table.locator('.table-fable')).toHaveCount(0);
-  await expect(rows.first().locator('.table-short')).toHaveText('조회 필요');
+  await expect(rows.first().locator('.table-short')).toHaveText('5시간 한도 없음');
   const segments = await rows.first().locator('.quota-battery').evaluate(node => {
     const style = getComputedStyle(node, '::before');
     return { mask: style.maskImage, size: parseFloat(style.backgroundSize), unit: parseFloat(style.getPropertyValue('--dos-space-2')) };
@@ -1656,8 +1656,11 @@ async function dashboardChoices(page, state, commands) {
 async function wholeTableHeadings(page, state) {
   const { publish } = rendererActions(page, state);
   const size = page.viewportSize(), [account] = state.accounts;
-  Object.assign(state, { settings: { ...state.settings, language: 'en' }, accounts: [account, { ...account, id: randomUUID(), provider: 'claude',
-    name: 'Claude', slug: 'claude', directory: account.directory.replace('codex', 'claude') }] });
+  const now = Date.now(), evening = new Date(now + 5 * 86_400_000).setHours(22, 58), limit = (key, label, resetsAt) => ({ key, label, usedPercent: 40, resetsAt });
+  Object.assign(state, { settings: { ...state.settings, language: 'en' }, accounts: [
+    { ...account, usage: { ...account.usage, source: 'codex', updatedAt: now, windows: [limit('codex:primary:300', '5시간', now + 50 * 60_000), limit('codex:secondary:10080', '주간', evening)] } },
+    { ...account, id: randomUUID(), provider: 'claude', name: 'Claude', slug: 'claude', directory: account.directory.replace('codex', 'claude'),
+      usage: { ...account.usage, source: 'claude', updatedAt: now, windows: [limit('seven_day', '주간', evening), limit('seven_day_fable', 'Fable', evening)] } }] });
   await publish();
   await page.keyboard.press('Meta+1');
   const headings = page.locator('.dashboard-accounts thead th');
@@ -1676,6 +1679,10 @@ async function wholeTableHeadings(page, state) {
       }
       return split;
     })), [], `${width}`);
+    // Every reset shows its whole time.
+    const resets = page.locator('.dashboard-accounts .table-quota time');
+    await expect(resets).toHaveCount(4);
+    assert.deepEqual(await resets.evaluateAll(times => times.filter(time => time.scrollWidth > time.clientWidth).map(time => time.textContent)), [], `${width}`);
   }
   await page.setViewportSize(size);
 }
@@ -1876,6 +1883,35 @@ async function noticeActions(page, state) {
   await page.mouse.click(4, 4);
   await expect(dialog).toHaveCount(0);
   await expect(bell).toBeFocused();
+
+  // Checks that failed for several accounts in one round are one alert. One failure keeps its reason and its button.
+  const owners = Array.from({ length: 10 }, (_, i) => ({ ...codex, provider: 'claude', id: randomUUID(), name: 'Claude ' + i, directory: join(state.home, '.claude-failed-' + i) }));
+  const failed = (count, message = claudeUnreported) => ({ ...state, accounts: [codex, ...owners], notifications: owners.slice(0, count).map(owner => ({
+    id: randomUUID(), at: Date.now(), accountId: owner.id, kind: 'usage', message, read: false, dismissed: false,
+  })) });
+  await publish(failed(1));
+  await bell.press('Enter');
+  const row = list.locator('article');
+  await expect(row).toHaveText(/Claude 0 · 사용량 조회 확인/);
+  await expect(row).toContainText(claudeUnreported);
+  await expect(check).toHaveCount(1);
+  await publish(failed(10));
+  await expect(bell).toHaveAccessibleName('알림 · 읽지 않음 1개');
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText('계정 10개 · 사용량 조회 확인');
+  await expect(row).toContainText('인터넷 연결을 확인한 뒤 전체 새로고침(⇧⌘R)을 실행하세요.');
+  await expect(row).toContainText(owners.map(owner => owner.name).join(' · '));
+  await expect(row).not.toContainText('이 계정으로 다시 로그인하세요');
+  await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/headless-failed-checks.png' });
+  // A macOS question stops every check, so its answer stays the advice.
+  await publish(failed(10, claudeUnanswered));
+  await expect(row).toHaveCount(1);
+  await expect(row).toContainText(claudeUnanswered);
+  await expect(row).not.toContainText('인터넷 연결');
+  await publish({ ...failed(0) });
+  await expect(row).toHaveCount(0);
+  await expect(bell).toHaveAccessibleName('알림');
+  await page.keyboard.press('Escape');
   await publish();
 }
 
@@ -2678,14 +2714,14 @@ async function folderDefaults(page, state) {
   await hold('folder.resolve');
   await folder.fill('~/link');
   await expect(account).toHaveValue(first.id);
-  await button(dialog, '세션 시작').click();
+  await button(dialog, '작업 시작').click();
   await expect(button(dialog, '창만 닫기')).toBeVisible();
   assert.deepEqual(await reply(app), { type: 'folder.resolve', cwd: join(state.home, 'link') });
   await expect(account).toHaveValue(second.id);
   await expect(reading).toHaveText('상위 폴더 ~/team의 기본 계정 · Second');
-  await expect(button(dialog, '세션 시작')).toBeEnabled();
+  await expect(button(dialog, '작업 시작')).toBeEnabled();
   await hold('session.start');
-  await button(dialog, '세션 시작').click();
+  await button(dialog, '작업 시작').click();
   await park('startWork');
   const started = await fail('startWork', 'Not started');
   assert.deepEqual([started.id, started.cwd], [second.id, join(state.home, 'link')]);
@@ -2726,8 +2762,8 @@ async function folderDefaults(page, state) {
   second.auth = 'signed-out'; await publish();
   await open();
   await expect(account).toHaveValue(second.id);
-  await expect(button(dialog, '세션 시작')).toBeDisabled();
-  await expect(button(dialog, '세션 시작')).toHaveAccessibleDescription(/로그인/);
+  await expect(button(dialog, '작업 시작')).toBeDisabled();
+  await expect(button(dialog, '작업 시작')).toHaveAccessibleDescription(/로그인/);
   await page.keyboard.press('Escape');
   second.auth = 'connected'; await publish();
 
@@ -2815,7 +2851,7 @@ async function similarAccounts(page, state) {
   await page.locator('.work-new').click();
   await expect(dialog.locator('.launch-identity')).toContainText('Claude Code · Company Japan · kim@example.com');
   const folder = page.locator('#launch-cwd'), offset = () => folder.evaluate(input => input.scrollLeft + input.clientWidth >= input.scrollWidth - 1 ? 'end' : input.scrollLeft ? 'middle' : 'start');
-  await expect(label(dialog, '세션 이름')).toBeFocused();
+  await expect(label(dialog, '작업 이름')).toBeFocused();
   await expect.poll(offset).toBe('end');
   await folder.focus();
   await expect.poll(offset).toBe('end');
@@ -3040,8 +3076,8 @@ async function failureOfAnotherSession(page, state) {
   const row = work => sessions.locator(`.session-item[data-session-id="${work.id}"]`);
   const panel = sessions.locator('.terminal-panel > div:not([hidden])');
   await row(first).click();
-  await button(panel, '세션 이름 변경').click();
-  await label(panel, '세션 이름 변경').fill('Renamed work');
+  await button(panel, '작업 이름 변경').click();
+  await label(panel, '작업 이름 변경').fill('Renamed work');
   await hold('session.rename');
   await page.keyboard.press('Enter');
   await park('rename');
@@ -3051,7 +3087,7 @@ async function failureOfAnotherSession(page, state) {
   await park('folder');
   assert.equal((await fail('rename', 'The name was not saved')).id, first.id);
   await expect(toast).toHaveAttribute('role', 'alert');
-  for (const text of ['세션 이름 변경', 'First work', 'The name was not saved']) await expect(toast).toContainText(text);
+  for (const text of ['작업 이름 변경', 'First work', 'The name was not saved']) await expect(toast).toContainText(text);
   // The second session shows its own failure in place, not the other one's.
   await expect(sessions.locator('.inline-error')).toHaveCount(0);
   assert.equal((await fail('folder', 'The folder is missing')).sessionId, second.id);
@@ -3475,7 +3511,7 @@ async function launchCliReadback(page, state, start) {
   const find = button(dialog, 'CLI 다시 찾기');
 
   // Picking the executable here keeps what was typed for the new work.
-  await label(dialog, '세션 이름').fill('Kept name');
+  await label(dialog, '작업 이름').fill('Kept name');
   const choose = button(dialog, '실행 파일 선택');
   await hold('cli.choose');
   await choose.click();
@@ -3490,7 +3526,7 @@ async function launchCliReadback(page, state, start) {
   await publish(found);
   assert.equal((await reply(found)).type, 'cli.refresh');
   await expect(choose).toHaveCount(0);
-  await expect(label(dialog, '세션 이름')).toHaveValue('Kept name');
+  await expect(label(dialog, '작업 이름')).toHaveValue('Kept name');
 
   // A signed-out default account shows the command to run.
   const native = { ...found, accounts: [...state.accounts.map(account => ({ ...account, owned: false, auth: 'signed-out' })), other] };
@@ -3512,7 +3548,7 @@ async function launchCliReadback(page, state, start) {
   await label(dialog, '계정').selectOption(other.id);
   await label(dialog, '프로젝트 폴더').fill(state.home);
   await hold('session.start');
-  await button(dialog, '세션 시작').click();
+  await button(dialog, '작업 시작').click();
   assert.equal((await reject('작업 시작 실패')).id, other.id);
   await expect(error).toHaveText('작업 시작 실패');
   // Wait for the late failure's recovery snapshot to render before checking the newer error.
@@ -3938,7 +3974,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await expect(refresh).toBeEnabled();
   const initialCalls = commands.length;
   await newWork(1).click();
-  await label(dialog, '세션 이름').fill('Plan B');
+  await label(dialog, '작업 이름').fill('Plan B');
   await label(dialog, '프로젝트 폴더').fill('/mock/launch-comparison');
   await dialog.locator('.launch-selector').click();
   const compare = label(dialog, '계정 검색');
@@ -3989,7 +4025,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await expect(dialog.locator('.launch-selector')).toContainText('Separate 26');
   await expect(dialog.locator('.launch-quotas .meter-label > span:first-child')).toHaveText(['1시간', '24시간']);
   await expect(dialog.locator('.launch-selector')).toBeFocused();
-  await expect(label(dialog, '세션 이름')).toHaveValue('Plan B');
+  await expect(label(dialog, '작업 이름')).toHaveValue('Plan B');
   await expect(label(dialog, '프로젝트 폴더')).toHaveValue('/mock/launch-comparison');
   await dialog.locator('.launch-selector').click();
   await page.keyboard.press('Escape');
@@ -4553,6 +4589,7 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   };
   await publish();
   await review(profile.directory);
+  await expect(dialog).toHaveAccessibleDescription(/함께 지워지는 앱 기록은 되살릴 수 없습니다\.$/);
   await expect(dialog.locator('.removal-impact')).toContainText('폴더 기본 계정 지정 1개');
   const changed = structuredClone(state);
   changed.sessions.find(s => s.accountId === profile.id && s.kind === 'work').id = randomUUID();
@@ -4819,12 +4856,27 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
   // Reuse one string to cross xterm's 50M limit without allocating 50M characters.
   await detachControllerEvents();
   const latest = await read();
+  // One jump up must hold while output arrives in every frame. xterm moves
+  // the thumb back to its own row before Chromium reports the jump.
+  const streamed = await viewport.evaluate(async (element, { id, generation, sequence }) => {
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), held = [];
+    const output = setInterval(() => window.dispatchRelayEvent({ type: 'terminal', id, generation, sequence: ++sequence, data: '\r\nline' }), 4);
+    for (let i = 0; i < 5; i++) {
+      element.scrollTop = element.scrollHeight; await sleep(100);
+      element.scrollTop -= 400; await sleep(100);
+      held.push(element.scrollHeight - element.clientHeight - element.scrollTop > 300);
+    }
+    clearInterval(output);
+    element.scrollTop = element.scrollHeight; await sleep(100);
+    return { sequence, held };
+  }, { id: session.id, generation: latest.generation, sequence: latest.sequence });
+  assert.deepEqual(streamed.held, Array(5).fill(true));
   await hold('session.buffer');
   const packet = await page.evaluate(({ id, generation, sequence }) => {
     const data = 'x'.repeat(160_000);
     for (let i = 0; i < 315; i++) window.dispatchRelayEvent({ type: 'terminal', id, generation, sequence: ++sequence, data });
     return { type: 'terminal', id, generation, sequence };
-  }, { id: session.id, generation: latest.generation, sequence: latest.sequence });
+  }, { id: session.id, generation: latest.generation, sequence: streamed.sequence });
   await page.waitForFunction(() => !!window.replyToAction);
   await page.evaluate(event => window.dispatchRelayEvent({ ...event, sequence: event.sequence + 1, data: '\r\nAFTER-BURST' }), packet);
   assert.equal((await reply({ sequence: packet.sequence, generation: packet.generation, data: 'x'.repeat(160_000) })).id, session.id);

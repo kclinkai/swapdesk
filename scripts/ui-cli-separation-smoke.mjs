@@ -176,6 +176,8 @@ try {
   assert.deepEqual((await snapshot()).cliSeparation.portableRoots, detached.cliSeparation.portableRoots);
   assert.equal((await snapshot()).terminalIntegration.routing, 'native');
   await expect(separation().getByRole('status')).toContainText('자동으로 연결하지 않습니다');
+  await expect(nativeSection()).toContainText('기본 Claude·Codex로 실행됩니다.');
+  await expect(page.getByRole('dialog')).not.toContainText(/연동이 돌아옵니다|연동이 계속됩니다|계정을 여기에서 선택하세요/);
   await expect(page.getByRole('button', { name: /^(터미널 연동 켜기|연동 다시 적용)$/ })).toHaveCount(0);
   assert.match(readFileSync(join(root, '.zshrc'), 'utf8'), /SwapDesk/);
   await expect(separation()).toContainText('셸 설정 파일에는 SwapDesk가 추가한 부분이 남아 있습니다.');

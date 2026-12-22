@@ -28,6 +28,12 @@ const reviewed = [
   ], 'Fixed only in tar@8, whose extract call returns a promise instead of the stream npm@12.2.3 writes to, so npm ci fails. The release extracts only lockfile archives that match their SHA-512 integrity, in an isolated checkout.'],
   ['playwright-bundle', 'semver', '6.3.1', ['GHSA-rfgr-cjwv-66j6'],
     'Playwright 1.66.1 bundles the same copy. Its Babel transform reads version ranges only from this repository.'],
+  ['playwright-bundle', 'hono', '4.13.16', ['GHSA-fchq-xxfc-3c5m'],
+    'Only the AWS Lambda adapters are affected. Playwright bundles the Node.js server adapter and the WebSocket helper, not those.'],
+  ['vite-bundle', 'postcss-selector-parser', '7.1.6', ['GHSA-67xj-gfww-g738'],
+    'Vite 8.4.5 bundles the same copy. Vite parses selectors only for CSS modules, and this repository has none.'],
+  ['host-npm', 'postcss-selector-parser', '7.1.6', ['GHSA-67xj-gfww-g738'],
+    'npm@12.2.3 is the latest release. npm parses selectors only for package queries, and the release passes none.'],
 ].flatMap(([asset, name, version, ids, reason]) => ids.map(id => ({ asset, id, name, version, owner: 'release-toolchain', reason })));
 
 function lockedPackages(lock) {

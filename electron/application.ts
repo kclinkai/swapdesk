@@ -15,7 +15,7 @@ import { ShownNotices } from './shown-notices';
 import { trayQuota, trayTitle } from './tray-quota';
 import { backgroundWorkMenu } from './background-menu';
 import { WorkAlerts, workAlertText } from './work-alerts';
-import { publicWorkName } from './work-name';
+import { publicWorkName } from '../shared/work-name';
 import * as z from 'zod';
 import { operationError } from './operation-error';
 import { terminalStreams, unwrapCommandResult } from '../shared/response-schema';
@@ -86,9 +86,9 @@ const appMenuMessages = {
   trayActionFailed: ['작업을 완료하지 못했습니다.', 'Action Failed', '未能完成操作'],
   unresponsiveTitle: ['SwapDesk가 응답하지 않습니다.', 'SwapDesk is not responding.', 'SwapDesk 无响应。'],
   unresponsiveDetail: [
-    '잠시 기다리거나 화면을 다시 불러올 수 있습니다. 실행 중인 세션과 저장 파일은 유지됩니다.',
-    'You can wait a moment or reload the window. Running sessions and saved files are preserved.',
-    '您可以稍候片刻或重新加载界面。运行中的会话和已保存的文件将保留。',
+    '잠시 기다리거나 화면을 다시 불러올 수 있습니다. 실행 중인 작업과 저장 파일은 유지됩니다.',
+    'You can wait a moment or reload the window. Running work and saved files are preserved.',
+    '您可以稍候片刻或重新加载界面。运行中的工作和已保存的文件将保留。',
   ],
   wait: ['기다리기', 'Wait', '等待'],
 } as const;
@@ -102,6 +102,11 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
   }
   // Compiling the few shaders again costs no measurable CPU at startup, while Chromium keeps over 7 MB of them on disk.
   app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
+  // While anything on screen changes, drawing pages on the GPU holds Metal working memory: about 800 MB on an M3 Ultra,
+  // even for one line of terminal output. Drawing them on the CPU keeps the same frame rate; the GPU still combines the layers.
+  app.commandLine.appendSwitch('disable-gpu-rasterization');
+  // The default four drawing threads spend most of their time waiting for each other, which costs more CPU than two threads.
+  app.commandLine.appendSwitch('num-raster-threads', '2');
   const relaunchOptions = app.isPackaged && !testRoot ? userRelaunchOptions(process.argv) : {};
   const hidden = !!testRoot && process.env.SWAPDESK_TEST_HIDDEN === '1';
   const blockUpdates = hidden && !options.updatesFactory;

@@ -1,9 +1,9 @@
 import type { Account, AppState, ManagedSession, Snapshot, TerminalIntegrationStatus } from '../shared/types';
 import { workStartBlock, workStartReason } from '../shared/work-availability';
-import { USAGE_CLOCK_SKEW, USAGE_MAX_AGE, visibleUsageWindows } from '../shared/usage-status';
+import { limitNotOffered, USAGE_CLOCK_SKEW, USAGE_MAX_AGE, visibleUsageWindows } from '../shared/usage-status';
 import { CREDIT_REMINDER_WINDOW, creditAvailable } from '../shared/reset-credits';
 import { quotaWindow, quotaWindows } from '../shared/usage-windows';
-import { shortResetRefusal, startLoginBlock } from '../shared/schedule-change';
+import { shortResetRefusal, startBlock } from '../shared/schedule-change';
 import { cachedCollator } from './i18n';
 
 export type DashboardFilters = { query: string; provider: string; auth: string; automation: string; usage: string; sort: string };
@@ -68,23 +68,24 @@ export function accountSearch(text: string) {
   const query = text.normalize('NFKC').trim().toLocaleLowerCase();
   return (account: Account) => !query || `${account.name} ${account.email ?? ''}`.normalize('NFKC').toLocaleLowerCase().includes(query);
 }
-export function scheduleNeedsReview(account: Account) {
+export function scheduleNeedsReview(account: Account, cli?: Snapshot['cli']) {
   const { enabled, state, error } = account.schedule;
-  return !shortResetRefusal(account) && (state === 'uncertain' || state === 'error' || state === 'waiting')
-    || enabled && (!!error || !!startLoginBlock(account));
+  const unneeded = !!shortResetRefusal(account);
+  return !unneeded && (state === 'uncertain' || state === 'error' || state === 'waiting')
+    || enabled && (!!error || !!startBlock(account, unneeded ? undefined : cli));
 }
-export function upcomingStarts(accounts: readonly Account[]) {
-  return reservedStarts(accounts).filter(account => !startLoginBlock(account));
+export function upcomingStarts(accounts: readonly Account[], cli?: Snapshot['cli']) {
+  return reservedStarts(accounts).filter(account => !startBlock(account, cli));
 }
-/** Includes reservations that cannot run until the account is signed in again. */
+/** Includes reservations that cannot run until the account is signed in or its CLI is connected again. */
 export function reservedStarts(accounts: readonly Account[]) {
   return accounts.filter(({ schedule }) => schedule.enabled && schedule.state === 'scheduled' && schedule.nextRunAt !== null)
     .sort((a, b) => a.schedule.nextRunAt! - b.schedule.nextRunAt!);
 }
-export function recentAccountWork(sessions: readonly ManagedSession[]) {
-  const latest = new Map<string, ManagedSession>();
+export function recentAccountWork(sessions: readonly ManagedSession[], emptySessions?: readonly string[]) {
+  const latest = new Map<string, ManagedSession>(), empty = new Set(emptySessions);
   for (const session of sessions) {
-    if (session.kind !== 'work' || session.archivedAt != null) continue;
+    if (session.kind !== 'work' || session.archivedAt != null || empty.has(session.id)) continue;
     const previous = latest.get(session.accountId);
     if (!previous || session.startedAt >= previous.startedAt) latest.set(session.accountId, session);
   }
@@ -106,12 +107,12 @@ export function dashboardGroups(accounts: Account[], filters: DashboardFilters, 
     if (filters.auth === 'ready' && (context.managedUnavailable || workStartBlock(account, context.cli))) continue;
     if (filters.automation === 'on' && !account.schedule.enabled) continue;
     if (filters.automation === 'off' && account.schedule.enabled) continue;
-    if (filters.automation === 'attention' && !scheduleNeedsReview(account)) continue;
+    if (filters.automation === 'attention' && !scheduleNeedsReview(account, context.cli)) continue;
     const windows = byQuota || byWeek ? visibleUsageWindows(account, context.now) : [];
     const quotas = byQuota ? quotaWindows(account.provider, windows) : [];
     if (filters.usage === 'low' && !quotas.some(w => w.usedPercent >= 80)) continue;
     const week = byWeek ? quotaWindow(account.provider, windows, 'weekly') : undefined;
-    if (filters.usage === 'unknown' && week) continue;
+    if (filters.usage === 'unknown' && (week || limitNotOffered(account, 'weekly', context.now))) continue;
     const key = account.name.normalize('NFKC').trim().toLocaleLowerCase();
     let group = groups.get(key);
     if (!group) { group = { key, accounts: [], rank: Infinity }; groups.set(key, group); }

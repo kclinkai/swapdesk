@@ -1,5 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
-import type { Account, Command } from '../shared/types';
+import type { Account, Command, Snapshot } from '../shared/types';
 import { accountEmail, accountLabels, nameKey } from '../shared/account-label';
 import { scheduleEnableReason, scheduleExpectation } from '../shared/schedule-change';
 import { startSummary } from './AccountUsage';
@@ -29,6 +29,7 @@ function prunePersistedPausedIds(accounts: Account[]): boolean {
 
 type Props = {
   accounts: Account[];
+  cli?: Snapshot['cli'];
   managedReason?: string;
   busyAccount: (id: string) => boolean;
   details: (id: string, focusSection?: 'usage' | 'schedule') => void;
@@ -61,7 +62,7 @@ export function useScheduleSwitch(fallback: () => HTMLElement | null, deps?: rea
   };
 }
 
-export const AutomationAccounts = memo(function AutomationAccounts({ accounts, managedReason, busyAccount, details, toggle, act }: Props) {
+export const AutomationAccounts = memo(function AutomationAccounts({ accounts, cli, managedReason, busyAccount, details, toggle, act }: Props) {
   useLocale();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'scheduled' | 'attention'>('all');
@@ -79,8 +80,8 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, m
   }, [accounts, bulkBusy]);
   const labels = useMemo(() => accountLabels(accounts), [accounts]);
   const names = useMemo(() => accounts.map(a => a.name), [accounts]);
-  const scheduled = useMemo(() => managedReason ? [] : upcomingStarts(accounts), [accounts, managedReason]);
-  const attention = useMemo(() => accounts.filter(a => scheduleNeedsReview(a)), [accounts]);
+  const scheduled = useMemo(() => managedReason ? [] : upcomingStarts(accounts, cli), [accounts, cli, managedReason]);
+  const attention = useMemo(() => accounts.filter(a => scheduleNeedsReview(a, cli)), [accounts, cli]);
   const source = filter === 'scheduled' ? scheduled : filter === 'attention' ? attention : accounts;
   const filtered = useMemo(() => query ? source.filter(accountSearch(query)) : source, [source, query]);
   const { groups, count, pager, scroll } = useAccountPages([{ key: '', accounts: filtered }], `${filter}:${query}`);
@@ -193,7 +194,7 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, m
         const folder = folderName(a.directory), email = accountEmail(a, accounts);
         const { enabled, model, state, nextRunAt, lastRunAt, error } = a.schedule;
         const reason = managedReason || (!enabled ? displayMessage(scheduleEnableReason(a)) : '');
-        const start = managedReason ? undefined : startSummary(a, 0);
+        const start = managedReason ? undefined : startSummary(a, 0, cli);
         const blocked = !!managedReason || !enabled && !!reason;
         return <div className="automation-row" key={a.id} onFocus={rememberSwitch} tabIndex={-1} role="group" aria-label={label}>
           <button type="button" className="table-account identity-cell" aria-haspopup="dialog" aria-label={t("{0} 계정 상세 보기", [identity])} title={t("{0} 상세 정보", [label])} onClick={() => details(a.id)}><ProviderMark decorative provider={a.provider}/><div><strong><DistinctText text={a.name} from={distinctFrom(a.name, names)}/></strong>{label !== a.name && <>{email && <small className="table-email">{email}</small>}<small className="profile-folder"><DistinctText text={folder} from={distinctFrom(folder, accounts.filter(other => nameKey(other.name) === nameKey(a.name)).map(other => folderName(other.directory)))}/></small></>}<small>{start?.hint && !start.warning ? t("5시간 한도 없음") : <>{a.provider === 'claude' ? t("5시간 구간") : t("주간 구간")} · {status[state]}</>}</small></div></button>

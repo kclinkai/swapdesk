@@ -1105,6 +1105,19 @@ test('a menu that may be open keeps blocking a switch after Tab, Shift+Tab or Ct
     if (name === 'status' && key !== '\x03') { activity.input('\x1b'); activity.output('\x1b[?25h\x1b[?2026l'); assert.equal(activity.safe, true, 'closed'); }
   }
 });
+test('a Codex request that its conversation file never receives points to another file of the same conversation', async t => {
+  const { activity, read, event, message } = setup(t), id = '01a29e5c-1ed2-7163-bc57-543b73eb464c';
+  const title = (state: string) => activity.output(`\x1b]0;${state} | ${id.slice(0, 29)}...\x07`);
+  title('Ready'); await read(); assert.equal(activity.movedThread(id), undefined);
+  activity.input('first'); activity.input('\r'); title('Working'); event('task_started', 'one'); message('first', 'one'); await read();
+  assert.equal(activity.movedThread(id), undefined, 'the file has the request');
+  activity.input('steer'); activity.input('\r'); message('steer', 'one'); event('task_complete', 'one'); title('Ready'); await read();
+  assert.equal(activity.busy, true); assert.equal(activity.movedThread(id), undefined, 'the file grew after the request');
+  const sent = Date.now(); activity.input('second'); activity.input('\r'); title('Working'); await read();
+  const moved = activity.movedThread(id); assert.ok(moved && id.startsWith(moved.nativeId)); assert.ok(moved.at >= sent - 5 && moved.at <= Date.now());
+  assert.equal(activity.movedThread(id), undefined, 'checked once for each title'); title('Ready'); assert.ok(activity.movedThread(id));
+  assert.ok(activity.movedThread(id, true), 'the last check of an ended CLI');
+});
 test('an earlier request that Claude puts back from its list blocks a switch until the next request', async t => {
   for (const move of ['\x1b[H', '\x1b[A', '\x1b[D', '\x01']) {
     const { activity, title, request, reply, read } = await claudeWork(t), name = JSON.stringify(move);

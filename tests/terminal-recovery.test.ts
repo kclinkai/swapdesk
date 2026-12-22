@@ -235,6 +235,18 @@ test('rc owner/group ACL xattrs and benign flags survive publication and uninsta
   await terminal.uninstall(); const after = (await native.inspect(parent, rc))!; assert.equal(after.metadata, before.metadata); assert.equal(after.mode, before.mode); assert.equal(readFileSync(rc, 'utf8'), '# METADATA\n');
 });
 
+test('terminal files reach the native tool as a private file without a name, never as a socket', async t => {
+  const home = temporary(t), log = join(temporary(t), 'stdin.log'), helper = join(toolsRoot, 'terminal-stdin');
+  writeFileSync(join(home, '.zshrc'), '# ORIGINAL\n');
+  writeFileSync(helper, `#!/bin/sh\nprintf '%s ' "$1" >> '${log}'\n/usr/bin/stat -f '%HT %Lp %l' >> '${log}'\nexec '${binary}' "$@"\n`, { mode: 0o700 });
+  const terminal = new TerminalIntegration(home, join(home, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs'), { native: new TerminalFileNative(helper) });
+  await terminal.install('zsh', {}); await terminal.shutdown();
+  const lines = readFileSync(log, 'utf8').trim().split('\n'), staged = lines.filter(line => line.startsWith('stage '));
+  assert.ok(staged.length); assert.deepEqual(new Set(staged), new Set(['stage Regular File 600 0']));
+  assert.deepEqual(lines.filter(line => line.includes('Socket')), []);
+  assert.deepEqual(readdirSync(home, { recursive: true }).filter(path => String(path).includes('.swapdesk-input-')), []);
+});
+
 function copiedTools(t: TestContext) { const root = temporary(t); copyFileSync(terminalFilesBinary(), join(root, 'terminal-files')); return root; }
 test('the app reads a terminal file without starting a process and agrees with the standalone helper', async t => {
   const home = realpathSync(temporary(t)), rc = join(home, '.zshrc'); writeFileSync(rc, '# SAME STATE\n', { mode: 0o640 });

@@ -544,11 +544,18 @@ export class SessionActivity {
     }
     this.osc = ''; this.control = 'text';
   }
-  // A new Codex conversation has no file before its first request. Look again only after a title change.
+  // A new Codex conversation has no file before its first request. The same conversation continues in another file after
+  // it goes back to an earlier request, so the file read so far lacks the next one. Look again only after a title change.
   movedThread(nativeId: string, ended = false) {
-    if (!this.thread || this.threadChecked && !ended || nativeId.startsWith(this.thread)) return;
+    if (!this.thread || this.threadChecked && !ended) return;
+    let at = this.threadAt;
+    if (nativeId.startsWith(this.thread)) {
+      const missing = this.caughtUp && this.pending.find(item => item.after >= this.offset);
+      if (!missing) return;
+      at = Date.now() - (performance.now() - missing.at) - 1;
+    }
     this.threadChecked = true;
-    return { nativeId: this.thread, at: this.threadAt };
+    return { nativeId: this.thread, at };
   }
   get working() { return this.turns.size > 0 || this.legacyActive || (this.provider === 'codex' ? /^(Working|Thinking|Waiting)(?:$|\s)/ : claudeWorking).test(this.title); }
   // A single failure can meet the CLI while it replaces the file. The next poll settles it.

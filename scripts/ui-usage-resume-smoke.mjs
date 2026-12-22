@@ -101,8 +101,19 @@ try {
   await app.close(); app = null;
   const file = join(root, '.swapdesk/state.json'), saved = JSON.parse(readFileSync(file, 'utf8'));
   const session = { id: randomUUID(), kind: 'work', provider: 'claude', accountId: claude.id, name: 'Original conversation', cwd: root, nativeId: id, transcript: null, hasInput: true, state: 'stopped', startedAt: Date.now() };
-  saved.sessions.push(session); writeFileSync(file, JSON.stringify(saved));
+  const unused = { ...session, id: randomUUID(), name: 'Unused work', nativeId: randomUUID(), hasInput: false, startedAt: session.startedAt + 1 };
+  saved.sessions.push(session, unused); writeFileSync(file, JSON.stringify(saved));
   await launch();
+  const reconnect = page.getByRole('button', { name: '재접속', exact: true }), openWork = name => page.locator('.session-list button').filter({ has: page.getByText(name, { exact: true }) }).click();
+  await expect(page.locator('.work-open strong')).toHaveText(session.name);
+  await expect(page.locator('main').getByRole('button', { name: '이어가기', exact: true })).toHaveAttribute('title', new RegExp(`^${session.name} `));
+  await page.locator('nav').getByRole('button', { name: '작업 세션', exact: true }).click(); await openWork(unused.name);
+  const empty = page.locator('.terminal-panel > div:not([hidden])');
+  await expect(empty).toContainText('이어갈 대화가 없습니다. 새 작업을 시작하세요.'); await expect(empty).not.toContainText('대화는 남아 있어'); await expect(reconnect).toBeDisabled();
+  await page.screenshot({ animations: 'disabled', path: join(output, 'ui/unused-work.png') });
+  await empty.getByRole('button', { name: '새 작업 시작', exact: true }).click();
+  await expect(page.locator('#launch-cwd')).toHaveValue(unused.cwd); await expect(page.getByRole('dialog').getByRole('combobox', { name: '계정', exact: true })).toHaveValue(claude.id);
+  await page.keyboard.press('Escape');
   await expect.poll(async () => {
     try { await invoke({ type: 'account.refresh', id: claude.id }); return true; }
     catch (error) {
@@ -112,7 +123,7 @@ try {
     }
   }).toBe(true);
   await page.locator('nav').getByRole('button', { name: '작업 세션', exact: true }).click();
-  await page.locator('.session-list button').filter({ has: page.getByText(session.name, { exact: true }) }).click();
+  await openWork(session.name);
   await page.getByRole('button', { name: '재접속', exact: true }).click();
   await expect.poll(async () => (await snapshot()).sessions.find(s => s.id === session.id).state).toBe('idle');
   const canonical = (await snapshot()).sessions.find(s => s.id === session.id).transcript;

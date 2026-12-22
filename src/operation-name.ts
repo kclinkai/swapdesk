@@ -18,7 +18,7 @@ export function operationName({ type }: Command): string | undefined {
     case 'session.start': return t("새 작업 시작");
     case 'session.stop': return t("종료");
     case 'session.restart': return t("재접속");
-    case 'session.rename': return t("세션 이름 변경");
+    case 'session.rename': return t("작업 이름 변경");
     case 'session.relocate': return t("새 위치 고르기");
     case 'session.archive': case 'session.archiveMany': return t("보관");
     case 'session.restore': case 'session.restoreMany': return t("보관 해제");

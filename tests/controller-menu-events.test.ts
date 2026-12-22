@@ -416,7 +416,7 @@ test('session.folder validates sessionId, rejects foreign fields, and reveals on
   assert.equal(unwrapCommandResult({ type: 'session.folder', sessionId: session.id }, { ok: true, value: reply }), null);
   assert.deepEqual(revealed, [projectDir]);
 
-  await assert.rejects(c.invoke({ type: 'session.folder', sessionId: randomUUID() }), /세션/);
+  await assert.rejects(c.invoke({ type: 'session.folder', sessionId: randomUUID() }), /작업을 찾을 수 없/);
 });
 
 test('terminal.select triggers non-blocking launcherDaemon.prewarmWork for the selected account', async t => {

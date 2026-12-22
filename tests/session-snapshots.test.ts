@@ -44,7 +44,7 @@ test('session list reuse is opt-in for commands and can always be recovered with
   assert.throws(() => unwrapCommandResult(command, reply));
   assert.throws(() => unwrapCommandResult(command, reply, randomUUID()));
   assert.throws(() => unwrapCommandResult({ type: 'snapshot' }, reply, id));
-  await assert.rejects(c.invoke({ ...command, name: 'Rejected' }, 'broadcast'), /세션/);
+  await assert.rejects(c.invoke({ ...command, name: 'Rejected' }, 'broadcast'), /작업 목록을 다시 확인/);
   assert.equal(a.name, command.name);
   const merged = completeSnapshot(previous, partial)!;
   assert.equal(merged.sessions, previous.sessions);
@@ -411,7 +411,7 @@ test('reconnect preview checks pending jobs without exposing private stopped his
     const id = sessions[0].id;
     await c.invoke({ type: 'session.restore', id });
     c.sessions['stopping'].add(id);
-    try { await assert.rejects(preview(), /세션 작업/); }
+    try { await assert.rejects(preview(), /작업이 아직 진행 중/); }
     finally { c.sessions['stopping'].delete(id); }
     assert.equal(read.mock.callCount(), 0);
     await preview();
@@ -424,7 +424,7 @@ test('reconnect preview checks pending jobs without exposing private stopped his
     } finally { stringify.mock.restore(); }
     const live = c.store.state.sessions;
     live[0].loginState = 'checking';
-    try { assert.throws(() => c.sessions.assertReconnectable(a.id), /세션 작업/); }
+    try { assert.throws(() => c.sessions.assertReconnectable(a.id), /작업이 아직 진행 중/); }
     finally { delete live[0].loginState; }
     assert.equal(c.store.historicalWork(''), undefined);
   } finally { await c.shutdown(); }

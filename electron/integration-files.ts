@@ -2,10 +2,12 @@ import { constants, accessSync, lstatSync, statSync, realpathSync, openSync, clo
 import type { Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess, type ChildProcessByStdio } from 'node:child_process';
+import type { Readable } from 'node:stream';
 import { getSystemErrorName, promisify } from 'node:util';
 import * as z from 'zod';
 import { directoryIdentity, isFinderMetadata, verifyDirectory, type DirectoryIdentity } from './file-publication';
+import { openStandardInput } from './staging-files';
 import { StateFileWriter, StatePublicationError, type PublicationStatus } from './state-file';
 import { nativeDirectory, volumeAddon } from './native-volume';
 import { directoryVolumeIdentity, stableDirectoryIdentity, filesystemIdentityMatches, volumeIdentitySchema, type StableDirectoryIdentity } from './volume-identity';
@@ -45,6 +47,7 @@ export type IntegrationTransaction = {
 };
 export type TerminalRecoveryInspection = { revision: string; transactions: Array<{ id: string; phase: Journal['phase']; error?: string; recoverable: boolean; choices: Array<'restore-original' | 'keep-current'>; files: Array<{ path: string; retained: string | null; snapshot: string | null; current: TerminalFileStamp | null; original: TerminalFileStamp | null; retainedState: TerminalFileStamp | null }> }> };
 const changed = (cause?: unknown) => new Error('터미널 연동 파일이 변경되었거나 다른 실행 파일이 있어 덮어쓰지 않았습니다. 현재 파일과 보존 원본을 확인한 뒤 복구하세요.', { cause });
+const notStored = (cause: unknown) => new Error('터미널 연동 파일을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인한 뒤 다시 시도하세요.', { cause });
 function toolFailure(stderr: string, ended: string | number | null) {
   let report: { error?: unknown; errno?: number };
   try { report = JSON.parse(stderr); }
@@ -52,7 +55,7 @@ function toolFailure(stderr: string, ended: string | number | null) {
   const cause = new Error(`${report.error} ${report.errno ? getSystemErrorName(-report.errno) : ''}`.trim());
   if (report.error === 'unsupported') return new Error('이 파일시스템은 안전한 터미널 파일 교체를 지원하지 않습니다.', { cause });
   if (report.error === 'metadata') return new Error('원본의 소유자·권한·ACL·확장 속성·file flags를 안전하게 보존할 수 없어 변경하지 않았습니다.', { cause });
-  if (report.error === 'storage') return new Error('터미널 연동 파일을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인한 뒤 다시 시도하세요.', { cause });
+  if (report.error === 'storage') return notStored(cause);
   return changed(cause);
 }
 export function entry(path: string): Stats | undefined { try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; } }
@@ -94,8 +97,13 @@ export class TerminalFileNative {
   private assertOpen() { if (this.closed) throw new Error('앱 종료 중에는 터미널 파일 저장 도구를 시작할 수 없습니다.'); }
   async run(args: string[], input?: Buffer): Promise<{ ok: true; file?: TerminalFileStamp | null }> {
     this.assertOpen();
+    let stdin: number | undefined;
+    // Only `stage` takes contents. It names the private folder that will hold them after the original's folder and name.
+    try { stdin = input && openStandardInput(args[5], input); } catch (cause) { throw notStored(cause); }
     return new Promise((accept, reject) => {
-      const child = spawn(this.binary, args, { stdio: ['pipe', 'pipe', 'pipe'] }); this.onChild?.(child);
+      let child: ChildProcessByStdio<null, Readable, Readable>;
+      try { child = spawn(this.binary, args, { stdio: [stdin ?? 'ignore', 'pipe', 'pipe'] }) as typeof child; } finally { if (stdin !== undefined) closeSync(stdin); }
+      this.onChild?.(child);
       this.children.add(child); child.once('close', () => this.children.delete(child));
       let stdout = '', stderr = '', done = false, stopped: Error | undefined;
       let force: ReturnType<typeof setTimeout> | undefined;
@@ -105,7 +113,6 @@ export class TerminalFileNative {
       child.stdout.on('data', chunk => collect('stdout', chunk)); child.stderr.on('data', chunk => collect('stderr', chunk));
       child.on('error', cause => { stopped ??= new Error('터미널 파일 저장 도구를 실행하지 못했습니다. 앱을 다시 빌드하거나 설치하세요.', { cause }); });
       child.on('close', (code, signal) => finish(stopped ?? (code === 0 ? undefined : toolFailure(stderr, signal ?? code))));
-      child.stdin.on('error', () => {}); child.stdin.end(input);
     });
   }
   async inspect(parent: DirectoryIdentity, path: string) {
@@ -346,7 +353,7 @@ function inspectFileSync(parent: DirectoryIdentity, path: string, binary: string
   if (dirname(path) !== parent.path) throw changed();
   const known = inspectInProcess(binary, parent, path);
   if (known !== undefined) { verifyDirectory(parent); return known; }
-  const result = spawnSync(binary, ['inspect', ...parentArgs(parent), basename(path)], { encoding: 'utf8', timeout: 30_000, maxBuffer: 128 * 1024 });
+  const result = spawnSync(binary, ['inspect', ...parentArgs(parent), basename(path)], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30_000, maxBuffer: 128 * 1024 });
   if (result.error) throw new Error('터미널 파일 확인 도구를 실행하지 못했습니다. 앱을 다시 설치하세요.', { cause: result.error });
   if (result.status !== 0) throw toolFailure(result.stderr, result.signal ?? result.status);
   const value = z.object({ ok: z.literal(true), file: stampSchema.nullable() }).strict().parse(JSON.parse(result.stdout));

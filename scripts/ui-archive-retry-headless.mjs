@@ -104,10 +104,10 @@ try {
     await page.close();
   }
   for (const [locale, mode, archive, clean, progress] of [
-    ['ko', 'repeat', '보관함', '종료된 보관 세션 정리', '정리 확인 10000개 · 재시도 대상 1개'],
-    ['en', 'cancel', 'Archive', 'Clean ended archived sessions', 'Removals confirmed · 10000 · Selected for retry · 1'],
-    ['zh-CN', 'retry', '归档', '清理已结束的归档会话', '已确认清理 10000 个 · 待重试 1 个'],
-    ['ko', 'published', '보관함', '종료된 보관 세션 정리'],
+    ['ko', 'repeat', '보관함', '종료된 보관 작업 정리', '정리 확인 10000개 · 재시도 대상 1개'],
+    ['en', 'cancel', 'Archive', 'Clean ended archived work', 'Removals confirmed · 10000 · Selected for retry · 1'],
+    ['zh-CN', 'retry', '归档', '清理已结束的归档工作', '已确认清理 10000 个 · 待重试 1 个'],
+    ['ko', 'published', '보관함', '종료된 보관 작업 정리'],
   ]) {
     const page = await browser.newPage();
     await page.setContent(blank);

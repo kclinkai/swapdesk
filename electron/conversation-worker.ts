@@ -8,8 +8,9 @@ import { DatabaseSync } from 'node:sqlite';
 import { conversationRevision, reconcilesConversation, rootVolume, verifyConversationRecord, ancestorRecovery, assertConversationJobs, jobSchema, jobResultSchema, enterConversationJob, readConversationRecord, preserveConversationRecord, completeConversationRecord, reconcileConversationRecords, setConversationMutationGuard, type ConversationJob, type ConversationResult } from './conversation-job-records';
 import { assertResumeFiles, fileReferenceExtends, setPublicationTransport, setFileReferenceGuard, verifyDirectory, assertPublicationHistory } from './file-publication';
 import { CodexTranscripts, isUuid, validBinding, recoveryHint, readCodexHeader } from './codex-binding';
-import { codexRollouts, matchesCodexProject, physicalRolloutId, readCodexRolloutReference } from './codex-rollout';
+import { codexRolloutLookup, codexRollouts, matchesCodexProject, physicalRolloutId, readCodexRolloutReference, rolloutCopyId } from './codex-rollout';
 import { CodexHistoryConflict } from './codex-history';
+import { resumedRollout, resumedRolloutCopy } from './codex-state';
 import { prepareCodexResume } from './codex-resume';
 import { claudeSessionFiles, DivergedTransfer, managedClaudeResume, validateClaudeTransfer } from './claude-resume';
 import { explained } from './operation-error';
@@ -75,8 +76,15 @@ async function discover(job: ConversationJob, account = job.account, session = j
       assertResumeFiles([prior.snapshot, current.snapshot]);
       path = result.transcript = candidates[0];
     }
-    const header = await readCodexHeader(account.directory, path);
-    if (header.kind === 'complete' && header.meta.id === session.nativeId && header.meta.originator === binding.originator && header.meta.source === 'cli') {
+    const owned = (header: Awaited<ReturnType<typeof readCodexHeader>>) => header.kind === 'complete' && header.meta.id === session.nativeId && header.meta.originator === binding.originator && header.meta.source === 'cli';
+    let header = await readCodexHeader(account.directory, path);
+    // The last check of the work can be from before the conversation went back to an earlier request.
+    if (job.action !== 'discover' && owned(header)) {
+      const next = resumedRollout(account.directory, path, session.nativeId);
+      const continued = next ? await readCodexHeader(account.directory, next) : undefined;
+      if (next && continued && owned(continued)) { header = continued; result.transcript = next; }
+    }
+    if (owned(header)) {
       result.codexBinding = { ...binding, status: 'verified' }; delete result.codexBinding.error;
       return result;
     }
@@ -109,6 +117,11 @@ async function discover(job: ConversationJob, account = job.account, session = j
       continue;
     }
     owned.push({ path, id });
+  }
+  // One conversation has several files after it went back to an earlier request.
+  if (owned.length > 1 && owned.every(({ id }) => id === owned[0].id)) {
+    const copy = resumedRolloutCopy(account.directory, codexRolloutLookup(account.directory), owned[0].id);
+    owned.splice(0, owned.length, ...owned.filter(({ path, id }) => rolloutCopyId(path, id) === copy));
   }
   verifyDirectory(account.root);
   if (!owned.length) issue ||= unknown;
@@ -231,11 +244,17 @@ port.on('message', async (message: unknown) => {
       if (job.action === 'resume' && !job.dryRun) { assertResumeFiles(files); result.resumeFiles = files; }
     } else {
       const target = job.target; if (!target || target.provider !== job.account.provider) throw new Error('같은 제공자의 대상 프로필이 필요합니다.');
+      const conversation = target.provider === 'codex' && job.session.transcript ? job.session.nativeId : null;
+      const session = conversation ? { ...job.session, transcript: resumedRollout(job.account.directory, job.session.transcript!, conversation) ?? job.session.transcript } : job.session;
+      if (conversation) {
+        const copy = rolloutCopyId(session.transcript!, conversation);
+        if (resumedRolloutCopy(target.directory, codexRolloutLookup(target.directory), conversation, copy) !== copy) throw new Error('선택한 계정의 Codex에는 이 대화의 이전 기록이 남아 있어, 전환하면 되돌린 뒤의 내용이 빠진 대화가 열립니다. 지금 계정에서 계속하거나 다른 계정으로 전환하세요.');
+      }
       const execution = validBinding(job.session.codexBinding) ? { originator: job.session.codexBinding.originator } : undefined;
-      const bound = job.session.transcript && execution ? { profile: job.account.directory, path: job.session.transcript, execution } : undefined;
+      const bound = session.transcript && execution ? { profile: job.account.directory, path: session.transcript, execution } : undefined;
       if (target.provider === 'codex' && job.session.nativeId) prepareCodexResume(job.home, target, job.profiles, ['resume', job.session.nativeId], true, undefined, {}, job.entry, 'owned', { bound, recover: recoverAncestor });
       const validate = target.provider === 'claude' ? (source: Parameters<typeof validateClaudeTransfer>[0], destination: string, previous: Parameters<typeof validateClaudeTransfer>[4]) => validateClaudeTransfer(source, target, job.session.nativeId, destination, previous) : undefined;
-      const transcript = copyTranscript(job.session, job.account, target, job.dryRun, job.entry, validate);
+      const transcript = copyTranscript(session, job.account, target, job.dryRun, job.entry, validate);
       result = { nativeId: job.session.nativeId, transcript, ...(job.session.codexBinding ? { codexBinding: { ...job.session.codexBinding } } : {}) };
       if (target.provider === 'codex' && result.nativeId) {
         if (job.dryRun) {

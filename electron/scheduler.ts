@@ -31,6 +31,20 @@ function waitForQuota(account: Account, releases: (number | null)[], due: boolea
   schedule.error = !unknown ? quotaResetWait : schedule.enabled && due ? dueQuotaWait
     : '소진된 한도의 리셋 예약 시각을 확인하거나 표현할 수 없습니다. 사용량을 새로고침한 뒤 다시 확인합니다.';
 }
+/** When the last 5-hour reset that Claude reported allows the next start. An exhausted limit can have moved the reservation past that time. */
+function reservedStart(account: Account, now: number) {
+  const { error, nextRunAt } = account.schedule, reset = schedulingWindow(account)?.resetsAt;
+  if (reset != null) return resetWithGrace(reset);
+  return error === quotaResetWait || error === dueQuotaWait ? now : nextRunAt;
+}
+/** Claude names no reset for an unopened window, so its start keeps the time from the reset before it. */
+function reserveUnopened(account: Account, start: number, now: number) {
+  const schedule = account.schedule, releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
+  if (releases.length) waitForQuota(account, [start, ...releases], start <= now);
+  else { schedule.nextRunAt = start; schedule.state = 'scheduled'; }
+  // The quota errors mean that the reset has passed and only exhausted limits delay the start.
+  if (!releases.length || start > now && schedule.nextRunAt !== null) delete schedule.error;
+}
 export class Scheduler {
   private running = new Set<string>();
   private closing = false;
@@ -39,22 +53,22 @@ export class Scheduler {
   private drain?: Promise<void>;
   constructor(readonly store: Store, readonly driver: ScheduleDriver, readonly changed: () => void, readonly available: (id: string) => boolean = () => true) {}
   reconcileReadback(account: Account, now = Date.now(), previous = account) {
-    const schedule = account.schedule;
+    const schedule = account.schedule, reserved = reservedStart(previous, now);
     if (this.running.has(account.id)) return;
-    // Without a 5-hour limit there is no reset to wait for and no earlier start left to check.
-    if (shortResetRefusal(account)) return scheduleReadback(account, now);
+    if (shortResetRefusal(account)) {
+      // Without a 5-hour limit there is no reset to wait for and no earlier start left to check.
+      scheduleReadback(account, now);
+      // One report can leave the limit out. The waiting reservation does nothing until a report has the limit again.
+      if (schedule.enabled) schedule.nextRunAt = reserved;
+      return;
+    }
     if (!schedule.enabled) return;
     if (schedule.state === 'scheduled' && (schedule.nextRunAt ?? 0) > now) {
       // A scheduled error other than quota exhaustion reserves a pre-send retry.
       // Preserve its deadline across ordinary refreshes and application restarts.
       if (schedule.error && schedule.error !== quotaResetWait) return;
     } else if (schedule.state !== 'waiting') return;
-    if (schedule.nextRunAt !== null && unopenedWindow(account)) {
-      // The reservation came from an earlier reset, so only an exhausted limit can move it.
-      const releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
-      if (releases.length) waitForQuota(account, [schedule.nextRunAt, ...releases], false);
-      return;
-    }
+    if (reserved !== null && unopenedWindow(account)) return reserveUnopened(account, reserved, now);
     const pending = pendingQuotaReset(previous);
     if (pending !== undefined && pending === pendingQuotaReset(account) && !codexAccessBlockReason(account)) {
       const releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
@@ -75,7 +89,7 @@ export class Scheduler {
       if (this.closing) return;
       if (accounts !== this.store.state.accounts && !this.store.state.accounts.includes(account)) continue;
       const current = now ?? Date.now();
-      if (account.schedule.enabled && account.schedule.nextRunAt !== null && account.schedule.nextRunAt <= current && !this.running.has(account.id) && this.available(account.id)) await this.execute(account, false, current);
+      if (account.schedule.enabled && account.schedule.state === 'scheduled' && account.schedule.nextRunAt !== null && account.schedule.nextRunAt <= current && !this.running.has(account.id) && this.available(account.id)) await this.execute(account, false, current);
     }
   }
   execute(account: Account, manual: boolean, now = Date.now()) {
@@ -117,7 +131,7 @@ export class Scheduler {
       this.assertOpen();
       assertSubscription(account);
       const previous = schedulingWindow(account);
-      const pending = manual ? pendingQuotaReset(account) : undefined;
+      const pending = manual ? pendingQuotaReset(account) : undefined, reserved = reservedStart(account, now);
       const windowId = manual ? `manual:${now}` : `${previous?.key ?? 'initial'}:${account.schedule.nextRunAt}`;
       if (!manual && windowId === account.schedule.lastWindow) { outcomeSaved = true; completed = true; return; }
       const startedAt = Date.now();
@@ -137,8 +151,8 @@ export class Scheduler {
       const current = schedulingWindow(account);
       if (!manual && !unopenedWindow(account) && resetWithGrace(current?.resetsAt ?? null) === null) {
         this.readRetries.delete(account);
-        const next: Schedule = { ...account.schedule, nextRunAt: null, state: 'waiting' }, error = resetNeeded(account);
-        if (error) next.error = error; else delete next.error;
+        const next: Schedule = { ...account.schedule, state: 'waiting' }, error = resetNeeded(account);
+        if (error) { next.nextRunAt = null; next.error = error; } else delete next.error;
         commitSchedule(next, { title: '한도 리셋까지 자동 개시를 기다립니다.', level: 'info' });
         completed = true; return;
       }
@@ -151,9 +165,11 @@ export class Scheduler {
           || pending !== undefined && pending === pendingQuotaReset(account);
         if (original.enabled && !due) resets.push(resetWithGrace(current?.resetsAt ?? null));
         const candidate: Account = { ...account, schedule: { ...account.schedule } };
-        waitForQuota(candidate, resets, due && current?.usedPercent === 0 && current.resetsAt !== null && current.resetsAt > now);
-        if (manual && original.state === 'uncertain') throw new QuotaWait(candidate.schedule.error);
-        if (manual) { commitSchedule(candidate.schedule); throw new QuotaWait(candidate.schedule.error); }
+        if (original.enabled && reserved !== null && unopenedWindow(account)) reserveUnopened(candidate, reserved, now);
+        else waitForQuota(candidate, resets, due && current?.usedPercent === 0 && current.resetsAt !== null && current.resetsAt > now);
+        const refusal = candidate.schedule.error ?? quotaResetWait;
+        if (manual && original.state === 'uncertain') throw new QuotaWait(refusal);
+        if (manual) { commitSchedule(candidate.schedule); throw new QuotaWait(refusal); }
         commitSchedule(candidate.schedule, { title: '한도 리셋까지 자동 개시를 기다립니다.', level: 'info' });
         completed = true; return;
       }

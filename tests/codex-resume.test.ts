@@ -253,6 +253,37 @@ test('an already copied Codex fork restores its transitive history bases, includ
   assert.equal(prepareCodexResume(home, a, [a, b], ['resume', id]), null);
 });
 
+test('a Codex conversation that went back to earlier requests resumes from its newest file and keeps the earlier ones', t => {
+  const home = temporary(t), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' }), id = randomUUID();
+  const ids = ['019f0000-0000-7000-8000-000000000001', '019f0000-0000-7000-8000-000000000002', '019f0000-0000-7000-8000-000000000003'];
+  const name = (rollout: string) => `rollout-2026-09-27T00-00-00-${id}_${rollout}.jsonl`, copied = (rollout: string) => join(b.directory, 'sessions/2026/09/27', name(rollout));
+  const back = (profile: string, rollout: string, base?: string) => {
+    const path = join(profile, 'sessions/2026/09/27', name(rollout));
+    writeFileSync(path, JSON.stringify({ type: 'session_meta', payload: { id, history_mode: 'paginated', ...(base ? { history_base: { thread_id: base, end_ordinal_exclusive: 1, end_byte_offset: 1 } } : {}) } }) + '\n'); return path;
+  };
+  const first = paginated(a.directory, id), kept = paginated(b.directory, id); appendFileSync(first, '{"type":"event_msg"}\n');
+  const files = [first, back(a.directory, ids[1], ids[0]), back(a.directory, ids[0], id)], before = files.map(path => readFileSync(path));
+  const resume = (target = b, context = {}) => prepareCodexResume(home, target, [a, b], ['resume', id], false, undefined, {}, undefined, 'global', context);
+  assert.equal(resume(a), null, 'one account holds every file');
+  // `codex resume` in a terminal passes the file that a work was last connected to.
+  for (const path of files) assert.equal(resume(a, { aliases: [{ profile: a.directory, path }] }), null);
+  assert.equal(resume()?.destination, copied(ids[1]));
+  assert.deepEqual(readFileSync(copied(ids[1])), before[1]); assert.deepEqual(readFileSync(copied(ids[0])), before[2]); assert.deepEqual(readFileSync(kept), before[0]);
+  assert.equal(resume(), null);
+  // Going back to the first request leaves no reference to the earlier files.
+  back(a.directory, ids[2]); assert.equal(resume()?.destination, copied(ids[2])); assert.equal(resume(), null);
+  assert.deepEqual(files.map(path => readFileSync(path)), before);
+  // Codex opens the file saved in its database, also when another one is newer.
+  const state = new DatabaseSync(join(b.directory, 'state_5.sqlite')); t.after(() => state.close());
+  state.exec('PRAGMA journal_mode=WAL; CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)');
+  state.prepare('INSERT INTO threads VALUES (?,?)').run(id, kept); appendFileSync(first, '{"type":"event_msg"}\n'); before[0] = readFileSync(first);
+  assert.equal(resume()?.destination, kept); assert.deepEqual(readFileSync(kept), before[0]);
+  state.prepare('UPDATE threads SET rollout_path=?').run(copied(ids[2])); assert.equal(resume(), null);
+  // Two branches of the newest file are still the user's choice.
+  appendFileSync(join(a.directory, 'sessions/2026/09/27', name(ids[2])), '{"type":"source"}\n'); appendFileSync(copied(ids[2]), '{"type":"target"}\n');
+  assert.throws(() => resume(), CodexHistoryConflict);
+});
+
 test('missing, cyclic, conflicting or truncated Codex ancestry fails before publishing any history', t => {
   const home = temporary(t), original = join(home, '.codex'), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' });
   const id = randomUUID(), parent = randomUUID(), base = randomUUID();

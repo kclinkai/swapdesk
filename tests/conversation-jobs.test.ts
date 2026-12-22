@@ -384,7 +384,7 @@ test(`a failed publication journal reports the ${failure} failure without starti
     return runConversationNative(binary, command, options);
   });
   const original = readFileSync(path), hold = holdJournal(t, 'publishing', 'file', failure === 'storage');
-  const failed = assert.rejects(explicitlyRepairAndRestart(c, request), failure === 'storage' ? /대화 저장 승인을 확인하지 못했습니다.*\(.+\)/s : /세션 실행이 변경됐습니다/);
+  const failed = assert.rejects(explicitlyRepairAndRestart(c, request), failure === 'storage' ? /대화 저장 승인을 확인하지 못했습니다.*\(.+\)/s : /작업 실행이 변경됐습니다/);
   await within(hold.waiting, 10000);
   if (failure === 'execution') (c.sessions as any).generations.set(request.session.id, 999);
   hold.release();
@@ -1359,7 +1359,7 @@ test('worker loss after native publication recovers receipts without treating hi
 for (const change of ['root-replaced', 'stale-generation'] as const) test(`${change} during conversation preflight cannot publish or spawn a replacement execution`, async t => {
   const controlled = gate('probe'), { request, c, a, session, path, source, root } = savedConversation(t, controlled.native);
   const original = readFileSync(path), before = readFileSync(source), starting = explicitlyRepairAndRestart(c, request);
-  const rejected = assert.rejects(starting, change === 'stale-generation' ? /세션 실행이 변경됐습니다/ : /변경|폴더/);
+  const rejected = assert.rejects(starting, change === 'stale-generation' ? /작업 실행이 변경됐습니다/ : /변경|폴더/);
   await controlled.waiting;
   if (change === 'root-replaced') {
     renameSync(a.directory, a.directory + '-original'); const foreign = join(root, 'foreign-default'); mkdirSync(foreign); writeFileSync(join(foreign, 'sentinel'), 'owned foreign sentinel'); symlinkSync(foreign, a.directory);

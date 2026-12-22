@@ -11,7 +11,7 @@ import type { Locale } from '../shared/locale-info';
 import { StateValidationError } from '../shared/operation-error';
 import { StateFileWriter, StatePublicationError, type StateFileOperations } from './state-file';
 import { reconcileNotifications } from './notifications';
-import { awaitsWorkName, publicWorkName } from './work-name';
+import { awaitsWorkName, publicWorkName } from '../shared/work-name';
 
 export const emptyState = (): AppState => ({ version: 2, accounts: [], sessions: [], active: {}, activities: [], settings: { ...defaultSettings }, notifications: [], switchOperations: [], recentProjects: [] });
 const operationUnresolved = (operation: SwitchOperation) => operation.status !== 'complete';
@@ -222,7 +222,7 @@ export class Store {
             return `${name} (${saved.accounts.length}/${saved.sessions.length})`;
           } catch { return `${name} (?)`; }
         });
-        throw new StateValidationError(`기존 상태 폴더에 state.json이 없습니다. 앱을 종료하고 ${directory}에서 보존한 최신 상태를 확인한 뒤 복원하세요.${details.length ? ` v1 백업에는 이후 작업이 없습니다. 백업별 계정/세션 수: ${details.join(', ')}` : ''}`);
+        throw new StateValidationError(`기존 상태 폴더에 state.json이 없습니다. 앱을 종료하고 ${directory}에서 보존한 최신 상태를 확인한 뒤 복원하세요.${details.length ? ` v1 백업에는 이후 작업이 없습니다. 백업별 계정/작업 수: ${details.join(', ')}` : ''}`);
       }
       this.state = emptyState();
       this.state.settings.language = firstLanguage;
@@ -432,9 +432,10 @@ export class Store {
     } finally { delete current.next; }
     return true;
   }
-  unnamedWork() {
-    return (this.#privateRows()?.rows ?? this.state.sessions).filter(row => row.transcript && awaitsWorkName(row))
-      .map(({ id, provider, accountId, transcript }) => ({ id, provider, accountId, transcript }));
+  /** Work that did not take its name from a first request. */
+  uncheckedWork() {
+    return (this.#privateRows()?.rows ?? this.state.sessions).filter(row => row.kind === 'work' && !row.autoName)
+      .map(row => ({ id: row.id, provider: row.provider, accountId: row.accountId, nativeId: row.nativeId, transcript: row.transcript, unnamed: awaitsWorkName(row), archived: !!row.archivedAt }));
   }
   commitWorkNames(names: ReadonlyMap<string, Pick<ManagedSession, 'autoName'> & { name?: string }>) {
     const rows = this.state.sessions.filter(row => names.has(row.id) && awaitsWorkName(row)), changed = new Set(rows);
@@ -445,7 +446,7 @@ export class Store {
     this.commitSessionChange(session, candidate, { activities });
   }
   private commitSessionChange(session: ManagedSession, candidate: ManagedSession, patch: Pick<AppState, 'activities'> | Pick<AppState, 'switchOperations'>) {
-    if (!this.state.sessions.includes(session) || candidate.id !== session.id) throw new Error('세션 등록 정보가 변경되었습니다.');
+    if (!this.state.sessions.includes(session) || candidate.id !== session.id) throw new Error('작업 등록 정보가 변경되었습니다.');
     this.commit({ ...patch, sessions: this.state.sessions.map(current => current === session ? candidate : current) }, () => {
       for (const key of Object.keys(session)) if (!(key in candidate)) Reflect.deleteProperty(session, key);
       Object.assign(session, candidate);
@@ -472,7 +473,7 @@ export class Store {
     const rows = current.rows.filter(row => ids.has(row.id)).map(({ id, accountId, provider, state, loginState, archivedAt }) =>
       ({ id, accountId, provider, state, loginState, archivedAt }));
     return { rows, assertCurrent: () => {
-      if (this.#privateRows()?.revision !== revision) throw new Error('세션 등록 정보가 변경되었습니다.');
+      if (this.#privateRows()?.revision !== revision) throw new Error('작업 등록 정보가 변경되었습니다.');
     } };
   }
   hasRegisteredSession(ids: Set<string>, provider?: ManagedSession['provider']) {
@@ -523,7 +524,7 @@ export class Store {
         this.state.switchOperations = switchOperations;
         removed?.();
       });
-      if (this.#privateRows()?.revision !== revision) throw new Error('세션 등록 정보가 변경되었습니다.');
+      if (this.#privateRows()?.revision !== revision) throw new Error('작업 등록 정보가 변경되었습니다.');
       this.write(bytes, publish);
     } finally { delete current.next; }
   }

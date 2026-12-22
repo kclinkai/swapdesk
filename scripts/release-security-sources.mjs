@@ -1,5 +1,5 @@
 // Update the reference time after checking the intervening vendor/CNA records.
-export const reviewedThrough = '2026-12-22T14:34:07.000Z';
+export const reviewedThrough = '2026-12-22T23:26:56.000Z';
 const kevComponent = /\b(?:chromium|chrome|brotli|electron|node\.js|sqlite|undici|esbuild|rollup|rolldown|playwright|vite|claude code|codex cli)\b/i;
 const reviewedKev = new Set(['CVE-2024-3157', 'CVE-2026-125350', 'CVE-2026-111497', 'CVE-2026-140097']);
 const sqliteCveDigest = '9e52dfac615d8e519ede465e3aa761b1b6e5953af67636e2c4d4b5b4bc111c95';

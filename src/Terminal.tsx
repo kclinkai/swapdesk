@@ -213,7 +213,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     opened.current = terminal;
     const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(ref.current);
     const core = (terminal as unknown as { _core?: {
-      viewport?: { syncScrollArea?: (immediate?: boolean) => void; getLinesScrolled?: (event: WheelEvent) => number };
+      viewport?: { syncScrollArea?: (immediate?: boolean) => void; _innerRefresh?: () => void; getLinesScrolled?: (event: WheelEvent) => number };
       coreService?: { onUserInput?: (listener: () => void) => { dispose(): void } };
       _coreBrowserService?: { _screenDprMonitor?: { dispose?(): void } };
     } })._core;
@@ -242,20 +242,29 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       event.stopImmediatePropagation();
     }
     scrollArea?.addEventListener('scroll', syncClampedTail, true);
-    // xterm 5.5 ignores the next scroll event after moving the thumb itself.
-    // Chromium can merge a user's scroll into that event. Once xterm's pending
-    // frame has run, rows that still differ from the thumb missed that scroll.
-    let thumbFrame = 0;
+    // xterm 5.5 puts the thumb back on its own row at each refresh and ignores the next
+    // scroll event. A user's scroll that Chromium has yet to report, or merges into that
+    // event, would be lost. Follow every position that xterm did not set. A shorter
+    // scroll area moves the thumb to its end without the user.
+    let thumb = 0, userScrolls = 0;
     function followThumb() {
-      cancelAnimationFrame(thumbFrame);
-      thumbFrame = requestAnimationFrame(() => {
-        const buffer = terminal.buffer.active;
-        if (!scrollArea?.clientHeight || buffer.type !== 'normal') return;
-        const range = scrollArea.scrollHeight - scrollArea.clientHeight;
-        if (range <= 0) return;
-        const row = Math.round(scrollArea.scrollTop * buffer.baseY / range);
-        if (row !== buffer.viewportY) terminal.scrollToLine(row);
-      });
+      if (!scrollArea?.clientHeight) return;
+      const range = scrollArea.scrollHeight - scrollArea.clientHeight, moved = Math.abs(scrollArea.scrollTop - Math.min(thumb, range)) > 1;
+      thumb = scrollArea.scrollTop;
+      const buffer = terminal.buffer.active;
+      if (!moved || range <= 0 || buffer.type !== 'normal') return;
+      userScrolls++;
+      const row = Math.round(thumb * buffer.baseY / range);
+      if (row !== buffer.viewportY) terminal.scrollToLine(row);
+    }
+    if (typeof viewport?._innerRefresh === 'function') {
+      const refresh = viewport._innerRefresh;
+      viewport._innerRefresh = function () {
+        if (disposed) return;
+        followThumb();
+        refresh.call(this);
+        if (scrollArea?.clientHeight) thumb = scrollArea.scrollTop;
+      };
     }
     scrollArea?.addEventListener('scroll', followThumb);
     // xterm 5.5 reads each wheel step from the thumb. A full scrollback drops its oldest
@@ -264,6 +273,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       const buffer = terminal.buffer.active;
       if (!viewport?.getLinesScrolled || buffer.type !== 'normal' || terminal.modes.mouseTrackingMode !== 'none' || !event.deltaY || event.shiftKey) return true;
       if (event.deltaY < 0 ? buffer.viewportY > 0 : buffer.viewportY < buffer.baseY) event.preventDefault();
+      userScrolls++;
       terminal.scrollLines(viewport.getLinesScrolled(event));
       return false;
     });
@@ -386,7 +396,8 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
         if (snapshot.sequence < sequence || (snapshot.generation && target.generation && snapshot.generation < target.generation))
           throw new Error('앱 응답 형식을 확인하지 못했습니다. 다시 조회하세요.');
         waiting.clear(); queuedSize = 0;
-        const current = terminal.buffer.active;
+        followThumb();
+        const current = terminal.buffer.active, scrollsAtStart = userScrolls;
         if (reflow && (current.viewportY !== initialTop || current.baseY + current.cursorY !== initialRow)) position = readingPosition(terminal);
         const reading = snapshot.generation === streamGeneration && snapshot.generation === target.generation ? position : undefined;
         let visibleEnd = snapshot.data.length;
@@ -401,7 +412,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
           if (previous !== snapshot.sequence) visibleEnd = snapshot.data.length;
         }
         const restore = () => {
-          if (disposed || !reading || target !== inputState.current || inputVersion !== inputAtStart) return;
+          if (disposed || !reading || target !== inputState.current || inputVersion !== inputAtStart || userScrolls !== scrollsAtStart) return;
           if (visibleEnd <= 0) terminal.scrollToTop();
           else restoreReading(terminal, reading);
         };
@@ -545,7 +556,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       if (disposed || !accepting() || !target.generation) return;
       const composition = committing ?? composing;
       if (typed && composition && composition !== target) {
-        setInputError(t("세션 상태가 변경되어 입력을 모두 전달하지 못했습니다. 터미널 기록을 확인하세요."));
+        setInputError(t("작업 상태가 변경되어 입력을 모두 전달하지 못했습니다. 터미널 기록을 확인하세요."));
         return;
       }
       if (!hydrated && !(typed ? reflowing === target : replying === target && terminalReply(data))) return;
@@ -576,7 +587,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     const element = ref.current; element.addEventListener('paste', pasted, true);
     return () => { disposed = true; clearTimeout(recoveryTimer); cancelAnimationFrame(frame); reconnect.current = null; updateStdin.current = null; buffered = []; opened.current = null; updateAppearance.current = null; media.removeEventListener('change', update); contrastMedia.removeEventListener('change', updateContrast); element.removeEventListener('paste', pasted, true); observer.disconnect(); input.dispose(); unsubscribe(); terminal.options.disableStdin = true;
       waiting.clear(); drained?.();
-      scrollArea?.removeEventListener('scroll', followThumb); cancelAnimationFrame(thumbFrame);
+      scrollArea?.removeEventListener('scroll', followThumb);
       scrollArea?.removeEventListener('scroll', syncClampedTail, true);
       clearTimeout(settle); clearTimeout(compositionTimer); user?.dispose();
       textarea?.removeEventListener('compositionstart', startComposition);

@@ -1,4 +1,5 @@
 import type { Account, UsageWindow } from './types';
+import { quotaWindow, type QuotaKind } from './usage-windows';
 
 export type UsageStatus = 'ready' | 'signed-out' | 'rate-limited' | 'failed' | 'stale' | 'unknown';
 export const USAGE_MAX_AGE = 6 * 60_000;
@@ -19,4 +20,10 @@ export function currentWindows(windows: UsageWindow[], now = Date.now()) {
 }
 export function visibleUsageWindows(account: Pick<Account, 'auth' | 'authError' | 'usage'>, now = Date.now()) {
   return usageStatus(account, now) === 'ready' ? currentWindows(account.usage.windows, now) : [];
+}
+/** Whether the provider left this limit out of a current report. Old values, a response of running work and an exhausted limit that disappeared do not show that. */
+export function limitNotOffered(account: Pick<Account, 'provider' | 'auth' | 'authError' | 'usage'>, kind: QuotaKind, now = Date.now()) {
+  const { provider, usage } = account;
+  return usage.source === provider && usageStatus(account, now) === 'ready'
+    && !quotaWindow(provider, usage.windows.concat(currentWindows(usage.unreportedExhausted ?? [], now)), kind);
 }

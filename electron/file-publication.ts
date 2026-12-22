@@ -5,7 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { getSystemErrorName } from 'node:util';
 import * as z from 'zod';
-import { cleanPinnedStagingFiles } from './staging-files';
+import { cleanPinnedStagingFiles, openStandardInput } from './staging-files';
 import { volumeAddon } from './native-volume';
 import { run, type ChildScope } from './runtime';
 
@@ -27,6 +27,7 @@ export const rebindSchema = z.object({ version: z.literal(1), destination: z.str
 const same = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) => a.dev === b.dev && a.ino === b.ino;
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const changed = (cause?: unknown) => new Error('대화 또는 설정 파일의 경로·내용·보존 기록을 확인하지 못했습니다. 변경 여부를 계정 폴더에서 확인하세요.', { cause });
+const notStored = (cause: unknown) => new Error('파일 저장을 완료하지 못했습니다. 계정 폴더의 공간과 보존된 원본을 확인하세요.', { cause });
 let fileReferenceGuard: ((streaming?: boolean) => void) | undefined;
 export function setFileReferenceGuard(check?: (streaming?: boolean) => void) { fileReferenceGuard = check; }
 function relativePath(root: string, file: string, canonicalRoot?: string) {
@@ -176,7 +177,13 @@ let transport: ((args: string[], input?: PublicationInput) => NativeResult) | un
 export function setPublicationTransport(invoke?: typeof transport) { transport = invoke; }
 function invokeNative(binary: string, args: string[], input?: PublicationInput): NativeResult {
   const options = { encoding: 'utf8' as const, timeout: args[0] === 'identity' ? 30000 : 0, maxBuffer: 128 * 1024 };
-  if (!input || Buffer.isBuffer(input)) return spawnSync(binary, args, { ...options, input });
+  if (!input) return spawnSync(binary, args, { ...options, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (Buffer.isBuffer(input)) {
+    let fd: number;
+    // Every action with contents names the folder that will keep them first.
+    try { fd = openStandardInput(args[1], input); } catch (cause) { throw notStored(cause); }
+    try { return spawnSync(binary, args, { ...options, stdio: [fd, 'pipe', 'pipe'] }); } finally { closeSync(fd); }
+  }
   const file = openFile(input.root.requested, join(input.root.requested, input.relative))!;
   try {
     if (!matches(reference(file, input.digest), input) || scanFile(file) !== input.digest) throw changed();
@@ -196,7 +203,7 @@ function publicationResult(result: NativeResult) {
       error = report.error; cause = new Error(`${report.error} ${report.errno ? getSystemErrorName(-report.errno) : ''}`.trim());
     } catch { throw new Error(`파일 저장 도구가 비정상 종료했습니다. 보존된 원본을 확인한 뒤 다시 시도하세요. (${result.signal ?? result.status})`); }
     if (error === 'unsupported') throw new Error('이 계정 폴더의 파일시스템은 안전한 파일 교체를 지원하지 않습니다. 로컬 디스크의 프로필을 선택하세요.', { cause });
-    if (error === 'storage') throw new Error('파일 저장을 완료하지 못했습니다. 계정 폴더의 공간과 보존된 원본을 확인하세요.', { cause });
+    if (error === 'storage') throw notStored(cause);
     throw changed(cause);
   }
   try { return z.object({ ok: z.literal(true), receipt: z.string().regex(/^[a-f0-9-]{36}\.json$/).optional() }).strict().parse(JSON.parse(result.stdout)); }

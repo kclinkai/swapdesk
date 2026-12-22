@@ -4,6 +4,7 @@ import { accountLabels } from '../shared/account-label';
 import type { AccountNotification, Command, Snapshot } from '../shared/types';
 import { Icon } from './icons';
 import { groupNotifications, type NotificationGroup } from './notification-groups';
+import { claudeUnanswered } from '../shared/operation-error';
 
 function preventRepeatedClick(event: React.MouseEvent) {
   if (event.detail > 1 && event.target instanceof Element && event.target.closest('button')) {
@@ -14,7 +15,8 @@ function preventRepeatedClick(event: React.MouseEvent) {
 
 type BulkAction = 'notifications.read' | 'notifications.dismiss';
 const titles = { access: '사용 한도 확인', auth: '로그인 확인', usage: '사용량 조회 확인', schedule: '자동 개시 확인' };
-const causes = { connection: '인터넷 연결 확인', cli: 'CLI 연결 확인' };
+const causes = { connection: '인터넷 연결 확인', cli: 'CLI 연결 확인', usage: titles.usage };
+const failedTogether = '사용량을 조회하지 못했습니다. 인터넷 연결을 확인한 뒤 전체 새로고침(⇧⌘R)을 실행하세요. 계속 실패하는 계정은 계정 화면에서 이유를 확인하세요.';
 const title = ({ cause, items: [item] }: NotificationGroup) => t(cause ? causes[cause] : titles[item.kind]);
 export const Notifications = memo(function Notifications({ state, busy, act, details }: {
   state: Snapshot; busy: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean | (() => boolean)) => Promise<unknown>; details: (id: string) => void;
@@ -121,7 +123,7 @@ export const Notifications = memo(function Notifications({ state, busy, act, det
             const row = event.currentTarget.closest('article');
             void submit({ type: 'notifications.dismiss', ids }, row?.nextElementSibling ?? row?.previousElementSibling);
           }}><Icon name="close"/></button></div>
-          <p>{displayMessage(item.message)}</p>
+          <p>{group.cause === 'usage' && group.items.some(({ message }) => message !== claudeUnanswered) ? t(failedTogether) : displayMessage(item.message)}</p>
           {ids.length > 1 && <p>{names.join(' · ')}</p>}
           <div className="notification-item-actions"><span>{read ? t("읽음") : t("읽지 않음")}</span><time dateTime={new Date(item.at).toISOString()}>{formatShortDateTime(item.at)}</time>{ids.length === 1 && <button className="text-button" disabled={busy} aria-haspopup="dialog"
             aria-label={[t("계정 확인"), names[0], title(group)].join(' · ')}

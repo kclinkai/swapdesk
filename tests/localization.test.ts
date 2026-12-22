@@ -133,6 +133,58 @@ test('activity details translate each cause and leave work names, provider outpu
   }
 });
 
+const savedByEarlierVersions = [
+  '보관된 작업을 복원한 뒤 다시 접속하세요.',
+  '세션은 실행 중이지만 상태 저장에 문제가 있습니다. 터미널과 저장 위치를 확인하세요.',
+  '세션 시작이 취소되었습니다.',
+  '앱 종료 중에는 세션 작업을 시작할 수 없습니다.',
+  '세션 등록 정보가 변경되었습니다.',
+  '세션을 찾을 수 없습니다.',
+  '세션 재접속 또는 계정 전환 중입니다. 잠시 기다려 주세요.',
+  '세션의 현재 실행을 확인하지 못했습니다. 전환을 다시 시도하세요.',
+  '세션의 실행 상태가 변경되었습니다. 전환을 다시 시도하세요.',
+  'CLI가 종료되었습니다. 세션 종료 처리가 끝날 때까지 잠시 기다려 주세요.',
+  '세션 종료를 확인하지 못했습니다. 터미널에서 직접 종료해 주세요.',
+  '이미 실행 중이거나 전환 중인 세션입니다.',
+  '세션 실행이 변경되었습니다.',
+  '세션 실행이 변경됐습니다. 대화 준비 결과를 반영하지 않았습니다.',
+  '소유 세션의 종료를 확인하지 못했습니다. 기존 작업 기록을 보존했습니다.',
+  '일부 소유 세션의 종료를 확인하지 못했습니다.',
+  '{0}의 입력 상태를 확인하지 못했습니다. 열린 메뉴를 닫고 입력 줄을 비운 뒤 새 질문을 보내면 응답이 끝난 뒤 전환할 수 있습니다. 세션을 종료한 뒤 재접속해도 됩니다.',
+];
+
+test('failures that an earlier version saved in its own words are still translated', () => {
+  for (const saved of savedByEarlierVersions.map(text => text.replace('{0}', 'shop'))) for (const to of ['en', 'zh-CN'] as const) {
+    const shown = localizeMessage(saved, to);
+    assert.doesNotMatch(shown, /[가-힣]/, saved);
+    if (!saved.startsWith('shop')) assert.equal(localizeMessage(`shop: ${saved}`, to), `shop: ${shown}`);
+    assert.equal(localizeMessage(shown, 'ko'), saved);
+  }
+});
+
+test('one word names work, and one names the menu bar, in every language', () => {
+  // The app starts work. A provider keeps its own conversations as sessions, and Claude runs background tasks of its own.
+  const providerSession = /같은 (?:Claude )?세션|해당 세션|세션 기록의|대상 세션 폴더/;
+  const otherJob = /Claude 작업|대화 (?:준비 )?작업|Codex Goal|원장 작업|^사용량을 쓸 수 있습니다\. 멈추려면/;
+  const texts = Object.keys(enMessages).filter(key => !savedByEarlierVersions.includes(key))
+    .map(key => ({ key, ko: key, en: enMessages[key], zh: zhMessages[key] }));
+  for (const entry of helpEntries) for (const field of Object.values(entry)) {
+    if (field && typeof field === 'object' && 'zh-CN' in field) texts.push({ key: entry.id, ko: field.ko, en: field.en, zh: field['zh-CN'] });
+  }
+  for (const { key, ko, en, zh } of texts) {
+    assert.doesNotMatch(ko, /트레이/, key);
+    if (!providerSession.test(key)) {
+      assert.doesNotMatch(ko.replace(/작업 세션|로그인 세션|세션 ID/g, ''), /세션/, key);
+      assert.doesNotMatch(en.replace(/work sessions?|login session|session ID/gi, ''), /\bsessions?\b/i, key);
+      assert.doesNotMatch(zh.replace(/工作会话|登录会话|会话 ID/g, ''), /会话/, key);
+    }
+    if (!otherJob.test(key)) {
+      assert.doesNotMatch(en, /\btasks?\b/i, key);
+      assert.doesNotMatch(zh, /任务/, key);
+    }
+  }
+});
+
 test('offline help supports each page, global multilingual search, term scopes, aliases and empty results', () => {
   assert.equal(new Set(helpTopics.map(topic=>topic.page)).size,8);
   assert.equal(new Set(helpEntries.map(entry=>entry.id)).size,helpEntries.length);
@@ -150,6 +202,7 @@ test('offline help supports each page, global multilingual search, term scopes, 
     ['overview', '인터넷', '네트워크', 'internet', 'network', 'offline', '网络', '断网'],
     ['sessions', '앱이 꺼짐', '대화가 갈라', '외장 디스크', 'app quit', 'crash', 'external disk', 'diverged', '意外退出', '崩溃', '外置磁盘', '分叉'],
     ['settings', '가득', '디스크 가득', 'disk full', '磁盘已满'],
+    ['no-short-limit', '5시간 한도 없음', '미제공', '5시간 한도', 'no 5-hour limit', 'not provided', '无 5 小时额度', '未提供'],
   ]) for (const query of queries) assert.ok(searchHelp(helpEntries, query, 'all', 'overview').some(entry => entry.id === topic), query);
   for (const locale of ['ko', 'en', 'zh-CN'] as const) {
     assert.equal(searchHelp(helpEntries, translate('파일 복원됨', locale), 'all', 'sessions')[0]?.id, 'codex-deletion');
@@ -174,8 +227,8 @@ test('direct catalog lookups and normalized terminology translate consistently a
   assert.match(localizeMessage(storageError, 'zh-CN'), /state\.json.*重启/);
   assert.equal(localizeMessage('조회 실패', 'en'), 'Check failed');
   assert.equal(localizeMessage('Check failed', 'ko'), '조회 실패');
-  assert.equal(localizeMessage('세션 시작이 취소되었습니다.', 'en'), 'Session start was canceled.');
-  assert.equal(localizeMessage('Session start was canceled.', 'ko'), '세션 시작이 취소되었습니다.');
+  assert.equal(localizeMessage('작업 시작이 취소되었습니다.', 'en'), 'Starting the work was canceled.');
+  assert.equal(localizeMessage('Starting the work was canceled.', 'ko'), '작업 시작이 취소되었습니다.');
   assert.match(translate('{0} 계정 사용', 'en', ['Work']), /Work/);
   assert.equal(translate('화면을 불러오고 있습니다.', 'en'), 'Loading view…');
 });
@@ -400,11 +453,10 @@ test('dynamic locale loading, date formatters, plurals, and 5-hour help work acr
     setLocale('en');
     assert.equal(rendererT('검색 결과 {0}개', [1]), '1 result');
     assert.equal(rendererT('검색 결과 {0}개', [2]), '2 results');
-    assert.equal(rendererT('실행 중인 작업 {0}개', [1]), '1 active session');
-    assert.equal(rendererT('실행 중인 작업 {0}개', [3]), '3 active sessions');
-    assert.equal(rendererT('종료된 세션 {0}개를 보관했습니다.', [1]), 'Archived 1 ended session.');
-    assert.equal(localizeMessage('Archived 1 ended session.', 'ko'), '종료된 세션 1개를 보관했습니다.');
-    assert.equal(localizeMessage('Archived 1 ended session.', 'zh-CN'), '已归档 1 个已结束会话。');
+    assert.equal(rendererT('실행 중인 작업 {0}개', [1]), 'Running work: 1');
+    assert.equal(rendererT('종료된 작업 {0}개를 보관했습니다.', [1]), 'Archived ended work: 1');
+    assert.equal(localizeMessage('Archived ended work: 1', 'ko'), '종료된 작업 1개를 보관했습니다.');
+    assert.equal(localizeMessage('Archived ended work: 1', 'zh-CN'), '已归档 1 项已结束工作。');
     assert.equal(rendererT('{0}개 로그인 계정 · {1}대 기기', [1, 2]), '1 login account · 2 devices');
     assert.equal(rendererT('구독 갱신 D-{0}', [1]), 'Renews in 1 day');
     assert.equal(rendererT('구독 갱신 D-{0}', [5]), 'Renews in 5 days');
@@ -413,8 +465,7 @@ test('dynamic locale loading, date formatters, plurals, and 5-hour help work acr
     assert.equal(rendererT('리셋권 {0}개', [2]), '2 credits');
     assert.equal(rendererT('{0}개 항목', [1]), '1 item');
     assert.equal(rendererT('{0}개 항목', [4]), '4 items');
-    assert.equal(rendererT('대상 세션 {0}개', [1]), '1 session to remove');
-    assert.equal(rendererT('대상 세션 {0}개', [3]), '3 sessions to remove');
+    assert.equal(rendererT('정리 대상 {0}개', [3]), 'To remove: 3');
     assert.equal(rendererT('{0} / {1}개 계정', [1, 1]), '1 of 1 account');
     assert.equal(rendererT('{0} / {1}개 계정', [2, 5]), '2 of 5 accounts');
     assert.equal(rendererT('Codex 리셋권 1개의 유효기간이 하루 이내로 남았습니다.'), 'A Codex reset credit expires within one day.');
@@ -524,12 +575,8 @@ test('singularization, localization LRU cache, formatter caches, and macOS/label
       const zhFields = entry.type === 'topic'
         ? [entry.title['zh-CN'], entry.summary['zh-CN'], entry.steps['zh-CN'], entry.result['zh-CN'], entry.troubleshooting['zh-CN']]
         : [entry.title['zh-CN'], entry.summary['zh-CN']];
-      const koFields = entry.type === 'topic'
-        ? [entry.title.ko, entry.summary.ko, entry.steps.ko, entry.result.ko, entry.troubleshooting.ko]
-        : [entry.title.ko, entry.summary.ko];
       for (const field of enFields) assert.equal(/\btray\b/i.test(field), false, `tray in help en: ${entry.id}`);
       for (const field of zhFields) assert.equal(field.includes('托盘'), false, `托盘 in help zh-CN: ${entry.id}`);
-      for (const field of koFields) assert.equal(field.includes('트레이'), false, `트레이 in help ko: ${entry.id}`);
     }
   } finally {
     setLocale('en');

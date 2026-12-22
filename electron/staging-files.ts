@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readdirSync, renameSync, unlinkSync, writeSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { basename, join } from 'node:path';
 
@@ -11,6 +11,21 @@ export const stagingId = new RegExp(`^${uuid}$`);
 export function syncStagingFolder(directory: string) {
   const fd = openSync(directory, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
   try { fsyncSync(fd); } finally { closeSync(fd); }
+}
+/**
+ * Opens bytes as the standard input of a native tool. The caller closes the descriptor.
+ * Node's own pipe is a socket. macOS can lose the end of a socket's input just as the tool starts to wait for it,
+ * and the tool then never returns. The contents can hold credentials, so the name is gone before they are written.
+ */
+export function openStandardInput(directory: string, bytes: Buffer) {
+  const path = join(directory, `.swapdesk-input-${randomUUID()}`);
+  const fd = openSync(path, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+  try {
+    unlinkSync(path);
+    // Positional writes leave the descriptor at byte zero for the tool.
+    for (let offset = 0; offset < bytes.length;) offset += writeSync(fd, bytes, offset, bytes.length - offset, offset);
+    return fd;
+  } catch (error) { closeSync(fd); throw error; }
 }
 function matchesStagingFile(path: string, dev: bigint, ino: bigint) {
   const observed = lstatSync(path, { bigint: true, throwIfNoEntry: false });

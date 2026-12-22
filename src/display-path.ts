@@ -5,6 +5,16 @@ export function displayPath(path: string, home: string) {
   return path.startsWith(home + '/') ? '~' + path.slice(home.length) : path;
 }
 
+let shownHome = '';
+/** Follows the snapshot, like the hidden emails, before the app redraws its state. */
+export const setShownHome = (home: string) => { shownHome = home; };
+
+/** Compacts the paths inside a longer message. A quoted one belongs to a command, where ~ would not expand, unless a system error names it. */
+export const displayPaths = (text: string) => shownHome ? text.replaceAll(shownHome, (home, at: number) => {
+  const before = text.slice(text.lastIndexOf('\n', at) + 1, at), after = text[at + home.length] ?? ' ';
+  return /(?:^|[\s(（：‘“])$|\bE[A-Z0-9]+: .*'$/.test(before) && /[/\s)）’”']/.test(after) ? '~' : home;
+}) : text;
+
 // Preserve both ends of a long folder name and, when necessary, the
 // characters that differ in the middle. Only the label is abbreviated.
 function compactLabels(values: string[]) {

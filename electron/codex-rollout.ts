@@ -97,9 +97,17 @@ function assertRolloutJobs(profile: string, path: string, logicalId: string) {
 export function physicalRolloutId(path: string) {
   return path.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1].toLowerCase();
 }
+/** After going back to an earlier request, Codex continues the same conversation in `<conversation>_<rollout>.jsonl`. */
+function continuedConversation(path: string) {
+  return path.match(/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})_[0-9a-f-]{36}\.jsonl$/i)?.[1].toLowerCase();
+}
+/** The ID shared by the copies of this file. The files that a conversation continued from are not copies of it. */
+export function rolloutCopyId(path: string, conversation: string) {
+  return continuedConversation(path) === conversation ? physicalRolloutId(path)! : conversation;
+}
 function rolloutIndex(profile: string, folder: string, compared?: ReadonlySet<string>) {
   const root = directoryIdentity(profile), actual = root.path;
-  const found = new Map<string, string[]>(), invalid = new Set<string>();
+  const found = new Map<string, string[]>(), invalid = new Set<string>(), latest = new Map<string, string>();
   const pending = [join(profile, folder)];
   while (pending.length) {
     const directory = pending.pop()!;
@@ -120,6 +128,9 @@ function rolloutIndex(profile: string, folder: string, compared?: ReadonlySet<st
           const records = found.get(id);
           if (records) records.push(path);
           else found.set(id, [path]);
+          // The IDs of these files start with their creation time.
+          const conversation = continuedConversation(entry.name);
+          if (conversation && id > (latest.get(conversation) ?? '')) latest.set(conversation, id);
         }
       }
       if (entry.isDirectory()) pending.push(path);
@@ -127,23 +138,28 @@ function rolloutIndex(profile: string, folder: string, compared?: ReadonlySet<st
     verifyDirectory(folder); verifyDirectory(root);
   }
   verifyDirectory(root);
-  return (id: string) => {
+  const find = (id: string) => {
     if (invalid.has(id)) throw new Error('대화 기록이 일반 파일이 아닙니다. 기존 기록은 변경하지 않았습니다.');
     return found.get(id) ?? [];
   };
+  return { find, latest };
 }
 export function codexRolloutLookup(profile: string, compared?: ReadonlySet<string>) {
   const active = rolloutIndex(profile, 'sessions', compared);
   let archived: ReturnType<typeof rolloutIndex> | undefined;
-  return (id: string, includeArchived = false) => {
-    const paths = active(id);
-    if (!includeArchived) return paths;
-    archived ??= rolloutIndex(profile, 'archived_sessions', compared);
-    return [...paths, ...archived(id)];
+  return {
+    find(id: string, includeArchived = false) {
+      const paths = active.find(id);
+      if (!includeArchived) return paths;
+      archived ??= rolloutIndex(profile, 'archived_sessions', compared);
+      return [...paths, ...archived.find(id)];
+    },
+    /** The newest file of a conversation that went back to an earlier request. */
+    latest: (conversation: string) => active.latest.get(conversation),
   };
 }
 export function codexRollouts(profile: string, id: string, includeArchived = false) {
-  return codexRolloutLookup(profile)(id.toLowerCase(), includeArchived);
+  return codexRolloutLookup(profile).find(id.toLowerCase(), includeArchived);
 }
 
 export function verifyCodexRolloutHeader(profile: string, path: string, expected: CodexHeaderReference, identity?: Pick<FileReference, 'dev' | 'ino'>) {
@@ -177,7 +193,7 @@ export function validateCodexTransfer(rollout: CodexRolloutReference, target: Pi
   const { metadata, snapshot: source } = rollout, nativeId = metadata.id;
   assertRolloutJobs(source.root.requested, join(source.root.path, source.relative), metadata.id); assertRolloutJobs(target.directory, destination, metadata.id);
   if (previous && previous !== source) validateCodexRolloutReference(previous, nativeId);
-  const records = codexRollouts(target.directory, metadata.id, true).filter(path => resolve(path) !== resolve(destination)).map(path => {
+  const records = codexRollouts(target.directory, rolloutCopyId(source.relative, metadata.id), true).filter(path => resolve(path) !== resolve(destination)).map(path => {
     assertRolloutJobs(target.directory, path, metadata.id); assertPublicationHistory(target.directory, path);
     return readCodexRolloutReference(target.directory, path, nativeId).snapshot;
   });

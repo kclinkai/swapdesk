@@ -9,7 +9,7 @@ import { keychainMetadataStamp } from './native-volume';
 import { CodexRpc, CodexTransportError, CodexUnreachableError, CodexRequestError } from './rpc';
 import { identityCompatible, normalizeClaudeUsage, normalizeCodexUsage, organizationChanged, sameResetEmail } from './domain';
 import { missingResetOwner, pendingResetFolderMismatch, unconfirmedResetMessage } from '../shared/reset-credits';
-import { OperationError, serverUnreachable } from '../shared/operation-error';
+import { claudeUnanswered, claudeUnreadable, claudeUnreported, OperationError, serverUnreachable } from '../shared/operation-error';
 import type { ProfileGuard } from './profile-roots';
 import type { CliCapability } from './cli-capabilities';
 
@@ -624,12 +624,12 @@ export class Providers {
       } catch (error) {
         if (!(error instanceof CliRunError)) throw error;
         await error.cleanup; this.scope.assertOpen();
-        throw new ProviderReadUnavailableError('Claude Code로 사용 한도를 확인하지 못했습니다. 잠시 후 다시 조회하세요.', true, error);
+        throw new ProviderReadUnavailableError(error.timedOut ? claudeUnanswered : claudeUnreadable, true, error);
       } finally { rmSync(cwd, { recursive: true, force: true }); }
     }
     this.scope.assertOpen(); this.verify(account);
     if (!usage || !this.loginConfirmed(account)) assertExpectedIdentity(expected, await this.identity(account));
-    if (!usage) throw new ProviderReadUnavailableError('Claude Code가 지금 사용 한도를 알려 주지 않았습니다. 인터넷 연결을 확인하고 잠시 후 다시 조회하세요. 계속되면 이 계정으로 다시 로그인하세요.', true);
+    if (!usage) throw new ProviderReadUnavailableError(claudeUnreported, true);
     return usage;
   }
   async consume(account: Account, idempotencyKey: string, creditId?: string, beforeSend?: (promotedId?: string) => void) {

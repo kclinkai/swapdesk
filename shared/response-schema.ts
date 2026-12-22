@@ -49,6 +49,7 @@ const runtime = {
   cliSeparation: separation,
   skillLinks: z.array(z.object({ accountId: id, checking: z.literal(true).optional(), status: z.enum(['shared', 'local', 'conflict']), error: text.optional(), backup: text.optional() }).strict()), terminalAccessibilitySupported: z.boolean(), terminalGenerations: z.record(id, integer.positive()).optional(), refreshingAccountIds: z.array(id),
   waitingSessions: z.array(id).optional(),
+  emptySessions: z.array(id).optional(),
   backgroundWork: z.array(z.object({ accountId: id, jobs: z.array(z.object({ id: text.min(1), nativeIds: z.array(id) }).strict()).optional() }).strict()).optional(),
   convertingUsage: z.literal(true).optional(),
   externalWork: z.array(deviceWorkSchema).max(DEVICE_LIMITS.work).optional(),

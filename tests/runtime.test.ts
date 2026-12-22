@@ -93,6 +93,12 @@ test('complete stdout captures split UTF-8 bytes and rejects overflow and invali
   await assert.rejects(run(process.execPath, ['-e', "process.stdout.end('12345')"], process.env, { completeStdoutBytes: 4 }), /상한/);
   await assert.rejects(run(process.execPath, ['-e', 'process.stdout.end(Buffer.from([0xff]))'], process.env, { completeStdoutBytes: 64 }), /UTF-8/);
 });
+test('a CLI that gets no input reads the null device, never a socket it could wait on forever', async () => {
+  const kind = (options?: Parameters<typeof run>[3]) => run('/usr/bin/stat', ['-f', '%HT'], {}, options).then(result => result.stdout.trim());
+  assert.equal(await kind(), 'Character Device');
+  assert.equal((await run('/bin/cat', [], {})).stdout, '');
+  assert.equal((await run('/bin/cat', [], {}, { input: 'kept' })).stdout, 'kept');
+});
 test('deadline and stdout overflow return before descendant-owned pipes close', async t => {
   const scope = new ChildScope(); t.after(() => scope.shutdown());
   const root = temporary(t), markers = [join(root, 'timeout-descendant'), join(root, 'overflow-descendant')];

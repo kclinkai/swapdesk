@@ -4,14 +4,19 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { randomUUID } from 'node:crypto';
 import { mountedSessionIds, reconcileSessionConfirmation, sessionSearchText, SessionWorkspace } from '../src/SessionWorkspace';
+import { ActivityPanel } from '../src/ActivityPanel';
 import { LoginSession } from '../src/LoginSession';
 import { isWorkMarker, sessionDisplayName, sessionLabel, workIdMatcher, workMarkerIds, workMarkers } from '../src/session-label';
-import { displayPath, projectChoices } from '../src/display-path';
+import { displayPath, projectChoices, setShownHome } from '../src/display-path';
+import { Onboarding } from '../src/Onboarding';
 import { SwitchPanel } from '../src/SwitchPanel';
 import { UnfinishedSwitches } from '../src/DashboardOverview';
+import { RunningWork } from '../src/RunningWork';
 import { displayMessage, formatLastUsed, setLocale } from '../src/i18n';
 import { dashboardAvailability } from '../src/dashboard-model';
+import { systemErrorMessage } from '../electron/system-error';
 import { accountLabels, sameLogins } from '../shared/account-label';
+import { stopBackgroundCommand } from '../shared/background-work';
 import { setEmailsHidden } from '../shared/email-display';
 import { projectUnavailable } from '../shared/operation-error';
 import type { Account, ManagedSession, Snapshot, SwitchOperation } from '../shared/types';
@@ -24,6 +29,31 @@ test('the abbreviated home is a directory prefix and never part of another path'
   for (const path of [home + '-two/Work', '/Volumes/Backup' + home, '/Users/Example/Work']) {
     assert.equal(displayPath(path, home), path);
   }
+});
+
+test('messages and activity shorten the home folder, and leave commands and other folders as they are', t => {
+  const home = '/Users/example';
+  t.after(() => { setShownHome(''); setLocale('ko'); });
+  setShownHome(home);
+  const denied = systemErrorMessage(Object.assign(new Error('denied'), { code: 'EACCES', path: `${home}/.claude-work` }))!;
+  for (const locale of ['ko', 'en', 'zh-CN'] as const) {
+    setLocale(locale);
+    assert.match(displayMessage(denied), /[ ：]~\/\.claude-work$/);
+    assert.match(displayMessage(`Work · Codex · ${home}/.codex-work 계정에서 리셋권 1개를 사용합니다. 사용 후 되돌릴 수 없습니다.`), / ~\/\.codex-work/);
+  }
+  setLocale('ko');
+  assert.equal(displayMessage(`shop: ${home}/dev/my shop\nhome: ${home}`), 'shop: ~/dev/my shop\nhome: ~');
+  const command = stopBackgroundCommand({ directory: `${home}/.claude-work` }, 'job', { home, terminalIntegration: { installed: false, shells: [], defaultShell: 'zsh', bin: '' } } as unknown as Snapshot);
+  assert.match(command, /CLAUDE_CONFIG_DIR='\/Users\/example\/\.claude-work'/);
+  assert.equal(displayMessage(`EXDEV: cross-device link, rename '${home}/a b' -> '${home}/c'`), "EXDEV: cross-device link, rename '~/a b' -> '~/c'");
+  for (const text of [command, `PATH=${home}/bin:${home}/go`, `위치: ${home}-two/Work`, `위치: /Volumes/Backup${home}/Work`]) {
+    assert.equal(displayMessage(text), text);
+  }
+  const activities = [['작업의 계정을 전환했습니다.', 'success', `shop: ${home}/dev/shop`], ['계정을 등록했습니다.', 'success', `${home}/.claude-work`]]
+    .map(([title, level, detail]) => ({ id: randomUUID(), at: 1, title, level, detail }) as Snapshot['activities'][number]);
+  const shown = renderToStaticMarkup(createElement(ActivityPanel, { accounts: [], activities, visible: true, details: () => {} }));
+  assert.match(shown, /<p>shop: ~\/dev\/shop<\/p>/);
+  assert.match(shown, /<p title="\/Users\/example\/\.claude-work"><code>~\/\.claude-work<\/code><\/p>/);
 });
 
 test('recent project choices show only the parents needed to distinguish folders without changing targets', () => {
@@ -101,6 +131,15 @@ test('ended sessions with the same account and project keep distinct task marker
   assert.ok(html.includes(`<strong>${session.name} <code class="work-id">#${session.id.slice(-8)}</code></strong>`));
   other.id = other.id.slice(0, -8) + session.id.slice(-8);
   for (const task of [session, other]) assert.ok(workspace().includes(`<code class="work-id">#${task.id}</code>`));
+});
+
+test('ended work without a conversation offers new work instead of a reconnect that cannot succeed', t => {
+  const { source, session, state, workspace } = setup(t), reconnect = () => workspace().match(/<button[^>]*><span>재접속<\/span>/)![0];
+  source.identity = 'me@example.test'; Object.assign(session, { state: 'stopped', nativeId: randomUUID() });
+  assert.doesNotMatch(reconnect(), /disabled/); assert.match(workspace(), /원본 대화 이어가기 명령 복사/); assert.doesNotMatch(workspace(), /이어갈 대화가 없습니다/);
+  state.emptySessions = [session.id];
+  assert.match(reconnect(), /disabled/); assert.doesNotMatch(workspace(), /원본 대화 이어가기 명령 복사/);
+  assert.match(workspace(), /<p class="form-help">이어갈 대화가 없습니다\. 새 작업을 시작하세요\.<\/p>/);
 });
 
 test('every phrase shown on a work row finds that work', t => {
@@ -347,6 +386,26 @@ test('an unfinished switch names each account to continue with, on the dashboard
   assert.equal(dashboard(), '');
 });
 
+test('work without a name of its own is shown by its project folder, not by the name of the start action', t => {
+  const { session, state, target, panel, workspace } = setup(t), folder = session.cwd.split('/').at(-1)!;
+  session.name = '새 작업';
+  assert.equal(sessionDisplayName(session), folder);
+  assert.equal(sessionDisplayName({ ...session, autoName: false }), '새 작업', 'the user typed it');
+  assert.doesNotMatch(workspace(), />새 작업</); assert.match(workspace(), new RegExp(`<strong>${folder}</strong>`));
+  assert.match(panel(), new RegExp(`/><span>${folder}<small>`));
+  assert.match(renderToStaticMarkup(createElement(RunningWork, { sessions: [session], message: '', open() {} })), new RegExp(`<p>${folder}</p>`));
+  state.switchOperations = [{
+    id: randomUUID(), targetId: target.id, previewId: randomUUID(), revision: 1, createdAt: 1, updatedAt: 1, provider: 'codex', status: 'recovery-required',
+    entries: [{ sessionId: session.id, name: session.name, source: { accountId: session.accountId, nativeId: null, transcript: null }, phase: 'recovery-required' }],
+  }];
+  const unfinished = renderToStaticMarkup(createElement(UnfinishedSwitches, { state, open() {} }));
+  assert.ok(unfinished.includes(`‘${folder}’ 작업의 계정 전환이`)); assert.match(panel(), new RegExp(`<strong>${folder}</strong>`));
+  // Work named after the same folder still has to be told apart.
+  const named = { ...session, id: randomUUID(), name: folder };
+  assert.ok(workMarkerIds([session, named])(session));
+  assert.equal(workMarkerIds([session, { ...session, id: randomUUID(), cwd: '/other' }])(session), undefined);
+});
+
 test('only the generated sign-in suffix is localized, with the original saved names left intact', t => {
   const { session, workspace } = setup(t);
   session.name = 'Study 로그인 로그인';
@@ -375,7 +434,7 @@ test('login history provides an actionable reason for blocked work, archived ret
   assert.match(blocked, /Codex가 일반 사용/); assert.doesNotMatch(blocked, /바로 작업을 시작/);
   assert.match(blocked, /<button[^>]*disabled[^>]*>[^]*?새 작업 시작/);
   session.archivedAt = 1; session.loginState = 'cancelled';
-  assert.match(workspace(), /보관된 작업을 복원한 뒤 다시 접속하세요/);
+  assert.match(workspace(), /보관함에 있어 시작할 수 없습니다. 먼저 ‘보관 해제’를 누르세요/);
   state.sessions = []; state.accounts = [];
   assert.match(workspace(), /계정을 먼저 추가하세요/); assert.match(workspace(), /계정으로 이동/);
 });
@@ -457,8 +516,26 @@ test('a switch opened from work shows only that work and prefers an account with
   for (const name of ['Target', 'Low', 'High']) assert.match(none, new RegExp(`<strong>${name}</strong> · 로그인 연결이 필요합니다\\.`));
   assert.match(none, /<strong>Unread<\/strong> · 지원하는 구독 계정인지/); assert.equal(none.match(/계정 상세 열기<\/span>|>계정 상세 열기</g)?.length, 4);
   assert.match(workspace(), /다른 계정으로 전환/);
-  state.accounts = [source];
-  assert.doesNotMatch(workspace(), /다른 계정으로 전환<\/span>|>다른 계정으로 전환</);
+  // The only account of a service has no switch action, so nothing may point to one.
+  assert.match(workspace(), /작업을 고르고 ‘다른 계정으로 전환’을 누르면/);
+  Object.assign(state.cli, { claude: { available: true } });
+  state.accounts = [source, account(root, { name: 'Claude one' }), account(root, { name: 'Claude two' })];
+  assert.doesNotMatch(workspace(), /다른 계정으로 전환/);
+  assert.match(workspace(), /이어가려면 같은 서비스의 계정을 하나 더 추가하세요\./);
+});
+
+test('a switch puts an account with only a weekly limit in order by that limit', t => {
+  const { target, session, state } = setup(t), root = temporary(t), now = Date.now();
+  for (const item of state.accounts) Object.assign(item, { provider: 'claude' }); session.provider = 'claude'; state.cli.claude = state.cli.codex;
+  const usage = (weekly: number, short?: number) => ({ ...target.usage, source: 'claude' as const, updatedAt: now, error: undefined, windows: [
+    ...short === undefined ? [] : [{ key: 'five_hour', label: '5시간', usedPercent: short, resetsAt: now + 3_600_000 }],
+    { key: 'seven_day', label: '주간', usedPercent: weekly, resetsAt: now + 86_400_000 },
+  ] });
+  Object.assign(target, { identity: 'target', usage: usage(99, 10) });
+  for (const [name, weekly] of [['Spent', 100], ['Weekly', 4]] as const) state.accounts.push({ ...account(root, { name, identity: name }), usage: usage(weekly) });
+  const html = renderToStaticMarkup(createElement(SwitchPanel, { state, sessionId: session.id, busy: false, act: async () => {}, close() {} }));
+  assert.deepEqual([...html.matchAll(/<option value="[^"]+"[^>]*>([^<]*)/g)].map(match => match[1]),
+    ['Weekly · 주간 96% 남음', 'Target · 5시간 90% 남음 · 주간 1% 남음', 'Spent · 주간 0% 남음']);
 });
 
 test('ended work names a used-up limit before it reconnects, and only from a current reading', t => {
@@ -489,12 +566,27 @@ test('ended work names a used-up limit before it reconnects, and only from a cur
   delete session.archivedAt; session.state = 'idle'; assert.equal(notice(), null);
 });
 
+test('an account that is ready for its first work says how to continue an earlier conversation', t => {
+  const { source, state } = setup(t), guide = () => renderToStaticMarkup(createElement(Onboarding, {
+    state, accountId: source.id, busy: false, inFlight: [], act: async () => {}, launch() {}, close() {}, openSession() {},
+  }));
+  Object.assign(state, { refreshingAccountIds: [] });
+  assert.doesNotMatch(guide(), /\/resume/);
+  Object.assign(source, { auth: 'connected', subscription: true, identity: 'source' });
+  assert.match(guide(), /프로젝트 선택하고 작업 시작/);
+  assert.match(guide(), /예전 대화를 이어가려면 그 대화를 하던 폴더에서 새 작업을 시작하고 터미널에 \/resume을 입력하세요\./);
+});
+
 test('bringing work to an account tells work already there from work it can take, and hides removed-account UUIDs', t => {
   const { target, session, state, panel } = setup(t);
   assert.match(panel(), /<dialog aria-label="Target 계정 사용"[^>]*class="wide"/);
   assert.match(panel(), /type="checkbox"[^>]*\/><span>Current work/); assert.doesNotMatch(panel(), /이미 이 계정에서/);
   session.accountId = target.id;
   assert.match(panel(), /다른 Codex 계정에서 실행 중인 작업이 없습니다/); assert.match(panel(), /이미 이 계정에서 실행 중인 작업 1개/);
+  const { accounts } = state;
+  state.accounts = [target];
+  assert.doesNotMatch(panel(), /다른 계정으로 전환/); assert.match(panel(), /이어가려면 같은 서비스의 계정을 하나 더 추가하세요\./);
+  state.accounts = accounts;
 
   const removedId = randomUUID();
   state.switchOperations = [{
@@ -526,10 +618,10 @@ test('the switch history leaves the work page once nothing in it needs attention
 test('session workspace shows bulk archive action when multiple ended work sessions exist and uses search input type', t => {
   const { session, state, workspace } = setup(t);
   session.state = 'stopped';
-  assert.doesNotMatch(workspace(), /종료된 세션 모두 보관/);
+  assert.doesNotMatch(workspace(), /종료된 작업 모두 보관/);
   state.sessions.push({ ...session, id: randomUUID(), name: 'Second ended' });
   const html = workspace();
-  assert.match(html, /종료된 세션 모두 보관/);
+  assert.match(html, /종료된 작업 모두 보관/);
   assert.match(html, /type="search"/);
 });
 
@@ -543,7 +635,7 @@ test('session workspace exposes Finder action, uses non-primary empty open butto
     startReason: displayMessage(dashboardAvailability(state.accounts, state.cli, state.active).startReason),
     select() {}, launch() {}, openAccounts() {}, details() {},
   }));
-  assert.match(unselectedHtml, /<button[^>]*class="button"[^>]*><span>최근 활성 세션 열기<\/span><\/button>/);
+  assert.match(unselectedHtml, /<button[^>]*class="button"[^>]*><span>최근 활성 작업 열기<\/span><\/button>/);
   target.usage.codexAccess = { accountId: null, ordinaryUsageAllowed: false, spendControlReached: false, rateLimitReachedType: 'rate_limit_reached' };
   const blockedSwitchHtml = panel();
   assert.match(blockedSwitchHtml, /Codex가 일반 사용을 허용하지 않았습니다\./);

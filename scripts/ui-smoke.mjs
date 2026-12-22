@@ -261,9 +261,9 @@ try {
   await page.locator('nav').getByRole('button', { name: '계정 3', exact: true }).click();
   writeFileSync(join(skillAccount.directory, '.fixture-session-mode'), 'long');
   await personal.getByRole('button', { name: '새 작업', exact: true }).click();
-  await page.getByLabel('세션 이름', { exact: true }).fill('UI 검증 작업');
+  await page.getByLabel('작업 이름', { exact: true }).fill('UI 검증 작업');
   await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
-  await page.getByRole('button', { name: '세션 시작', exact: true }).click();
+  await page.getByRole('button', { name: '작업 시작', exact: true }).click();
   await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-screen')).toBeVisible();
   const externalId = randomUUID(), externalPath = join(skillAccount.directory, 'sessions', `external-${externalId}.jsonl`);
   mkdirSync(resolve(externalPath, '..'), { recursive: true });
@@ -280,9 +280,9 @@ try {
   const startedBuffer = await page.evaluate(id => window.relay.invoke({ type: 'session.buffer', id }), work.id); assert.match(startedBuffer.data, /SwapDesk · Codex · Personal/);
   await page.locator('nav').getByRole('button', { name: '계정 3', exact: true }).click();
   await personal.getByRole('button', { name: '새 작업', exact: true }).click();
-  await page.getByLabel('세션 이름', { exact: true }).fill('두 번째 작업');
+  await page.getByLabel('작업 이름', { exact: true }).fill('두 번째 작업');
   await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
-  await page.getByRole('button', { name: '세션 시작', exact: true }).click();
+  await page.getByRole('button', { name: '작업 시작', exact: true }).click();
   await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-screen')).toBeVisible();
   await page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea').focus(); await page.keyboard.type('second conversation'); await page.keyboard.press('Enter');
   await expect.poll(async () => (await snapshot(page)).sessions.filter(s => s.kind === 'work' && s.state === 'idle' && s.nativeId).length, { timeout: 12000 }).toBe(2);

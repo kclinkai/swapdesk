@@ -48,6 +48,8 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
   const [actionError, setActionError] = useState(''), [separationError, setSeparationError] = useState('');
   const request = useRef(0), pending = useRef(false);
   const detached = state.cliSeparation.status === 'detached';
+  // The default CLI stays in use after a restart. Nothing resumes until SwapDesk is reconnected.
+  const separated = detached || state.cliSeparation.status === 'detaching';
   const managedUnavailable = state.cliSeparation.status !== 'connected';
   const checking = !!state.terminalIntegration.checking;
   const locked = busy || working || checking;
@@ -321,8 +323,8 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
   const nativeSection = <section className="detail-section" aria-label={t("기본 CLI로 돌아가기")}><h3 ref={nativeHeading} tabIndex={-1}>{t("기본 CLI로 돌아가기")}</h3>
     {terminalError && <p className="inline-error" role="alert">{terminalError}</p>}
     {!recoveryRequired && <p>{state.terminalIntegration.routing === 'native' ? t("새 CLI는 SwapDesk 계정 대신 기본 Claude·Codex로 실행됩니다.") : t("SwapDesk 계정 선택을 멈추고 기본 Claude·Codex로 실행할 수 있습니다.")}</p>}
-    <p>{t("앱을 완전히 종료하면 기본 CLI로 돌아갑니다. 창만 닫아 트레이에 두면 연동이 계속됩니다. 이미 실행 중인 CLI는 바뀌지 않습니다.")}</p>
-    {[
+    {!separated && <p>{t("앱을 완전히 종료하면 기본 CLI로 돌아갑니다. 창만 닫아 메뉴 막대에 두면 연동이 계속됩니다. 이미 실행 중인 CLI는 바뀌지 않습니다.")}</p>}
+    {!separated && [
       [t("기본 CLI로 돌아가기"), t("새 CLI만 기본 계정으로 실행합니다. 셸 설정 파일은 그대로 두며, ‘터미널 기본 계정’에서 계정을 다시 고를 때까지 유지합니다.")],
       [t("기본 CLI로 돌리고 종료"), t("위와 같이 바꾼 뒤 앱을 종료합니다. 그냥 종료하면 앱을 다시 열 때 연동이 돌아옵니다.")],
       ...normalConnected ? [
@@ -341,7 +343,7 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
       {shellProgress && <p role="status">{shellProgress}</p>}
       {shellNotice}
       {otherNotice}
-      {reconnect}<Button type="button" small disabled={working} onClick={editPaths}>{t("CLI 실행 경로 변경")}</Button>{state.cliSeparation.portableRoots.map(root => <div className="detail-evidence" key={root.directory}><strong>{root.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{root.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'clipboard.copy', text: root.directory }, t("보존 폴더 경로를 복사했습니다."))}>{t("보존 폴더 경로 복사")}</Button></div>)}{state.accounts.map(account => <div className="detail-evidence" key={account.id}><strong>{account.name} · {account.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{account.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'separation.copyCommand', id: account.id }, t("앱 없이 실행하는 계정 명령을 복사했습니다."))}>{t("앱 없이 계정 실행 명령 복사")}</Button></div>)}</> : <><p>{t("공유 데이터와 계정 연결을 분리해 SwapDesk 없이 사용할 준비를 합니다. 로그인·대화 기록·현재 사용자 설정을 보존하며 앱은 자동 삭제하지 않습니다.")}</p><p className="form-help">{t("앱 세션과 외부 Claude·Codex, 편집기 확장의 작업을 먼저 종료하세요. 분리할 때 실행 상태와 파일 변경을 다시 확인합니다.")}</p>
+      {reconnect}<Button type="button" small disabled={working} onClick={editPaths}>{t("CLI 실행 경로 변경")}</Button>{state.cliSeparation.portableRoots.map(root => <div className="detail-evidence" key={root.directory}><strong>{root.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{root.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'clipboard.copy', text: root.directory }, t("보존 폴더 경로를 복사했습니다."))}>{t("보존 폴더 경로 복사")}</Button></div>)}{state.accounts.map(account => <div className="detail-evidence" key={account.id}><strong>{account.name} · {account.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{account.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'separation.copyCommand', id: account.id }, t("앱 없이 실행하는 계정 명령을 복사했습니다."))}>{t("앱 없이 계정 실행 명령 복사")}</Button></div>)}</> : <><p>{t("공유 데이터와 계정 연결을 분리해 SwapDesk 없이 사용할 준비를 합니다. 로그인·대화 기록·현재 사용자 설정을 보존하며 앱은 자동 삭제하지 않습니다.")}</p><p className="form-help">{t("앱에서 실행 중인 작업과 외부 Claude·Codex, 편집기 확장의 작업을 먼저 종료하세요. 분리할 때 실행 상태와 파일 변경을 다시 확인합니다.")}</p>
       {pendingReset && <div className="inline-error" role="status">
         <p>{unknownOwner
           ? <>{t("이전 요청을 보낼 계정을 확인할 수 없습니다.")} {t("미확정 요청 기록을 보존하기 위해 완전히 분리할 수 없습니다. 다른 계정은 계속 사용할 수 있습니다.")}</>

@@ -225,7 +225,7 @@ export function probeCliCapabilities(provider: Provider, path: string, home: str
       if (capability === 'claude-usage' && !reportsClaudeUsage(version)) return { available: false, path, version, unsupported: true, reason: `Claude 한도 확인에는 Claude Code ${claudeUsageVersion.join('.')} 이상이 필요합니다. 감지한 버전: ${version}. Claude Code를 업데이트한 뒤 다시 조회하세요.` };
       if (probeStamp(provider, path).stamp !== identity.stamp) return changed();
       status = verified(version);
-    } catch (error) { return { available: false, path, version, reason: `CLI 실행을 확인하지 못했습니다. ${safeError(error)}` }; }
+    } catch (error) { return { available: false, path, version, reason: `CLI 실행을 확인하지 못했습니다. 원인을 해결한 뒤 ‘CLI 다시 찾기’를 누르세요. (${safeError(error)})` }; }
     finally { if (directory) await rm(directory, { recursive: true, force: true }); }
     if (!currentCliStatus(provider, status)) return changed();
     if (runner === run) {

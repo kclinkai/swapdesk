@@ -474,7 +474,7 @@ for (const id of selected) {
       await app.evaluate(({dialog},path)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[path]});},project);
       await page.getByRole('dialog').getByRole('button',{name:'선택',exact:true}).click();
       await expect(page.getByLabel('프로젝트 폴더',{exact:true})).toHaveValue(project);
-      await page.getByRole('dialog').getByRole('button',{name:'세션 시작',exact:true}).click();
+      await page.getByRole('dialog').getByRole('button',{name:'작업 시작',exact:true}).click();
       await expect.poll(async()=>(await snapshot()).sessions.find(item=>item.kind==='work')?.cwd,{timeout:30000}).toBe(realpathSync(project));
       observations.push({developmentStrictMode:!!developmentServer,cliSettingsReady:true,selectedFolderUsed:true});
     } else if (id === 'archived-session-switch') {
@@ -516,12 +516,12 @@ for (const id of selected) {
       const search=page.getByLabel('작업 세션 검색');
       await search.fill('Owned 0'); await expect(page.locator('.session-item')).toHaveCount(1);
       await page.getByRole('button',{name:'검색 결과에서 1개 정리',exact:true}).click();
-      await expect(page.getByRole('dialog')).toContainText('검색에 맞는 종료된 보관 세션');
+      await expect(page.getByRole('dialog')).toContainText('검색에 맞는 종료된 보관 작업');
       await expect(page.getByRole('dialog')).toContainText('대화 파일은 남습니다.');
       await page.getByRole('dialog').getByRole('button',{name:'취소',exact:true}).click();
       assert.equal(await commands('session.removeMany'),0);
       await search.fill('');
-      await page.getByRole('button',{name:'종료된 보관 세션 정리',exact:true}).click();
+      await page.getByRole('button',{name:'종료된 보관 작업 정리',exact:true}).click();
       await expect(page.getByRole('dialog')).toContainText('10001');
       await expect(page.getByRole('dialog')).toContainText('대화 파일은 남습니다.');
       await invoke({type:'session.archive',id:sessions[10001].id});
@@ -652,7 +652,7 @@ for (const id of selected) {
       await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
       await page.locator('header').getByRole('button', { name: '새 작업', exact: true }).click();
       await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
-      await page.getByRole('dialog').getByRole('button', { name: '세션 시작', exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: '작업 시작', exact: true }).click();
       await expect(page.locator('.xterm-rows:visible')).toContainText('TEST TERMINAL');
       const paste = value => page.locator('.xterm-helper-textarea:visible').evaluate((element, text) => {
         const transfer = new DataTransfer(); transfer.setData('text/plain', text);
@@ -694,18 +694,18 @@ for (const id of selected) {
       await choice.selectOption(other.id);
       const starting = await gate('session.start');
       await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
-      await page.getByRole('dialog').getByRole('button', { name: '세션 시작', exact: true }).click(); await entered();
+      await page.getByRole('dialog').getByRole('button', { name: '작업 시작', exact: true }).click(); await entered();
       await expect(choice).toBeDisabled();
-      await expect(page.getByLabel('세션 이름', { exact: true })).toBeDisabled();
+      await expect(page.getByLabel('작업 이름', { exact: true })).toBeDisabled();
       await expect(page.getByLabel('프로젝트 폴더', { exact: true })).toBeDisabled();
       await expect(page.getByRole('dialog').locator('button[type="submit"]')).toBeDisabled();
       assert.equal(disk().sessions.find(s => s.kind === 'work')?.accountId, other.id);
       await page.keyboard.press('Escape');
       await page.locator('header').getByRole('button', { name: '새 작업', exact: true }).click();
       await choice.selectOption(other.id);
-      await page.getByRole('dialog').getByRole('textbox', { name: '세션 이름', exact: true }).fill('Newer launch draft');
+      await page.getByRole('dialog').getByRole('textbox', { name: '작업 이름', exact: true }).fill('Newer launch draft');
       await release(starting); await finished(starting);
-      await expect(page.getByRole('dialog').getByRole('textbox', { name: '세션 이름', exact: true })).toHaveValue('Newer launch draft');
+      await expect(page.getByRole('dialog').getByRole('textbox', { name: '작업 이름', exact: true })).toHaveValue('Newer launch draft');
       await page.keyboard.press('Escape');
       await page.locator('nav').getByRole('button', { name: /^계정 / }).click(); await page.getByRole('button', { name: 'Owned dialogs 설정', exact: true }).click();
       await page.getByLabel('구독 갱신일 · 수동 기록', { exact: true }).fill('2028-02-29');

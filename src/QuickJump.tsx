@@ -10,7 +10,7 @@ import { formatShortDateTime, t, useLocale } from './i18n';
 import { Icon, ProviderMark, type IconName } from './icons';
 import { useDialog } from './Modal';
 import { navigation, navTitle, type Page } from './Navigation';
-import { isWorkMarker, lastUsed, newestFirst, sessionLabel, shownState, workIdMatcher } from './session-label';
+import { isWorkMarker, lastUsed, newestFirst, sessionDisplayName, sessionLabel, shownState, workIdMatcher } from './session-label';
 
 export type SettingsSectionId = 'language' | 'appearance' | 'common' | 'cli-paths' | 'cli-display' | 'launch' | 'alerts' | 'data' | 'conversations' | 'devices' | 'updates';
 export type QuickJumpTarget = { type: 'page'; id: Page } | { type: 'account' | 'work'; id: string }
@@ -53,9 +53,9 @@ function workEntries(sessions: Snapshot['sessions'], labels: WorkLabels, home: s
       context = { cwd: s.cwd, state, note, search: normalize(note + ' ' + s.cwd + ' ' + (labels.searched.get(s.accountId) ?? '')) };
       contexts.set(s.accountId, context);
     }
-    const name = normalizeName(s.name), index = work.length, previous = first.get(name);
+    const shown = sessionDisplayName(s), name = normalizeName(shown), index = work.length, previous = first.get(name);
     const running = !archived && s.state !== 'stopped' && s.state !== 'error';
-    work.push({ name: s.name, nameLength: name.length, note: context.note, search: name + ' ' + context.search, icon: 'terminal', running, group: running ? 'running' : 'sessions', target: { type: 'work', id: s.id }, usedAt: lastUsed(s) });
+    work.push({ name: shown, nameLength: name.length, note: context.note, search: name + ' ' + context.search, icon: 'terminal', running, group: running ? 'running' : 'sessions', target: { type: 'work', id: s.id }, usedAt: lastUsed(s) });
     if (previous === undefined) { first.set(name, index); continue; }
     for (const i of [previous, index]) {
       const match = work[i].search, group = groups.get(match);

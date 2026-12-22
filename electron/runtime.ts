@@ -1,4 +1,5 @@
-import { spawn, spawnSync, type ChildProcess, type SpawnOptionsWithoutStdio } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess, type ChildProcessByStdio, type ChildProcessWithoutNullStreams, type SpawnOptionsWithoutStdio } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { readdirSync, readFileSync, realpathSync, accessSync, statSync, lstatSync, constants, openSync, fstatSync, closeSync, readSync, type BigIntStats } from 'node:fs';
 import { dirname, delimiter, join, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -71,9 +72,11 @@ export class ChildScope {
   get signal() { return this.abort.signal; }
   assertOpen() { if (this.closing) throw new Error('앱이 종료 중입니다. 새 CLI 작업을 시작할 수 없습니다.'); }
   beginClosing() { this.closing = true; this.abort.abort(new Error('앱이 종료 중입니다.')); }
-  spawn(command: string, args: string[], options: SpawnOptionsWithoutStdio = {}) {
+  spawn(command: string, args: string[], options?: SpawnOptionsWithoutStdio): ChildProcessWithoutNullStreams;
+  spawn(command: string, args: string[], options?: SpawnOptionsWithoutStdio & { stdin?: 'pipe' | 'ignore' }): ChildProcessByStdio<Writable | null, Readable, Readable>;
+  spawn(command: string, args: string[], { stdin = 'pipe', ...options }: SpawnOptionsWithoutStdio & { stdin?: 'pipe' | 'ignore' } = {}) {
     this.assertOpen();
-    return this.track(spawn(command, args, { ...options, stdio: 'pipe' }));
+    return this.track(spawn(command, args, { ...options, stdio: [stdin, 'pipe', 'pipe'] }));
   }
   track<T extends ChildProcess>(child: T): T {
     const existing = this.children.get(child); if (existing) return child;
@@ -176,7 +179,7 @@ export class ChildScope {
 const standaloneChildren = new ChildScope();
 export function shutdownChildren(scope = standaloneChildren) { return scope.shutdown(); }
 export class CliRunError extends Error {
-  constructor(cause: Error, readonly cleanup: Promise<void>) { super(cause.message, { cause }); }
+  constructor(cause: Error, readonly cleanup: Promise<void>, readonly timedOut = false) { super(cause.message, { cause }); }
 }
 
 function executable(path: string) {
@@ -384,7 +387,7 @@ function codexInstallFailure(cli: string, home: string, sourceEnv: NodeJS.Proces
     return;
   }
   // The npm entry can exist after its native payload has been removed.
-  const result = spawnSync(cli, ['--version'], { env, cwd: home, timeout: 3000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 64000 });
+  const result = spawnSync(cli, ['--version'], { stdio: ['ignore', 'pipe', 'pipe'], env, cwd: home, timeout: 3000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 64000 });
   if (result.status !== 0 || result.error) {
     const reason = (result.error as NodeJS.ErrnoException | undefined)?.code ?? result.signal ?? `exit ${result.status}`;
     return `Codex CLI 실행을 확인하지 못했습니다 (${reason}). 실행 파일: ${cli}. CLI를 다시 설치하거나 설정에서 원본 실행 파일을 지정하세요.`;
@@ -455,23 +458,24 @@ export function run(command: string, args: string[], env: NodeJS.ProcessEnv, opt
     const scope = options.scope ?? standaloneChildren;
     const signal = options.signal ? AbortSignal.any([scope.signal, options.signal]) : scope.signal;
     signal.throwIfAborted();
-    let child: ReturnType<ChildScope['spawn']>;
-    try { child = scope.spawn(command, args, { env, cwd: options.cwd }); } catch (error) { reject(error); return; }
+    let child: ChildProcessByStdio<Writable | null, Readable, Readable>;
+    // Codex waits for the end of its input before it sends a message, and macOS can lose that end on Node's pipe.
+    try { child = scope.spawn(command, args, { env, cwd: options.cwd, stdin: options.input === undefined ? 'ignore' : 'pipe' }); } catch (error) { reject(error); return; }
     let stdout = '', stderr = '', capturedBytes = 0, settled = false;
     const stdoutDecoder = new StringDecoder('utf8'), stderrDecoder = new StringDecoder('utf8');
     const chunks: Buffer[] = [];
-    const fail = (error: Error) => {
+    const fail = (error: Error, timedOut = false) => {
       if (settled) return;
       settled = true; clearTimeout(timer); signal.removeEventListener('abort', closing);
-      child.stdin.destroy(); child.stdout.destroy(); child.stderr.destroy();
+      child.stdin?.destroy(); child.stdout.destroy(); child.stderr.destroy();
       const cleanup = scope.terminate(child); void cleanup.catch(() => {});
-      reject(new CliRunError(error, cleanup));
+      reject(new CliRunError(error, cleanup, timedOut));
     };
-    const timer = setTimeout(() => fail(new Error('CLI 응답 시간이 초과되었습니다. 다시 연결해 주세요.')), options.timeout ?? 30000);
+    const timer = setTimeout(() => fail(new Error('CLI 응답 시간이 초과되었습니다. 다시 연결해 주세요.'), true), options.timeout ?? 30000);
     const closing = () => fail(scope.signal.aborted
       ? new Error('앱이 종료 중입니다. CLI 작업을 중단했습니다.') : new Error('CLI 작업을 중단했습니다.'));
     signal.addEventListener('abort', closing, { once: true });
-    child.stdin.on('error', (error: NodeJS.ErrnoException) => {
+    child.stdin?.on('error', (error: NodeJS.ErrnoException) => {
       if (error.code === 'EPIPE' || error.code === 'ERR_STREAM_DESTROYED') return;
       fail(error);
     });
@@ -500,7 +504,7 @@ export function run(command: string, args: string[], env: NodeJS.ProcessEnv, opt
       resolve({ stdout, stderr, code: code ?? -1 });
     });
     if (signal.aborted) closing();
-    else child.stdin.end(options.input);
+    else child.stdin?.end(options.input);
   });
 }
 export function safeError(error: unknown) { return redacted(errorMessage(error)); }

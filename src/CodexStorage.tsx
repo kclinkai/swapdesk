@@ -368,8 +368,8 @@ function Warning() {
 
 const allocationNote = () => t("APFS 복제본이나 스냅샷이 남아 있으면 삭제 후에도 여유 공간이 늘지 않을 수 있습니다.");
 const firstCheck = () => t("대화 저장 공간 창을 닫으면 첫 검사가 곧 실행될 수 있습니다.");
-const waiting = () => t("위치를 바꾸거나 트레이로 숨겨도 모든 위치의 자동 검사는 대기합니다. 창을 닫거나 30분간 창 상태를 확인하지 못하면 대기가 끝납니다.");
-const closeBehavior = () => t("트레이 실행을 끄면 앱 창을 닫을 때 SwapDesk가 종료됩니다.");
+const waiting = () => t("위치를 바꾸거나 메뉴 막대로 숨겨도 모든 위치의 자동 검사는 대기합니다. 창을 닫거나 30분간 창 상태를 확인하지 못하면 대기가 끝납니다.");
+const closeBehavior = () => t("‘창을 닫아도 백그라운드에서 실행’을 끄면 앱 창을 닫을 때 SwapDesk가 종료됩니다.");
 
 function ruleScope(candidates: number) {
   return t("이 위치 전체에서 현재 {0}개가 대상입니다. 검색과 선택은 적용되지 않습니다.", [count(candidates)]);
@@ -421,7 +421,7 @@ function Policy({ location, inventory, home, save, protect, inspect, back }: {
     {allowed ? <>
       <p>{t("자동 삭제를 켜면 이 저장소에서 기간이 지난 기존 대화도 확인 없이 삭제합니다. 보관한 대화와 선택하지 않은 대화도 포함합니다. 보존한 대화는 제외합니다.")}</p>
       <p>{waiting()} <strong>{firstCheck()}</strong></p>
-      <p>{t("이후 앱이나 트레이 실행 중 하루 간격으로 검사하고, 놓친 검사는 앱을 다시 열 때 실행합니다.")} {closeBehavior()}</p>
+      <p>{t("이후 앱이 열려 있거나 메뉴 막대에서 실행 중이면 하루 간격으로 검사하고, 놓친 검사는 앱을 다시 열 때 실행합니다.")} {closeBehavior()}</p>
       <div className="cs-line">
         <Days label={t("마지막 수정 후 자동 삭제까지(일)")} value={days} change={value => { setDays(value); setAgreed(false); }}/>
         {valid ? <strong>{t("현재 삭제 후보 {0}개", [count(candidates.length)])} · {totals.space}</strong>
