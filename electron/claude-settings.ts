@@ -38,14 +38,19 @@ function stableSettingsFile(path: string, limit = PROFILE_SETTINGS_BYTES) {
   } finally { closeSync(fd); }
 }
 
-export function readClaudeSettings(value: string, overlays?: ClaudeSettingsOverlays): { value: { [key: string]: unknown }; file: ReturnType<typeof stableSettingsFile> | null } | null {
+// Claude reports a missing file or invalid JSON itself. Only the caller can report a file SwapDesk refused.
+export function readClaudeSettings(value: string, overlays?: ClaudeSettingsOverlays, refused?: () => void): { value: { [key: string]: unknown }; file: ReturnType<typeof stableSettingsFile> | null } | null {
   try {
     const file = value.trim().startsWith('{') ? null : overlays ? overlays.readSource(value) : stableSettingsFile(value);
     const parsed: unknown = JSON.parse(file ? new TextDecoder('utf-8', { fatal: true }).decode(file.bytes) : value);
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? { value: parsed as { [key: string]: unknown }, file } : null;
-  } catch { return null; }
+  } catch (error) {
+    if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== 'ENOENT') refused?.();
+    return null;
+  }
 }
 
+export const statuslineOmitted = 'Claude 설정 파일의 권한과 원본을 보존하기 위해 계정 상태줄을 추가하지 않았습니다.';
 export class ClaudeSettingsOverlays {
   readonly warnings: string[] = [];
   private readonly root: DirectoryIdentity;
@@ -227,7 +232,7 @@ export function augmentClaudeSettings(args: string[], additions: { [key: string]
     try { replacement = overlays.create(supplied.file, value); }
     catch (error) {
       if (required) throw new Error('Claude 설정 파일과 같은 폴더에 재시작용 임시 설정을 만들 수 없습니다. 쓰기 가능한 설정 폴더 또는 inline JSON을 사용하세요.', { cause: error });
-      overlays.warnings.push('Claude 설정 파일의 권한과 원본을 보존하기 위해 계정 상태줄을 추가하지 않았습니다.'); return result;
+      overlays.warnings.push(statuslineOmitted); return result;
     }
   } else replacement = JSON.stringify(value);
   result[argument.index] = argument.inline ? `--settings=${replacement}` : replacement;

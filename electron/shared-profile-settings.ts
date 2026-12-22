@@ -1,14 +1,16 @@
-import { checkSettingsSize, decodeProfileSettings, permissionKeys, PROFILE_SETTINGS_BYTES, readProfileSettings } from './profile-settings';
-import { join, dirname, resolve } from 'node:path';
+import { checkSettingsSize, decodeProfileSettings, differentSettings, editedApart, permissionKeys, PROFILE_SETTINGS_BYTES, readProfileSettings } from './profile-settings';
+import { basename, join, dirname, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { stringify, type TomlTable } from 'smol-toml';
 import { editCodex, matchesSharedSettings, parseCodex, portableCodex, settingsTable as object } from './codex-config';
 import * as z from 'zod';
 import type { Account, Provider } from '../shared/types';
+import type { SettingsChoices, SettingsConflict } from '../shared/cli-settings';
 import { StateFileWriter } from './state-file';
-import { readFileSnapshot, unchangedSnapshot, prepareFilePublication, verifyDirectory, directoryIdentity, type DirectoryIdentity } from './file-publication';
+import { beforeOwnPublications, readFileSnapshot, unchangedSnapshot, prepareFilePublication, verifyDirectory, directoryIdentity, type DirectoryIdentity, type FileSnapshot } from './file-publication';
 import { usesDefaultClaudeProfile } from './runtime';
 
 const keys: Record<Provider, string[]> = {
@@ -16,11 +18,57 @@ const keys: Record<Provider, string[]> = {
   codex: ['approval_policy', 'approvals_reviewer', 'sandbox_mode', 'sandbox_workspace_write', 'default_permissions', 'permissions', 'personality', 'model_reasoning_summary', 'model_verbosity', 'tui', 'features', 'notify', 'history', 'instructions', 'developer_instructions', 'compact_prompt', 'tools', 'web_search', 'shell_tool', 'shell_snapshot', 'skills', 'agents'],
 };
 export type PortableProfile = Pick<Account, 'id' | 'provider' | 'directory'>;
-const privateFields = new Set(['env', 'environment', 'auth', 'credentials', 'api_key', 'bearer_token', 'access_token', 'refresh_token', 'password', 'secret', 'client_secret', 'authorization', 'message_board_remote']);
-function sharedValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(sharedValue);
+type Profile = Pick<Account, 'id' | 'provider' | 'directory' | 'owned'>;
+type Config = Record<string, unknown>;
+const credentialFields = new Set(['env', 'environment', 'auth', 'credentials', 'api_key', 'bearer_token', 'access_token', 'refresh_token', 'password', 'secret', 'client_secret', 'authorization', 'message_board_remote']);
+const namedCredential = (key: string) => credentialFields.has(key.toLowerCase());
+// Header tables hold credentials under any header name. Codex keeps request matching and credential injection under mitm.
+const privateField = (key: string) => namedCredential(key) || /^mitm$|headers$/i.test(key);
+function sharedValue(value: unknown, isPrivate = privateField): unknown {
+  if (Array.isArray(value)) return value.map(item => sharedValue(item, isPrivate));
   if (!object(value)) return value;
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !privateFields.has(key.toLowerCase())).map(([key,value]) => [key,sharedValue(value)]));
+  return Object.fromEntries(Object.entries(value).filter(([key]) => !isPrivate(key)).map(([key,value]) => [key,sharedValue(value, isPrivate)]));
+}
+// An address can carry a password, a token as its user name or a token in its query. SSH user names are public.
+function credentialAddress(text: string) {
+  if (!URL.canParse(text)) return false;
+  const { protocol, host, username, password, search } = new URL(text);
+  return !!host && (!!password || !!search || !!username && !protocol.endsWith('ssh:'));
+}
+export const holdsCredential = (value: unknown): boolean => typeof value === 'string' ? credentialAddress(value)
+  : Array.isArray(value) ? value.some(item => holdsCredential(item))
+  : object(value) && Object.entries(value).some(([key, item]) => privateField(key) || holdsCredential(item));
+const marketplaces = 'extraKnownMarketplaces', itemTables = [marketplaces, 'permissions', 'features'];
+const pick = (table: Config, names: Iterable<string>) => Object.fromEntries([...names].filter(name => Object.hasOwn(table, name)).map(name => [name, table[name]]));
+// These tables hold items that only work whole. An item with a credential stays in its own account, as do the
+// permission profiles that extend it and the setting that selects one. A feature still works without its private fields.
+function ownItems(config: Config) {
+  const own: Config = {};
+  for (const key of itemTables) {
+    const table = config[key];
+    if (!object(table)) continue;
+    const names = new Set(Object.keys(table).filter(name => holdsCredential(key === 'features' ? sharedValue(table[name]) : table[name])));
+    for (let size = 0; size !== names.size;) {
+      size = names.size;
+      for (const [name, item] of Object.entries(table)) if (object(item) && names.has(item.extends as string)) names.add(name);
+    }
+    if (names.size) own[key] = pick(table, names);
+  }
+  if (object(own.permissions) && Object.keys(own.permissions).includes(config.default_permissions as string)) own.default_permissions = config.default_permissions;
+  return own;
+}
+// Replaces own items with the ones of the same name in other settings, or leaves them out.
+function replaceItems(config: Config, own: Config, others: Config = {}) {
+  const result = { ...config };
+  for (const [key, items] of Object.entries(own)) {
+    const table = object(config[key]) ? config[key] : {}, other = others[key];
+    const value = object(items) ? { ...pick(table, Object.keys(table).filter(name => !Object.hasOwn(items, name))), ...(object(other) ? pick(other, Object.keys(items)) : {}) } : other;
+    if (value === undefined || object(value) && !Object.keys(value).length) delete result[key]; else result[key] = value;
+  }
+  return result;
+}
+function withItems(config: Config, own: Config) {
+  return { ...config, ...Object.fromEntries(Object.entries(own).map(([key, items]) => [key, object(items) ? { ...(object(config[key]) ? config[key] : {}), ...items } : items])) };
 }
 const hookFields = { if: z.string().optional(), timeout: z.number().optional(), statusMessage: z.string().optional(), once: z.boolean().optional() };
 const shareableHook = z.discriminatedUnion('type', [
@@ -86,6 +134,30 @@ function combineHooks(current: unknown, incoming: unknown): unknown {
   }
   if (Object.keys(result).length) return result;
 }
+function hookList(value: unknown) {
+  return Object.entries(sharedHooks(value) ?? {}).flatMap(([event, groups]) => (groups as z.infer<typeof hookGroup>[])
+    .flatMap(({ matcher, hooks }) => hooks.map(hook => JSON.stringify([event, matcher ?? null, hook]))));
+}
+// Hooks this app cannot read stay in their own account.
+function unreadableHooks(value: unknown) {
+  if (value === undefined) return 0;
+  if (!object(value)) return 1;
+  return Object.entries(value).reduce((total, [event, groups]) => total + (!hookEvents.has(event) || !Array.isArray(groups) ? 1
+    : groups.reduce<number>((sum, group) => { const parsed = hookGroup.safeParse(group); return sum + (parsed.success ? parsed.data.hooks.filter(hook => !safeHook(hook)).length : 1); }, 0)), 0);
+}
+// Kept in the account baseline, where earlier versions accept only 64 hex digits.
+const unreadableKey = 'hooks.unreadable', heldKey = 'hooks.held';
+// Without this mark, an earlier version may have copied another account's credential here.
+export const separatedKey = 'items.separated';
+// The part of a shared table that an account with its own items last had. The plain key keeps the whole table.
+const partOf = (key: string) => key + '.part', noPart = '0'.repeat(64);
+// Marks a setting that the user keeps in one account only.
+const exceptionOf = (key: string) => key + '.local';
+const exceptions = (prior: Record<string, string> = {}) => Object.keys(prior).filter(key => key.endsWith(exceptionOf(''))).map(key => key.slice(0, -exceptionOf('').length));
+const isMark = (key: string) => key === unreadableKey || key === heldKey || key === separatedKey || key.endsWith(partOf('')) || key.endsWith(exceptionOf(''));
+const lastPart = (prior: Record<string, string>, key: string) => partOf(key) in prior ? prior[partOf(key)] === noPart ? undefined : prior[partOf(key)] : prior[key];
+export const removedCopies = '다른 계정에서 복사된, 인증이 필요한 플러그인 마켓플레이스를 이 계정에서 지웠습니다. 계속 쓰려면 CLI에서 다시 추가하세요.';
+const hookMark = (count: number) => count.toString(16).padStart(64, '0');
 function sanitizeHooks(value: Record<string, unknown>) {
   if (!Object.hasOwn(value, 'hooks')) return value;
   const result = { ...value }, hooks = sharedHooks(value.hooks);
@@ -104,7 +176,7 @@ function combine(current: unknown, incoming: unknown): unknown {
   if (!object(current)) return structuredClone(incoming);
   const result: Record<string, unknown> = {};
   for (const [key,value] of Object.entries(current)) {
-    if (privateFields.has(key.toLowerCase())) result[key] = structuredClone(value);
+    if (privateField(key)) result[key] = structuredClone(value);
     else if (object(value) || Array.isArray(value)) { const retained=combine(value,undefined); if (retained && typeof retained === 'object' && Object.keys(retained).length) result[key]=retained; }
   }
   if (object(incoming)) {
@@ -131,7 +203,106 @@ const ledgerLimit = 32 * 1024 * 1024;
 const legacyLimit = 2 * ledgerLimit;
 const preferenceLimit = 32 * 1024 * 1024;
 type Ledger = z.infer<typeof schema>;
-const fingerprint = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const digestText = (text: string) => createHash('sha256').update(text).digest('hex');
+const sortKeys = (_: string, value: unknown) => object(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1)) : value;
+const fingerprint = (value: unknown) => digestText(JSON.stringify(value, sortKeys));
+function* arrangements(placed: string[], extra: string[]): Generator<string[]> {
+  if (!extra.length) yield placed;
+  else for (let at = placed.length; at >= 0; at--) yield* arrangements([...placed.slice(0, at), extra[0], ...placed.slice(at)], extra.slice(1));
+}
+function* sequences(items: [prefix: string, value: unknown, like: unknown][]): Generator<string> {
+  if (!items.length) { yield ''; return; }
+  const [[prefix, value, like], ...rest] = items;
+  for (const head of serializations(value, like)) for (const tail of sequences(rest)) yield prefix + head + (tail && ',') + tail;
+}
+// Every JSON text of a value that differs only in key order, starting from the order in `like`.
+function* serializations(value: unknown, like: unknown): Generator<string> {
+  if (Array.isArray(value) && value.some(item => typeof item === 'object')) {
+    for (const text of sequences(value.map((item, i) => ['', item, Array.isArray(like) ? like[i] : undefined]))) yield `[${text}]`;
+  } else if (object(value)) {
+    const shape = object(like) ? like : {}, known = Object.keys(shape).filter(key => Object.hasOwn(value, key));
+    for (const keys of arrangements(known, Object.keys(value).filter(key => !Object.hasOwn(shape, key))))
+      for (const text of sequences(keys.map(key => [JSON.stringify(key) + ':', value[key], shape[key]]))) yield `{${text}}`;
+  } else yield JSON.stringify(value);
+}
+// Earlier ledgers hashed tables in the key order of their source. The character
+// budget keeps a real conflict in a large table from delaying the launch.
+function matchesEarlierBaseline(digest: string, value: unknown, common: unknown) {
+  for (const like of [common, undefined]) {
+    let remaining = 4_000_000;
+    for (const text of serializations(value, like)) {
+      if (digestText(text) === digest) return true;
+      if ((remaining -= text.length) <= 0) break;
+    }
+  }
+  return false;
+}
+const matchesBaseline = (digest: string, value: unknown, common: unknown) => value !== undefined && (digest === fingerprint(value) || matchesEarlierBaseline(digest, value, common));
+function rebase(prior: Record<string, string>, key: string, digest: string | undefined) {
+  if (digest) prior[key] = digest; else delete prior[key];
+}
+// Items removed from the shared settings, kept like an account's baseline so that earlier versions can read the ledger.
+const removedId = '00000000-0000-4000-8000-000000000001';
+// What the default account last shared before it was taken off the list. It keeps its folder and can be added again.
+const formerId: Record<Provider, string> = { claude: '00000000-0000-4000-8000-000000000003', codex: '00000000-0000-4000-8000-000000000004' };
+// Tables join by name. A single feature does too, because an import copies only a part of it.
+const tableLevels = (key: string) => key === 'features' ? 2 : 1;
+const itemOf = (table: unknown, name: string) => object(table) && Object.hasOwn(table, name) ? table[name] : undefined;
+function recordRemoved(before: z.infer<typeof baselines>, provider: Provider, key: string, from: unknown, to: unknown) {
+  const removed = { ...before[removedId] };
+  const record = (id: string, from: unknown, to: unknown, levels: number) => {
+    if (to === undefined) { if (from !== undefined) removed[id] = hookMark(1); return; }
+    delete removed[id];
+    if (!levels || !object(to)) return;
+    for (const name of new Set([...Object.keys(object(from) ? from : {}), ...Object.keys(to)])) record(id + '.' + name, itemOf(from, name), itemOf(to, name), levels - 1);
+  };
+  record(provider + ':' + key, from, to, tableLevels(key));
+  if (Object.keys(removed).length) before[removedId] = removed; else delete before[removedId];
+}
+// An account that joins adds what the shared settings lack. It stops where they have another value or removed the item,
+// and where permissions of both would combine into ones that neither had.
+function joinSettings(provider: Provider, common: Config, own: Config, removed: Record<string, string> = {}, prefersOwn = (_key: string) => false) {
+  const joined = { ...common }, added: { key: string; item: string }[] = [], differing: typeof added = [];
+  for (const [key, value] of Object.entries(own)) {
+    const join = (id: string, value: unknown, shared: unknown, levels: number): unknown => {
+      if (isDeepStrictEqual(value, shared)) return shared;
+      const table = levels > 0 && object(value) && (shared === undefined || object(shared));
+      if (Object.hasOwn(removed, provider + ':' + id) || shared !== undefined && !table) {
+        if (id !== key || !object(value) || Object.keys(value).length) differing.push({ key, item: id });
+        return prefersOwn(key) ? value : shared;
+      }
+      if (!table) { added.push({ key, item: id }); return value; }
+      const result: Config = { ...shared };
+      for (const [name, item] of Object.entries(value)) {
+        const next = join(id + '.' + name, item, itemOf(result, name), levels - 1);
+        if (next !== undefined) result[name] = next;
+      }
+      return result;
+    };
+    const next = join(key, value, common[key], tableLevels(key));
+    if (next !== undefined) joined[key] = next;
+  }
+  const fields = permissionFields(provider), permissions = pick(joined, fields);
+  if (!isDeepStrictEqual(permissions, pick(common, fields)) && !isDeepStrictEqual(permissions, pick(own, fields))) {
+    differing.push(...added.filter(({ key }) => fields.includes(key)));
+  }
+  return { joined, differing };
+}
+// The settings an account brings when it joins. Values unchanged since the account last shared them follow the shared ones,
+// and folders that only differ in how they are written are the same.
+function ownChoices(account: Profile, home: string, common: Config, selected: Config, before: z.infer<typeof baselines>) {
+  const own = { ...selected }, observed = baseline(selected), key = 'sandbox_workspace_write';
+  const former = !account.owned && before[formerId[account.provider]] || {};
+  for (const name of Object.keys(own)) {
+    if (observed[name] !== lastPart(former, name)) continue;
+    if (Object.hasOwn(common, name)) own[name] = common[name]; else delete own[name];
+  }
+  const roots = itemOf(own[key], 'writable_roots'), shared = itemOf(common[key], 'writable_roots');
+  const folders = (paths: unknown[]) => paths.map(path => typeof path === 'string' ? resolve(account.directory, path.startsWith('~/') ? join(home, path.slice(2)) : path) : path);
+  if (Array.isArray(roots) && Array.isArray(shared) && isDeepStrictEqual(folders(roots), folders(shared))) own[key] = { ...own[key] as Config, writable_roots: shared };
+  return own;
+}
+const different = (items: { item: string }[], path: string) => differentSettings(items.map(({ item }) => item), [path]);
 function baseline(values: Record<string, unknown>) {
   return Object.fromEntries(Object.entries(values).map(([key, value]) => [key, fingerprint(value)]));
 }
@@ -154,34 +325,250 @@ function joinProxy(source: Record<string, unknown>) {
 function permissionFields(provider: Provider) {
   return provider === 'codex' ? [...permissionKeys.codex, proxyKey] : permissionKeys.claude;
 }
-function withoutPermissions<T>(provider: Provider, source: Record<string, T>) {
+function without<T>(source: Record<string, T>, names: string[]) {
   const copy = { ...source };
-  for (const key of permissionFields(provider)) delete copy[key];
+  for (const key of names) delete copy[key];
   return copy;
 }
-function selected(provider: Provider, value: Record<string, unknown>) {
+const withoutPermissions = <T>(provider: Provider, source: Record<string, T>) => without(source, permissionFields(provider));
+function project(provider: Provider, value: Config, isPrivate = privateField) {
   const source = provider === 'claude' ? sanitizeHooks(value) : value;
-  const result = sharedValue(Object.fromEntries(keys[provider].filter(key => Object.hasOwn(source, key)).map(key => [key, source[key]]))) as Record<string, unknown>;
+  const result = sharedValue(pick(source, keys[provider]), isPrivate) as Config;
   if (provider === 'codex' && object(result.agents)) {
     for (const key of managedAgentKeys) delete result.agents[key];
     if (!Object.keys(result.agents).length) delete result.agents;
   }
-  return provider === 'codex' ? splitProxy(portableCodex(result)) : result;
+  return provider === 'codex' ? portableCodex(result) : result;
 }
-function load(account: Account, entry: string, owner: StateFileWriter, verify?: (account: Account) => DirectoryIdentity) {
-  const { path, snapshot } = readProfileSettings(account, entry, owner, verify);
+function parseSettings(provider: Provider, snapshot: FileSnapshot | null) {
   let value: unknown;
-  try { value = snapshot ? account.provider === 'claude' ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : parseCodex(decodeProfileSettings(snapshot.bytes)) : {}; }
+  try { value = snapshot ? provider === 'claude' ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : parseCodex(decodeProfileSettings(snapshot.bytes)) : {}; }
   catch { throw new Error('공유할 CLI 설정을 읽을 수 없습니다. 원본을 보존했습니다.'); }
   if (!object(value)) throw new Error('공유할 CLI 설정을 읽을 수 없습니다. 원본을 보존했습니다.');
-  if (account.provider === 'codex' && value.sqlite_home !== undefined) throw new Error('공통 대화 저장소를 사용하려면 이 계정의 사용자 지정 sqlite_home 설정을 먼저 정리하세요. 기존 설정은 보존했습니다.');
-  return { path, snapshot, value, selected: selected(account.provider, value) };
+  return value;
 }
+// Versions up to 0.3.31 copied marketplaces with their credentials between accounts. One that had no credential
+// when this account last wrote its own file came from another account.
+function copiedMarketplaces(value: Config, snapshot: FileSnapshot | null, entry: string): Config {
+  const own = ownItems(value)[marketplaces];
+  if (!snapshot || !object(own)) return {};
+  const written = ownItems(parseSettings('claude', beforeOwnPublications(snapshot, entry)))[marketplaces];
+  const names = Object.keys(own).filter(name => !object(written) || !Object.hasOwn(written, name));
+  return names.length ? { [marketplaces]: pick(own, names) } : {};
+}
+function load<A extends Profile>(account: A, entry: string, owner: StateFileWriter, verify?: (account: A) => DirectoryIdentity, separated = true) {
+  const { path, snapshot } = readProfileSettings(account, entry, owner, verify);
+  const original = parseSettings(account.provider, snapshot);
+  if (account.provider === 'codex' && original.sqlite_home !== undefined) throw new Error('공통 대화 저장소를 사용하려면 이 계정의 사용자 지정 sqlite_home 설정을 먼저 정리하세요. 기존 설정은 보존했습니다.');
+  const copied = separated || account.provider !== 'claude' ? {} : copiedMarketplaces(original, snapshot, entry);
+  const value = replaceItems(original, copied), own = ownItems(value);
+  const shared = project(account.provider, replaceItems(value, own));
+  // An empty table and no table are the same choice. An account with only its own items has either.
+  for (const key of itemTables) if (object(shared[key]) && !Object.keys(shared[key]).length) delete shared[key];
+  return { path, snapshot, original, value, own, copied: Object.keys(copied[marketplaces] ?? {}), selected: splitProxy(shared) };
+}
+const preferenceKeys = ['theme', 'editorMode', 'verbose', 'autoCompactEnabled', 'preferredNotifChannel'];
+function readPreferences(account: Profile) {
+  const root = directoryIdentity(usesDefaultClaudeProfile(account) ? dirname(account.directory) : account.directory);
+  const path = join(root.path, '.claude.json'), snapshot = readFileSnapshot(root.path, path, true, preferenceLimit);
+  let value: unknown;
+  try { value = snapshot ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : {}; }
+  catch { throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.'); }
+  if (!object(value)) throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.');
+  return { root, path, snapshot, value, selected: pick(value, preferenceKeys) };
+}
+type Shared = { state: Ledger; before: z.infer<typeof baselines> };
+type Observed = Pick<ReturnType<typeof load>, 'original' | 'value' | 'own' | 'selected'>;
+// What an account shares. Its own permissions and exceptions are left out.
+function scoped<T>({ state, before }: Shared, { id, provider }: Profile, values: Record<string, T>) {
+  const shared = state.localPermissions?.includes(id) ? withoutPermissions(provider, values) : values, own = exceptions(before[id]);
+  return own.length ? without(shared, own) : shared;
+}
+// The hashes an account should have, given the settings it does not share.
+const visible = (shared: Shared, account: Profile, common: Config, own: Config, all: Record<string, string>) =>
+  scoped(shared, account, Object.keys(own).length ? baseline(splitProxy(replaceItems(joinProxy(common), own))) : all);
+const separated = ({ before }: Shared, { id }: Profile) => !!before[id]?.[separatedKey];
+// Compares an account with the shared settings. A change is `elsewhere` if the shared value also changed since the account last took it.
+function observe(shared: Shared, account: Profile, current: Observed, common: Config, original: Record<string, string>, hooks: boolean, awaitingPermissions = false) {
+  const { provider } = account, prior = shared.before[account.id], actual = scoped(shared, account, current.selected);
+  const observed = !awaitingPermissions && isDeepStrictEqual(actual, common) ? original : baseline(actual);
+  const marks: Record<string, string> = Object.fromEntries(exceptions(prior).map(key => [exceptionOf(key), hookMark(1)]));
+  let keepHooks = false;
+  if (hooks) {
+    const count = unreadableHooks(current.value.hooks), known = prior?.[unreadableKey];
+    // A shared hook that vanished while an unreadable one appeared was rewritten, not deleted.
+    const held = prior && (heldKey in prior || prior.hooks === original.hooks) && observed.hooks !== prior.hooks && count > (known ? parseInt(known, 16) : 0)
+      && hookList(common.hooks).some(hook => !hookList(actual.hooks).includes(hook));
+    // Hooks shared while this account kept its own are not its edits. It takes them once it has none left.
+    keepHooks = held || (!!prior && heldKey in prior && prior.hooks !== original.hooks && observed.hooks === undefined);
+    if (held) {
+      marks[heldKey] = hookMark(count);
+      if (known) marks[unreadableKey] = known;
+      if (prior.hooks) marks.hooks = prior.hooks;
+    } else marks[unreadableKey] = hookMark(count);
+  }
+  const changes: { key: string; value: unknown; elsewhere: boolean }[] = [];
+  if (!prior) return { actual, observed, marks, changes };
+  const defaults = scoped(shared, account, original), expected = visible(shared, account, common, current.own, original);
+  for (const key of new Set([...Object.keys(prior), ...Object.keys(observed)])) {
+    if (isMark(key) || (key === 'hooks' && keepHooks)) continue;
+    if (lastPart(prior, key) === observed[key]) continue;
+    if (prior[key] && prior[key] !== defaults[key]) {
+      if (!separated(shared, account) && matchesBaseline(prior[key], splitProxy(project(provider, current.original, namedCredential))[key], common[key])) continue;
+      if (observed[key] && matchesEarlierBaseline(prior[key], actual[key], common[key])) { prior[key] = observed[key]; continue; }
+      if (defaults[key] && matchesEarlierBaseline(prior[key], common[key], common[key])) prior[key] = defaults[key];
+    }
+    changes.push({
+      key, value: splitProxy(replaceItems(joinProxy(actual), current.own, joinProxy(common)))[key],
+      elsewhere: prior[key] !== defaults[key] && lastPart(prior, key) !== expected[key] && expected[key] !== observed[key],
+    });
+  }
+  return { actual, observed, marks, changes };
+}
+// The preferences file has none of the tables that need a separate comparison.
+const preferencesOnly = { original: {}, value: {}, own: {} };
+// One level of a table, so that a choice shows the entries that differ.
+function entries(name: string, shared: unknown, own: unknown): Difference['items'] {
+  if (isDeepStrictEqual(shared, own)) return [];
+  const sides = [shared, own];
+  if (!sides.some(object) || !sides.every(side => side === undefined || object(side))) return [{ name, shared, own }];
+  return [...new Set(sides.flatMap(side => Object.keys(side ?? {})))].map(item => ({ name: `${name}.${item}`, shared: itemOf(shared, item), own: itemOf(own, item) }))
+    .filter(item => !isDeepStrictEqual(item.shared, item.own));
+}
+// Commands, prompts and permission rules are free text that can hold a credential. Only their names are shown.
+const freeText = /command|prompt|instructions|args|notify|^(allow|deny|ask)$/i;
+function displayed(name: string, value: unknown) {
+  if (value === undefined || typeof value === 'boolean' || typeof value === 'number') return value === undefined ? undefined : String(value);
+  const hidden = (value: unknown): boolean => Array.isArray(value) ? value.some(hidden) : object(value) && Object.entries(value).some(([key, item]) => freeText.test(key) || hidden(item));
+  if (name.split('.').some(part => freeText.test(part)) || holdsCredential(value) || hidden(value)) return null;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  return text.length > 200 ? text.slice(0, 199) + '…' : text;
+}
+type Difference = { key: string; names: string[]; items: { name: string; shared: unknown; own: unknown }[] };
 export class SharedProfileSettings {
   private readonly writer: StateFileWriter;
   private readonly preferences: StateFileWriter;
-  constructor(directory: string, readonly entry: string, private readonly verify?: (account: Account) => DirectoryIdentity) { this.writer = new StateFileWriter(join(directory, 'shared-profile-settings.json')); this.preferences = new StateFileWriter(join(directory, 'shared-claude-preferences.json')); }
-  validate(account: Account) { return load(account, this.entry, this.writer, this.verify).snapshot?.digest ?? null; }
+  constructor(directory: string, readonly entry: string, private readonly verify?: (account: Account) => DirectoryIdentity, private readonly home = homedir()) { this.writer = new StateFileWriter(join(directory, 'shared-profile-settings.json')); this.preferences = new StateFileWriter(join(directory, 'shared-claude-preferences.json')); }
+  // `starting` finds the other settings that stop the same launch, so that one message lists them all.
+  validate(account: Account, starting?: () => string[]) {
+    const current = load(account, this.entry, this.writer, this.verify);
+    if (starting) {
+      const found = this.differences(this.ledger(this.writer, true), account, current).flatMap(({ names }) => names), files = found.length ? [current.path] : [];
+      const preferences = this.ledger(this.preferences, true);
+      if (preferences.state.defaults[account.provider]) {
+        const { path, selected } = readPreferences(account);
+        const names = this.differences(preferences, account, { ...preferencesOnly, selected }).flatMap(item => item.names);
+        if (names.length) { found.push(...names); files.push(path); }
+      }
+      if (found.length) throw differentSettings([...new Set([...starting(), ...found])], files);
+    }
+    return current.snapshot?.digest ?? null;
+  }
+  // The settings that stop an account until the user chooses a value.
+  private differences(shared: Shared, account: Profile, current: Observed): Difference[] {
+    const { provider } = account, { state, before } = shared;
+    if (!state.defaults[provider]) return [];
+    const common = { ...splitProxy(state.defaults[provider]) }, fields = permissionFields(provider);
+    if (state.permissionsPending?.includes(provider) && !state.localPermissions?.includes(account.id)) Object.assign(common, pick(current.selected, fields));
+    const { actual, changes } = observe(shared, account, current, common, baseline(common), provider === 'claude' && current.value !== preferencesOnly.value);
+    if (before[account.id]) return changes.filter(({ elsewhere }) => elsewhere).map(({ key, value }) => ({ key, names: [key], items: entries(key, common[key], value) }));
+    const own = ownChoices(account, this.home, common, actual, before), groups = new Map<string, string[]>();
+    // Permissions are chosen as a whole, because a mixture could be one that neither side had.
+    for (const { key, item } of joinSettings(provider, common, own, before[removedId]).differing) {
+      const group = fields.includes(key) ? 'permissions' : key;
+      groups.set(group, [...groups.get(group) ?? [], item]);
+    }
+    return [...groups].map(([key, names]) => ({
+      key, names, items: key === 'permissions' ? fields.flatMap(field => entries(field, common[field], own[field]))
+        : entries(key, common[key], own[key]).filter(({ name }) => names.some(item => item === key || item === name || item.startsWith(name + '.'))),
+    }));
+  }
+  private open<A extends Profile>(writer: StateFileWriter, shared: Shared, account: A, verify: (account: A) => DirectoryIdentity): Observed & { path: string } {
+    verifyDirectory(verify(account));
+    return writer === this.writer ? load(account, this.entry, writer, verify, separated(shared, account)) : { ...preferencesOnly, ...pick(readPreferences(account), ['path', 'selected']) as { path: string; selected: Config } };
+  }
+  // Every value that a stopped account can be given. The stamp also covers values that are not returned.
+  // An account that cannot be compared is reported in `failures` and does not hide the others.
+  conflicts<A extends Profile>(accounts: A[], verify: (account: A) => DirectoryIdentity) {
+    const conflicts = new Map<string, SettingsConflict>(), stamps: string[] = [], failures = new Map<string, unknown>();
+    for (const writer of [this.writer, this.preferences]) {
+      const shared = this.ledger(writer, true);
+      for (const account of accounts) {
+        if (!shared.state.defaults[account.provider]) continue;
+        let found: Difference[], path: string;
+        try { const current = this.open(writer, shared, account, verify); path = current.path; found = this.differences(shared, account, current); }
+        catch (error) { failures.set(account.id, error); continue; }
+        for (const { key, items } of found) {
+          const id = this.conflictId(writer, account.provider, key);
+          const conflict = conflicts.get(id) ?? { id, provider: account.provider, file: basename(path), separable: true, shared: [], accounts: [] };
+          for (const { name, shared: value } of items) if (!conflict.shared.some(item => item.name === name)) conflict.shared.push({ name, value: displayed(name, value) });
+          conflict.accounts.push({ id: account.id, values: items.map(({ name, own }) => ({ name, value: displayed(name, own) })) });
+          conflicts.set(id, conflict); stamps.push(id, account.id, fingerprint(items));
+        }
+      }
+    }
+    return { conflicts: [...conflicts.values()], stamp: fingerprint(stamps), failures };
+  }
+  private conflictId(writer: StateFileWriter, provider: Provider, key: string) { return `${provider}:${writer === this.writer ? 'settings' : 'preferences'}:${key}`; }
+  // Records the user's choices. Files take them at the next launch, which keeps a backup of the replaced file.
+  settle<A extends Profile>(accounts: A[], choices: SettingsChoices, verify: (account: A) => DirectoryIdentity) {
+    for (const writer of [this.writer, this.preferences]) {
+      const shared = this.ledger(writer), { state, before, save } = shared;
+      let settled = false;
+      for (const account of accounts) {
+        const { id, provider } = account;
+        if (!state.defaults[provider]) continue;
+        const current = this.open(writer, shared, account, verify), found = this.differences(shared, account, current);
+        const chosen = (key: string) => choices[this.conflictId(writer, provider, key)];
+        // An account joins with all of its settings, so it waits until each of them has a choice.
+        if (!found.length || found.some(({ key }) => !chosen(key))) continue;
+        settled = true;
+        const common = { ...splitProxy(state.defaults[provider]) }, fields = permissionFields(provider);
+        const { actual, observed, marks, changes } = observe(shared, account, current, common, baseline(common), provider === 'claude' && writer === this.writer);
+        const share = (key: string, value: unknown) => {
+          recordRemoved(before, provider, key, common[key], value);
+          if (value === undefined) delete common[key]; else common[key] = value;
+        };
+        const kept = new Set(found.filter(({ key }) => chosen(key) === 'each').flatMap(({ key }) => key === 'permissions' || fields.includes(key) ? fields : [key]));
+        if (before[id]) for (const { key, value, elsewhere } of changes) {
+          if (!elsewhere) continue;
+          if (chosen(key) === id) share(key, value);
+          rebase(before[id], key, observed[key]); delete before[id][partOf(key)];
+        } else {
+          const own = without(ownChoices(account, this.home, common, actual, before), [...kept]);
+          const { joined } = joinSettings(provider, common, own, before[removedId], key => chosen(key) === id);
+          const permissions = chosen('permissions') && pick(chosen('permissions') === id ? own : common, fields);
+          const next = permissions ? { ...without(joined, fields), ...permissions } : joined;
+          for (const key of new Set([...Object.keys(common), ...Object.keys(next)])) if (!isDeepStrictEqual(next[key], common[key])) share(key, next[key]);
+          before[id] = { ...observed, ...marks };
+          if (!account.owned) delete before[formerId[provider]];
+        }
+        for (const key of kept) {
+          delete before[id][key]; delete before[id][partOf(key)];
+          if (!fields.includes(key)) before[id][exceptionOf(key)] = hookMark(1);
+        }
+        if (fields.some(key => kept.has(key))) state.localPermissions = [...new Set([...state.localPermissions ?? [], id])];
+        state.defaults[provider] = joinProxy(common);
+      }
+      if (settled) save();
+    }
+  }
+  // Ends the exceptions of an account. Its files take the shared values at the next launch.
+  follow<A extends Profile>(account: A, verify: (account: A) => DirectoryIdentity) {
+    for (const writer of [this.writer, this.preferences]) {
+      const shared = this.ledger(writer), prior = shared.before[account.id], own = exceptions(prior);
+      if (!own.length) continue;
+      const observed = baseline(this.open(writer, shared, account, verify).selected);
+      for (const key of own) { delete prior[exceptionOf(key)]; rebase(prior, key, observed[key]); }
+      shared.save();
+    }
+  }
+  // The marketplaces this account keeps for itself, and the names that an earlier version copied here.
+  ownMarketplaces(account: Account, verify = this.verify): { own: Config; copied: string[] } {
+    const separated = !!this.read(this.writer).state.baselines?.[account.id]?.[separatedKey];
+    const { own, copied } = load(account, this.entry, this.writer, verify, separated);
+    return { own: own[marketplaces] as Config | undefined ?? {}, copied };
+  }
   prepareDetach(accounts: PortableProfile[], portableRoots: Partial<Record<Provider, string>>, verify: (account: PortableProfile) => DirectoryIdentity) {
     const warnings: { accountId: string; field: string }[] = [];
     const changes = accounts.map(account => {
@@ -233,6 +620,21 @@ export class SharedProfileSettings {
       }
     } };
   }
+  // Separation wrote this storage location. Any other value belongs to the user.
+  private separatedStorage(account: Account, verify?: (account: Account) => DirectoryIdentity) {
+    const file = readProfileSettings(account, this.entry, this.writer, verify);
+    return { ...file, value: parseSettings('codex', file.snapshot) };
+  }
+  hasOwnStorage(account: Account, separated: string, verify: (account: Account) => DirectoryIdentity) {
+    const { value } = this.separatedStorage(account, verify);
+    return value.sqlite_home !== undefined && value.sqlite_home !== separated;
+  }
+  releaseStorage(account: Account, separated: string, verify = this.verify) {
+    const { path, snapshot, value } = this.separatedStorage(account, verify);
+    if (!snapshot || value.sqlite_home !== separated) return;
+    delete value.sqlite_home;
+    prepareFilePublication(account.directory, path, Buffer.from(editCodex(snapshot.bytes, value)), snapshot, [], this.entry, 'config').publish();
+  }
   private retain(source: 'state' | 'workspace', file: string, bytes: Buffer) {
     const digest = createHash('sha256').update(file).update('\0').update(bytes).digest('hex');
     const path = join(dirname(this.writer.file), `.swapdesk-shared-settings-retained-${source}-${digest}.json`);
@@ -245,11 +647,36 @@ export class SharedProfileSettings {
     }
     if (!previous) writer.write(contents, null);
   }
-  private ledger(writer: StateFileWriter) {
-    let bytes = writer.read(legacyLimit);
-    const state: Ledger = bytes ? schema.parse(JSON.parse(decodeProfileSettings(bytes))) : { version: 1, defaults: {}, applied: {} };
+  private read(writer: StateFileWriter): { bytes: Buffer | null; state: Ledger } {
+    const bytes = writer.read(legacyLimit);
+    try { return { bytes, state: bytes ? schema.parse(JSON.parse(decodeProfileSettings(bytes))) : { version: 1, defaults: {}, applied: {} } }; }
+    catch { throw new Error('공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.'); }
+  }
+  // Removes the credentials that earlier versions shared. The accounts still have them.
+  private separate(state: Ledger, before: z.infer<typeof baselines>) {
+    let changed = false;
+    for (const provider of ['claude', 'codex'] as const) {
+      const common = state.defaults[provider], own = ownItems(common ?? {});
+      if (!common || !Object.keys(own).length) continue;
+      const clean = replaceItems(common, own), earlier = splitProxy(common), next = baseline(splitProxy(clean));
+      for (const key of Object.keys(earlier)) {
+        if (fingerprint(earlier[key]) === next[key]) continue;
+        for (const prior of Object.values(before)) if (prior[key] && matchesBaseline(prior[key], earlier[key], earlier[key])) rebase(prior, key, next[key]);
+      }
+      state.defaults[provider] = clean; changed = true;
+    }
+    for (const [id, applied] of Object.entries(state.applied)) {
+      const own = ownItems(applied);
+      if (Object.keys(own).length) { state.applied[id] = replaceItems(applied, own); changed = true; }
+    }
+    return changed;
+  }
+  private ledger(writer: StateFileWriter, inspecting = false) {
+    let { bytes, state } = this.read(writer), original = bytes;
     let dirty = false;
     const before = state.baselines ??= {};
+    const separated = writer === this.writer && this.separate(state, before);
+    if (separated) original = Buffer.from(JSON.stringify(state) + '\n');
     if (writer === this.writer) {
       const claude = state.defaults.claude;
       if (claude?.hooks !== undefined) {
@@ -262,29 +689,38 @@ export class SharedProfileSettings {
       if (!isDeepStrictEqual(clean, legacy)) dirty = true;
       before[id] = baseline(splitProxy(clean));
     }
-    const migrate = dirty || Object.keys(state.applied).length > 0;
-    if (dirty && bytes) this.retain('state', writer.file, bytes);
+    const migrate = dirty || separated || Object.keys(state.applied).length > 0;
+    if (dirty && original && !inspecting) this.retain('state', writer.file, original);
     state.applied = {};
     const save = () => {
       const next = checkSettingsSize(Buffer.from(JSON.stringify(schema.parse(state)) + '\n'), ledgerLimit);
       if (!bytes?.equals(next)) { writer.write(next, bytes); bytes = next; }
     };
-    if (migrate) save();
+    if (migrate && !inspecting) save();
     return { state, before, save };
   }
-  forget(id: string) {
+  forget({ id, provider, owned }: Pick<Account, 'id' | 'provider' | 'owned'>) {
     for (const writer of [this.writer, this.preferences]) {
       const { state, before, save } = this.ledger(writer);
       if (!before[id] && !state.localPermissions?.includes(id) && !state.sharedNative?.includes(id)) continue;
+      if (!owned && before[id]) before[formerId[provider]] = before[id];
       delete before[id];
       state.localPermissions = state.localPermissions?.filter(candidate => candidate !== id);
       state.sharedNative = state.sharedNative?.filter(candidate => candidate !== id);
       save();
     }
   }
-  localPermissions() {
-    const bytes = this.writer.read(legacyLimit);
-    return new Set(bytes ? schema.parse(JSON.parse(decodeProfileSettings(bytes))).localPermissions : []);
+  localAccounts() {
+    const { state } = this.read(this.writer), settings = new Map<string, string[]>();
+    for (const values of [state.baselines, this.read(this.preferences).state.baselines]) for (const [id, prior] of Object.entries(values ?? {})) {
+      const own = exceptions(prior);
+      if (own.length) settings.set(id, [...settings.get(id) ?? [], ...own]);
+    }
+    return {
+      settings,
+      permissions: new Set(state.localPermissions),
+      hooks: new Set(Object.entries(state.baselines ?? {}).filter(([, values]) => heldKey in values).map(([id]) => id)),
+    };
   }
   permissionScope(account: Account, inherit: boolean) {
     const { state, before, save } = this.ledger(this.writer);
@@ -305,6 +741,7 @@ export class SharedProfileSettings {
       save();
     } };
   }
+  // Returns the marketplaces it removed because an earlier version copied them here from another account.
   sync(accounts: Account[], account: Account, verify: (account: Account) => DirectoryIdentity, workspace: DirectoryIdentity) {
     verifyDirectory(verify(account)); verifyDirectory(workspace);
     const { state, before, save } = this.ledger(this.writer);
@@ -324,44 +761,52 @@ export class SharedProfileSettings {
     }
     const { provider } = account;
     const local = new Set(state.localPermissions);
-    const scope = (a: Account, value: Record<string, unknown>) => local.has(a.id) ? withoutPermissions(provider, value) : value;
-    const seed = state.defaults[provider] ? undefined : load(account, this.entry, this.writer, verify);
-    const common = { ...splitProxy(seed ? scope(account, seed.selected) : state.defaults[provider]!) };
+    const shared: Shared = { state, before };
+    const seed = state.defaults[provider] ? undefined : load(account, this.entry, this.writer, verify, separated(shared, account));
+    const common = { ...splitProxy(seed ? scoped(shared, account, seed.selected) : state.defaults[provider]!) };
     const wasPending = state.permissionsPending?.includes(provider) ?? false;
     let awaitingPermissions = seed ? local.has(account.id) : wasPending;
     let firstObservation = false;
     const participating = accounts.filter(a => a.provider === provider && (a.owned || a.id === account.id || state.sharedNative?.includes(a.id)));
-    const edits = new Map<string, unknown>(), original = baseline(common);
-    const profiles: Array<{ account: Account; root: DirectoryIdentity; digest?: string; current: Record<string, string> }> = [];
+    const edits = new Map<string, unknown>(), conflicting = new Set<string>(), original = baseline(common);
+    const profiles: Array<{ account: Account; root: DirectoryIdentity; digest?: string; own: Config; copied: string[]; current: Record<string, string>; marks: Record<string, string> }> = [];
     for (const candidate of participating) {
       let current: ReturnType<typeof load>, root: DirectoryIdentity;
-      try { root = verify(candidate); verifyDirectory(root); current = load(candidate, this.entry, this.writer, verify); }
+      try { root = verify(candidate); verifyDirectory(root); current = load(candidate, this.entry, this.writer, verify, separated(shared, candidate)); }
       catch (error) { if (candidate.id === account.id) throw error; continue; }
       if (seed && candidate.id === account.id && seed.snapshot?.digest !== current.snapshot?.digest)
         throw new Error('확인 이후 CLI 설정이 변경되었습니다. 기존 파일을 보존했습니다. 다시 시도하세요.');
-      const actual = scope(candidate, current.selected), prior = before[candidate.id];
       if (awaitingPermissions && !local.has(candidate.id)) {
-        for (const key of permissionFields(provider)) {
-          if (!Object.hasOwn(actual, key)) continue;
-          common[key] = actual[key];
-          original[key] = fingerprint(actual[key]);
+        for (const [key, value] of Object.entries(pick(current.selected, permissionFields(provider)))) {
+          common[key] = value;
+          original[key] = fingerprint(value);
         }
         awaitingPermissions = false;
       }
-      const observed = !awaitingPermissions && isDeepStrictEqual(actual, common) ? original : baseline(actual);
-      profiles.push({ account: candidate, root, digest: current.snapshot?.digest, current: observed });
+      const { actual, observed, marks, changes } = observe(shared, candidate, current, common, original, provider === 'claude', awaitingPermissions);
+      profiles.push({ account: candidate, root, digest: current.snapshot?.digest, own: current.own, copied: current.copied, current: observed, marks });
       // Save the observed values before any publication. Otherwise a retry after a
       // partial failure can mistake an intervening edit for a first-time import.
-      if (!prior) { before[candidate.id] = observed; firstObservation = true; continue; }
-      const defaults = local.has(candidate.id) ? withoutPermissions(provider, original) : original;
-      for (const key of new Set([...Object.keys(prior), ...Object.keys(observed)])) {
-        if (prior[key] === observed[key]) continue;
-        const value = actual[key];
-        if ((defaults[key] !== prior[key] && defaults[key] !== observed[key]) || (edits.has(key) && !isDeepStrictEqual(edits.get(key), value))) throw new Error('여러 계정에서 같은 공통 설정을 다르게 편집했습니다. 기존 설정을 보존했습니다.');
-        edits.set(key, value);
+      if (!before[candidate.id]) {
+        // The account of the first launch supplies the shared settings. Every later one joins them.
+        if (!seed) {
+          const latest = { ...common };
+          for (const [key, value] of edits) if (value === undefined) delete latest[key]; else latest[key] = value;
+          const { joined, differing } = joinSettings(provider, latest, ownChoices(candidate, this.home, latest, actual, before), before[removedId]);
+          if (differing.length) throw different(differing, current.path);
+          for (const [key, value] of Object.entries(joined)) if (!isDeepStrictEqual(value, latest[key])) edits.set(key, value);
+        }
+        before[candidate.id] = { ...observed, ...marks }; firstObservation = true;
+        if (!candidate.owned) delete before[formerId[provider]];
+        continue;
+      }
+      for (const { key, value, elsewhere } of changes) {
+        if (elsewhere || edits.has(key) && !isDeepStrictEqual(edits.get(key), value)) conflicting.add(key); else edits.set(key, value);
       }
     }
+    if (conflicting.size) throw editedApart(conflicting);
     for (const [key, value] of edits) {
+      recordRemoved(before, provider, key, common[key], value);
       if (value === undefined) delete common[key]; else common[key] = value;
     }
     const materialized = joinProxy(common);
@@ -378,15 +823,30 @@ export class SharedProfileSettings {
       save();
     }
     let pending = false;
+    const removed: string[] = [];
     try {
       for (const item of profiles) {
-        const { id } = item.account, desired = local.has(id) ? isolated : defaults;
-        if (!isDeepStrictEqual(item.current, desired)) {
+        const { id } = item.account, own = exceptions(before[id]), held = heldKey in item.marks;
+        const desired = without(local.has(id) ? isolated : defaults, own);
+        const target = { ...visible(shared, item.account, common, item.own, defaults) };
+        // A shared profile that extends one of the account's own items becomes its own item once it is there.
+        const kept = visible(shared, item.account, common, ownItems(withItems(joinProxy(common), item.own)), defaults);
+        const parts = Object.keys(desired).filter(key => desired[key] !== kept[key]);
+        const next = { ...desired, ...Object.fromEntries(parts.map(key => [partOf(key), kept[key] ?? noPart])), ...item.marks, [separatedKey]: hookMark(1) };
+        if (held) { if (item.current.hooks === undefined) delete target.hooks; else target.hooks = item.current.hooks; }
+        if (item.copied.length || !isDeepStrictEqual(item.current, target)) {
           verifyDirectory(verify(item.account)); verifyDirectory(item.root);
-          const current = load(item.account, this.entry, this.writer, verify);
+          const current = load(item.account, this.entry, this.writer, verify, separated(shared, item.account));
           if (current.snapshot?.digest !== item.digest) throw new Error('확인 이후 CLI 설정이 변경되었습니다. 기존 파일을 보존했습니다. 다시 시도하세요.');
+          current.value = replaceItems(current.value, current.own);
           for (const key of keys[provider]) {
             if (local.has(id) && permissionKeys[provider].includes(key)) continue;
+            if (held && key === 'hooks') continue;
+            if (own.includes(key)) {
+              // The proxy in this table is a permission, which the account can still share.
+              if (key === 'features' && !local.has(id)) current.value = joinProxy({ ...without(splitProxy(current.value), [proxyKey]), ...pick(common, [proxyKey]) });
+              continue;
+            }
             if (key === 'agents' && object(current.value.agents)) {
               const previous = current.value.agents, agents = (combine(previous, common.agents) ?? {}) as Record<string,unknown>;
               for (const name of managedAgentKeys) if (Object.hasOwn(previous,name)) agents[name]=previous[name];
@@ -401,64 +861,70 @@ export class SharedProfileSettings {
               if (incoming === undefined) delete current.value[key]; else current.value[key] = incoming;
             }
           }
+          current.value = withItems(current.value, current.own);
           const serialized = checkSettingsSize(Buffer.from(provider === 'claude' ? JSON.stringify(current.value, null, 2) + '\n' : editCodex(current.snapshot?.bytes, current.value)));
           prepareFilePublication(item.account.directory, current.path, serialized, current.snapshot, [], this.entry, 'config').publish();
+          removed.push(...item.copied);
         }
-        if (!isDeepStrictEqual(before[id], desired)) { before[id] = desired; pending = true; }
+        if (!isDeepStrictEqual(before[id], next)) { before[id] = next; pending = true; }
       }
     } finally { if (pending) save(); }
     if (!previous?.bytes.equals(contents)) prepareFilePublication(workspace.path, workspacePath, contents, previous, [], this.entry, 'config').publish();
     if (provider === 'claude') this.syncPreferences(participating, account, verify);
     verifyDirectory(verify(account)); verifyDirectory(workspace);
+    return removed;
   }
   private syncPreferences(accounts: Account[], account: Account, verify: (account: Account) => DirectoryIdentity) {
-    const allowed = ['theme', 'editorMode', 'verbose', 'autoCompactEnabled', 'preferredNotifChannel'];
-    const select = (value: Record<string, unknown>) => Object.fromEntries(allowed.filter(key => Object.hasOwn(value, key)).map(key => [key, value[key]]));
     const { state, before, save } = this.ledger(this.preferences);
-    const read = (root: DirectoryIdentity, path: string) => {
-      const snapshot = readFileSnapshot(root.path, path, true, preferenceLimit);
-      let value: unknown;
-      try { value = snapshot ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : {}; }
-      catch { throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.'); }
-      if (!object(value)) throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.');
-      return { snapshot, value };
-    };
     const profiles = accounts.filter(a => a.provider === 'claude').flatMap(a => {
       try {
         verify(a);
-        const root = directoryIdentity(usesDefaultClaudeProfile(a) ? dirname(a.directory) : a.directory);
-        const path = join(root.path, '.claude.json');
-        const { snapshot, value } = read(root, path);
-        return [{ account: a, root, path, digest: snapshot?.digest, selected: select(value) }];
+        const { root, path, snapshot, selected } = readPreferences(a);
+        return [{ account: a, root, path, digest: snapshot?.digest, ...preferencesOnly, selected }];
       } catch(error) {if(a.id===account.id)throw error;return [];}
     });
     const common=structuredClone(state.defaults.claude??profiles.find(p=>p.account.id===account.id)!.selected), edits=new Map<string,unknown>();
     const initial = baseline(common);
     let firstObservation = false;
+    const conflicting = new Set<string>();
     for (const item of profiles) {
-      const prior = before[item.account.id], observed = baseline(item.selected);
-      if (!prior) { before[item.account.id] = observed; firstObservation = true; continue; }
-      for(const key of new Set([...Object.keys(prior),...Object.keys(item.selected)])) {
-        const value=item.selected[key];if(prior[key] === observed[key])continue;
-        if ((initial[key] !== prior[key] && initial[key] !== observed[key]) || (edits.has(key) && !isDeepStrictEqual(edits.get(key), value))) throw new Error('여러 계정에서 같은 공통 화면 설정을 다르게 편집했습니다. 기존 설정을 보존했습니다.');
-        edits.set(key,value);
+      const { actual, observed, changes } = observe({ state, before }, item.account, item, common, initial, false);
+      if (!before[item.account.id]) {
+        if (state.defaults.claude) {
+          const latest = { ...common, ...Object.fromEntries(edits) };
+          const { joined, differing } = joinSettings('claude', latest, ownChoices(item.account, this.home, latest, actual, before), before[removedId]);
+          if (differing.length) throw different(differing, item.path);
+          for (const [key, value] of Object.entries(joined)) if (value !== undefined && !isDeepStrictEqual(value, common[key])) edits.set(key, value);
+        }
+        before[item.account.id] = observed; firstObservation = true;
+        if (!item.account.owned) delete before[formerId.claude];
+        continue;
+      }
+      for (const { key, value, elsewhere } of changes) {
+        if (elsewhere || edits.has(key) && !isDeepStrictEqual(edits.get(key), value)) conflicting.add(key); else edits.set(key, value);
       }
     }
-    for(const [key,value] of edits) {if(value===undefined)delete common[key];else common[key]=value;}
+    if (conflicting.size) throw editedApart(conflicting);
+    for (const [key, value] of edits) {
+      recordRemoved(before, 'claude', key, common[key], value);
+      if (value === undefined) delete common[key]; else common[key] = value;
+    }
     if (!state.defaults.claude || edits.size || firstObservation) { state.defaults.claude = common; save(); }
     const desired = edits.size ? baseline(common) : initial;
     let pending = false;
     try {
       for (const item of profiles) {
-        if (!isDeepStrictEqual(item.selected, common)) {
+        const own = exceptions(before[item.account.id]), shared = without(common, own);
+        if (!isDeepStrictEqual(without(item.selected, own), shared)) {
           verifyDirectory(verify(item.account)); verifyDirectory(item.root);
-          const { snapshot, value } = read(item.root, item.path);
+          const { snapshot, value } = readPreferences(item.account);
           if (snapshot?.digest !== item.digest) throw new Error('확인 이후 CLI 설정이 변경되었습니다. 기존 파일을 보존했습니다. 다시 시도하세요.');
-          for (const key of allowed) { if (Object.hasOwn(common,key)) value[key] = common[key]; else delete value[key]; }
+          for (const key of preferenceKeys) if (!own.includes(key)) { if (Object.hasOwn(common,key)) value[key] = common[key]; else delete value[key]; }
           const bytes = checkSettingsSize(Buffer.from(JSON.stringify(value,null,2)+'\n'), preferenceLimit);
           prepareFilePublication(item.root.path,item.path,bytes,snapshot,[],this.entry,'config').publish();
         }
-        if (!isDeepStrictEqual(before[item.account.id], desired)) { before[item.account.id] = desired; pending = true; }
+        const next = { ...without(desired, own), ...pick(before[item.account.id], own.map(exceptionOf)) as Record<string, string> };
+        if (!isDeepStrictEqual(before[item.account.id], next)) { before[item.account.id] = next; pending = true; }
       }
     } finally { if (pending) save(); }
   }

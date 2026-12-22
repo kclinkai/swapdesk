@@ -3,13 +3,14 @@ import { quotaWindow, quotaWindows } from '../shared/usage-windows';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefCallback } from 'react';
 import { deviceIsCurrent, type DeviceAccountMember, type DeviceQuota } from '../shared/device-usage';
 import type { DevicesSnapshot } from '../shared/devices';
+import { displayEmail } from '../shared/email-display';
 import type { Account, AppState, Snapshot, TerminalIntegrationStatus } from '../shared/types';
 import { workStartReason } from '../shared/work-availability';
 import { Icon, ProviderMark } from './icons';
 import { CreditCell, FableHint, Quota } from './DashboardAccounts';
 import { useNow } from './AccountUsage';
 import { usageStatusLabel } from '../shared/usage-status';
-import { deviceCreditSummary, deviceDashboardGroups, nextDeviceUpdate, deviceProfileGroups, localDeviceAccount, type DeviceProfileGroup } from './device-dashboard-model';
+import { deviceCreditSummary, deviceDashboardGroups, nextDeviceUpdate, deviceLoginHints, deviceProfileGroups, localDeviceAccount, type DeviceProfileGroup } from './device-dashboard-model';
 import { ServiceFilter } from './ServiceFilter';
 import { terminalAccountSelection } from './dashboard-model';
 
@@ -113,6 +114,8 @@ export function DeviceDashboard({ data, now: explicitClock, visible = true, refr
   }
   const visibleProfiles = profiles.flatMap(group => { const active = group.active.slice(0, profileBudget); profileBudget -= active.length; return active.length || !group.active.length ? [{ ...group, active }] : []; });
   const unselected = profiles.flatMap(group => { const unselected = group.unselected.slice(0, profileBudget); profileBudget -= unselected.length; return unselected.length ? [{ ...group, unselected }] : []; });
+  const loginHints = deviceLoginHints(visibleGroups.map(g => ({ key: g.key, text: `${g.account.provider}:${displayEmail(g.account.email) ?? g.account.name}`,
+    member: g.members.find(m => localDeviceAccount(m, localAccounts)) ?? g.members[0] })), localAccounts);
   const unselectedCount = profiles.reduce((sum, d) => sum + d.unselected.length, 0);
   const totalProfileCount = profiles.reduce((sum, d) => sum + d.active.length + d.unselected.length, 0);
   const totalRows = view === 'accounts' ? groups.reduce((sum, group) => sum + group.members.length, 0) : totalProfileCount;
@@ -151,7 +154,7 @@ export function DeviceDashboard({ data, now: explicitClock, visible = true, refr
         const projects = [...new Set(m.work.map(w => w.project))].join(', ');
         const current = deviceIsCurrent(m.device, now);
         return <tr key={`${m.device.id}:${m.account.id}`} className={quota.className}>
-          {index === 0 && <th scope="rowgroup" rowSpan={g.members.length}><div className="device-account"><ProviderMark provider={g.account.provider}/><span className="device-lines"><strong title={g.account.identity ?? undefined}>{g.account.email ?? g.account.name}</strong><small className={stale ? 'table-login-needed' : ''} title={detail}>{!g.localRegistered ? t("이 기기 미등록 · ") : ''}{!shared ? t("프로필별 한도") : stale ? displayMessage(usageStatusLabel[g.usageStatus]) : when(g.usageAt)}</small></span></div></th>}
+          {index === 0 && <th scope="rowgroup" rowSpan={g.members.length}><div className="device-account"><ProviderMark provider={g.account.provider}/><span className="device-lines"><strong title={displayEmail(g.account.identity) ?? undefined}>{displayEmail(g.account.email) ?? g.account.name}</strong>{loginHints.has(g.key) && <span className="profile-folder">{loginHints.get(g.key)}</span>}<small className={stale ? 'table-login-needed' : ''} title={detail}>{!g.localRegistered ? t("이 기기 미등록 · ") : ''}{!shared ? t("프로필별 한도") : stale ? displayMessage(usageStatusLabel[g.usageStatus]) : when(g.usageAt)}</small></span></div></th>}
           <td><span className="device-lines"><strong title={m.device.via ? `${m.device.name} · ${t("{0} 경유", [m.device.via])}` : m.device.name}>{m.device.name}{!current ? t(" · 오프라인") : ''}</strong><small title={m.account.name}>{m.account.name}{m.account.auth === 'signed-out' ? t(" · 로그인 필요") : ''}</small>
             {m.profileQuota && <small className={m.profileQuota.usageStatus === 'ready' ? '' : 'table-login-needed'} title={t("사용량 조회: {0}{1}", [when(m.profileQuota.usageAt), ''])}>{m.profileQuota.usageStatus === 'ready' ? when(m.profileQuota.usageAt) : displayMessage(usageStatusLabel[m.profileQuota.usageStatus])}</small>}
           </span></td>
@@ -191,6 +194,7 @@ function DeviceProfileTable({ groups, section, now, ...selection }: LocalSelecti
   const {when}=useDeviceTime();
   return <div className="quota-scroll" tabIndex={0} role="region" aria-label={section === 'active' ? t("기기별 사용 프로필") : t("기기별 미선택 프로필")}><table className="quota-table device-table device-profile-table"><thead><tr><th scope="col">{t("기기")}</th><th scope="col">{t("프로필")}</th><th scope="col">{t("CLI / 시작 폴더")}</th><th scope="col">{t("새 CLI 기본 계정")}</th><th scope="col">{t("5시간")}</th><th scope="col">{t("주간")}</th><th scope="col" title={t("Claude 일부 요금제에서 제공되는 추가 한도입니다.")}><FableHint/></th><th scope="col">{t("리셋권")}</th></tr></thead>{groups.map(({ device, ...profiles }) => {
     const rows = profiles[section], current = deviceIsCurrent(device, now);
+    const loginHints = deviceLoginHints([...profiles.active, ...profiles.unselected].map(({ member: m }) => ({ key: m.account.id, text: `${m.account.provider}:${m.account.name}:${displayEmail(m.account.email)}`, member: m })), selection.accounts);
     const deviceCell = <th scope="rowgroup" rowSpan={Math.max(1, rows.length)}><span className="device-lines"><strong title={device.name}>{device.name}{device.local ? t(" · 이 기기") : ''}</strong><small title={t("마지막 확인: {0}{1}", [when(device.fetchedAt), device.via ? t(" · {0} 경유", [device.via]) : ''])}>{current ? t("온라인") : t("오프라인 · 마지막 확인")}{!current ? ` ${when(device.fetchedAt)}` : ''}</small></span></th>;
     return <tbody key={device.id} aria-label={device.name}>{rows.length ? rows.map(({ group, member: m }, index) => {
       const reading = m.profileQuota ?? group;
@@ -200,7 +204,7 @@ function DeviceProfileTable({ groups, section, now, ...selection }: LocalSelecti
       const credits = deviceCreditSummary(m, now);
       return <tr key={m.account.id} aria-label={`${device.name} ${m.account.name} ${m.account.provider === 'codex' ? 'Codex' : 'Claude'}`} className={quota.className}>
         {index === 0 && deviceCell}
-        <th scope="row"><div className="device-account"><ProviderMark provider={m.account.provider}/><span className="device-lines"><strong title={m.account.name}>{m.account.name}</strong><small title={t("{0} · 사용량 조회: {1}", [m.account.email ?? t("이메일 확인 필요"), when(reading.usageAt)])}>{m.account.email ?? (m.account.auth === 'signed-out' ? t("로그인 필요") : t("이메일 확인 필요"))}</small></span></div></th>
+        <th scope="row"><div className="device-account"><ProviderMark provider={m.account.provider}/><span className="device-lines"><strong title={m.account.name}>{m.account.name}</strong><small title={t("{0} · 사용량 조회: {1}", [displayEmail(m.account.email) ?? t("이메일 확인 필요"), when(reading.usageAt)])}>{displayEmail(m.account.email) ?? (m.account.auth === 'signed-out' ? t("로그인 필요") : t("이메일 확인 필요"))}</small>{loginHints.has(m.account.id) && <span className="profile-folder">{loginHints.get(m.account.id)}</span>}</span></div></th>
         <td><span className="device-lines"><strong className={current && running ? 'device-running' : ''}>{!current ? t("현재 상태 확인 불가") : running ? t(m.device.data?.observation === 'complete' ? "{0}개 실행 중" : "{0}개 이상 실행 중", [running]) : m.device.data?.observation !== 'complete' ? t("CLI 관측 확인 필요") : m.work.length ? t("실행 확인 필요") : t("감지된 CLI 없음")}</strong><small title={projects || undefined}>{projects || '—'}</small></span></td>
         <td className="table-cli"><DeviceCliSelection member={m} current={current} {...selection}/></td>
         {quota.cells}

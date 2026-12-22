@@ -156,7 +156,45 @@ try {
   assert.deepEqual(partial.accounts.find(row => row.id === a.id).overrides, { subagentPromptCacheTtl: '5m' });
   assert.equal(config(a).subagentPromptCacheTtl, '5m');
   assert.equal(config(b).subagentPromptCacheTtl, '1h');
+  const work = async account => {
+    const started = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Edited settings' });
+    await invoke({ type: 'session.stop', id: started.id });
+  };
+  const edit = (account, value) => writeFileSync(join(account.directory, 'settings.json'), JSON.stringify({ ...config(account), ...value }));
+  await work(a); await work(b);
+  edit(a, { cleanupPeriodDays: 10, outputStyle: 'Explanatory' }); await work(a);
+  edit(b, { cleanupPeriodDays: 20, outputStyle: 'Learning' });
+  await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
+  const ended = (await invoke({ type: 'snapshot' })).sessions.find(session => session.accountId === b.id && session.kind === 'work');
+  await page.locator(`button[data-session-id="${ended.id}"]`).click();
+  await page.getByRole('button', { name: '재접속', exact: true }).click();
+  const refused = page.locator('main').getByRole('alert').filter({ hasText: 'cleanupPeriodDays' });
+  await refused.getByRole('button', { name: '설정에서 값 고르기', exact: true }).click();
+  await expect(resumed.getByRole('group', { name: 'cleanupPeriodDays · settings.json', exact: true })).toBeVisible();
+  await page.locator('nav').getByRole('button', { name: '대시보드', exact: true }).click();
+  await page.locator('tr', { hasText: b.name }).getByRole('button', { name: /새 작업/ }).click();
+  const stopped = page.getByRole('dialog', { name: '새 작업', exact: true });
+  await stopped.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
+  await stopped.getByRole('button', { name: '세션 시작', exact: true }).click();
+  await expect(stopped.getByRole('alert')).toContainText('cleanupPeriodDays');
+  await stopped.getByRole('button', { name: '설정에서 값 고르기', exact: true }).click();
+  const choice = name => resumed.getByRole('group', { name: `${name} · settings.json`, exact: true }), proceed = resumed.getByRole('button', { name: '선택한 내용으로 계속', exact: true });
+  await expect(choice('cleanupPeriodDays').getByRole('radio')).toHaveCount(3);
+  await choice('cleanupPeriodDays').getByRole('radio', { name: `${b.name} 계정의 값 20`, exact: true }).check();
+  await expect(proceed).toBeDisabled();
+  await scope.selectOption(a.id);
+  await expect(resumed.getByText(/^현재 적용 값: /)).toContainText('모델 opus');
+  await choice('outputStyle').getByRole('radio', { name: /^계정마다 지금 값 유지/ }).check();
+  await proceed.click();
+  await expect(resumed.getByRole('status').filter({ hasText: '설정을 저장했습니다.' })).toBeFocused();
+  await expect(choice('cleanupPeriodDays')).toHaveCount(0);
+  await expect(resumed.getByText('이 계정에서만 유지하는 항목: outputStyle', { exact: true })).toBeVisible();
+  await work(b); await work(a);
+  assert.deepEqual([a, b].map(account => [config(account).cleanupPeriodDays, config(account).outputStyle]), [[20, 'Explanatory'], [20, 'Learning']]);
+  await resumed.getByRole('button', { name: '공통 설정 다시 따르기', exact: true }).click();
+  await expect(resumed.getByText(/이 계정에서만 유지하는 항목/)).toHaveCount(0);
+  await work(b); assert.equal(config(b).outputStyle, 'Explanatory');
   assert.equal(readFileSync(join(root, '.claude/settings.json'), 'utf8'), '{"model":"original-default"}'); assert.deepEqual(errors, []);
-  console.log('PASS: common CLI settings UI save, explicit account exception, imported and new profile inheritance after restart, app PTY and managed terminal launcher cache settings while the app is running; provider requests 0, owned fixture only.');
+  console.log('PASS: common CLI settings UI save, explicit account exception, imported and new profile inheritance after restart, app PTY and managed terminal launcher cache settings while the app is running, and settings edited in two accounts settled from the failed launch; provider requests 0, owned fixture only.');
 } catch (error) { failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); throw error; }
 finally { await cleanupOwnedResources([() => app?.close()], () => rmSync(root, { recursive: true, force: true }), failure); }

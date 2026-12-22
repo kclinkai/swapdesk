@@ -1,7 +1,7 @@
 import type { Locale } from '../shared/locale-info';
 
 export type HelpPage = 'overview' | 'accounts' | 'sessions' | 'usage' | 'automation' | 'resets' | 'activity' | 'settings';
-export type HelpText = Record<Locale, string>;
+type HelpText = Record<Locale, string>;
 const text = (en: string, zh: string, ko: string): HelpText => ({ en, 'zh-CN': zh, ko });
 
 // Local multilingual action aliases kept in sync with shared/messages.ts (tested in tests/localization.test.ts)
@@ -12,7 +12,6 @@ export const helpActionLabels: Record<string, readonly [string, string]> = {
   'CLI 시작 가능': ['Ready to launch CLI', '可启动 CLI'],
   'CLI 연결': ['CLI connections', 'CLI 连接'],
   'CSV 저장': ['Save CSV', '保存 CSV'],
-  'Claude 사용량 자동 조회': ['Automatically read Claude usage', '自动查询 Claude 用量'],
   'Fable / 리셋': ['Fable / Reset', 'Fable / 重置'],
   'Goal 없음': ['No Goal', '无 Goal'],
   '같은 요청 다시 보내기': ['Resend same request', '重新发送同一请求'],
@@ -54,11 +53,8 @@ export const helpActionLabels: Record<string, readonly [string, string]> = {
   '사용량 새로고침': ['Refresh usage', '刷新用量'],
   '사용량·비용': ['Usage & costs', '用量与费用'],
   '새 계정으로 전환 재시도': ['Retry switch to destination account', '重新尝试切换到目标账号'],
-  '새 세션': ['New session', '新建会话'],
-  '새 세션 시작': ['Start new session', '启动新会话'],
   '새 작업': ['New work', '新建工作'],
-  '새 작업 세션': ['New work session', '新建工作会话'],
-  '새 프로젝트 열기': ['Open a project', '打开项目'],
+  '새 작업 시작': ['Start new work', '开始新工作'],
   '새로고침': ['Refresh', '刷新'],
   '서버 리셋권': ['Server credits', '服务器重置券'],
   '설정 바로가기': ['Jump to settings', '设置导航'],
@@ -67,13 +63,16 @@ export const helpActionLabels: Record<string, readonly [string, string]> = {
   '수동 메모': ['Manual notes', '手动备注'],
   '수량 확인 필요': ['Count needs checking', '数量待确认'],
   '실행 중인 작업': ['Running work', '运行中的工作'],
-  '앱 세션 전환': ['Switch app sessions', '切换应用会话'],
+  '다른 계정으로 전환': ['Switch to another account', '切换到其他账号'],
+  '작업 가져오기': ['Bring work here', '移入工作'],
   '연결 대기 취소': ['Cancel pending pairing', '取消等待配对'],
   '연결 해제': ['Disconnect', '断开连接'],
   '연결한 기기의 기록 포함': ['Include connected devices', '包含已连接设备记录'],
   '예약됨': ['Scheduled', '已计划'],
   '원래 계정과 작업 공간을 확인하세요.': ['Check the original account and workspace.', '请核对原账号和工作区。'],
   '원본 대화 이어가기 명령 복사': ['Copy original conversation resume command', '复制原始对话继续命令'],
+  '이메일 가리기': ['Hide emails', '隐藏邮箱'],
+  '시작 안내': ['Setup guide', '启动指南'],
   '이전 요청 확인': ['Check previous request', '确认上次请求'],
   '일시 정지': ['Paused', '已暂停'],
   '입력한 항목을 모든 관리 계정에 적용': ['Apply entered fields to all managed accounts', '将填写的字段应用于全部管理账号'],
@@ -81,6 +80,7 @@ export const helpActionLabels: Record<string, readonly [string, string]> = {
   '자동 개시 일정': ['Automatic start schedule', '自动启动计划'],
   '자동 개시 켜기': ['Enable automatic starts', '开启自动启动'],
   '자동 삭제 설정': ['Auto-delete settings', '自动删除设置'],
+  '작업 알림': ['Work alerts', '任务通知'],
   '작업 전환 기록': ['Work switch history', '工作切换记录'],
   '재접속': ['Reconnect', '重新连接'],
   '저장한 설정 다시 적용': ['Apply saved settings again', '重新应用已保存的设置'],
@@ -107,8 +107,11 @@ export const helpActionLabels: Record<string, readonly [string, string]> = {
   '표시 이름': ['Display name', '显示名称'],
   '프로젝트 선택하고 작업 시작': ['Choose project and start work', '选择项目并开始工作'],
   '프로젝트 폴더': ['Project folder', '项目目录'],
+  '폴더 기본 계정': ['Folder default', '目录默认账号'],
+  '선택한 계정을 이 폴더의 기본으로 지정': ['Use selected account by default in this folder', '将所选账号设为此目录的默认账号'],
   '필터 및 정렬': ['Filters and sorting', '筛选与排序'],
   '필터 초기화': ['Reset filters', '重置筛选'],
+  '한도 알림': ['Limit alerts', '限额通知'],
   '확인 필요': ['Needs checking', '待确认'],
   '확인할 리셋권 보기': ['Review pending resets', '查看待确认的重置券'],
   '활동 검색': ['Search activity', '搜索活动记录'],
@@ -118,7 +121,7 @@ export const helpActionLabels: Record<string, readonly [string, string]> = {
 const actionLabels = (...keys: string[]) => keys.flatMap(key => [key, ...(helpActionLabels[key] ?? [])]);
 
 export type HelpTopic = { id: string; type: 'topic'; page: HelpPage; orderedSteps?: boolean; title: HelpText; summary: HelpText; steps: HelpText; result: HelpText; troubleshooting: HelpText; aliases: string[] };
-export type HelpTerm = { id: string; type: 'term'; page: HelpPage; title: HelpText; summary: HelpText; aliases: string[] };
+type HelpTerm = { id: string; type: 'term'; page: HelpPage; title: HelpText; summary: HelpText; aliases: string[] };
 export type HelpEntry = HelpTopic | HelpTerm;
 
 export const helpTopics: HelpTopic[] = [
@@ -129,9 +132,9 @@ export const helpTopics: HelpTopic[] = [
       '잔여 한도·리셋 시각·연결 기기를 확인하세요. ‘CLI 시작 가능’에는 이 Mac에서 CLI·로그인·서비스 이용 조건을 충족한 계정 수가 표시됩니다. 숫자를 눌러 해당 계정만 보세요. 5시간 또는 주간 열을 누르면 잔여량이 많은 순, 적은 순, 이름순으로 바뀝니다. 주간 열은 이름순 전에 주간 리셋이 가까운 순으로도 정렬해, 곧 리셋되는 한도부터 쓸 수 있습니다. 시작 전 실제 잔여량을 확인하세요.',
     ),
     steps: text(
-      'Choose New work beside your current project to review the suggested account. For a specific account, use New work in its row. Resume opens its most recently started or restarted unarchived work. Choose Reconnect if it ended. Use Running work to choose among active sessions. Quick jump (⌘K) finds menus, local accounts and unarchived sessions. An exact work name appears before a partial account path match. Toggle Recent projects to keep your search and show recent folders only. Press ↑ or ↓ then Enter to open a result. Use ⌘Enter on an eligible account or open a recent project to prepare a new session. Keyboard shortcuts: press ⌘1–⌘8 to switch pages (⌘8 or ⌘, opens Settings), ⌘N to start a new session, and ⇧⌘R to refresh all accounts. Check the account and folder before you start.',
-      '点击当前项目旁的“新建工作”查看建议的账号。要指定账号，请在相应的账号行点击“新建工作”。“继续”会打开该账号最近启动或重新连接的未归档工作。已结束的会话需点击“重新连接”。多个会话运行时可在“运行中的工作”中选择。使用“快速跳转”(⌘K) 查找菜单、本机账号或未归档会话。工作名称完全匹配时，会排在仅路径部分匹配的账号前面。点击“最近项目”可保留搜索词并只显示最近使用的目录。用 ↑ 或 ↓ 选择，按 Enter 打开。选中可用账号后按 ⌘Enter，或打开最近项目，即可准备新会话。快捷键：按 ⌘1–⌘8 切换页面（⌘8 或 ⌘, 打开设置），按 ⌘N 新建会话，按 ⇧⌘R 刷新全部账号。启动前请确认账号和目录。',
-      '최근 작업 옆에서 새 작업을 누르면 시작할 계정을 제안합니다. 특정 계정으로 시작하려면 해당 계정 행에서 새 작업을 누르세요. 이어가기는 해당 계정에서 가장 최근에 시작하거나 재접속한 작업 중 보관되지 않은 항목을 엽니다. 종료됐다면 재접속을 누르세요. 여러 세션이 열려 있으면 실행 중인 작업에서 고르세요. 빠른 이동(⌘K)에서는 메뉴·이 기기의 계정·보관되지 않은 작업을 찾고 ↑ 또는 ↓로 고른 뒤 Enter로 여세요. 작업 이름 전체를 입력하면 경로만 일부 일치한 계정보다 먼저 표시됩니다. 최근 프로젝트를 누르면 검색어를 유지한 채 최근 폴더만 표시합니다. 작업 가능한 계정에서 ⌘Enter를 누르거나 최근 폴더를 열면 새 작업을 준비합니다. 단축키: ⌘1–⌘8로 페이지를 이동(⌘8 또는 ⌘,로 설정 열기)하고, ⌘N으로 새 세션을 준비하며, ⇧⌘R로 전체 계정을 새로고침할 수 있습니다. 계정과 폴더를 확인한 뒤 시작하세요.',
+      'Choose New work beside your current project to review the suggested account. For a specific account, use New work in its row. Resume opens its most recently started or restarted unarchived work and reconnects if it ended. Use Running work to choose among active sessions. Quick jump (⌘K) finds menus, local accounts and unarchived sessions. An exact work name appears before a partial account path match. Toggle Recent projects to keep your search and show recent folders only. Press ↑ or ↓ then Enter to open a result. Use ⌘Enter on an eligible account or open a recent project to prepare new work. Keyboard shortcuts: press ⌘1–⌘8 to switch pages (⌘8 or ⌘, opens Settings), ⌘N to start new work, and ⇧⌘R to refresh all accounts. Check the account and folder before you start.',
+      '点击当前项目旁的“新建工作”查看建议的账号。要指定账号，请在相应的账号行点击“新建工作”。“继续”会打开该账号最近启动或重新连接的未归档工作；已结束的会话会直接重新连接。多个会话运行时可在“运行中的工作”中选择。使用“快速跳转”(⌘K) 查找菜单、本机账号或未归档会话。工作名称完全匹配时，会排在仅路径部分匹配的账号前面。点击“最近项目”可保留搜索词并只显示最近使用的目录。用 ↑ 或 ↓ 选择，按 Enter 打开。选中可用账号后按 ⌘Enter，或打开最近项目，即可准备新工作。快捷键：按 ⌘1–⌘8 切换页面（⌘8 或 ⌘, 打开设置），按 ⌘N 新建工作，按 ⇧⌘R 刷新全部账号。启动前请确认账号和目录。',
+      '최근 작업 옆에서 새 작업을 누르면 시작할 계정을 제안합니다. 특정 계정으로 시작하려면 해당 계정 행에서 새 작업을 누르세요. 이어가기는 해당 계정에서 가장 최근에 시작하거나 재접속한 작업 중 보관되지 않은 항목을 엽니다. 종료됐다면 바로 재접속합니다. 여러 세션이 열려 있으면 실행 중인 작업에서 고르세요. 빠른 이동(⌘K)에서는 메뉴·이 기기의 계정·보관되지 않은 작업을 찾고 ↑ 또는 ↓로 고른 뒤 Enter로 여세요. 작업 이름 전체를 입력하면 경로만 일부 일치한 계정보다 먼저 표시됩니다. 최근 프로젝트를 누르면 검색어를 유지한 채 최근 폴더만 표시합니다. 작업 가능한 계정에서 ⌘Enter를 누르거나 최근 폴더를 열면 새 작업을 준비합니다. 단축키: ⌘1–⌘8로 페이지를 이동(⌘8 또는 ⌘,로 설정 열기)하고, ⌘N으로 새 작업을 준비하며, ⇧⌘R로 전체 계정을 새로고침할 수 있습니다. 계정과 폴더를 확인한 뒤 시작하세요.',
     ),
     result: text(
       'Opening account details in Quick jump keeps the current CLI default. Work sessions show the actual account and project. Refresh checks all accounts on this Mac, including those hidden by filters. The count includes skips and errors. Open the result beside Refresh to review those accounts without changing your filters. Pair Macs in Settings, then use Refresh devices to read their shared status.',
@@ -139,57 +142,57 @@ export const helpTopics: HelpTopic[] = [
       '빠른 이동으로 계정 상세를 열어도 기본 CLI 계정은 유지됩니다. 작업 세션에서 실행 계정과 프로젝트를 확인하세요. 새로고침은 필터로 숨긴 계정까지 이 Mac의 전체 계정을 조회합니다. 진행 수에는 건너뜀과 오류도 포함됩니다. 새로고침 옆의 결과를 열면 검색 조건을 유지하면서 해당 계정을 확인할 수 있습니다. 설정에서 다른 Mac을 연결한 뒤 기기 새로고침으로 공유된 현황을 읽어 오세요.',
     ),
     troubleshooting: text(
-      'Search by name or email. Expand Filters and sorting to check filters. If usage is unavailable, check sign-in and choose Refresh usage in account details. A failed reading alone does not mean you are signed out. Use Settings to locate a missing CLI.',
-      '按名称或邮箱搜索，展开“筛选与排序”检查筛选条件。无法获取用量时，请在账号详情中确认登录状态并点击“刷新用量”。查询失败不一定表示已退出登录。CLI 缺失时可在设置中查找。',
-      '이름·이메일로 검색하고 필터 및 정렬을 펼쳐 조건을 확인하세요. 조회 실패가 곧 로그아웃을 뜻하지는 않습니다. 계정 상세에서 로그인 상태를 확인한 뒤 사용량 새로고침을 누르세요. CLI가 없으면 설정에서 연결하세요.',
+      'Search by name or email. Expand Filters and sorting to check filters. “Check needed” means no limits have been received yet. “Refresh needed” and “Reset time passed” mean the last reading is too old to show as remaining quota; account details show it with its time. If usage is unavailable, check sign-in and choose Refresh usage in account details. A failed reading alone does not mean you are signed out. If the server could not be reached, check your internet connection and refresh. Use Settings to locate a missing CLI.',
+      '按名称或邮箱搜索，展开“筛选与排序”检查筛选条件。“需要查询”表示尚未获取额度。“需要更新”和“已过重置时间”表示上次的数值已过时，不能当作剩余额度；可在账号详情中查看该数值及其时间。无法获取用量时，请在账号详情中确认登录状态并点击“刷新用量”。查询失败不一定表示已退出登录。提示无法连接服务器时，请检查网络连接后刷新。CLI 缺失时可在设置中查找。',
+      '이름·이메일로 검색하고 필터 및 정렬을 펼쳐 조건을 확인하세요. ‘조회 필요’는 아직 받은 한도가 없다는 뜻입니다. ‘갱신 필요’와 ‘리셋 시각 지남’은 마지막 값이 오래돼 잔여량으로 표시하지 않는다는 뜻이며, 계정 상세에서 그 값과 확인한 시각을 볼 수 있습니다. 조회 실패가 곧 로그아웃을 뜻하지는 않습니다. 계정 상세에서 로그인 상태를 확인한 뒤 사용량 새로고침을 누르세요. 서버에 연결하지 못했다면 인터넷 연결을 확인한 뒤 새로고침을 누르세요. CLI가 없으면 설정에서 연결하세요.',
     ),
-    aliases: ['home', 'dashboard', '대시보드', '首页', '5시간', '5-hour', '5 小时', '⌘K', '⌘N', '⇧⌘R', '⌘8', '⌘,', 'shortcuts', '단축키', '快捷键', ...actionLabels('빠른 이동', '최근 프로젝트', '필터 및 정렬', '계정 정렬', '새 작업', '새로고침', '기기 새로고침', '계정 사용량 표', '계속할 작업', '실행 중인 작업', '최근 작업 열기', 'CLI 시작 가능', '5시간 잔여 많은 순', '5시간 잔여 적은 순', '주간 잔여 많은 순', '주간 잔여 적은 순', '주간 리셋 가까운 순', '적용 중인 조건', '조회 실패', '조회 필요')] },
+    aliases: ['home', 'dashboard', '대시보드', '首页', 'internet', 'network', 'offline', '네트워크', '오프라인', '연결 끊김', '网络', '互联网', '离线', '断网', '5시간', '5-hour', '5 小时', '⌘K', '⌘N', '⇧⌘R', '⌘8', '⌘,', 'shortcuts', '단축키', '快捷键', ...actionLabels('빠른 이동', '최근 프로젝트', '필터 및 정렬', '계정 정렬', '새 작업', '새로고침', '기기 새로고침', '계정 사용량 표', '계속할 작업', '실행 중인 작업', '최근 작업 열기', 'CLI 시작 가능', '5시간 잔여 많은 순', '5시간 잔여 적은 순', '주간 잔여 많은 순', '주간 잔여 적은 순', '주간 리셋 가까운 순', '적용 중인 조건', '조회 실패', '조회 필요')] },
 
   { id: 'accounts', type: 'topic', page: 'accounts', orderedSteps: true, title: text('Accounts', '账号', '계정'),
     summary: text(
-      'Manage isolated Claude Code and Codex profiles, sign in, inspect limits, and choose a default account. Each profile keeps its own login directory; settings and conversations share provider storage on this Mac.',
-      '管理独立的 Claude Code 和 Codex 配置档案，登录、查看额度并选择默认账号。每个档案使用独立登录目录；同一台 Mac 上同一服务的设置和对话使用共享存储。',
-      'Claude Code·Codex의 독립 프로필을 추가·로그인하고 한도와 기본 계정을 관리합니다. 로그인은 프로필별 폴더에 보관하고 설정과 대화는 이 Mac의 같은 서비스끼리 공유합니다.',
+      'Manage isolated Claude Code and Codex profiles, sign in, inspect limits, and choose a default account. Each profile keeps its own login directory and Claude plugins; settings and conversations share provider storage on this Mac.',
+      '管理独立的 Claude Code 和 Codex 配置档案，登录、查看额度并选择默认账号。每个档案使用独立的登录目录和 Claude 插件；同一台 Mac 上同一服务的设置和对话使用共享存储。',
+      'Claude Code·Codex의 독립 프로필을 추가·로그인하고 한도와 기본 계정을 관리합니다. 로그인과 Claude 플러그인은 프로필별 폴더에 보관하고 설정과 대화는 이 Mac의 같은 서비스끼리 공유합니다.',
     ),
     steps: text(
-      'Choose Add account, a provider and a name. Choose Start sign-in during setup or Sign in on an existing card and follow the CLI prompts. If you linked a default folder, sign in through the original CLI and select Refresh account status. Check the identity in account details.',
-      '点击“添加账号”，选择服务并命名。在初始设置中选择“开始登录”，或在已有账号卡片中点击“登录”，按 CLI 提示完成登录。如果连接了默认目录，请在原 CLI 登录后选择“重新检查账号状态”。在账号详情中确认身份。',
-      '계정 추가에서 서비스와 이름을 선택하세요. 첫 설정에서는 로그인 시작, 기존 카드에서는 로그인 연결을 눌러 CLI 안내를 따르세요. 기본 폴더를 연결했다면 원래 CLI에서 로그인 후 계정 상태 다시 확인을 누르세요. 상세에서 연결된 신원을 확인하세요.',
+      'Choose Add account, a provider and a name. Choose Start sign-in during setup or Sign in on an existing card and follow the CLI prompts. Until your first work session, Setup guide at the top of the Dashboard or Accounts page reopens a closed guide. If you linked a default folder, sign in through the original CLI and select Refresh account status. Check the identity in account details.',
+      '点击“添加账号”，选择服务并命名。在初始设置中选择“开始登录”，或在已有账号卡片中点击“登录”，按 CLI 提示完成登录。开始首个工作之前，可点击仪表盘或账号页面顶部的“启动指南”重新打开已关闭的指南。如果连接了默认目录，请在原 CLI 登录后选择“重新检查账号状态”。在账号详情中确认身份。',
+      '계정 추가에서 서비스와 이름을 선택하세요. 첫 설정에서는 로그인 시작, 기존 카드에서는 로그인 연결을 눌러 CLI 안내를 따르세요. 첫 작업을 시작하기 전에는 대시보드나 계정 화면 위쪽의 시작 안내로 닫은 안내를 다시 열 수 있습니다. 기본 폴더를 연결했다면 원래 CLI에서 로그인 후 계정 상태 다시 확인을 누르세요. 상세에서 연결된 신원을 확인하세요.',
     ),
     result: text(
-      'The default account applies to new CLI launches through terminal integration. Imported permissions apply to this account only; to share again, choose Return to shared permissions, review the changes and apply. Review the counts before confirming Remove from list in account details. It deletes app sessions including archived ones, sign-in and switch records, manual reset entries, alerts and the schedule for that account. Its login directory, conversation files, activity and usage ledger remain.',
-      '默认账号适用于通过终端集成新启动的 CLI。导入的权限仅用于当前账号；如需重新共享，请选择“恢复共享权限”，检查并应用更改。在账号详情中确认“从列表移除”前请核对数量。应用会删除该账号的会话（含已归档会话）、登录及切换记录、手动重置券备注、通知和计划。登录目录、对话文件、活动记录和用量账本会保留。',
-      '기본 계정은 터미널 연동을 통해 새로 실행하는 CLI에 적용됩니다. 가져온 권한은 이 계정에만 적용되며 다시 공유하려면 공통 권한으로 복귀를 고르고 변경 내용을 확인한 뒤 적용하세요. 계정 상세에서 목록에서 제거를 확정하기 전에 지워질 건수를 확인하세요. 앱에서 이 계정의 작업 세션(보관 포함)·로그인 및 전환 기록·리셋권 수동 메모·알림·자동 개시 설정이 사라집니다. 로그인 폴더와 대화 파일, 활동 기록과 사용량 원장은 남습니다.',
+      'The default account applies to new CLI launches through terminal integration. When you link a default folder, its conversations move to ~/.swapdesk/workspaces at the first task and links stay in their place, so the default CLI still finds them. Imported permissions apply to this account only; to share again, choose Return to shared permissions, review the changes and apply. Review the counts before confirming Remove from list in account details. It deletes app sessions including archived ones, sign-in and switch records, manual reset entries, alerts and the schedule for that account. Its login directory, conversation files, activity and usage ledger remain. To use that directory again, open Add account and select it under Sign-in folder. Check the signed-in account shown there before you register. If you choose Create a new folder with the same name, the new folder gets a number and needs a new sign-in.',
+      '默认账号适用于通过终端集成新启动的 CLI。连接默认目录后，开始首个工作时其中的对话会移到 ~/.swapdesk/workspaces，原位置保留链接，默认 CLI 仍可照常使用。导入的权限仅用于当前账号；如需重新共享，请选择“恢复共享权限”，检查并应用更改。在账号详情中确认“从列表移除”前请核对数量。应用会删除该账号的会话（含已归档会话）、登录及切换记录、手动重置券备注、通知和计划。登录目录、对话文件、活动记录和用量账本会保留。要再次使用该目录，请打开“添加账号”，在“登录目录”中选择它，并在注册前确认显示的登录账号。如果以相同名称选择“新建目录”，新目录会附加编号，并需要重新登录。',
+      '기본 계정은 터미널 연동을 통해 새로 실행하는 CLI에 적용됩니다. 기본 폴더를 연결하면 첫 작업을 시작할 때 대화를 ~/.swapdesk/workspaces로 옮기고 원래 자리를 링크로 연결하므로 기본 CLI에서도 그대로 쓸 수 있습니다. 가져온 권한은 이 계정에만 적용되며 다시 공유하려면 공통 권한으로 복귀를 고르고 변경 내용을 확인한 뒤 적용하세요. 계정 상세에서 목록에서 제거를 확정하기 전에 지워질 건수를 확인하세요. 앱에서 이 계정의 작업 세션(보관 포함)·로그인 및 전환 기록·리셋권 수동 메모·알림·자동 개시 설정이 사라집니다. 로그인 폴더와 대화 파일, 활동 기록과 사용량 원장은 남습니다. 그 폴더를 다시 쓰려면 계정 추가의 로그인 폴더에서 고르고, 표시된 로그인 계정을 확인한 뒤 등록하세요. 같은 이름으로 새 폴더 만들기를 고르면 폴더에 번호가 붙고 새로 로그인해야 합니다.',
     ),
     troubleshooting: text(
-      'For Claude limits, choose Enable and check usage during setup. In account details choose Enable usage reading, then enable the option in Settings and save. Web and CLI logins can differ. Use folder recovery if the login directory changed.',
-      '查看 Claude 额度时，可在初始设置中选择“开启并查询用量”。在账号详情中点击“开启用量查询”，前往设置启用并保存。网页与 CLI 登录可能不同。登录目录改变时请按恢复说明处理。',
-      'Claude 한도를 보려면 첫 설정에서 사용량 조회 켜고 확인을 누르세요. 계정 상세에서 사용량 조회 켜기를 누르면 설정으로 이동합니다. 조회를 켜고 설정을 저장하세요. 웹과 CLI 로그인은 별개일 수 있습니다. 폴더가 바뀌면 로그인 폴더 다시 연결을 이용하세요.',
+      'If an account card asks you to sign in, choose Sign in on that card. Claude limits come from Claude Code 2.1.273 or later on this Mac. Choose Refresh usage in account details to check them. If none appear, update Claude Code or sign in to that account again. Web and CLI logins can differ. Use folder recovery if the login directory changed.',
+      '账号卡片提示登录时，请点击其中的“登录”。Claude 额度由本机的 Claude Code（2.1.273 或更高版本）提供。在账号详情中点击“刷新用量”即可查询。如果没有显示额度，请更新 Claude Code 或重新登录该账号。网页与 CLI 登录可能不同。登录目录改变时请按恢复说明处理。',
+      '계정 카드에 로그인 안내가 보이면 로그인 연결을 누르세요. Claude 한도는 이 Mac의 Claude Code(2.1.273 이상)가 알려 줍니다. 계정 상세에서 사용량 새로고침을 누르면 확인합니다. 한도가 나오지 않으면 Claude Code를 업데이트하거나 그 계정으로 다시 로그인하세요. 웹과 CLI 로그인은 별개일 수 있습니다. 폴더가 바뀌면 로그인 폴더 다시 연결을 이용하세요.',
     ),
-    aliases: ['account', 'login', 'profile', '계정', '로그인', '账号', '登录', ...actionLabels('계정 상태 다시 확인', '로그인 연결', '로그인 시작', '로그인 폴더 다시 연결', '다른 계정의 실행 권한 가져오기', '공통 권한으로 복귀', '목록에서 제거', '첫 계정 설정', '첫 계정 연결하기', '표시 이름')] },
+    aliases: ['account', 'login', 'profile', '계정', '로그인', '账号', '登录', 'sign-in required', 'sign in required', 'signed out', 'logged out', '로그인이 필요합니다', '로그인 필요', '로그아웃', '로그인이 풀림', '需要登录', '已退出登录', ...actionLabels('계정 상태 다시 확인', '로그인 연결', '로그인 시작', '로그인 폴더 다시 연결', '다른 계정의 실행 권한 가져오기', '공통 권한으로 복귀', '목록에서 제거', '첫 계정 설정', '첫 계정 연결하기', '표시 이름', '시작 안내')] },
 
   { id: 'sessions', type: 'topic', page: 'sessions', title: text('Work sessions and continuing a conversation', '工作会话与继续对话', '작업 세션과 같은 대화 이어가기'),
     summary: text(
-      'Start a project in a terminal or continue a conversation on this Mac with another account from the same provider. New session suggests the first folder in Recent projects across all accounts, or your home folder if the list is empty. Check the parent folders when names match.',
+      'Start a project in a terminal or continue a conversation on this Mac with another account from the same provider. New work suggests the first folder in Recent projects across all accounts. If the list is empty, choose a folder first. Check the parent folders when names match.',
       '在终端中启动项目，或在这台 Mac 上切换同一服务的账号继续对话。“新建工作会话”默认填入“最近项目”的第一个目录，各账号共用这份列表。列表为空时，默认使用主目录。遇到同名项目时，请核对上级目录。',
-      '프로젝트를 터미널에서 열거나 이 Mac에서 같은 서비스의 다른 계정으로 대화를 이어가세요. 새 세션은 모든 계정이 함께 쓰는 최근 프로젝트의 첫 폴더를 제안합니다. 목록이 비면 홈 폴더가 표시됩니다. 이름이 같은 프로젝트는 상위 경로를 확인하세요.',
+      '프로젝트를 터미널에서 열거나 이 Mac에서 같은 서비스의 다른 계정으로 대화를 이어가세요. 새 작업은 모든 계정이 함께 쓰는 최근 프로젝트의 첫 폴더를 제안합니다. 목록이 비어 있으면 폴더를 먼저 고르세요. 이름이 같은 프로젝트는 상위 경로를 확인하세요.',
     ),
     steps: text(
-      'If you have several accounts, open Compare accounts in New session. Search by name, email, provider or profile folder and check remaining usage. Most remaining compares the lower remaining percentage of the two main limits on each eligible account. If a limit has 20% or less left, a link can show accounts from the same provider with over 20% left on both limits for matching periods. Check the plan before choosing. Press ↓ then Enter to choose an account. The session name, project and terminal default stay unchanged. Under Recent projects, Remove from list removes only the shortcut. The folder, work history and path in the form remain. Check the path before choosing Start session.',
-      '有多个账号时，可在“新建会话”中点击“比较账号”，按名称、邮箱、服务或账号目录搜索并查看剩余额度。“剩余比例优先”按各账号两项主要额度中较低的剩余比例排序。当任一主要额度剩余不超过 20% 时，若同一服务中有账号在两个对应周期内均剩余超过 20%，可通过下方链接比较。请核对套餐后再选择。按 ↓ 再按 Enter 选择账号。会话名称、项目和终端默认账号保持不变。在“最近项目”中点击“从列表移除”只会移除快捷方式，目录、工作记录和已填入的路径都会保留。确认路径后点击“启动会话”。',
-      '계정이 여럿이면 새 세션에서 ‘계정 비교’를 여세요. 이름·이메일·서비스·로그인 폴더로 검색해 남은 사용량을 확인하세요. ‘잔여율 높은 순’을 누르면 두 기본 한도 중 남은 비율이 더 적은 쪽을 기준으로 계정을 정렬합니다. 한도 하나가 20% 이하로 남았을 때 비교 링크가 보이면 같은 서비스와 기간에서 두 한도 모두 20% 넘게 남은 계정을 확인하세요. 요금제도 함께 확인하세요. ↓와 Enter로 계정을 골라도 세션 이름·프로젝트·터미널 기본 계정은 유지됩니다. 최근 프로젝트에서 ‘목록에서 제거’를 누르면 바로가기만 사라집니다. 폴더와 작업 기록, 입력한 경로가 그대로 남으니 경로를 확인한 뒤 세션 시작을 누르세요.',
+      'If you have several accounts, open Compare accounts in New work. Search by name, email, provider or profile folder and check remaining usage. Most remaining compares the lower remaining percentage of the two main limits on each eligible account. If a limit has 20% or less left, a link can show accounts from the same provider with over 20% left on both limits for matching periods. Check the plan before choosing. Press ↓ then Enter to choose an account. The session name, project and terminal default stay unchanged. Under the project folder, Use selected account by default in this folder makes new work there and in its subfolders open with that account. Under Recent projects, Remove from list removes only the shortcut. The folder, work history and path in the form remain. Check the path before choosing Start session. To continue an earlier conversation from the default CLI, start the session in the folder where you had it, then type /resume in the terminal and pick the conversation.',
+      '有多个账号时，可在“新建工作”中点击“比较账号”，按名称、邮箱、服务或账号目录搜索并查看剩余额度。“剩余比例优先”按各账号两项主要额度中较低的剩余比例排序。当任一主要额度剩余不超过 20% 时，若同一服务中有账号在两个对应周期内均剩余超过 20%，可通过下方链接比较。请核对套餐后再选择。按 ↓ 再按 Enter 选择账号。会话名称、项目和终端默认账号保持不变。点击项目目录下方的“将所选账号设为此目录的默认账号”后，在该目录及其子目录中新建工作时会先选中此账号。在“最近项目”中点击“从列表移除”只会移除快捷方式，目录、工作记录和已填入的路径都会保留。确认路径后点击“启动会话”。要继续以前在默认 CLI 中的对话，请在当时的目录中启动会话，然后在终端中输入 /resume 并选择对话。',
+      '계정이 여럿이면 새 작업에서 ‘계정 비교’를 여세요. 이름·이메일·서비스·로그인 폴더로 검색해 남은 사용량을 확인하세요. ‘잔여율 높은 순’을 누르면 두 기본 한도 중 남은 비율이 더 적은 쪽을 기준으로 계정을 정렬합니다. 한도 하나가 20% 이하로 남았을 때 비교 링크가 보이면 같은 서비스와 기간에서 두 한도 모두 20% 넘게 남은 계정을 확인하세요. 요금제도 함께 확인하세요. ↓와 Enter로 계정을 골라도 세션 이름·프로젝트·터미널 기본 계정은 유지됩니다. 프로젝트 폴더 아래의 ‘선택한 계정을 이 폴더의 기본으로 지정’을 누르면 그 폴더와 하위 폴더의 새 작업에서 이 계정이 먼저 선택됩니다. 최근 프로젝트에서 ‘목록에서 제거’를 누르면 바로가기만 사라집니다. 폴더와 작업 기록, 입력한 경로가 그대로 남으니 경로를 확인한 뒤 세션 시작을 누르세요. 기본 CLI에서 하던 예전 대화를 이어가려면 그 대화를 하던 폴더에서 세션을 시작한 뒤 터미널에 /resume을 입력하고 대화를 고르세요.',
     ),
     result: text(
-      'Check the task name and account, then choose Go to terminal. Press ⇧⌘K in the terminal to return to the Work sessions heading. If a session has ended, choose Reconnect. On the destination account card, choose Switch app sessions and select running sessions. Resolve unsent input and wait for replies and tools to finish before confirming the switch. Only the selected sessions restart under the destination account and settings, keeping the conversation and project. The CLI default stays unchanged. Earlier usage stays with the original account. In Archive, Clean ended archived sessions removes matching app records and keeps provider files. Check your search and the remaining count before retrying cleanup.',
-      '核对任务名称和账号后，点击“转到终端”。在终端中按 ⇧⌘K 返回工作会话标题。已结束的会话请先“重新连接”。在目标账号卡片上点击“切换应用会话”，选择运行中的会话。处理未发送的输入，等回复和工具执行结束后核对并执行切换。只有选中的会话会使用目标账号及其设置重新启动，保留原对话和项目。CLI 默认账号不变，先前用量仍归原账号。在“归档”中，“清理已结束的归档会话”只会移除符合搜索条件的应用记录，并保留服务的原始文件。重试前请核对搜索条件和剩余数量。',
-      '작업명과 계정을 확인한 뒤 ‘터미널로 이동’을 누르세요. 터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다. 종료된 작업은 먼저 ‘재접속’을 누르세요. 대상 계정 카드에서 ‘앱 세션 전환’을 누르고 실행 중인 세션을 고르세요. 보내지 않은 입력을 정리하고 응답과 도구 실행이 끝나면 전환을 확인하고 실행하세요. 선택한 세션만 대화와 프로젝트를 유지한 채 대상 계정의 설정으로 다시 시작합니다. CLI 기본 계정은 바뀌지 않고 이전 사용량은 원래 계정에 남습니다. 보관함의 종료된 보관 세션 정리는 검색 조건에 맞는 앱 기록만 지우고 제공자 원본은 보존합니다. 중단됐다면 검색 조건과 남은 건수를 확인한 뒤 다시 시도하세요.',
+      'Check the task name and account, then choose Go to terminal. Press ⇧⌘K in the terminal to return to the Work sessions heading. If a session has ended, choose Reconnect. To continue on another account, select the work and choose Switch to another account; ended work can switch without reconnecting first. To gather running work from other accounts, choose Bring work here on the destination account card. Resolve unsent input and wait for replies and tools to finish before confirming the switch. Only the selected sessions restart under the destination account and settings, keeping the conversation and project. The CLI default stays unchanged. Earlier usage stays with the original account. In Archive, Clean ended archived sessions removes matching app records and keeps the conversation files on this Mac. Check your search and the remaining count before retrying cleanup.',
+      '核对任务名称和账号后，点击“转到终端”。在终端中按 ⇧⌘K 返回工作会话标题。已结束的会话请先“重新连接”。要在其他账号上继续，请选择工作并点击“切换到其他账号”；已结束的工作无需先重新连接。要集中其他账号正在运行的工作，请在目标账号卡片上点击“移入工作”。处理未发送的输入，等回复和工具执行结束后核对并执行切换。只有选中的会话会使用目标账号及其设置重新启动，保留原对话和项目。CLI 默认账号不变，先前用量仍归原账号。在“归档”中，“清理已结束的归档会话”只会移除符合搜索条件的应用记录，这台 Mac 上的对话文件会保留。重试前请核对搜索条件和剩余数量。',
+      '작업명과 계정을 확인한 뒤 ‘터미널로 이동’을 누르세요. 터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다. 종료된 작업은 ‘재접속’을 누르세요. 다른 계정에서 이어가려면 작업을 고르고 ‘다른 계정으로 전환’을 누르세요. 종료된 작업은 재접속하지 않아도 옮길 수 있습니다. 다른 계정에서 실행 중인 작업을 모으려면 대상 계정 카드에서 ‘작업 가져오기’를 누르세요. 보내지 않은 입력을 정리하고 응답과 도구 실행이 끝나면 전환을 확인하고 실행하세요. 선택한 세션만 대화와 프로젝트를 유지한 채 대상 계정의 설정으로 다시 시작합니다. CLI 기본 계정은 바뀌지 않고 이전 사용량은 원래 계정에 남습니다. 보관함의 종료된 보관 세션 정리는 검색 조건에 맞는 앱 기록만 지우고 이 Mac의 대화 파일은 남깁니다. 중단됐다면 검색 조건과 남은 건수를 확인한 뒤 다시 시도하세요.',
     ),
     troubleshooting: text(
-      'With “Close dialog only”, startup continues in the background. Check Work sessions before trying again. If a session ends with an error, choose Start new session there to prepare a new conversation with the same account and project. Use Show selected work for a hidden selection and Unarchive for archived work. If a switch stopped early, open Work switch history. Choose Retry switch to destination account or restore the original account. Check the indicated sign-in if needed. Do not overwrite divergent history. Switching across providers or Macs is unsupported.',
-      '点击“仅关闭窗口”后会话仍会继续启动，重试前请查看“工作会话”。在已结束会话的错误提示中，点击“启动新会话”会沿用该账号和项目，准备一段新对话。筛选隐藏所选工作时，点击“显示所选工作”。已归档的工作请先“取消归档”。若切换提前中断，请打开“工作切换记录”，选择“重新尝试切换到目标账号”或恢复原账号。请按提示确认登录状态。请勿覆盖分叉的历史记录。不支持跨服务或跨 Mac 切换。',
-      '‘창만 닫기’를 눌러도 세션 시작은 계속됩니다. 다시 시도하기 전에 작업 세션을 확인하세요. 종료된 작업의 오류 안내에서 ‘새 세션 시작’을 누르면 같은 계정과 폴더로 새 대화를 준비합니다. 필터에 가려지면 선택한 작업 보기를, 보관한 작업은 보관 해제를 누르세요. 준비 중 전환이 중단됐다면 ‘작업 전환 기록’에서 ‘새 계정으로 전환 재시도’를 누르거나 기존 계정으로 복구하세요. 로그인 안내가 있으면 해당 계정을 확인하세요. 대화 기록이 서로 다르면 덮어쓰지 마세요. 다른 서비스나 다른 Mac으로 대화를 옮길 수는 없습니다.',
+      'With “Close dialog only”, startup continues in the background. Check Work sessions before trying again. If a session ends with an error, choose Start new work there to prepare a new conversation with the same account and project. If you moved or renamed the project folder, choose Reconnect or Switch to another account, then Choose new location to continue the same conversation there. Use Show selected work for a hidden selection and Unarchive for archived work. If a switch stopped early, open Work switch history. Choose Retry switch to destination account or restore the original account. Check the indicated sign-in if needed. A Codex conversation started outside the app keeps working after /resume, but Reconnect and account switching do not follow it. Type /resume again after reconnecting. If the app quit unexpectedly or an external disk was disconnected, open the app or connect the disk, then choose Reconnect. If the histories differ, choose “Review conflicts in …” next to the error and pick the one to continue. The other one is kept. Switching across providers or Macs is unsupported.',
+      '点击“仅关闭窗口”后会话仍会继续启动，重试前请查看“工作会话”。在已结束会话的错误提示中，点击“开始新工作”会沿用该账号和项目，准备一段新对话。如果移动或重命名了项目目录，请点击“重新连接”或“切换到其他账号”，再点击“选择新位置”，即可在新目录中继续同一对话。筛选隐藏所选工作时，点击“显示所选工作”。已归档的工作请先“取消归档”。若切换提前中断，请打开“工作切换记录”，选择“重新尝试切换到目标账号”或恢复原账号。请按提示确认登录状态。在应用外开始的 Codex 对话可用 /resume 继续，但“重新连接”和账号切换不会跟随它，重新连接后请再次输入 /resume。应用意外退出或外置磁盘断开后，请重新打开应用或接好磁盘，再点击“重新连接”。如果历史记录已分叉，请点击错误旁的“检查账号 … 的冲突”，选择要继续的记录。未选择的记录也会保留。不支持跨服务或跨 Mac 切换。',
+      '‘창만 닫기’를 눌러도 세션 시작은 계속됩니다. 다시 시도하기 전에 작업 세션을 확인하세요. 종료된 작업의 오류 안내에서 ‘새 작업 시작’을 누르면 같은 계정과 폴더로 새 대화를 준비합니다. 프로젝트 폴더를 옮기거나 이름을 바꿨다면 ‘재접속’이나 ‘다른 계정으로 전환’을 누른 뒤 ‘새 위치 고르기’로 새 폴더를 고르세요. 같은 대화가 이어집니다. 필터에 가려지면 선택한 작업 보기를, 보관한 작업은 보관 해제를 누르세요. 준비 중 전환이 중단됐다면 ‘작업 전환 기록’에서 ‘새 계정으로 전환 재시도’를 누르거나 기존 계정으로 복구하세요. 로그인 안내가 있으면 해당 계정을 확인하세요. 앱 밖에서 시작한 Codex 대화도 /resume으로 이어갈 수 있지만 재접속과 계정 전환에는 연결되지 않습니다. 재접속한 뒤 /resume을 다시 입력하세요. 앱이 꺼졌거나 외장 디스크가 빠졌다면 앱을 다시 열거나 디스크를 연결한 뒤 재접속을 누르세요. 대화 기록이 갈라졌다면 오류 옆의 ‘… 계정의 충돌 확인’을 누르고 이어갈 기록을 고르세요. 고르지 않은 기록도 보관합니다. 다른 서비스나 다른 Mac으로 대화를 옮길 수는 없습니다.',
     ),
-    aliases: ['resume', 'switch', 'conversation', '이어가기', '계정 전환', '대화', '恢复', '切换', ...actionLabels('재접속', '새 세션', '새 세션 시작', '계정 비교', '다른 계정 잔여율 비교', '최근 프로젝트', '보관 해제', '앱 세션 전환', '작업 전환 기록', '새 계정으로 전환 재시도', '종료된 보관 세션 정리', '새 작업 세션', '프로젝트 폴더', '목록에서 제거', '세션 시작', '창만 닫기', '전환 가능', '새 프로젝트 열기', '프로젝트 선택하고 작업 시작')] },
+    aliases: ['new session', '새 세션', '新会话', 'resume', '/resume', 'switch', 'conversation', 'earlier conversation', 'old conversation', '이어가기', '계정 전환', '대화', '예전 대화', '이전 대화', '기존 대화', '恢复', '切换', '以前的对话', '历史对话', 'crash', 'external drive', 'diverged', 'different history', '앱이 꺼짐', '비정상 종료', '강제 종료', '대화가 갈라짐', '외장 하드', '崩溃', '闪退', '移动硬盘', '对话分叉', ...actionLabels('재접속', '새 작업', '새 작업 시작', '계정 비교', '다른 계정 잔여율 비교', '최근 프로젝트', '보관 해제', '다른 계정으로 전환', '작업 가져오기', '작업 전환 기록', '새 계정으로 전환 재시도', '종료된 보관 세션 정리', '프로젝트 폴더', '폴더 기본 계정', '선택한 계정을 이 폴더의 기본으로 지정', '목록에서 제거', '세션 시작', '창만 닫기', '전환 가능', '프로젝트 선택하고 작업 시작')] },
 
   { id: 'usage', type: 'topic', page: 'usage', orderedSteps: true, title: text('Usage, costs and charts', '用量、费用与图表', '사용량·비용과 차트'),
     summary: text(
@@ -208,9 +211,9 @@ export const helpTopics: HelpTopic[] = [
       '차트는 수집된 기록을 표시합니다. 목록에 없는 조건도 계속 적용되며 필요하면 목록에 없는 조건만 해제를 누르세요. 계정·모델 미확인 행은 필터가 없고, 추이 비교 체크박스는 표시할 선만 바꿉니다. 이전 가격 버전에서 과거 단가를 확인하고, 현재 단가를 편집해 저장하면 새 버전이 생깁니다. 입력·출력과 캐시 토큰은 구분하며 단가·귀속을 모르면 0 대신 미확인으로 표시합니다. 연결한 기기의 기록을 포함하면 조회가 허용된 기기가 오프라인이어도 이전에 수집한 기록이 합계와 CSV에 반영될 수 있습니다.',
     ),
     troubleshooting: text(
-      'API-equivalent cost estimates what these tokens would cost at the selected API rates; it is not your subscription bill. If cost is unknown, inspect model/pricing details or use Tokens. A blank period may simply contain no records.',
-      'API 等价费用按所选 API 单价估算这些令牌的费用，并非订阅账单。费用未知时查看模型和价格信息或切换到令牌。空白时间段可能没有记录。',
-      'API 환산 비용은 선택한 API 단가로 토큰을 계산한 값이며 구독 청구액과 다릅니다. 금액 미확인이면 모델·단가를 확인하거나 토큰 지표를 보세요. 빈 기간에는 기록이 없을 수 있습니다.',
+      'API-equivalent cost estimates what these tokens would cost at the selected API rates; it is not your subscription bill. “At least” before an amount means that records with an unknown price were left out. If cost is unknown, inspect model/pricing details or use Tokens. A blank period may simply contain no records.',
+      'API 等价费用按所选 API 单价估算这些令牌的费用，并非订阅账单。金额前的“至少”表示未计入单价未知的记录。费用未知时查看模型和价格信息或切换到令牌。空白时间段可能没有记录。',
+      'API 환산 비용은 선택한 API 단가로 토큰을 계산한 값이며 구독 청구액과 다릅니다. 금액 앞의 ‘최소’는 단가를 모르는 기록을 빼고 더했다는 뜻입니다. 금액 미확인이면 모델·단가를 확인하거나 토큰 지표를 보세요. 빈 기간에는 기록이 없을 수 있습니다.',
     ),
     aliases: ['analytics', 'cost', 'CSV', 'token', 'cache', '차트', '비용', '用量', '费用', '图表', ...actionLabels('사용량·비용', 'CSV 저장', '목록에 없는 조건만 해제', '연결한 기기의 기록 포함')] },
 
@@ -221,14 +224,14 @@ export const helpTopics: HelpTopic[] = [
       '자동 개시는 제공자가 알려준 Claude 5시간·Codex 주간 리셋 시각을 따릅니다. 이 기기 대시보드의 자동 개시 일정에는 가까운 예약이 최대 3개 보입니다. ‘다음 예약 확인’을 누르면 검색·필터와 관계없이 예약 시각이 가장 이른 계정의 상세가 열립니다. 이때 메시지는 보내지 않습니다.',
     ),
     steps: text(
-      'Search by name or email to find an account. Check usage, reset time and model before enabling the schedule. Use Scheduled to review upcoming checks in time order, or Needs checking to inspect waiting, paused, failed, or uncertain starts.',
-      '按名称或邮箱搜索账号。核对用量、重置时间和模型后开启计划。使用“已计划”按时间顺序查看即将进行的检查，或在“待确认”中查看等待、暂停、出错或结果不确定的账号。',
-      '이름·이메일로 계정을 찾으세요. 사용량·리셋 시각·모델을 확인한 뒤 예약을 켜세요. ‘예약됨’에서 시각순 예정 목록을 보거나 ‘확인 필요’에서 대기·일시 정지·오류·결과 미확인 계정을 확인하세요.',
+      'Search by name or email to find an account. Check usage, reset time and model before enabling the schedule. Each automatic start sends a short message that uses your subscription limits, and SwapDesk asks you to confirm this the first time. Use Scheduled to review upcoming checks in time order, or Needs checking to inspect waiting, paused, failed, or uncertain starts.',
+      '按名称或邮箱搜索账号。核对用量、重置时间和模型后开启计划。每次自动启动都会发送一条简短消息并消耗订阅用量，首次开启时需要确认。使用“已计划”按时间顺序查看即将进行的检查，或在“待确认”中查看等待、暂停、出错或结果不确定的账号。',
+      '이름·이메일로 계정을 찾으세요. 사용량·리셋 시각·모델을 확인한 뒤 예약을 켜세요. 자동 개시는 매번 짧은 메시지를 보내 구독 사용량을 쓰며, 처음 켤 때 한 번 확인을 받습니다. ‘예약됨’에서 시각순 예정 목록을 보거나 ‘확인 필요’에서 대기·일시 정지·오류·결과 미확인 계정을 확인하세요.',
     ),
     result: text(
-      '“Next run” shows when SwapDesk plans to check usage, and it can skip sending if regular work already started the new window. An account awaiting a retry can appear in both Scheduled and Needs checking. Turning off Claude usage reading pauses its schedules while preserving their times; SwapDesk checks usage again before sending when you turn it back on. Keep SwapDesk running in the window or menu bar and the Mac awake. Start once now in account details checks usage first and can send one message with the saved model even if work already started the window, consuming usage. Check activity afterward.',
-      '“下次运行”显示计划检查用量的时间；若日常工作已开始新的额度周期，应用可能跳过发送。等待重试的账号可能同时出现在“已计划”和“待确认”两个列表中。关闭 Claude 用量查询会暂停相关计划并保留预定时间，重新开启后会在发送前再次查询用量。请保持 SwapDesk 在窗口或菜单栏中运行，并让 Mac 保持唤醒。账号详情中的“立即启动一次”会先检查用量，即使新周期已开始仍可能用已保存的模型发送一条消息并消耗用量。运行后请查看活动记录。',
-      '‘다음 실행’은 사용량을 확인할 예정 시각이며 일반 작업으로 새 구간이 이미 시작됐으면 전송을 건너뛸 수 있습니다. 재시도 예정인 계정은 ‘예약됨’과 ‘확인 필요’ 두 목록에 모두 보일 수 있습니다. Claude 사용량 조회를 끄면 예약 시각을 보존한 채 일시 정지하며, 다시 켜면 전송 전에 사용량을 새로 확인합니다. 창이나 메뉴 막대에서 앱이 실행 중이고 Mac이 깨어 있어야 합니다. 계정 상세의 ‘지금 한 번 개시’는 사용량을 먼저 확인하며 새 구간이 이미 시작됐어도 저장된 모델로 메시지 한 건을 보내 사용량을 소모할 수 있습니다. 실행 후 활동 기록을 확인하세요.',
+      '“Next run” shows when SwapDesk plans to check usage, and it can skip sending if regular work already started the new window. An account awaiting a retry can appear in both Scheduled and Needs checking. For Claude accounts, SwapDesk checks limits with the official Claude Code before and after each message. Keep SwapDesk running in the window or menu bar and the Mac awake. Start once now in account details checks usage first and can send one message with the saved model even if work already started the window, consuming usage. Check activity afterward.',
+      '“下次运行”显示计划检查用量的时间；若日常工作已开始新的额度周期，应用可能跳过发送。等待重试的账号可能同时出现在“已计划”和“待确认”两个列表中。对于 Claude 账号，SwapDesk 会在每次发送消息前后通过官方 Claude Code 查询额度。请保持 SwapDesk 在窗口或菜单栏中运行，并让 Mac 保持唤醒。账号详情中的“立即启动一次”会先检查用量，即使新周期已开始仍可能用已保存的模型发送一条消息并消耗用量。运行后请查看活动记录。',
+      '‘다음 실행’은 사용량을 확인할 예정 시각이며 일반 작업으로 새 구간이 이미 시작됐으면 전송을 건너뛸 수 있습니다. 재시도 예정인 계정은 ‘예약됨’과 ‘확인 필요’ 두 목록에 모두 보일 수 있습니다. Claude 계정은 메시지를 보내기 전과 후에 공식 Claude Code로 한도를 확인합니다. 창이나 메뉴 막대에서 앱이 실행 중이고 Mac이 깨어 있어야 합니다. 계정 상세의 ‘지금 한 번 개시’는 사용량을 먼저 확인하며 새 구간이 이미 시작됐어도 저장된 모델로 메시지 한 건을 보내 사용량을 소모할 수 있습니다. 실행 후 활동 기록을 확인하세요.',
     ),
     troubleshooting: text(
       '“Result needs checking” means scheduling stopped to avoid duplicate messages. Check usage and the conversation before enabling it again. Confirming a manual retry can send another message. Missing reset information or provider restrictions may prevent a start.',
@@ -244,9 +247,9 @@ export const helpTopics: HelpTopic[] = [
       '확인된 서버 잔량은 Codex에서 확인한 리셋권 수입니다. 사용 결과가 미확정인 계정은 합계에서 빠집니다. 수동 메모는 두 서비스에서 쓸 수 있으며 서버 잔량과 한도는 바뀌지 않습니다. 곧 만료를 선택하면 24시간 안에 만료되는 사용 가능한 리셋권과 미사용 메모가 보입니다. 계정 이름·이메일·제목으로 검색하세요. 검색·필터를 적용해도 상단 합계는 그대로입니다.',
     ),
     steps: text(
-      'Server Codex credits: choose Redeem credit and confirm the account and credit (redemption is irreversible). Manual notes: choose Add reset credit, select the account and enter a name and optional expiry time. Official page redemption: choose Open official page, redeem the credit there, then choose Mark as used.',
-      '服务器 Codex 重置券：点击“使用重置券”并确认账号和重置券（使用后无法撤销）。手动备注：点击“添加重置券”，选择账号并填写名称和可选到期时间。在官方页面兑换：点击“打开官方页面”，完成兑换后再点击“标记为已使用”。',
-      '서버 Codex 리셋권: 리셋권 사용을 누르고 계정과 리셋권을 확인하세요(사용 후에는 되돌릴 수 없습니다). 수동 메모: 리셋권 등록에서 계정을 선택하고 이름과 필요시 만료 시각을 입력하세요. 공식 화면 사용: 공식 화면 열기를 눌러 실제 사용한 뒤 사용 완료 표시를 누르세요.',
+      'Server Codex credits: choose Redeem credit and check the account, remaining limits and expiry (redemption is irreversible). Manual notes: choose Add reset credit, select the account and enter a name and optional expiry time. Official page redemption: choose Open official page, redeem the credit there, then choose Mark as used.',
+      '服务器 Codex 重置券：点击“使用重置券”并确认账号、剩余额度和到期时间（使用后无法撤销）。手动备注：点击“添加重置券”，选择账号并填写名称和可选到期时间。在官方页面兑换：点击“打开官方页面”，完成兑换后再点击“标记为已使用”。',
+      '서버 Codex 리셋권: 리셋권 사용을 누르고 계정과 남은 한도, 만료일을 확인하세요(사용 후에는 되돌릴 수 없습니다). 수동 메모: 리셋권 등록에서 계정을 선택하고 이름과 필요시 만료 시각을 입력하세요. 공식 화면 사용: 공식 화면 열기를 눌러 실제 사용한 뒤 사용 완료 표시를 누르세요.',
     ),
     result: text(
       'SwapDesk checks the balance after redemption. If redemption is confirmed but the balance is unknown, choose Refresh usage after any waiting period. Review pending resets on the local dashboard opens the first pending request. In account details, it opens the request for that account.',
@@ -290,9 +293,9 @@ export const helpTopics: HelpTopic[] = [
       '앱 언어·화면·CLI 연결·공통 CLI 설정과 계정별 예외·스킬·터미널 연동·기기 연결·앱 업데이트를 한곳에서 관리합니다.',
     ),
     steps: text(
-      'Navigation: open Settings anytime with ⌘8 or ⌘, and pick a section under Jump to settings (expand the menu first if only the current section is shown). Language: choosing an app language takes effect immediately. CLI connections: choose an executable or enter its absolute path and select Save settings, or save a blank path for automatic discovery. Claude usage: turn on Automatically read Claude usage and save to enable quota checks. Shared CLI defaults: configure common defaults first, then add account-specific overrides. Device connections: turn on “Enable device connections” and save on both Macs, then enter the other Mac’s Tailscale IP, port and pairing code in Add device. App updates: check for a new version and restart once the download is ready. Full disconnection: before removing SwapDesk, stop app and external CLI work, open Terminal integration, review preserved folders and confirm disconnection.',
-      '设置导航：随时可按 ⌘8 或 ⌘, 打开设置，并在“设置导航”中选择要前往的设置项（若仅显示当前项，请先展开菜单）。应用语言：选择后立即生效。CLI 连接：在“CLI 连接”中选择可执行文件或输入绝对路径后点击“保存设置”，清空路径并保存可恢复自动查找。Claude 用量：开启“自动查询 Claude 用量”并保存即可启用额度查询。通用 CLI 设置：先设置通用默认值，再添加账号覆盖值。设备连接：在两台 Mac 上开启“启用多设备连接”并保存设置，再在其中一台的“添加设备”中输入另一台的 Tailscale IP、端口和连接码。应用更新：检查新版本，并在下载完成后选择重新启动。完全断开：移除 SwapDesk 前，请先停止应用和外部 CLI 工作，在终端集成中核对要分离的数据和保留目录后再确认完全断开。',
-      '설정 이동: 언제든 ⌘8 또는 ⌘,로 설정을 열고 설정 바로가기에서 항목을 선택하세요(현재 항목만 보이면 먼저 메뉴를 펼치세요). 앱 언어: 선택하면 바로 반영됩니다. CLI 연결: 실행 파일을 선택하거나 절대 경로를 입력한 뒤 설정 저장을 누르고, 경로를 비우고 저장하면 자동 탐색합니다. Claude 사용량: Claude 사용량 자동 조회를 켜고 저장하면 한도를 조회합니다. 공통 CLI 설정: 공통값을 먼저 설정한 뒤 계정별 예외를 지정하세요. 기기 연결: 두 Mac에서 ‘여러 기기 연결 사용’을 켜고 저장한 뒤 한쪽의 ‘기기 추가’에 상대 Mac의 Tailscale IP·포트·연결 코드를 입력하세요. 앱 업데이트: 새 버전을 확인하고 다운로드가 완료되면 재시작을 선택하세요. 완전 분리: 앱 삭제 전 앱·외부 CLI 작업을 종료하고 터미널 연동에서 보존 폴더를 확인한 뒤 완전 분리를 실행하세요.',
+      'Navigation: open Settings anytime with ⌘8 or ⌘, and pick a section under Jump to settings (expand the menu first if only the current section is shown). Language: choosing an app language takes effect immediately. Hide emails: turn it on and save to hide account emails in the app and menu bar. Output inside terminals and names you typed stay visible. CLI connections: choose an executable or enter its absolute path and select Save settings, or save a blank path for automatic discovery. Notifications: turn Limit alerts and Work alerts on or off and save. Shared CLI defaults: configure common defaults first, then add account-specific overrides. Device connections: turn on “Enable device connections” and save on both Macs, then enter the other Mac’s Tailscale IP, port and pairing code in Add device. App updates: check for a new version and restart once the download is ready. Full disconnection: before removing SwapDesk, stop app and external CLI work, open Terminal integration, review preserved folders and confirm disconnection.',
+      '设置导航：随时可按 ⌘8 或 ⌘, 打开设置，并在“设置导航”中选择要前往的设置项（若仅显示当前项，请先展开菜单）。应用语言：选择后立即生效。隐藏邮箱：开启并保存后，应用和菜单栏中的账号邮箱会被隐藏，终端内的输出和自定义名称仍照常显示。CLI 连接：在“CLI 连接”中选择可执行文件或输入绝对路径后点击“保存设置”，清空路径并保存可恢复自动查找。通知：分别开启或关闭“限额通知”和“任务通知”并保存。通用 CLI 设置：先设置通用默认值，再添加账号覆盖值。设备连接：在两台 Mac 上开启“启用多设备连接”并保存设置，再在其中一台的“添加设备”中输入另一台的 Tailscale IP、端口和连接码。应用更新：检查新版本，并在下载完成后选择重新启动。完全断开：移除 SwapDesk 前，请先停止应用和外部 CLI 工作，在终端集成中核对要分离的数据和保留目录后再确认完全断开。',
+      '설정 이동: 언제든 ⌘8 또는 ⌘,로 설정을 열고 설정 바로가기에서 항목을 선택하세요(현재 항목만 보이면 먼저 메뉴를 펼치세요). 앱 언어: 선택하면 바로 반영됩니다. 이메일 가리기: 켜고 저장하면 앱과 메뉴 막대의 계정 이메일을 가립니다. 터미널 안의 출력과 직접 지은 이름은 그대로 표시합니다. CLI 연결: 실행 파일을 선택하거나 절대 경로를 입력한 뒤 설정 저장을 누르고, 경로를 비우고 저장하면 자동 탐색합니다. 알림: 한도 알림과 작업 알림을 각각 켜거나 끄고 저장하세요. 공통 CLI 설정: 공통값을 먼저 설정한 뒤 계정별 예외를 지정하세요. 기기 연결: 두 Mac에서 ‘여러 기기 연결 사용’을 켜고 저장한 뒤 한쪽의 ‘기기 추가’에 상대 Mac의 Tailscale IP·포트·연결 코드를 입력하세요. 앱 업데이트: 새 버전을 확인하고 다운로드가 완료되면 재시작을 선택하세요. 완전 분리: 앱 삭제 전 앱·외부 CLI 작업을 종료하고 터미널 연동에서 보존 폴더를 확인한 뒤 완전 분리를 실행하세요.',
     ),
     result: text(
       'Language persists on this Mac. Shared CLI settings apply on subsequent launches with account overrides and supported provider options. Paired devices can request current status and historical analytics with account and project names, conversation and execution identifiers, models, timestamps and tokens. Provider credentials and conversation content stay private. Full disconnection preserves logins, conversations and current user settings, without automatically reconnecting when reopened. Remove the app manually in Finder afterward.',
@@ -300,23 +303,23 @@ export const helpTopics: HelpTopic[] = [
       '언어는 이 Mac에 저장됩니다. 공통 CLI 설정은 계정 예외·서비스 지원 조건에 따라 다음 실행에 적용됩니다. 연결한 기기는 현황과 과거 분석 이력을 조회할 수 있습니다. 계정·프로젝트 이름, 대화·실행 식별자, 모델·시각·토큰이 포함되며 로그인 키와 대화 본문은 전송하지 않습니다. 완전 분리는 로그인·대화·현재 사용자 설정을 보존하고 다시 열어도 자동 연결하지 않습니다. 앱은 이후 Finder에서 직접 삭제하세요.',
     ),
     troubleshooting: text(
-      'For setup instructions, choose Copy official setup URL and paste the address into your browser. After installation, choose Find CLIs again to check the saved paths. If you see Apply saved settings again, resolve the error and retry. If settings changed elsewhere during editing, cancel edits to reload current values. Unsupported cache TTL options show a reason. Terminal-file conflicts require the displayed recovery flow; do not force overwrite. Close app sessions before installing an update. If updates are unavailable in your build, install the next official release manually.',
-      '点击“复制官方安装说明地址”并粘贴到浏览器中查看安装说明。安装后点击“重新查找 CLI”以检查已保存的路径。如看到“重新应用已保存的设置”，请先解决错误后重试。编辑期间设置被其他操作修改时，请取消编辑以重新读取当前值。不支持的缓存时长会显示原因。终端文件冲突请按恢复流程操作，不要强制覆盖。安装更新前请关闭应用会话。当前版本无法更新时，请手动安装下一个正式版本。',
-      '공식 설치 안내 주소 복사를 누르고 브라우저에 붙여넣으세요. 설치 후 CLI 다시 찾기를 누르면 저장된 경로로 확인합니다. 저장한 설정 다시 적용이 표시되면 오류를 해결한 뒤 다시 시도하세요. 편집 중 다른 작업이 설정을 바꾸었다면 편집 취소로 최신값을 가져오세요. 미지원 캐시 기간은 이유를 표시합니다. 터미널 파일 충돌은 명시된 복구 절차를 사용하고 강제로 덮어쓰지 않습니다. 업데이트 설치 전 앱 세션을 종료하세요. 이 배포본에서 업데이트를 사용할 수 없다면 다음 정식 배포본을 수동 설치하세요.',
+      'For setup instructions, choose Copy official setup URL and paste the address into your browser. After installation, choose Find CLIs again to check the saved paths. If you see Apply saved settings again, resolve the error and retry. If settings changed elsewhere during editing, cancel edits to reload current values. Unsupported cache TTL options show a reason. When the disk is full, settings and work records cannot be saved. Free up space, then try again. Terminal-file conflicts require the displayed recovery flow; do not force overwrite. Close app sessions before installing an update. If updates are unavailable in your build, install the next official release manually.',
+      '点击“复制官方安装说明地址”并粘贴到浏览器中查看安装说明。安装后点击“重新查找 CLI”以检查已保存的路径。如看到“重新应用已保存的设置”，请先解决错误后重试。编辑期间设置被其他操作修改时，请取消编辑以重新读取当前值。不支持的缓存时长会显示原因。磁盘已满时无法保存设置和工作记录，请腾出空间后重试。终端文件冲突请按恢复流程操作，不要强制覆盖。安装更新前请关闭应用会话。当前版本无法更新时，请手动安装下一个正式版本。',
+      '공식 설치 안내 주소 복사를 누르고 브라우저에 붙여넣으세요. 설치 후 CLI 다시 찾기를 누르면 저장된 경로로 확인합니다. 저장한 설정 다시 적용이 표시되면 오류를 해결한 뒤 다시 시도하세요. 편집 중 다른 작업이 설정을 바꾸었다면 편집 취소로 최신값을 가져오세요. 미지원 캐시 기간은 이유를 표시합니다. 디스크가 가득 차면 설정과 작업 기록을 저장하지 못합니다. 공간을 확보한 뒤 다시 시도하세요. 터미널 파일 충돌은 명시된 복구 절차를 사용하고 강제로 덮어쓰지 않습니다. 업데이트 설치 전 앱 세션을 종료하세요. 이 배포본에서 업데이트를 사용할 수 없다면 다음 정식 배포본을 수동 설치하세요.',
     ),
-    aliases: ['language', 'preferences', 'CLI', 'Tailscale', 'cache TTL', '언어', '설정', '缓存', '语言', '设置', 'updates', '자동 업데이트', '应用更新', '⌘8', '⌘,', ...actionLabels('설정 바로가기', 'CLI 연결', '설정 저장', '기기 연결', 'Claude 사용량 자동 조회', '저장한 설정 다시 적용', '공통 CLI 설정')] },
+    aliases: ['language', 'preferences', 'CLI', 'Tailscale', 'cache TTL', '언어', '설정', '缓存', '语言', '设置', 'updates', '자동 업데이트', '应用更新', '⌘8', '⌘,', ...actionLabels('설정 바로가기', 'CLI 연결', '설정 저장', '기기 연결', '저장한 설정 다시 적용', '공통 CLI 설정', '이메일 가리기', '한도 알림', '작업 알림')] },
 ];
 
 function term(id: string, page: HelpPage, title: HelpText, summary: HelpText, aliases: string[]): HelpTerm { return { id, type: 'term', page, title, summary, aliases }; }
 
-export const helpTerms: HelpTerm[] = [
+const helpTerms: HelpTerm[] = [
   term('codex-storage', 'sessions', text('Codex conversation storage', 'Codex 对话存储空间', 'Codex 대화 저장 공간'),
     text(
       'Open Work sessions, choose a storage location, then select conversations or filter by days since the last edit. Reopening may leave that date unchanged. Choose Protect to keep the conversation across all locations on this Mac. Auto-delete is off by default for each location. Deleting a shared file prevents every account using that location from resuming it.',
       '在工作会话中选择存储位置，勾选对话或按距上次修改的天数筛选。重新打开对话可能不会更新修改日期。点按“保护”可在这台 Mac 的所有位置保留该对话。每个位置默认关闭自动删除。删除共享对话后，使用该位置的所有账号都无法继续该对话。',
       '작업 세션에서 저장 위치를 고르고 대화를 체크하거나 마지막 수정 후 지난 일수로 좁히세요. 다시 열어도 수정일은 그대로일 수 있습니다. ‘보존’을 누르면 이 Mac의 모든 위치에서 같은 대화를 보호합니다. 위치별 자동 삭제는 기본으로 꺼져 있습니다. 공통 폴더에서 지우면 같은 폴더를 쓰는 모든 계정에서 이어갈 수 없습니다.',
     ),
-    [...actionLabels('자동 삭제 설정', '보존'), 'disk space cleanup clean up', '磁盘空间 清理', '디스크 용량 정리 저장공간']),
+    [...actionLabels('자동 삭제 설정', '보존'), 'disk space cleanup clean up disk full', '磁盘空间 清理 磁盘已满', '디스크 용량 정리 저장공간 디스크 가득']),
   term('codex-deletion', 'sessions', text('Codex deletion results', 'Codex 删除结果', 'Codex 삭제 결과'),
     text(
       '“File restored” means the conversation file is back in its original location. It does not count as a confirmed deletion. Scan again before retrying and check that you can open the restored conversation in Codex. If auto-delete is paused, review the remaining conversations before resuming.',
@@ -337,7 +340,7 @@ export const helpTerms: HelpTerm[] = [
   term('profile', 'accounts', text('Account profile', '账号配置档案', '계정 프로필'), text('A named local profile with its own provider directory. Multiple profiles may refer to the same provider identity, so names alone do not prove different accounts.', '使用独立服务目录的本地命名档案。多个档案可能属于同一服务身份，名称不同不代表账号不同。', '제공자 폴더를 가진 로컬 프로필입니다. 서로 다른 프로필이 같은 제공자 신원일 수 있어 이름만으로 다른 계정임을 판단하지 않습니다.'), ['profile', 'account', '프로필', '账号档案']),
   term('session', 'sessions', text('Work session', '工作会话', '작업 세션'), text('An app-managed CLI execution associated with an account and project. A session and its provider conversation are related but have different lifetimes.', '由应用管理并关联账号与项目的 CLI 执行。会话与服务对话相关，但生命周期不同。', '계정·프로젝트에 연결된 앱 관리 CLI 실행입니다. 실행 세션과 제공자의 대화는 연결되어 있지만 수명이 다릅니다.'), ['session', 'terminal', '세션', '会话']),
   term('conversation', 'sessions', text('Conversation', '对话', '대화'), text('The provider’s recorded message history, identified by its native conversation ID. Resuming continues that history; starting a new session is not always creating a new conversation.', '由服务原生对话 ID 标识的消息历史。恢复会继续这段历史；启动新会话不一定创建新对话。', '제공자의 원래 대화 ID로 식별되는 메시지 기록입니다. 재개는 그 기록을 계속하며 새 실행이 항상 새 대화를 뜻하지는 않습니다.'), ['thread', 'history', 'native ID', '대화', '对话']),
-  term('resume', 'sessions', text('Resume and account switch', '继续与切换账号', '재개와 계정 전환'), text('Quit in the session toolbar stops the running task. Reconnect resumes the saved conversation on this Mac. To continue in an external terminal, use Copy original conversation resume command when available. Copying leaves the app session and CLI default unchanged. Switching accounts checks the destination history within the same service.', '会话工具栏中的“退出”会中断正在运行的任务。“重新连接”可在本机继续已保存的对话。若显示“复制原始对话继续命令”，可复制后在外部终端执行。复制不会更改应用会话或 CLI 默认账号。切换账号前会检查同一服务中目标账号的历史记录。', '세션 도구 모음의 ‘종료’는 실행 중인 작업을 중단합니다. ‘재접속’은 이 Mac에 저장된 대화를 이어갑니다. ‘원본 대화 이어가기 명령 복사’가 보이면 복사한 명령을 외부 터미널에서 실행할 수 있습니다. 복사해도 앱 세션과 CLI 기본 계정은 그대로입니다. 계정 전환 전에는 같은 서비스의 대상 계정 기록을 확인합니다.'), ['resume', 'switch', '이어가기', '재개', '계정 전환', '恢复', '切换', ...actionLabels('원본 대화 이어가기 명령 복사')]),
+  term('resume', 'sessions', text('Resume and account switch', '继续与切换账号', '재개와 계정 전환'), text('Quit in the session toolbar stops the running task. Reconnect resumes the saved conversation on this Mac. To continue in an external terminal, quit the task first, then use Copy original conversation resume command when available. Copying leaves the app session and CLI default unchanged. Switching accounts checks the destination history within the same service.', '会话工具栏中的“退出”会中断正在运行的任务。“重新连接”可在本机继续已保存的对话。若要在外部终端继续，请先退出任务，再使用显示的“复制原始对话继续命令”。复制不会更改应用会话或 CLI 默认账号。切换账号前会检查同一服务中目标账号的历史记录。', '세션 도구 모음의 ‘종료’는 실행 중인 작업을 중단합니다. ‘재접속’은 이 Mac에 저장된 대화를 이어갑니다. 외부 터미널에서 이어가려면 먼저 작업을 종료하고, 표시된 ‘원본 대화 이어가기 명령 복사’로 복사한 명령을 실행하세요. 복사해도 앱 세션과 CLI 기본 계정은 그대로입니다. 계정 전환 전에는 같은 서비스의 대상 계정 기록을 확인합니다.'), ['resume', 'switch', '이어가기', '재개', '계정 전환', '恢复', '切换', ...actionLabels('원본 대화 이어가기 명령 복사')]),
   term('default-account', 'overview', text('Next-launch default account', '下次启动默认账号', '다음 실행 기본 계정'), text('The profile used by the next integrated CLI launch. Changing it does not replace accounts in processes that are already running.', '下次通过集成启动 CLI 时使用的档案。更改它不会替换已运行进程中的账号。', '연동 CLI를 다음에 실행할 때 사용할 프로필입니다. 선택을 바꾸어도 실행 중인 프로세스의 계정을 교체하지 않습니다.'), ['default', 'selected', '기본 계정', '默认账号']),
   term('shared-settings', 'settings', text('Shared settings and overrides', '通用设置与覆盖值', '공통 설정과 계정별 예외'), text('Account overrides take precedence over shared CLI defaults. Check the preview before applying entered fields to all managed accounts. Filled fields, including prefilled ones, clear overrides even for matching values. Blank fields and accounts marked “Needs checking” keep their overrides. “Not applied” only filters the list. After fixing the issue, choose Check current status. Reapplying shared settings targets every managed account for that service and keeps overrides. Project settings and organization policies can take priority.', '账号覆盖值优先于 CLI 通用默认值。将填写的字段应用于全部管理账号前请核对预览。已填写的字段（包括预填项）会清除对应的账号覆盖值，即使两者相同。留空的字段和标记为“待确认”的账号保留覆盖值。“未应用”只筛选列表。解决问题后点击“检查最新应用状态”。重新应用通用设置会针对该服务的全部管理账号，并保留覆盖值。项目设置和组织策略仍可能优先。', '공통 CLI 설정에서 계정별로 다른 값을 지정할 수 있습니다. ‘입력한 항목을 모든 관리 계정에 적용’을 선택하면 표를 확인하세요. 값이 있는 항목은 미리 채워졌거나 공통값과 같아도 예외가 해제됩니다. 비워 둔 항목과 표에 ‘확인 필요’로 표시된 계정의 예외는 유지됩니다. ‘미적용’은 목록만 좁힙니다. 문제를 해결한 뒤 ‘최신 적용 상태 확인’을 누르세요. 공통 설정을 다시 적용할 때는 해당 서비스의 모든 관리 계정이 대상이며 예외는 유지됩니다. 프로젝트 설정·조직 정책이 우선할 수 있습니다.'), ['defaults', 'override', '공통 설정', '예외', '通用', '覆盖', ...actionLabels('입력한 항목을 모든 관리 계정에 적용', '공통 설정 저장', '계정별 적용 상태', '미적용', '최신 적용 상태 확인')]),
   term('subagent', 'settings', text('Subagent', '子代理', '서브에이전트'), text('An additional agent used by the CLI for delegated work. Supported model, reasoning, concurrency and cache settings vary by provider and CLI version.', 'CLI 用于分派工作的额外代理。模型、推理、并发及缓存选项随服务和 CLI 版本而变化。', 'CLI가 나눈 작업에 사용하는 추가 에이전트입니다. 모델·추론·동시 실행·캐시 옵션은 서비스와 CLI 버전에 따라 다릅니다.'), ['agent', 'subagent', '서브에이전트', '子代理']),
@@ -351,7 +354,21 @@ export const helpTerms: HelpTerm[] = [
     ['historical', 'past usage', 'unknown account', '과거', '이전 사용량', ...actionLabels('계정 미확인'), '历史', '旧记录']),
   term('unknown', 'usage', text('Unknown and partial data', '未知与部分数据', '미확인과 일부 기록'), text('Unknown means a value or attribution cannot be established. Partial results can reflect incomplete collection or a display limit. Each local history shows up to 100 recent matches. Large quota readings can shorten the list without deleting older records. Narrow the period or account to see older records. Missing values do not mean zero usage.', '未知表示无法确认数值或归属；部分结果可能源于收集未完成或显示上限。本机执行历史和额度查询历史各显示最近 100 条匹配记录。额度记录较大时可能显示更少，旧记录仍保留。缩短时段或选择账号以查看较早记录。缺失值不表示零用量。', '미확인은 값·귀속을 확인할 수 없다는 뜻이고 일부 기록은 수집이 덜 됐거나 표시 상한을 넘은 경우입니다. 이 Mac의 실행 이력과 한도 조회 이력은 각각 최신 100건까지 보입니다. 한도 기록이 크면 이전 기록은 보존하면서 화면에는 더 적게 표시합니다. 이전 기록을 보려면 기간이나 계정을 좁히세요. 누락된 값을 사용량 0으로 볼 수는 없습니다.'), ['unknown', 'partial', '미확인', '누락', '未知', '部分']),
   term('uncertain-send', 'automation', text('Uncertain send', '发送结果不确定', '전송 결과 미확인'), text('Scheduling stops if the send result is unclear or the next reset time cannot be verified after a successful send. Checking usage alone does not restart scheduling.', '发送结果不明，或发送成功但无法确认下次重置时间时，调度会停止。仅查看用量不会重新开启调度。', '전송 결과가 불분명하거나 전송에 성공해도 다음 리셋 시각을 확인하지 못하면 예약을 멈춥니다. 사용량을 조회해도 예약이 자동으로 다시 켜지지는 않습니다.'), ['uncertain', 'duplicate', '전송', '불명확', '不确定', ...actionLabels('결과 확인 필요')]),
-  term('disconnect', 'settings', text('Default CLIs and disconnection', '默认 CLI 与断开连接', '기본 CLI로 복귀·완전 분리'), text('Return to default CLI uses each CLI’s own sign-in for new launches, even after restarting SwapDesk. To resume routing, select a default account for that service in Terminal integration. Closing to the menu bar keeps the current routing active. Normal quit suspends routing for ordinary launches. If the app cannot open, run ~/.swapdesk/bin/swapdesk-native with claude or codex for one default launch, or with --disable to keep default routing. If the helper fails, use the absolute path to your official CLI. Before deleting the app, use full disconnection and check the listed workspace and account paths.', '点击“返回默认 CLI”后，新启动的 CLI 会使用各自的登录状态，重启 SwapDesk 后仍然生效。要恢复集成，请在终端集成中为该服务重新选择默认账号。关闭到菜单栏后，当前路由仍然生效。正常退出会暂停普通启动的账号路由。如果应用打不开，用 ~/.swapdesk/bin/swapdesk-native 加上 claude 或 codex 可启动一次默认 CLI，使用 --disable 可持续关闭路由。如果该命令也失败，请使用官方 CLI 的绝对路径。删除应用前，先执行完全断开，再核对列出的工作区及账号目录。', '‘기본 CLI로 돌아가기’를 누르면 새로 실행하는 CLI는 각 CLI 자체의 로그인 정보를 사용합니다. 앱을 다시 열어도 유지됩니다. 연동을 재개하려면 터미널 연동에서 해당 서비스의 기본 계정을 다시 선택하세요. 메뉴 막대로 닫으면 연동을 유지하고 정상 종료하면 일반 명령의 계정 연동을 일시 중지합니다. 앱을 열 수 없을 때 ~/.swapdesk/bin/swapdesk-native 뒤에 claude 또는 codex를 붙이면 기본 CLI를 한 번 실행하고, --disable을 붙이면 연동을 계속 끕니다. 이 명령도 실패하면 공식 CLI의 절대경로를 사용하세요. 앱 삭제 전에는 완전 분리를 실행하고 표시된 공통 작업과 계정의 보존 경로를 확인하세요.'), ['uninstall', 'disconnect', 'native', 'quit', '삭제', '분리', '종료', '卸载', '断开', ...actionLabels('기본 CLI로 돌아가기')]),
+  term('disconnect', 'settings', text('Default CLIs and disconnection', '默认 CLI 与断开连接', '기본 CLI로 복귀·완전 분리'), text('Return to default CLI uses each CLI’s own sign-in for new launches, even after restarting SwapDesk. To resume routing, select a default account for that service in Terminal integration. Closing to the menu bar keeps the current routing active. Normal quit suspends routing for ordinary launches. If the app cannot open, run ~/.swapdesk/bin/swapdesk-native with claude or codex for one default launch, or with --disable to keep default routing. If the helper fails, use the absolute path to your official CLI. Before deleting the app, use full disconnection and check the listed workspace and account paths.', '点击“返回默认 CLI”后，新启动的 CLI 会使用各自的登录状态，重启 SwapDesk 后仍然生效。要恢复集成，请在终端集成中为该服务重新选择默认账号。关闭到菜单栏后，当前路由仍然生效。正常退出会暂停普通启动的账号路由。如果应用打不开，用 ~/.swapdesk/bin/swapdesk-native 加上 claude 或 codex 可启动一次默认 CLI，使用 --disable 可持续关闭路由。如果该命令也失败，请使用官方 CLI 的绝对路径。删除应用前，先执行完全断开，再核对列出的工作区及账号目录。', '‘기본 CLI로 돌아가기’를 누르면 새로 실행하는 CLI는 각 CLI 자체의 로그인 정보를 사용합니다. 앱을 다시 열어도 유지됩니다. 연동을 재개하려면 터미널 연동에서 해당 서비스의 기본 계정을 다시 선택하세요. 메뉴 막대로 닫으면 연동을 유지하고 정상 종료하면 일반 명령의 계정 연동을 일시 중지합니다. 앱을 열 수 없을 때 ~/.swapdesk/bin/swapdesk-native 뒤에 claude 또는 codex를 붙이면 기본 CLI를 한 번 실행하고, --disable을 붙이면 연동을 계속 끕니다. 이 명령도 실패하면 공식 CLI의 절대경로를 사용하세요. 앱 삭제 전에는 완전 분리를 실행하고 표시된 공통 작업과 계정의 보존 경로를 확인하세요.'), ['disconnect', 'native', 'quit', '분리', '종료', '断开', ...actionLabels('기본 CLI로 돌아가기')]),
+  term('app-removal', 'settings', text('Uninstall SwapDesk or connect again', '卸载 SwapDesk 或重新连接', '앱 삭제와 다시 연결'),
+    text(
+      'Open Terminal integration, choose Disconnect fully and prepare for removal, review the data and disconnect. Sign-ins and conversations stay in the listed folders. Then choose Remove shell integration only, which clears only what SwapDesk added to your shell files, and move the app to the Trash in Finder. If you delete the app without disconnecting, keep ~/.swapdesk because it holds the original shared conversations. To use SwapDesk again, open the app and choose Reconnect to SwapDesk on the same screen.',
+      '打开终端集成中的“完全断开并准备移除”，核对数据后断开。登录信息和对话会保留在列出的目录中。然后点击“仅移除 Shell 集成”，它只会清除 SwapDesk 添加到 Shell 文件的部分，再在 Finder 中将应用移到废纸篓。如果未断开就删除应用，请保留 ~/.swapdesk，其中存有共享对话的原始文件。要再次使用，请打开应用，在同一界面选择“重新连接 SwapDesk”。',
+      '터미널 연동의 ‘완전 분리·삭제 준비’에서 데이터를 확인하고 분리하세요. 로그인과 대화는 표시된 폴더에 남습니다. 이어서 ‘셸 연동만 제거’를 누르면 셸 설정 파일에서 SwapDesk가 추가한 부분만 지웁니다. 그다음 Finder에서 앱을 휴지통으로 옮기세요. 분리하지 않고 앱을 지웠다면 공유 대화의 원본이 있는 ~/.swapdesk 폴더를 지우지 마세요. 다시 쓰려면 앱을 열고 같은 화면에서 ‘SwapDesk에 다시 연결’을 누르세요.',
+    ),
+    ['uninstall', 'remove app', 'delete app', '앱 삭제', '앱 제거', '앱 지우기', '삭제', '제거', '분리', '卸载', '删除应用', '移除', '断开']),
+  term('new-mac', 'accounts', text('Move to a new Mac', '迁移到新 Mac', '새 Mac으로 옮기기'),
+    text(
+      'SwapDesk does not move accounts or conversations between Macs. On the new Mac, install SwapDesk and the CLIs you use, add your accounts and sign in again. Conversations stay on the old Mac, so keep its ~/.swapdesk and sign-in folders while you still need them. To see the old Mac’s account status and usage on the new one, turn on Enable device connections on both and pair them. If you restored your home folder from a backup, open the account details and check Reconnect sign-in folder before you start work.',
+      'SwapDesk 不会在 Mac 之间迁移账号或对话。请在新 Mac 上安装 SwapDesk 和所需的 CLI，添加账号并重新登录。对话保留在旧 Mac 上，仍需要时请保留其 ~/.swapdesk 和登录目录。要在新 Mac 上查看旧 Mac 的账号状态和用量，请在两台设备上开启“启用多设备连接”并配对。如果从备份恢复了个人目录，请先在账号详情中核对“重新连接登录目录”，再开始工作。',
+      'SwapDesk에는 계정과 대화를 다른 Mac으로 옮기는 기능이 없습니다. 새 Mac에 SwapDesk와 쓰는 CLI를 설치하고 계정을 추가해 다시 로그인하세요. 대화는 이전 Mac에 남으니 필요한 동안 이전 Mac의 ~/.swapdesk와 로그인 폴더를 지우지 마세요. 이전 Mac의 계정 현황과 사용량을 새 Mac에서 보려면 두 Mac에서 ‘여러 기기 연결 사용’을 켜고 연결하세요. 백업에서 홈 폴더를 복원했다면 작업을 시작하기 전에 계정 상세의 ‘로그인 폴더 다시 연결’을 확인하세요.',
+    ),
+    ['new Mac', 'migrate', 'move', 'transfer', 'another Mac', '새 Mac', '새 맥', '이전', '옮기기', '마이그레이션', '新 Mac', '迁移', '换电脑']),
   term('codex-goal', 'accounts',
     text('Codex Goal', 'Codex Goal', 'Codex Goal'),
     text(

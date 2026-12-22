@@ -13,7 +13,7 @@ export function expiresWithinDay(credit: ResetCredit, now: number): credit is Re
 export function canRedeemByCount(usage: Usage) {
   return usage.source === 'codex' && Number.isSafeInteger(usage.resetCount) && usage.resetCount! > 0 && usage.resetCreditDetailsProvided === false && usage.credits.length === 0;
 }
-export function confirmedResetCount(usage: Usage, now: number) {
+function confirmedResetCount(usage: Usage, now: number) {
   const count = usage.resetCount;
   if (!Number.isSafeInteger(count) || count! < 0) return null;
   if (usage.resetCreditDetailsProvided === true) {

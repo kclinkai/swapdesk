@@ -84,10 +84,11 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
     if (physicalId && physicalId !== id) physicalIds.add(physicalId);
   }
   const recover = context.recover;
+  const compared = new Set(roots.flatMap(root => ['sessions', 'archived_sessions'].map(folder => join(root.path, folder))));
   const lookup = () => {
     const profiles = roots.map(root => {
       verifyDirectory(root);
-      return { root, find: codexRolloutLookup(root.requested) };
+      return { root, find: codexRolloutLookup(root.requested, compared) };
     });
     return (rolloutId: string, physical: boolean) => profiles.flatMap(({ root, find }) => {
       const profile = root.requested;
@@ -232,7 +233,7 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
     }
     verifyJobs();
     if (dryRun) return null;
-    beforeConversationMutation(); verifyJobs(); changed = goal.apply() || changed;
+    changed = goal.apply(() => { beforeConversationMutation(); verifyJobs(); }) || changed;
     verifyJobs();
     selection.apply();
     const files = verifyJobs();

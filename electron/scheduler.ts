@@ -4,11 +4,10 @@ import { USAGE_MAX_AGE } from '../shared/usage-status';
 import { assertSubscription, schedulingWindow, blockingWindows, scheduleReadback, resetWithGrace, codexAccessBlockReason } from './domain';
 import { safeError } from './runtime';
 import type { Store } from './store';
-import { UsageRateLimitedError } from './usage-rate-limit';
 import { StatePublicationError } from './state-file';
 import { ProviderReadUnavailableError, ProviderSendNotStartedError } from './providers';
 
-export interface ScheduleDriver { paused?(account: Account): boolean; refresh(account: Account): Promise<void>; prepare?(account: Account): Promise<void>; send(account: Account, beforeSend: () => void): Promise<void> }
+export interface ScheduleDriver { refresh(account: Account): Promise<void>; prepare?(account: Account): Promise<void>; send(account: Account, beforeSend: () => void): Promise<void> }
 class QuotaWait extends Error {}
 class ExpiredReadback extends ProviderReadUnavailableError {
   constructor() { super('최신 사용량을 확인할 수 없어 이번 개시 메시지는 보내지 않았습니다. 사용량을 새로고침한 뒤 다시 시도하세요.', true); }
@@ -66,7 +65,7 @@ export class Scheduler {
       if (this.closing) return;
       if (accounts !== this.store.state.accounts && !this.store.state.accounts.includes(account)) continue;
       const current = now ?? Date.now();
-      if (account.schedule.enabled && !this.driver.paused?.(account) && account.schedule.nextRunAt !== null && account.schedule.nextRunAt <= current && !this.running.has(account.id) && this.available(account.id)) await this.execute(account, false, current);
+      if (account.schedule.enabled && account.schedule.nextRunAt !== null && account.schedule.nextRunAt <= current && !this.running.has(account.id) && this.available(account.id)) await this.execute(account, false, current);
     }
   }
   execute(account: Account, manual: boolean, now = Date.now()) {
@@ -91,16 +90,21 @@ export class Scheduler {
     const commitSchedule = (next: Schedule, log?: { title: string; level: Activity['level']; detail?: string }) => {
       pendingSchedule = next;
       const activities = log && this.store.writable ? this.store.activity(log.title, log.level, account.id, log.detail) : this.store.state.activities;
-      this.store.commitAccount(account, { ...account, schedule: next }, activities);
+      try { this.store.commitAccount(account, { ...account, schedule: next }, activities); }
+      catch (error) {
+        // The message may have been sent. Until its result is saved, the old reservation must not stay due.
+        if (attempted && account.schedule.state === 'running') account.schedule = {
+          ...next, enabled: false, nextRunAt: null, state: 'uncertain',
+          error: next.state === 'uncertain' ? `${next.error} (${safeError(error)})`
+            : `메시지는 전송됐지만 결과를 저장하지 못해 자동 개시를 껐습니다. 사용량을 확인하고 다시 켜세요. (${safeError(error)})`,
+        };
+        throw error;
+      }
       pendingSchedule = undefined;
       outcomeSaved = true;
     };
-    const ready = () => {
-      this.assertOpen();
-      if (this.driver.paused?.(account)) throw new Error('Claude 사용량 조회를 먼저 켜세요.');
-    };
     try {
-      ready();
+      this.assertOpen();
       assertSubscription(account);
       const previous = schedulingWindow(account);
       const pending = manual ? pendingQuotaReset(account) : undefined;
@@ -108,7 +112,7 @@ export class Scheduler {
       if (!manual && windowId === account.schedule.lastWindow) { outcomeSaved = true; completed = true; return; }
       const startedAt = Date.now();
       await this.driver.refresh(account);
-      ready();
+      this.assertOpen();
       const denied = codexAccessBlockReason(account);
       if (denied) {
         this.readRetries.delete(account);
@@ -151,7 +155,7 @@ export class Scheduler {
       const needsReadback = (at: number) => at < Math.max(startedAt, readAt) || at - readAt > USAGE_MAX_AGE
         || resetAt != null && resetAt > readAt && resetAt <= at;
       await this.driver.prepare?.(account);
-      ready();
+      this.assertOpen();
       let sentAt = Date.now();
       if (needsReadback(sentAt)) {
         if (manual) throw new ExpiredReadback();
@@ -160,7 +164,7 @@ export class Scheduler {
       beforeSend = { ...account.schedule };
       const runningSchedule: Schedule = { ...account.schedule, state: 'running', lastWindow: windowId }; delete runningSchedule.error;
       markerPending = true; this.store.commitAccount(account, { ...account, schedule: runningSchedule }); markerPending = false; markerCommitted = true;
-      this.changed(); ready(); this.store.assertWritable(); attempted = true;
+      this.changed(); this.assertOpen(); this.store.assertWritable(); attempted = true;
       await this.driver.send(account, () => {
         sentAt = Date.now();
         if (needsReadback(sentAt)) throw new ExpiredReadback();
@@ -170,13 +174,11 @@ export class Scheduler {
       lastRunAt = Math.max(original.lastRunAt ?? sentAt, sentAt, Date.now());
       this.assertOpen();
       let readBack = false;
-      if (!this.driver.paused?.(account)) {
-        try { await this.driver.refresh(account); readBack = true; } catch { /* Sending succeeded; a missing readback must not cause a second send. */ }
-      }
+      try { await this.driver.refresh(account); readBack = true; } catch { /* Sending succeeded; a missing readback must not cause a second send. */ }
       const confirmedAt = Date.now();
       const confirmedCandidate: Account = { ...account, schedule: { ...account.schedule, lastRunAt } };
       const reset = schedulingWindow(confirmedCandidate)?.resetsAt;
-      const confirmed = readBack && !this.driver.paused?.(account) && typeof reset === 'number' && Number.isFinite(reset) && reset > confirmedAt;
+      const confirmed = readBack && typeof reset === 'number' && Number.isFinite(reset) && reset > confirmedAt;
       if (confirmed) {
         scheduleReadback(confirmedCandidate, confirmedAt);
         commitSchedule(confirmedCandidate.schedule, { title: '자동 개시 메시지를 보냈습니다.', level: 'success' });
@@ -205,8 +207,7 @@ export class Scheduler {
         }
       }
       const base = restoredFromMarker || (!attempted && markerCommitted) ? beforeSend : account.schedule;
-      const restoreReservation = this.driver.paused?.(account) || manual && (original.state === 'uncertain'
-        || error instanceof UsageRateLimitedError || error instanceof ProviderReadUnavailableError && error.retryable);
+      const restoreReservation = manual && (original.state === 'uncertain' || error instanceof ProviderReadUnavailableError && error.retryable);
       const saveCaught = (next: Schedule, log?: { title: string; level: Activity['level']; detail?: string }) => {
         if (!manual) { commitSchedule(next, log); return; }
         try { commitSchedule(next, log); } catch { /* Preserve the primary manual execution error if persisting fails. */ }
@@ -228,9 +229,6 @@ export class Scheduler {
         // No send was attempted. Keep the persisted reservation for the next launch.
         if (markerCommitted) saveCaught({ ...beforeSend });
         else outcomeSaved = true;
-      } else if (!attempted && error instanceof UsageRateLimitedError) {
-        const next: Schedule = { ...base, state: base.enabled ? 'scheduled' : 'off', nextRunAt: base.enabled ? error.retryAt : null, error: error.message };
-        saveCaught(next, { title: '사용량 조회 제한으로 자동 개시를 기다립니다.', level: 'info', detail: error.message });
       } else if (!attempted && error instanceof ProviderReadUnavailableError && error.retryable) {
         const count = (this.readRetries.get(account) ?? 0) + 1;
         this.readRetries.set(account, Math.min(count, 7));

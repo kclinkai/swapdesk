@@ -1,12 +1,12 @@
 import { analyticsLabel } from './analytics-label';
 import { t, intlLocale, formatChartDate } from './i18n';
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type PointerEvent, type RefObject, type SetStateAction } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Dispatch, type PointerEvent, type SetStateAction } from 'react';
 import type { AnalyticsComparison } from '../shared/analytics-query';
 import type { AnalyticsReport, AnalyticsRow } from '../shared/analytics';
 
 export const usageGroups = [
   ['projects', '프로젝트별'], ['accounts', '계정별'], ['models', '모델별'],
-  ['devices', '기기별'], ['days', '일별 · UTC'],
+  ['devices', '기기별'], ['days', '일별'],
 ] as const;
 export type UsageGroup = typeof usageGroups[number][0];
 type Metric = 'cost' | 'tokens';
@@ -27,9 +27,9 @@ function numbers() {
   return formats;
 }
 export const usageAmount = (row: AnalyticsRow) => row.costUsd === null ? t("금액 미확인")
-  : `${row.unknownCostEvents ? t("확인분 ") : ''}${row.costUsd>0&&row.costUsd<1e-6?'<$0.000001':'$'+numbers().amount.format(row.costUsd)}`;
+  : `${row.unknownCostEvents ? t("최소 ") : ''}${row.costUsd>0&&row.costUsd<1e-6?'<$0.000001':'$'+numbers().amount.format(row.costUsd)}`;
 export const usageSummaryAmount = (row: AnalyticsRow) => row.costUsd === null ? t("금액 미확인")
-  : `${row.unknownCostEvents ? t("확인분 ") : ''}${row.costUsd > 0 && row.costUsd < 1e-6 ? '<$0.000001'
+  : `${row.unknownCostEvents ? t("최소 ") : ''}${row.costUsd > 0 && row.costUsd < 1e-6 ? '<$0.000001'
     : '$' + (row.costUsd >= 0.01 ? numbers().amount2 : numbers().amount).format(row.costUsd)}`;
 const tokens = (row: AnalyticsRow) => row.input + row.output + row.cacheRead + row.cacheWrite + row.cacheWrite5m + row.cacheWrite1h + row.cacheWriteUnknown;
 const value = (row: AnalyticsRow, metric: Metric) => metric === 'cost' ? row.costUsd : tokens(row);
@@ -73,10 +73,10 @@ function seriesMarker(seriesIndex: number, x: number, y: number, r: number, clas
 const DEFAULT_PLOT_WIDTH = 640;
 const PLOT_HEIGHT = 160;
 
-function usePlotWidth(containerRef: RefObject<HTMLDivElement | null>): number {
+function usePlotWidth() {
   const [width, setWidth] = useState(DEFAULT_PLOT_WIDTH);
-  useEffect(() => {
-    const node = containerRef.current;
+  // The plot can appear long after its panel, or be replaced.
+  const plotRef = useCallback((node: HTMLDivElement | null) => {
     if (!node || typeof ResizeObserver !== 'function') return;
     const measure = () => {
       const svg = node.querySelector('svg');
@@ -89,8 +89,8 @@ function usePlotWidth(containerRef: RefObject<HTMLDivElement | null>): number {
     const observer = new ResizeObserver(measure);
     observer.observe(node);
     return () => observer.disconnect();
-  }, [containerRef]);
-  return width;
+  }, []);
+  return [plotRef, width] as const;
 }
 
 function useChartPointer(
@@ -150,7 +150,7 @@ function useChartPointer(
 }
 
 
-// Keep the UTC calendar independent of the rows that happen to have a price.
+// Rows are calendar dates. Spacing them in UTC keeps every day the same width, with or without a price.
 const utcDay = 86_400_000;
 function chartGeometry(series: { days: AnalyticsRow[] }[], metric: Metric, gradient?: string, plotWidth = DEFAULT_PLOT_WIDTH) {
   let start: string | undefined, end: string | undefined, max = 0, hasPoints = false;
@@ -244,8 +244,7 @@ function TrendChart({ days, partial, metric }: {
   days: AnalyticsRow[]; partial: boolean; metric: Metric;
 }) {
   const [selected, setSelected] = useState('');
-  const plotRef = useRef<HTMLDivElement>(null);
-  const plotWidth = usePlotWidth(plotRef);
+  const [plotRef, plotWidth] = usePlotWidth();
   const gradient = useId().replaceAll(':', '');
   const scale = useMemo(() => chartGeometry([{ days }], metric, gradient, plotWidth), [days, metric, gradient, plotWidth]);
   const { chosen, index, cursor } = scale.select(selected);
@@ -256,7 +255,7 @@ function TrendChart({ days, partial, metric }: {
   const exactReadout = entry ? format(entry.row, metric) : undefined;
   return (
     <section className="panel analytics-trend" aria-label={t("일별 사용 추이")}>
-      <div className="analytics-section-heading"><div><h2>{t("일별 사용 추이")}</h2><p>{t("일별 집계 기준: UTC (기간 필터는 현지 시각)")}</p></div></div>
+      <div className="analytics-section-heading"><div><h2>{t("일별 사용 추이")}</h2><p>{t("기간 필터와 같은 현지 날짜 기준입니다.")}</p></div></div>
       <div className="analytics-trend-readout" aria-live="polite"><span>{chosen ? date(chosen) : t("날짜 없음")}</span><strong title={entry && metric === 'cost' && entry.row.costUsd !== null ? exactReadout : undefined}>{readout}</strong></div>
       {scale.hasPoints ? <div ref={plotRef} className="analytics-plot"><div className="analytics-y-axis" aria-hidden="true"><span>{short(max, metric)}</span><span>{short(max / 2, metric)}</span><span>{short(0, metric)}</span></div>
           <svg viewBox={`0 0 ${plotWidth} ${PLOT_HEIGHT}`} role="img" aria-label={t("일별 {0} 추이. 날짜 선택으로 값을 확인하세요.", [metric === 'cost' ? t("API 환산 비용") : t("캐시 포함 전체 토큰")])}
@@ -328,8 +327,7 @@ function ComparisonPlot({ series, metric, group, origin }: {
   const [selected, setSelected] = useState('');
   const [hovered, setHovered] = useState<string>();
   const [focused, setFocused] = useState<string>();
-  const plotRef = useRef<HTMLDivElement>(null);
-  const plotWidth = usePlotWidth(plotRef);
+  const [plotRef, plotWidth] = usePlotWidth();
   const scale = useMemo(() => chartGeometry(series, metric, undefined, plotWidth), [series, metric, plotWidth]);
   const active = series.length > 1 ? series.find((item, i) =>
     item.total.key === (hovered ?? focused) && scale.plots[i].drawing.length > 0) : undefined;

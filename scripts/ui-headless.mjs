@@ -1,16 +1,39 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { expect } from '@playwright/test';
 import { calendarTimestamp } from '../shared/calendar-date.ts';
 import { unconfirmedResetMessage } from '../shared/reset-credits.ts';
+import { scheduleExpectation } from '../shared/schedule-change.ts';
+import { projectUnavailable } from '../shared/operation-error.ts';
 import { withHeadlessUI } from './owned-headless-ui.mjs';
 import { storageSelection } from './owned-storage-flow.mjs';
 
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const label = (scope, name) => scope.getByLabel(name, { exact: true });
 const wait = { timeout: 15000 };
+
+// The saved state reaches the window before the reply. Collect every alert shown until the save ends.
+async function alertsWhileSaving(page, type, save) {
+  await page.evaluate(type => {
+    const host = window.invokeController;
+    window.invokeController = async (channel, command, ...rest) => {
+      const reply = await host(channel, command, ...rest);
+      if (channel !== 'relay:command' || command.type !== type) return reply;
+      window.invokeController = host;
+      window.dispatchRelayEvent({ type: 'state', snapshot: reply.value });
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      return reply;
+    };
+    const seen = new Set(), collect = () => { for (const node of document.querySelectorAll('main [role=alert], dialog [role=alert]')) seen.add(node.textContent); };
+    const observer = new MutationObserver(collect);
+    observer.observe(document.body, { childList: true, subtree: true });
+    window.finishAlerts = () => { observer.disconnect(); delete window.finishAlerts; return [...seen]; };
+  }, type);
+  await save();
+  return page.evaluate(() => window.finishAlerts());
+}
 
 async function settings({ page, snapshot, system }) {
   await expect(page.getByRole('heading', { name: 'Dashboard.', exact: true })).toBeVisible(wait);
@@ -66,6 +89,11 @@ async function settings({ page, snapshot, system }) {
     await expect(page.locator('html')).toHaveAttribute('lang', locale);
     await expect(page.locator(`.welcome-copy:lang(${locale})`)).toHaveCSS('word-break', locale === 'ko' ? 'keep-all' : 'normal');
     assert.equal((await snapshot()).settings.language, locale);
+    if (locale === 'zh-CN') assert.doesNotMatch(await page.locator('main').evaluate(node => {
+      const copy = node.cloneNode(true);
+      for (const select of copy.querySelectorAll('select')) select.remove();
+      return copy.textContent;
+    }), /[가-힣]/);
   }
   const openSettings = () => page.getByRole('button', { name: /^설정 v/ }).click();
   // Deliver the first controller reply while the window is hidden and the path field has focus.
@@ -114,7 +142,7 @@ async function settings({ page, snapshot, system }) {
   for (const [name, target] of [
     ['공통 CLI 설정', 'common'], ['앱 언어', 'language'], ['화면', 'appearance'],
     ['앱 업데이트', 'updates'], ['CLI 연결', 'cli-paths'], ['데이터 저장 위치', 'data'], ['Codex 대화 저장 공간', 'conversations'],
-    ['Claude 사용량 자동 조회', 'claude-usage'], ['실행과 연결', 'launch'],
+    ['알림', 'alerts'], ['실행과 연결', 'launch'],
   ]) {
     await jump(name);
     await expect(page.locator(`[data-focus="${target}"]`)).toBeFocused();
@@ -145,8 +173,10 @@ async function settings({ page, snapshot, system }) {
   await expect(deviceName).not.toHaveValue('Unsubmitted test draft');
   await expect(login).toBeChecked();
   assert.equal((await snapshot()).settings.launchAtLogin, false);
-  await button(page, '설정 저장').click();
-  await expect(page.getByText('설정을 저장했습니다.', { exact: true })).toBeVisible(wait);
+  assert.deepEqual(await alertsWhileSaving(page, 'settings.update', async () => {
+    await button(page, '설정 저장').click();
+    await expect(page.getByText('설정을 저장했습니다.', { exact: true })).toBeVisible(wait);
+  }), []);
   assert.equal(system.login, true);
   assert.equal((await snapshot()).settings.launchAtLogin, true);
   const size = page.viewportSize();
@@ -195,10 +225,11 @@ async function settings({ page, snapshot, system }) {
   await expect(devices).toHaveCount(0);
   await button(page.locator('nav'), '활동 기록').press('Enter');
   await publish();
-  for (const [name, target] of [['공통 CLI 설정', page.locator('[data-focus=common]')], ['기기 연결', devices.locator('summary')]]) {
+  for (const [name, target, query = name] of [['공통 CLI 설정', page.locator('[data-focus=common]')], ['알림', page.locator('[data-focus=alerts]')],
+    ['알림', page.locator('[data-focus=alerts]'), '한도 알림'], ['기기 연결', devices.locator('summary')]]) {
     await page.keyboard.press('Meta+k');
     const input = page.getByRole('dialog').getByRole('combobox');
-    await input.fill(name);
+    await input.fill(query);
     await expect(page.getByRole('dialog').getByRole('option', { selected: true }).locator('strong')).toHaveText(name);
     await input.press('Enter');
     await expect(target).toBeFocused();
@@ -332,6 +363,29 @@ async function account({ page, root, snapshot, system, commands, invoke }) {
   assert.equal(updates(), 4);
   assert.equal((await snapshot()).accounts[0].name, 'Renamed');
 
+  // Opening another screen from here asks before it drops an unsaved edit.
+  const model = label(dialog, '개시 모델'), discard = dialog.getByRole('status').filter({ hasText: '저장하지 않은 변경 사항이 있습니다.' });
+  const openTerminal = button(dialog, '터미널 기본 계정 선택');
+  await button(card, 'Renamed 설정').click();
+  const originalModel = await model.inputValue();
+  await model.fill('unsaved-model');
+  await openTerminal.click();
+  await button(discard, '취소').click();
+  await expect(model).toHaveValue('unsaved-model');
+  await openTerminal.click();
+  await button(discard, '닫기').click();
+  await expect(dialog).toHaveAccessibleName('터미널 연동');
+  await page.keyboard.press('Escape');
+  await button(card, 'Renamed 설정').click();
+  await expect(model).toHaveValue(originalModel);
+  await model.fill('saved-model');
+  assert.deepEqual(await alertsWhileSaving(page, 'account.update', async () => {
+    await button(dialog, '설정 저장').click();
+    await expect(dialog).toHaveCount(0);
+  }), []);
+  assert.equal((await snapshot()).accounts[0].schedule.model, 'saved-model');
+  await invoke({ type: 'account.update', id: connected.id, schedule: { expected: scheduleExpectation((await snapshot()).accounts[0].schedule), model: originalModel } });
+
   // Reopen the same account before the first IPC arrives, then edit the other field.
   for (const renameFirst of [true, false]) {
     const previous = renameFirst ? 'Renamed' : 'In progress';
@@ -451,9 +505,35 @@ async function quickJump({ page, snapshot, commands }) {
   await expect(credits).toHaveValue('');
   await expect(page.locator('.credit-card')).toHaveCount(2);
   await button(page, '빠른 이동').click();
+  for (const words of ['앱 삭제', '제거', '분리', 'uninstall', 'delete app', '卸载', '删除应用']) {
+    await search.fill(words);
+    await expect(dialog.getByRole('option').filter({ hasText: '완전 분리·삭제 준비' })).toBeVisible();
+  }
+  await search.fill('앱 삭제');
+  await dialog.getByRole('option').filter({ hasText: '완전 분리·삭제 준비' }).click();
+  await expect(dialog.getByRole('heading', { name: '완전 분리·삭제 준비' })).toBeFocused();
+  await expect(button(dialog, '분리할 데이터 확인')).toBeInViewport();
+  await page.keyboard.press('Escape');
+  await button(page, '빠른 이동').click();
+  await search.fill('CLI 기본 계정 선택');
+  await dialog.getByRole('option').filter({ hasText: 'CLI 기본 계정 선택' }).click();
+  await expect(dialog.getByRole('region', { name: '터미널 기본 계정' }).locator('select:focus, h3:focus')).toHaveCount(1);
+  await page.keyboard.press('Escape');
+  await button(page, '빠른 이동').click();
   await search.fill('계정');
   await page.keyboard.press('Enter');
   await expect(page.locator('.page-heading h1')).toHaveText('계정.');
+  // A limit notification opens the account it names, but never drops an unsaved edit.
+  const notified = (await snapshot()).accounts[0], openAccount = () => page.evaluate(id => window.dispatchRelayEvent({ type: 'open-account', id }), notified.id);
+  await openAccount();
+  await expect(dialog).toHaveAccessibleName(notified.name);
+  await expect(dialog.getByRole('heading', { name: '서버에서 제공한 사용량' })).toBeInViewport();
+  await label(dialog, '표시 이름').fill('Unsaved');
+  await openAccount();
+  await expect(label(dialog, '표시 이름')).toHaveValue('Unsaved');
+  await page.keyboard.press('Escape');
+  await button(dialog.getByRole('status'), '닫기').click();
+  await expect(dialog).toHaveCount(0);
 }
 
 async function work({ page, root, snapshot, invoke, commands, events }) {
@@ -464,7 +544,7 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   await button(page.locator('nav'), '계정 1').click();
   writeFileSync(join(profile.directory, '.fixture-token-usage.json'),
     JSON.stringify({ model: 'gpt-6.1-sol', input: 1000, output: 100, cacheRead: 200 }));
-  const launch = button(page.locator('.account-card'), '새 세션');
+  const launch = button(page.locator('.account-card'), '새 작업');
   const dialog = page.getByRole('dialog');
   const size = page.viewportSize();
   await page.setViewportSize({ width: 490, height: 350 });
@@ -493,21 +573,40 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   await expect(dialog.locator('.launch-identity code')).toHaveText('~/.codex-headless');
   await expect(label(dialog, '세션 이름')).toBeFocused();
   await label(dialog, '세션 이름').fill('Headless work');
-  await label(dialog, '프로젝트 폴더').fill(join(root, 'unselected'));
+  // A folder name can end in a space. A picked one is sent as it is.
+  const folder = label(dialog, '프로젝트 폴더'), { hold, reply } = rendererActions(page);
+  // Without a recent project, the first work never starts in the whole home folder by itself.
+  await expect(folder).toHaveValue('');
+  await expect(dialog).toContainText('프로젝트 폴더를 먼저 선택하거나 입력하세요.');
+  await expect(button(dialog, '세션 시작')).toBeDisabled();
+  const requested = async () => {
+    await hold('session.start');
+    await button(dialog, '세션 시작').click();
+    const { cwd, typedCwd } = await page.evaluate(() => window.replyToAction(null, { code: 'failed', message: 'Not started', retryable: true }));
+    return { cwd, typedCwd };
+  };
+  await hold('directory.pick');
+  await button(dialog, '선택').click();
+  await reply(join(root, 'Space '));
+  await expect(folder).toHaveValue(join(root, 'Space '));
+  assert.deepEqual(await requested(), { cwd: join(root, 'Space '), typedCwd: undefined });
+  await folder.fill(' ~/Typed ');
+  assert.deepEqual(await requested(), { cwd: join(root, 'Typed '), typedCwd: true });
+  await folder.fill(join(root, 'unselected'));
   await button(dialog, '선택').click();
   await expect(label(dialog, '프로젝트 폴더')).toHaveValue(root);
   await button(dialog, '세션 시작').click();
   await expect(dialog).toHaveCount(0, wait);
   const panel = page.locator('.terminal-panel:visible > div:not([hidden])');
   await expect(search).toHaveValue('');
-  await expect(page.locator('.session-item.selected')).toBeFocused();
+  const input = panel.locator('.xterm-helper-textarea');
+  await expect(input).toBeFocused(wait);
   await expect(panel.locator('.xterm-rows')).toContainText('TEST TERMINAL', wait);
   const session = async () => (await snapshot()).sessions.find(s => s.kind === 'work');
   const current = await session();
   assert.equal(current.accountId, profile.id);
   assert.equal(current.cwd, root);
   const count = events.terminal;
-  await panel.locator('.xterm-helper-textarea').focus();
   await page.keyboard.press('Meta+k');
   await expect(dialog).toHaveCount(0);
   await page.keyboard.type('headless turn');
@@ -540,7 +639,6 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   await expect(toolbar).toContainText(profile.name);
   await expect(toolbar).toBeInViewport({ ratio: 1 });
   await expect(panel.locator('.xterm-screen')).toBeInViewport({ ratio: 1 });
-  const input = panel.locator('.xterm-helper-textarea');
   await input.dispatchEvent('keydown', { key: 'K', code: 'KeyK', metaKey: true, shiftKey: true, isComposing: true });
   await expect(input).toBeFocused();
   await page.keyboard.press('Meta+Shift+k');
@@ -616,6 +714,10 @@ async function priceSelectionDuringSave(page, analytics, invoke) {
   const { hold, reply } = rendererActions(page);
   const original = await invoke({ type: 'analytics.prices.get' });
   const version = label(analytics, '분석 가격 버전');
+  await analytics.locator('summary').filter({ hasText: '공식 API 단가 보기' }).click();
+  const rates = analytics.getByRole('region', { name: '공식 API 단가 보기', exact: true }).locator('td');
+  await expect(rates.filter({ hasText: '$' }).first()).toBeVisible();
+  assert.deepEqual((await rates.allTextContents()).filter(text => /\.\d{7}/.test(text)), []);
   const editor = analytics.locator('summary').filter({ hasText: '사용자 단가 조정' });
   await editor.click();
   await label(analytics, '사용자 단가 모델').fill('fixture-model');
@@ -642,7 +744,7 @@ async function resumeAndStop({ page, snapshot, commands }, id) {
   await button(page.locator('nav'), '대시보드').click();
   await button(page.locator('.table-work'), '이어가기').click();
   await expect(label(page, '작업 세션 검색')).toHaveValue('Headless');
-  await expect(page.locator('.session-item.selected')).toBeFocused();
+  await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea')).toBeFocused();
   await expect(page.locator('.session-item.selected')).toContainText('Headless work');
   const end = button(page, '종료'), from = commands.length;
   await end.press('Enter');
@@ -674,13 +776,13 @@ async function resumeAndStop({ page, snapshot, commands }, id) {
   await expect(label(jump, '프로젝트 폴더')).toHaveValue(folder.cwd);
   await page.keyboard.press('Escape');
   for (const type of ['account.add', 'account.login', 'account.update', 'directory.pick', 'session.start', 'analytics.export', 'session.stop'])
-    assert.equal(commands.filter(c => c === type).length, type === 'account.update' ? 8 : 1, type);
+    assert.equal(commands.filter(c => c === type).length, type === 'account.update' ? 10 : 1, type);
 }
 
 async function removeRecentProject({ page, root, snapshot, commands }) {
   const dialog = page.getByRole('dialog');
   await expect(dialog).toHaveCount(0);
-  await button(page.locator('header'), '새 세션').click();
+  await button(page.locator('header'), '새 작업').click();
   const cwd = label(dialog, '프로젝트 폴더');
   await expect(cwd).toHaveValue(root);
   const state = await snapshot(), { publish, hold, reply } = rendererActions(page, state);
@@ -755,6 +857,7 @@ async function schedulePresses(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const [account] = state.accounts, now = Date.now();
   account.name = 'Earlier';
+  state.scheduleUsed = true;
   const scheduled = { ...account.schedule, enabled: true, state: 'scheduled', nextRunAt: now + 1000, error: undefined };
   state.accounts = [account, { ...account, id: randomUUID(), name: 'Later', directory: account.directory + '-later',
     schedule: { ...scheduled, nextRunAt: now + 60_000 } }];
@@ -835,6 +938,138 @@ async function schedulePresses(page, state) {
   }
 }
 
+async function firstScheduleEnable(page, state) {
+  const { publish, hold, reply } = rendererActions(page, state);
+  const [account] = state.accounts;
+  account.name = 'First schedule';
+  const off = { ...account.schedule, enabled: false, state: 'off', nextRunAt: null, error: undefined };
+  const dialog = page.getByRole('dialog', { name: '자동 개시를 켤까요?', exact: true });
+  const waiting = () => page.evaluate(() => !!window.replyToAction);
+  for (const [shortcut, selector] of [['Meta+1', '.table-auto'], ['Meta+5', '.automation-row']]) {
+    delete state.scheduleUsed;
+    account.schedule = { ...off };
+    await publish();
+    await page.keyboard.press(shortcut);
+    const toggle = page.locator(selector).getByRole('switch');
+    await hold('schedule.update');
+    await toggle.click();
+    await expect(dialog).toContainText(`주간 한도가 리셋될 때마다 ${account.name} 계정에서 짧은 메시지를 자동으로 보냅니다. 보낼 때마다 구독 사용량을 씁니다.`);
+    await button(dialog, '취소').click();
+    await expect(dialog).toHaveCount(0);
+    await expect(toggle).not.toBeChecked();
+    assert.equal(await waiting(), false);
+    await toggle.click();
+    await button(dialog, '확인').click();
+    Object.assign(state, { scheduleUsed: true });
+    account.schedule = { ...off, enabled: true, state: 'waiting' };
+    assert.equal((await reply()).enabled, true);
+    await publish();
+    await expect(dialog).toHaveCount(0);
+    await expect(toggle).toBeChecked();
+    account.schedule = { ...off };
+    await publish();
+    await hold('schedule.update');
+    await toggle.click();
+    assert.equal((await reply()).enabled, true);
+    await expect(dialog).toHaveCount(0);
+  }
+  delete state.scheduleUsed;
+  await publish();
+  await page.locator('.automation-row .model-chip').click();
+  const details = page.getByRole('dialog', { name: account.name, exact: true });
+  await details.getByRole('checkbox', { name: /주간 자동 개시/ }).check();
+  await hold('account.update');
+  await button(details, '설정 저장').click();
+  await expect(dialog).toContainText('구독 사용량을 씁니다.');
+  await button(dialog, '취소').click();
+  await expect(details.getByRole('checkbox', { name: /주간 자동 개시/ })).toBeChecked();
+  assert.equal(await waiting(), false);
+  await button(details, '설정 저장').click();
+  await button(dialog, '확인').click();
+  assert.equal((await reply()).schedule.enabled, true);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+}
+
+async function signedOutAccount(page, state) {
+  const { publish, hold, reply } = rendererActions(page, state);
+  const [account] = state.accounts, checked = Date.now();
+  const missing = '로그인이 필요합니다.';
+  Object.assign(account, { name: 'Signed out', auth: 'signed-out', authError: missing });
+  account.usage = { ...account.usage, updatedAt: checked, error: missing };
+  state.sessions = [];
+  await publish();
+  await page.keyboard.press('Meta+1');
+  const row = page.locator('.dashboard-accounts tbody tr');
+  await expect(row.locator('.table-weekly')).toHaveText('로그인 필요');
+  await expect(page.locator('.dashboard-accounts')).not.toContainText('조회 실패');
+  const login = async control => {
+    await hold('account.login');
+    await control.click();
+    await page.waitForFunction(() => !!window.replyToAction);
+    const session = { id: randomUUID(), accountId: account.id, name: 'Signed out 로그인', provider: account.provider,
+      kind: 'login', cwd: account.directory, nativeId: null, transcript: null, state: 'stopped', loginState: 'checking', startedAt: Date.now() };
+    state.sessions = [session];
+    await publish();
+    assert.deepEqual(await reply(session), { type: 'account.login', id: account.id });
+    await expect(page.locator('.session-item.selected')).toContainText('Signed out');
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    state.sessions = [];
+    await publish();
+  };
+  await login(page.locator('.work-summary .attention'));
+  const details = page.getByRole('dialog', { name: account.name, exact: true });
+  const open = async () => { await page.keyboard.press('Meta+1'); await button(row, 'Signed out Codex 설정').click(); };
+  await open();
+  await expect(details).toContainText('로그인이 필요합니다. 로그인하면 사용량을 조회합니다.');
+  await expect(details).not.toContainText('조회 실패');
+  await expect(details).not.toContainText('아직 확인하지 못했습니다');
+  const signIn = button(details, '로그인 연결');
+  await expect(signIn).toBeInViewport({ ratio: 1 });
+  await login(signIn);
+
+  // A failed read after an earlier success must not say that usage was never read.
+  Object.assign(account, { auth: 'connected', authError: undefined });
+  account.usage.error = 'network error';
+  await publish();
+  await open();
+  await expect(details).toContainText('조회 실패');
+  await expect(details).toContainText('지금 표시할 잔여량이 없습니다.');
+  await expect(details).toContainText('마지막으로 성공한 사용량 조회: ');
+  await expect(details).not.toContainText('아직 확인하지 못했습니다');
+  await expect(signIn).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  // Details still explain a login that was found but could not be used.
+  Object.assign(account, { auth: 'error', authError: '등록한 계정과 다른 로그인입니다.' });
+  await publish();
+  await page.locator('.work-summary .attention').click();
+  await expect(details).toContainText('등록한 계정과 다른 로그인입니다.');
+  await page.keyboard.press('Escape');
+}
+
+async function reopenSetupGuide(page, state) {
+  const { publish } = rendererActions(page, state);
+  const [account] = state.accounts;
+  Object.assign(account, { name: 'Unfinished', auth: 'connected', authError: undefined });
+  Object.assign(state, { sessions: [], recentProjects: [] });
+  await publish();
+  const reopen = button(page.locator('.topbar'), '시작 안내');
+  const guide = page.getByRole('region', { name: 'Unfinished 시작 안내' });
+  for (const shortcut of ['Meta+1', 'Meta+2']) {
+    await page.keyboard.press(shortcut);
+    await expect(guide).toHaveCount(0);
+    await reopen.press('Enter');
+    await expect(guide.getByRole('status', { name: 'Unfinished · 3단계 중 3단계 · 첫 작업 시작' })).toBeFocused();
+    await expect(reopen).toHaveCount(0);
+    await button(guide, '나중에 하기').press('Enter');
+    await expect(page.locator('.page-heading h1')).toBeFocused();
+    await expect(reopen).toBeVisible();
+  }
+  // The guide ends with the first work, even after its record is deleted.
+  state.recentProjects = [{ cwd: account.directory, lastUsedAt: Date.now() }];
+  await publish();
+  await expect(reopen).toHaveCount(0);
+}
+
 async function focusAfterReadback(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const project = folder => join(state.home, folder, 'Workspace');
@@ -843,7 +1078,7 @@ async function focusAfterReadback(page, state) {
   state.active = {};
   await publish();
   await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
-  await button(page.locator('header'), '새 세션').click();
+  await button(page.locator('header'), '새 작업').click();
   const compare = button(dialog, `${first.name} · 계정 비교`);
   await compare.click();
   const search = label(dialog, '계정 검색');
@@ -1201,17 +1436,16 @@ async function dashboardChoices(page, state, commands) {
     await expect(another).not.toContainText('0% 남음');
     await expect(another).not.toHaveAttribute('aria-description');
   }
-  const disabled = { ...depleted, provider: 'claude', usage: { ...depleted.usage, windows: [
+  const reported = { ...depleted, provider: 'claude', usage: { ...depleted.usage, source: 'claude', windows: [
     { ...depleted.usage.windows[0], key: 'seven_day' },
   ] } };
-  const claude = { ...recent, active: { claude: preferred.id }, accounts: [disabled, first],
-    settings: { ...recent.settings, claudeUsageEnabled: false } };
-  await publish(claude);
+  const claude = { ...recent, active: { claude: preferred.id }, accounts: [reported, first] };
+  await publish({ ...claude, accounts: [{ ...reported, usage: { ...reported.usage, windows: [], source: 'none', updatedAt: null } }, first] });
   await expect(another).toContainText(preferred.name);
   await expect(another).not.toContainText('0% 남음');
   const claudeRow = rows.filter({ hasText: preferred.name });
-  await expect(claudeRow.locator('.table-weekly')).toHaveText('사용량 조회 꺼짐');
-  await publish({ ...claude, settings: { ...claude.settings, claudeUsageEnabled: true } });
+  await expect(claudeRow.locator('.table-weekly')).toHaveText('조회 필요');
+  await publish(claude);
   await expect(another).toContainText('주간 0% 남음');
   await expect(claudeRow.locator('.table-fable')).toHaveText('미제공');
   await expect(rows.filter({ hasText: first.name }).locator('.table-fable')).toHaveText('해당 없음');
@@ -1289,7 +1523,7 @@ async function dashboardChoices(page, state, commands) {
     } else await expect(refresh).not.toHaveAccessibleDescription('사용량 확인 · First');
   }
   await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
-  const newSession = button(page.locator('header'), '새 세션');
+  const newSession = button(page.locator('header'), '새 작업');
   await expectDraft(newSession, preferred);
   await label(page, '작업 세션 검색').fill('');
   await expectDraft(button(page.locator('.quiet-empty'), '새 작업 시작'), preferred);
@@ -1298,7 +1532,7 @@ async function dashboardChoices(page, state, commands) {
   state.recentProjects = [{ cwd: latest, lastUsedAt: Date.now() }];
   await publish({ ...state, sessions: [failed] });
   await page.locator('.session-item').click();
-  await button(page, '새 세션 시작').click();
+  await button(page, '새 작업 시작').click();
   await expect(page.locator('.launch-form select')).toHaveValue(first.id);
   await expect(page.locator('#launch-cwd')).toHaveValue(failed.cwd);
   await page.keyboard.press('Escape');
@@ -1306,6 +1540,46 @@ async function dashboardChoices(page, state, commands) {
   await expect(page.locator('.launch-form select')).toHaveValue(preferred.id);
   await expect(page.locator('#launch-cwd')).toHaveValue(latest);
   await page.keyboard.press('Escape');
+  // A missing folder is no reason to leave the conversation. Nothing changes until the chosen folder is confirmed.
+  const missing = { ...failed, cwd: join(state.home, 'project'), state: 'stopped', error: projectUnavailable }, moved = join(state.home, 'moved');
+  const gone = { ...state, sessions: [missing] }, { park, fail } = failLater(page, gone);
+  await publish(gone);
+  const panel = page.locator('.terminal-panel > div:not([hidden])');
+  await expect(button(panel, '새 작업 시작')).toHaveCount(0);
+  await expect(panel.getByRole('alert')).toContainText('기존 프로젝트 폴더가 원래 위치에 없습니다.');
+  await hold('session.restart');
+  await button(panel, '재접속').click();
+  await park('folder');
+  assert.deepEqual(await fail('folder', projectUnavailable), { type: 'session.restart', id: failed.id });
+  await expect(page.locator('main [role=alert]')).toHaveCount(1);
+  const from = commands.length;
+  for (const path of [null, moved]) {
+    await hold('directory.pick');
+    await button(panel, '새 위치 고르기').click();
+    assert.deepEqual(await reply(path), { type: 'directory.pick' });
+    if (!path) await expect(page.getByRole('dialog')).toHaveCount(0);
+  }
+  const move = page.getByRole('dialog');
+  await expect(move.locator('code')).toHaveText(['~/project', '~/moved']);
+  assert.ok(!commands.slice(from).includes('session.restart'));
+  await hold('session.restart');
+  await button(move, '재접속해서 이어가기').click();
+  assert.deepEqual(await reply({ ...missing, cwd: moved, state: 'idle', error: undefined }), { type: 'session.restart', id: failed.id, cwd: moved });
+  await expect(move).toHaveCount(0);
+  // Its own account cannot reconnect, but another one can continue the work once the folder is right.
+  const owner = state.accounts.find(item => item.id === failed.accountId), { auth } = owner;
+  owner.auth = 'signed-out';
+  await publish(gone);
+  await expect(button(panel, '재접속')).toBeDisabled();
+  await hold('directory.pick');
+  await button(panel, '새 위치 고르기').click();
+  await reply(moved);
+  await hold('session.relocate');
+  await button(move, '위치 변경').click();
+  assert.deepEqual(await reply({ ...gone, sessions: [{ ...missing, cwd: moved, error: undefined }] }), { type: 'session.relocate', id: failed.id, cwd: moved });
+  await expect(move).toHaveCount(0);
+  owner.auth = auth;
+  await publish({ ...state, sessions: [failed] });
   preferred.auth = 'signed-out';
   await publish();
   await expectDraft(newSession, first);
@@ -1320,6 +1594,33 @@ async function dashboardChoices(page, state, commands) {
   await expect(page.locator('.page')).toHaveAttribute('data-page', 'accounts');
   await page.keyboard.press('Meta+1');
   assert.ok(!commands.slice(start).some(type => ['terminal.select', 'session.start', 'account.refresh'].includes(type)));
+}
+
+async function wholeTableHeadings(page, state) {
+  const { publish } = rendererActions(page, state);
+  const size = page.viewportSize(), [account] = state.accounts;
+  Object.assign(state, { settings: { ...state.settings, language: 'en' }, accounts: [account, { ...account, id: randomUUID(), provider: 'claude',
+    name: 'Claude', slug: 'claude', directory: account.directory.replace('codex', 'claude') }] });
+  await publish();
+  await page.keyboard.press('Meta+1');
+  const headings = page.locator('.dashboard-accounts thead th');
+  for (const width of [980, 1130, 1280]) {
+    await page.setViewportSize({ width, height: 700 });
+    await expect(headings.nth(4)).toHaveText('Automatic starts');
+    await expect(headings.last()).toContainText('Fable');
+    assert.deepEqual(await headings.evaluateAll(cells => cells.flatMap(cell => {
+      const text = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT), split = [];
+      while (text.nextNode()) for (const { 0: word, index } of text.currentNode.data.matchAll(/\S+/g)) {
+        if (!text.currentNode.parentElement.checkVisibility()) continue;
+        const range = document.createRange();
+        range.setStart(text.currentNode, index); range.setEnd(text.currentNode, index + word.length);
+        const box = range.getBoundingClientRect(), edge = cell.getBoundingClientRect();
+        if (range.getClientRects().length > 1 || box.left < edge.left - 0.5 || box.right > edge.right + 0.5) split.push(word);
+      }
+      return split;
+    })), [], `${width}`);
+  }
+  await page.setViewportSize(size);
 }
 
 async function magnifiedTopbar(page, state) {
@@ -1575,18 +1876,29 @@ async function settingsReadback(page, state) {
     const [first, next] = items.map(item => button(devices, item.name + ' 연결 해제'));
     await expect(first).toBeEnabled();
     await hold(type);
-    await first.focus();
+    const review = item => devices.getByRole('group', { name: item.name + ' 연결 해제' });
+    await first.press('Enter');
+    await expect(review(items[0])).toContainText('남');
+    await button(review(items[0]), '취소').press('Enter');
+    await expect(review(items[0])).toHaveCount(0);
+    await expect(first).toBeFocused();
+    await first.press('Enter');
+    await next.press('Enter');
+    await expect(review(items[0])).toHaveCount(0);
+    const confirm = button(review(items[1]), '연결 해제');
+    await next.focus();
+    await page.keyboard.press('Tab');
     await page.keyboard.down('Space');
     await page.keyboard.press('Tab');
-    await expect(next).toBeFocused();
+    await expect(confirm).toBeFocused();
     await page.keyboard.down('Space');
     await page.keyboard.up('Space');
     assert.equal(await page.evaluate(() => !!window.replyToAction), false);
-    await next.hover();
+    await confirm.hover();
     await page.mouse.down({ clickCount: 2 });
     await page.mouse.up({ clickCount: 2 });
     assert.equal(await page.evaluate(() => !!window.replyToAction), false);
-    await next.press('Enter');
+    await confirm.press('Enter');
     assert.deepEqual(await reply(), { type, id: items[1].id });
   }
   await pairingReadback(page, { ...state, devices: { ...state.devices, enabled: true, listening: true, viewers, peers } });
@@ -1830,8 +2142,19 @@ async function unavailableWorkspace(page, state) {
     await expect(inspectFiles).toBeEnabled();
     await expect(status).toHaveCount(0);
     await publish(applied);
+    await expect(dialog).toContainText(installing ? '~/.zshrc에서 SwapDesk가 추가한 부분만 지워' : '연동을 켜면 ~/.zshrc에 SwapDesk 설정을 추가합니다.');
     const complete = dialog.getByRole('status').filter({ hasText: installing ? '셸 설정 파일을 설치했습니다.' : '셸 연동을 제거했습니다.' });
     await expect(complete).toBeVisible();
+    if (installing) {
+      // Only services with a registered account are listed.
+      assert(state.accounts.every(account => account.provider === 'codex'));
+      await expect(complete).toContainText('Codex: 지금은 기본 CLI로 실행됩니다.');
+      await expect(complete).not.toContainText('Claude Code');
+      await publish({ ...applied, active: { ...state.active, codex: state.accounts[0].id },
+        terminalIntegration: { ...applied.terminalIntegration, routing: 'mixed', routingByProvider: { claude: 'native', codex: 'managed' } } });
+      await expect(complete).toContainText(`새 터미널부터 이 계정을 사용합니다: Codex · ${state.accounts[0].name}`);
+      await expect(complete).not.toContainText('지금은 기본 CLI로 실행됩니다.');
+    }
     await publish({ ...state, terminalIntegration: { ...applied.terminalIntegration, checking: true, installed: false, shells: [] } });
     await expect(complete).toHaveCount(0);
     await publish(applied);
@@ -1976,7 +2299,22 @@ async function jumpWorkReadback(page, state) {
   await publish({ ...state, sessions: [work], sessionCache: { ...state.sessionCache, omitted: true,
     change: { baseId, id: work.id, index: state.sessions.indexOf(work) } } });
   await expect(row).toContainText('Working');
+  // The question arrives without a changed work entry, so only the waiting list can refresh it.
+  state.waitingSessions = [work.id];
+  await reuse();
+  await expect(row).toContainText('Needs your response');
+  delete state.waitingSessions;
+  await reuse();
+  await expect(row).toContainText('Working');
   await page.keyboard.press('Escape');
+  await page.keyboard.press('Meta+3');
+  const listed = page.locator(`.session-item[data-session-id="${work.id}"]`), filter = page.getByLabel('Search work sessions', { exact: true });
+  await expect(listed).toBeVisible();
+  await filter.fill('needs your response'); await expect(listed).toHaveCount(0);
+  state.waitingSessions = [work.id];
+  await reuse();
+  await expect(listed).toBeVisible();
+  await filter.fill('');
 }
 
 async function jumpFocusReadback(page, state) {
@@ -2042,9 +2380,10 @@ async function jumpDuplicateWork(page, state) {
   const { publish } = rendererActions(page, state);
   const first = state.sessions.find(session => session.kind === 'work');
   first.name = 'Same work';
-  const second = { ...first, id: randomUUID(), startedAt: first.startedAt - 3600000 };
+  first.usedAt = first.startedAt + 1;
+  const second = { ...first, id: randomUUID(), startedAt: first.startedAt - 3600000, usedAt: undefined };
   state.sessions.push(...Array.from({ length: 7 }, (_, i) => ({
-    ...first, id: randomUUID(), cwd: join(state.home, 'Separate ' + i),
+    ...first, id: randomUUID(), cwd: join(state.home, 'Separate ' + i), usedAt: undefined,
   })), second);
   await publish();
   await button(page, '빠른 이동').click();
@@ -2120,7 +2459,7 @@ async function jumpRecentProjects(page, state) {
   state.active = { codex: first.id };
   state.recentProjects = ['north', 'south'].map(folder => ({ cwd: join(state.home, folder, 'Atlas'), lastUsedAt: Date.now() }));
   for (let i = 0; i < 8; i++) {
-    state.sessions.push({ ...work, id: randomUUID(), name: 'Prior work ' + i, cwd: state.recentProjects[0].cwd });
+    state.sessions.push({ ...work, id: randomUUID(), name: 'Prior work ' + i, cwd: state.recentProjects[0].cwd, startedAt: Date.now() + i });
   }
   await publish();
   await button(page, '빠른 이동').click();
@@ -2158,7 +2497,7 @@ async function jumpRecentProjects(page, state) {
   await search.press('Escape');
   await button(page, '빠른 이동').click();
   await search.fill('Atlas');
-  await expect(selected).toContainText('Prior work 0');
+  await expect(selected).toContainText('Prior work 7');
   await expect(dialog.locator('[data-project]')).toHaveCount(0);
   await search.press('Tab');
   await expect(projects).toBeFocused();
@@ -2171,7 +2510,7 @@ async function jumpRecentProjects(page, state) {
   await projects.click();
   await expect(search).toBeFocused();
   await expect(search).toHaveValue('Atlas');
-  await expect(selected).toContainText('Prior work 0');
+  await expect(selected).toContainText('Prior work 7');
   await search.fill('최근 프로젝트 Atlas');
   await projects.click();
   await search.press('ArrowDown');
@@ -2185,6 +2524,606 @@ async function jumpRecentProjects(page, state) {
   await search.press('Enter');
   await expect(page.locator('#launch-cwd')).toHaveValue(state.recentProjects[0].cwd);
   await expect(page.locator('.launch-identity code')).toHaveText('~/.codex-second');
+  await page.keyboard.press('Escape');
+}
+
+async function folderDefaults(page, state) {
+  const { publish, hold, reply, park, fail } = failLater(page, state);
+  const [first] = state.accounts, dialog = page.getByRole('dialog');
+  const second = { ...first, id: randomUUID(), name: 'Second', directory: join(state.home, '.codex-second') };
+  const team = join(state.home, 'team'), app = join(team, 'app'), teammate = join(state.home, 'teammate');
+  const account = label(dialog, '계정'), folder = label(dialog, '프로젝트 폴더'), reading = dialog.locator('.folder-default [role=status]');
+  const set = button(dialog, '선택한 계정을 이 폴더의 기본으로 지정'), tag = dialog.getByText('폴더 기본 계정', { exact: true }), once = dialog.getByText('이번 작업만', { exact: true });
+  const recent = path => dialog.locator('.recent-path').filter({ hasText: path }).click();
+  const open = () => button(page.locator('header'), '새 작업').click();
+  state.accounts.push(second);
+  state.active = { codex: first.id };
+  state.recentProjects = [app, teammate].map(cwd => ({ cwd, lastUsedAt: Date.now() }));
+  state.folderAccounts = [{ cwd: team, accountId: second.id }];
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await open();
+  await expect(account).toHaveValue(second.id);
+  await expect(tag).toBeVisible();
+  await expect(reading).toHaveText('상위 폴더 ~/team의 기본 계정 · Second');
+  await expect(set).toHaveCount(0);
+  await recent('~/teammate');
+  await expect(account).toHaveValue(first.id);
+  await expect(tag).toHaveCount(0);
+  await expect(reading).toHaveCount(0);
+  await folder.fill('~/team/other');
+  await expect(account).toHaveValue(second.id);
+
+  // A link is known only after the app reads the folder. Nothing starts with the earlier account.
+  await hold('folder.resolve');
+  await folder.fill('~/link');
+  await expect(account).toHaveValue(first.id);
+  await button(dialog, '세션 시작').click();
+  await expect(button(dialog, '창만 닫기')).toBeVisible();
+  assert.deepEqual(await reply(app), { type: 'folder.resolve', cwd: join(state.home, 'link') });
+  await expect(account).toHaveValue(second.id);
+  await expect(reading).toHaveText('상위 폴더 ~/team의 기본 계정 · Second');
+  await expect(button(dialog, '세션 시작')).toBeEnabled();
+  await hold('session.start');
+  await button(dialog, '세션 시작').click();
+  await park('startWork');
+  const started = await fail('startWork', 'Not started');
+  assert.deepEqual([started.id, started.cwd], [second.id, join(state.home, 'link')]);
+
+  // The user's own choice stays when the folder changes.
+  await recent('~/teammate');
+  await account.selectOption(second.id);
+  await recent('~/team/app');
+  await account.selectOption(first.id);
+  await recent('~/teammate');
+  await recent('~/team/app');
+  await expect(account).toHaveValue(first.id);
+  await expect(tag).toHaveCount(0);
+  await expect(reading).toHaveText('상위 폴더 ~/team의 기본 계정 · Second');
+  await expect(once).toBeVisible();
+  await hold('folder.account.set');
+  await set.press('Enter');
+  const parent = state.folderAccounts;
+  state.folderAccounts = [...parent, { cwd: app, accountId: first.id }];
+  assert.deepEqual(await reply(), { type: 'folder.account.set', id: first.id, cwd: app });
+  await publish();
+  await expect(reading).toHaveText(`이 폴더의 기본 계정 · ${first.name}`);
+  await expect(set).toHaveCount(0);
+  await expect(tag).toBeVisible();
+  await expect(once).toHaveCount(0);
+  const clear = button(dialog, '~/team/app 기본 계정 지정 해제');
+  await expect(clear).toBeFocused();
+  await hold('folder.account.clear');
+  await page.keyboard.press('Enter');
+  state.folderAccounts = parent;
+  assert.deepEqual(await reply(), { type: 'folder.account.clear', cwd: app });
+  await publish();
+  await expect(reading).toHaveText('상위 폴더 ~/team의 기본 계정 · Second');
+  await expect(button(dialog, '~/team 기본 계정 지정 해제')).toBeFocused();
+  await page.keyboard.press('Escape');
+
+  // An assigned account that cannot start stays selected with its reason.
+  second.auth = 'signed-out'; await publish();
+  await open();
+  await expect(account).toHaveValue(second.id);
+  await expect(button(dialog, '세션 시작')).toBeDisabled();
+  await expect(button(dialog, '세션 시작')).toHaveAccessibleDescription(/로그인/);
+  await page.keyboard.press('Escape');
+  second.auth = 'connected'; await publish();
+
+  await page.keyboard.press('Meta+1');
+  const suggested = page.locator('.work-new');
+  await expect(suggested).toHaveAccessibleName('새 작업 · Second');
+  await suggested.click();
+  await expect(account).toHaveValue(second.id);
+  await page.keyboard.press('Escape');
+
+  // Work opened from an account uses that account in every folder.
+  await page.keyboard.press('Meta+2');
+  await button(page.locator('.account-card').filter({ has: page.getByRole('heading', { name: first.name, exact: true }) }), '새 작업').click();
+  await expect(folder).toHaveValue(app);
+  await expect(account).toHaveValue(first.id);
+  await recent('~/teammate');
+  await recent('~/team/app');
+  await expect(account).toHaveValue(first.id);
+  await page.keyboard.press('Escape');
+
+  // A narrow dialog has room for the whole service and account name in its heading.
+  const size = page.viewportSize();
+  Object.assign(first, { provider: 'claude', name: 'me', email: null });
+  state.cli.claude = state.cli.codex; state.sessions = []; state.active = {}; state.folderAccounts = [];
+  await publish();
+  await page.setViewportSize({ width: 700, height: 700 });
+  await button(page.locator('.account-card').filter({ has: page.getByRole('heading', { name: 'me', exact: true }) }), '새 작업').click();
+  const target = dialog.locator('.modal-heading .launch-target');
+  await expect(target).toHaveText('Claude Code · me');
+  await expect.poll(() => target.locator('> *').evaluateAll(parts => parts.filter(part => part.scrollWidth > part.clientWidth).map(part => part.textContent))).toEqual([]);
+  await page.keyboard.press('Escape');
+  await page.setViewportSize(size);
+}
+
+async function hiddenEmails(page, state) {
+  const { publish, hold, reply } = rendererActions(page, state);
+  const [first] = state.accounts, dialog = page.getByRole('dialog'), now = Date.now();
+  const nav = index => page.locator('nav').getByRole('button').nth(index - 1).click();
+  // Typed text stays in its field. Everything else on the page is checked, including tooltips and accessible names.
+  const readable = () => page.evaluate(() => [...document.querySelectorAll('body *')].flatMap(node => [
+    ...[...node.childNodes].filter(child => child.nodeType === Node.TEXT_NODE).map(child => child.data),
+    ...[...node.attributes].filter(({ name }) => name !== 'value').map(({ value }) => value),
+  ]).filter(text => /secret\.\w+@/.test(text)));
+  const concealed = async (...shown) => {
+    for (const locator of shown) await expect(locator).toBeVisible();
+    await expect.poll(readable).toEqual([]);
+  };
+  const email = name => `secret.${name}@example.com`, masked = 's***@example.com';
+  Object.assign(first, { name: 'Shared name', email: email('one'), identity: email('one') });
+  const second = { ...first, id: randomUUID(), directory: join(state.home, '.codex-second'), slug: 'second', email: email('two'), identity: email('two'), manualCredits: [],
+    usage: { ...first.usage, source: 'codex', updatedAt: now, resetCount: 1, resetCreditDetailsProvided: true,
+      credits: [{ id: randomUUID(), title: 'Codex 리셋권', source: 'server', resetType: 'codexRateLimits', status: 'available', expiresAt: null }] } };
+  const failing = { ...first, id: randomUUID(), name: 'Failing', directory: join(state.home, '.codex-failing'), slug: 'failing', email: email('three'),
+    auth: 'error', authError: `Sign in again as ${email('three')}` };
+  state.accounts = [first, second, failing];
+  state.active = { codex: first.id };
+  state.settings.hideEmails = true;
+  state.activities = [{ id: randomUUID(), at: now, accountId: second.id, provider: 'codex', level: 'error', title: '로그인 연결을 확인하지 못했습니다.', detail: `No access for ${email('two')}` }];
+  state.notifications = [{ id: randomUUID(), accountId: second.id, kind: 'auth', message: `No access for ${email('two')}`, at: now, read: false, dismissed: false }];
+  state.recentProjects = [{ cwd: state.home, lastUsedAt: now }];
+  const work = state.sessions.find(session => session.kind === 'work');
+  state.sessions.push({ ...work, id: randomUUID(), name: 'Second work', accountId: second.id, startedAt: now },
+    { ...work, id: randomUUID(), name: 'Shared name 로그인', kind: 'login', loginState: 'complete', accountId: second.id, startedAt: now });
+  const profile = (account, id = account.id) => ({ id, provider: 'codex', name: account.name, email: account.email, identity: account.identity,
+    auth: 'connected', selected: false, usageAt: null, windows: [] });
+  const device = (name, local, accounts) => ({ id: randomUUID(), name, local, online: true, fetchedAt: now,
+    data: { version: 1, id: randomUUID(), name, at: now, observation: 'complete', accounts, work: [] } });
+  const other = { ...second, email: email('four'), identity: email('four') };
+  state.devices = { ...state.devices, enabled: true, devices: [device('This Mac', true, [profile(first), profile(second)]),
+    device('Other Mac', false, [profile(other, 'other-profile-00000001')])] };
+  await publish();
+
+  await nav(1);
+  const table = page.locator('.dashboard-accounts');
+  await concealed(table.getByText(masked).first(), table.getByText('.codex-second', { exact: true }));
+  const find = label(page, '대시보드 계정 검색');
+  await find.fill('secret.two@');
+  await expect(table.getByRole('row').filter({ hasText: masked })).toHaveCount(1);
+  await find.clear();
+  await button(page, '전체 기기').click();
+  const devices = page.locator('.device-dashboard');
+  await concealed(devices.getByText('.codex-second', { exact: true }), devices.getByText('#00000001', { exact: true }));
+  await devices.getByRole('tab', { name: '기기별 보기' }).click();
+  await concealed(devices.getByText('.codex-second', { exact: true }), devices.getByText(masked).first());
+  await label(devices, '기기 현황 검색').fill('secret.four@');
+  await expect(devices.locator('.device-account')).toHaveCount(1);
+  await label(devices, '기기 현황 검색').clear();
+  await devices.getByRole('tab', { name: '계정별 보기' }).click();
+  await button(page, '이 기기').click();
+
+  await nav(2);
+  const cards = page.locator('.account-card');
+  await concealed(cards.getByText(masked, { exact: true }).first());
+  await expect(cards).toHaveCount(3);
+  await label(page, '계정 검색').fill('secret.two@');
+  await expect(cards).toHaveCount(1);
+  await expect(cards).toHaveAccessibleName(`Shared name · Codex · ${masked} · .codex-second`);
+  await label(page, '계정 검색').clear();
+  await button(cards.filter({ hasText: '.codex-headless' }), `Shared name · Codex · ${masked} · .codex-headless 설정`).click();
+  await dialog.locator('summary', { hasText: '로그인 폴더 다시 연결' }).click();
+  await hold('account.reconnect.preview');
+  await button(dialog, '연결 폴더 검사').click();
+  await reply({ revision: 'revision', directory: first.directory, identity: first.email });
+  await concealed(dialog.getByText(masked, { exact: true }));
+  await page.keyboard.press('Escape');
+
+  await nav(3);
+  const search = label(page, '작업 세션 검색');
+  await button(page, '로그인 포함').click();
+  await search.fill('secret.two@');
+  await expect(page.locator('.session-item')).toHaveCount(2);
+  await concealed(page.locator('.session-item').filter({ hasText: 'Second work' }));
+  await page.locator('.session-item').filter({ hasText: 'Shared name 로그인' }).click();
+  await concealed(page.locator('.login-result').getByText(`${masked} 계정으로 연결됐습니다`).first());
+  await search.clear();
+  await button(page.getByRole('group', { name: '작업 세션' }), '작업').click();
+  await button(page.locator('header'), '새 작업').click();
+  await concealed(dialog.locator('.launch-identity').getByText(masked));
+  await button(dialog, '계정 비교').click();
+  await label(dialog, '계정 검색').fill('secret.two@');
+  await expect(dialog.locator('.launch-option')).toHaveCount(1);
+  await concealed(dialog.locator('.launch-option').getByText(masked).first());
+  await button(dialog, '취소').click();
+  await expect(dialog).toHaveAccessibleName('새 작업');
+  await page.keyboard.press('Escape');
+
+  for (const index of [4, 5, 6]) { await nav(index); await concealed(page.locator('.page-heading h1')); }
+  await page.keyboard.press('Meta+8');
+  await concealed(page.getByRole('checkbox', { name: '이메일 가리기' }));
+  await expect(page.getByRole('checkbox', { name: '이메일 가리기' })).toBeChecked();
+  await nav(7);
+  await concealed(page.locator('.activity-account'), page.getByText(`No access for ${masked}`));
+  await label(page, '활동 검색').fill(email('two'));
+  await expect(page.locator('.activity-row')).toHaveCount(1);
+  await label(page, '활동 검색').clear();
+  await nav(6);
+  await label(page, '계정, 이메일, 리셋권 이름 검색').fill(email('two'));
+  await expect(page.locator('.credit-card')).toHaveCount(1);
+  await button(page, '리셋권 사용').click();
+  await concealed(dialog.getByText(new RegExp(`Codex · s\\*\\*\\*@example\\.com · .*\\.codex-second`)));
+  await page.keyboard.press('Escape');
+  await label(page, '계정, 이메일, 리셋권 이름 검색').clear();
+
+  await nav(1);
+  await button(page.locator('header'), '터미널 연동').click();
+  await concealed(dialog.locator('select').first());
+  await page.keyboard.press('Escape');
+  await page.locator('.notification-trigger').click();
+  await concealed(page.locator('.notification-item').getByText(`No access for ${masked}`));
+  await page.keyboard.press('Escape');
+  await button(page, '빠른 이동').click();
+  await dialog.getByRole('combobox').fill(email('two'));
+  await expect(dialog.getByRole('option', { selected: true })).toContainText(`Codex · ${masked} · ~/.codex-second`);
+  await concealed();
+  await page.keyboard.press('Escape');
+
+  // Failures can repeat an email that came from a CLI.
+  await hold('accounts.refresh');
+  await button(page.locator('header'), '새로고침').click();
+  await reply({ results: state.accounts.map(({ id, email }) => ({ accountId: id, status: 'error', error: `No access for ${email}` })) });
+  await page.locator('.refresh-badge').click();
+  await expect(dialog.locator('.refresh-row')).toHaveCount(3);
+  await concealed(dialog.getByText(`No access for ${masked}`).first());
+  await page.keyboard.press('Escape');
+  await hold('accounts.refresh');
+  await button(page.locator('header'), '새로고침').click();
+  await reply({ results: state.accounts.map(({ id }) => ({ accountId: id, status: 'success' })) });
+  await expect(page.locator('.refresh-badge')).toHaveCount(0);
+
+  // The setting changes every page, including one that stayed open in the background.
+  state.settings.hideEmails = false;
+  await publish();
+  await expect(table.getByText(email('two'), { exact: true })).toBeVisible();
+  await nav(7);
+  await expect(page.locator('.activity-account')).toContainText(email('two'));
+  await expect(page.getByText(`No access for ${email('two')}`)).toBeVisible();
+}
+
+// The first request stays unanswered while the user goes elsewhere.
+function failLater(page, state) {
+  const { publish, hold, reply } = rendererActions(page, state);
+  const park = name => page.evaluate(name => { window[name] = window.replyToAction; delete window.replyToAction; }, name);
+  const fail = async (name, message, code = 'conflict') => {
+    if (code !== 'failed') await hold('snapshot');
+    const command = await page.evaluate(({ name, error }) => window[name](undefined, error), { name, error: { code, message, retryable: true } });
+    if (code !== 'failed') {
+      await page.waitForFunction(() => !!window.replyToAction);
+      await reply();
+    }
+    return command;
+  };
+  // These sessions exist only in the renderer.
+  const terminal = (id, data = '') => page.evaluate(({ id, data }) => {
+    const host = window.invokeController;
+    window.invokeController = (channel, command, ...args) => command?.id !== id ? host(channel, command, ...args)
+      : command.type === 'session.buffer' ? Promise.resolve({ ok: true, value: { data, sequence: 1 } })
+      : command.type === 'session.resize' ? Promise.resolve({ ok: true, value: null }) : host(channel, command, ...args);
+  }, { id, data });
+  return { publish, hold, reply, park, fail, terminal };
+}
+
+async function failureAfterLeaving(page, state) {
+  Object.assign(state.terminalIntegration, { installed: true, registered: true, checking: false, routing: 'managed' });
+  const { publish, hold, reply, park, fail } = failLater(page, state);
+  await publish();
+  await page.keyboard.press('Meta+1');
+  const native = button(page.locator('.topbar'), '기본 CLI로 돌아가기'), toast = page.locator('.toast');
+  await hold('terminal.native');
+  await native.click();
+  await park('native');
+  await page.keyboard.press('Meta+2');
+  await fail('native', 'Routing is still on');
+  await expect(toast).toHaveAttribute('role', 'alert');
+  await expect(toast).toContainText('기본 CLI로 돌아가기');
+  await expect(toast).toContainText('Routing is still on');
+  // A result the user did not wait for is only reported when it failed.
+  await hold('terminal.native');
+  await native.click();
+  await page.keyboard.press('Meta+1');
+  await reply();
+  await expect(native).toBeEnabled();
+  await expect(toast).toHaveCount(0);
+}
+
+async function failureOfAnotherSession(page, state) {
+  const first = state.sessions.find(session => session.kind === 'work');
+  const second = { ...first, id: randomUUID(), name: 'Second work' };
+  first.name = 'First work';
+  state.sessions = [first, second];
+  state.sessionCache = { id: randomUUID(), size: 2, omitted: false };
+  const { publish, hold, park, fail, terminal } = failLater(page, state);
+  await terminal(second.id);
+  await publish();
+  await page.keyboard.press('Meta+3');
+  const sessions = page.locator('.page[data-page=sessions]'), toast = page.locator('.toast');
+  const row = work => sessions.locator(`.session-item[data-session-id="${work.id}"]`);
+  const panel = sessions.locator('.terminal-panel > div:not([hidden])');
+  await row(first).click();
+  await button(panel, '세션 이름 변경').click();
+  await label(panel, '세션 이름 변경').fill('Renamed work');
+  await hold('session.rename');
+  await page.keyboard.press('Enter');
+  await park('rename');
+  await row(second).click();
+  await hold('session.folder');
+  await button(panel, 'Finder에서 열기').click();
+  await park('folder');
+  assert.equal((await fail('rename', 'The name was not saved')).id, first.id);
+  await expect(toast).toHaveAttribute('role', 'alert');
+  for (const text of ['세션 이름 변경', 'First work', 'The name was not saved']) await expect(toast).toContainText(text);
+  // The second session shows its own failure in place, not the other one's.
+  await expect(sessions.locator('.inline-error')).toHaveCount(0);
+  assert.equal((await fail('folder', 'The folder is missing')).sessionId, second.id);
+  await expect(sessions.locator('.inline-error')).toContainText('The folder is missing');
+  await expect(toast).toContainText('The name was not saved');
+  await button(toast, '알림 닫기').click();
+  await expect(toast).toHaveCount(0);
+}
+
+async function failureAfterClosingTerminal(page, state) {
+  const [first] = state.accounts;
+  const second = { ...first, id: randomUUID(), name: 'Second account', directory: first.directory + '-2' };
+  state.accounts = [first, second];
+  state.active = { codex: first.id };
+  Object.assign(state.terminalIntegration, { installed: true, registered: true, checking: false, routing: 'managed' });
+  const { publish, hold, park, fail } = failLater(page, state);
+  await publish();
+  await page.keyboard.press('Meta+1');
+  await button(page.locator('header'), '터미널 연동').click();
+  const dialog = page.getByRole('dialog'), toast = page.locator('.toast');
+  await hold('terminal.select');
+  await label(dialog, 'Codex 터미널 계정').selectOption(second.id);
+  await park('select');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await fail('select', 'The selection was not saved');
+  await expect(toast).toHaveAttribute('role', 'alert');
+  for (const text of ['터미널 기본 계정 선택', second.name, 'The selection was not saved']) await expect(toast).toContainText(text);
+  await button(toast, '알림 닫기').click();
+}
+
+async function overlappingFailures(page, state) {
+  const [first] = state.accounts;
+  const second = { ...first, id: randomUUID(), name: 'Second account', directory: first.directory + '-2' };
+  first.name = 'First account';
+  state.accounts = [first, second];
+  const { publish, hold, reply, park, fail } = failLater(page, state);
+  await publish();
+  await page.keyboard.press('Meta+2');
+  const toast = page.locator('.toast');
+  const refresh = account => page.locator('.account-card').filter({ hasText: account.name }).getByRole('button', { name: /새로고침/ });
+  for (const [name, account] of [['first', first], ['second', second]]) {
+    await hold('account.refresh');
+    await refresh(account).click();
+    await park(name);
+  }
+  await page.keyboard.press('Meta+1');
+  await fail('first', 'First reason');
+  await expect(toast).toContainText('First reason');
+  await fail('second', 'Second reason');
+  await expect(toast).toContainText('Second account');
+  await expect(toast).toContainText('Second reason');
+  await button(toast, '알림 닫기').click();
+  await expect(toast).toContainText('First account');
+  await expect(toast).toContainText('First reason');
+  // Another operation leaves it in place; repeating the same one replaces it.
+  await page.keyboard.press('Meta+2');
+  await hold('account.refresh');
+  await refresh(second).click();
+  await expect(toast).toContainText('First reason');
+  await reply();
+  await expect(toast).toContainText('First reason');
+  await hold('account.refresh');
+  await refresh(first).click();
+  await expect(toast).toHaveCount(0);
+  await reply();
+  await expect(refresh(first)).toBeEnabled();
+  await expect(toast).toHaveCount(0);
+}
+
+async function failureAfterFiltering(page, state) {
+  const { publish, hold, park, fail } = failLater(page, state);
+  await publish();
+  await page.keyboard.press('Meta+4');
+  const analytics = label(page, '사용량과 비용 분석'), save = button(analytics, 'CSV 저장'), toast = page.locator('.toast');
+  for (const leave of [
+    () => label(analytics, '분석 기간').selectOption('30'),
+    () => page.keyboard.press('Meta+1'),
+  ]) {
+    await expect(save).toBeEnabled(wait);
+    await expect(save).not.toHaveAttribute('aria-disabled');
+    await hold('analytics.export');
+    await save.click();
+    await park('csv');
+    await leave();
+    await fail('csv', 'The disk is full', 'failed');
+    await expect(toast).toHaveAttribute('role', 'alert');
+    await expect(toast).toContainText('CSV 저장');
+    await expect(toast).toContainText('The disk is full');
+    await button(toast, '알림 닫기').click();
+  }
+  await page.keyboard.press('Meta+4');
+  await expect(save).toBeEnabled(wait);
+  await expect(save).not.toHaveAttribute('aria-disabled');
+  await hold('analytics.export');
+  await save.click();
+  await park('csv');
+  await fail('csv', 'The disk is full', 'failed');
+  await expect(analytics.getByRole('alert')).toContainText('The disk is full');
+  await expect(toast).toHaveCount(0);
+}
+
+async function terminalCopyFailure(page, state) {
+  const url = 'https://swapdesk.test/docs';
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name: 'Copy work' };
+  state.sessions = [work];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  const { publish, hold, reply, park, fail, terminal } = failLater(page, state);
+  await terminal(work.id, url + '\r\n');
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  const panel = page.locator('.terminal-panel > div:not([hidden])'), line = panel.locator('.xterm-rows > div').first();
+  await expect(line).toContainText(url);
+  const follow = async () => {
+    await line.scrollIntoViewIfNeeded();
+    const { x, y, height } = await line.boundingBox();
+    await page.mouse.move(x + 40, y + height * 4);
+    await page.mouse.move(x + 40, y + height / 2);
+    await expect(panel.locator('.xterm-cursor-pointer')).toHaveCount(1);
+    await page.mouse.click(x + 40, y + height / 2);
+  };
+  for (const [copy, failed, copied] of [
+    [() => button(panel, '화면 출력 복사').click(), '터미널 출력을 복사하지 못했습니다.', '터미널 출력을 복사했습니다.'],
+    [follow, '주소를 복사하지 못했습니다.', '주소를 복사했습니다.'],
+  ]) {
+    await hold('clipboard.copy');
+    await copy();
+    await park('copy');
+    assert.equal((await fail('copy', 'The clipboard is unavailable', 'failed')).text.trim(), url);
+    await expect(panel.getByRole('alert')).toContainText(failed);
+    await hold('clipboard.copy');
+    await copy();
+    await reply(null);
+    await expect(panel.getByRole('status').filter({ hasText: copied })).toBeVisible();
+    await expect(panel.getByRole('alert')).toHaveCount(0);
+  }
+}
+
+async function externalResume(page, state) {
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name: 'Shared work', nativeId: randomUUID(), state: 'idle' };
+  state.sessions = [work];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  const { publish, hold, reply, terminal } = failLater(page, state);
+  await terminal(work.id);
+  const panel = page.locator('.terminal-panel > div:not([hidden])'), copy = button(panel, '원본 대화 이어가기 명령 복사'), toast = page.locator('.toast');
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  for (const status of ['idle', 'busy', 'stopped']) {
+    const running = status !== 'stopped';
+    work.state = status;
+    await publish();
+    await expect(copy).toHaveAccessibleDescription(running ? /외부 터미널에서 이어 쓰기 전에 이 작업을 종료하세요/ : /앱 작업과 새 CLI 기본 계정은 바뀌지 않습니다/);
+    await hold('terminal.copyCommand');
+    await copy.click();
+    assert.equal((await reply(null)).nativeId, work.nativeId);
+    await expect(toast).toContainText(running ? '이 작업을 종료한 뒤 외부 터미널에 붙여넣으세요.' : '복사했습니다. 외부 터미널에 붙여넣으세요.');
+    await button(toast, '알림 닫기').click();
+  }
+}
+
+async function limitedWorkSwitch(page, state) {
+  const reading = (usedPercent, updatedAt = Date.now()) => ({ ...state.accounts[0].usage, source: 'claude', updatedAt, error: undefined, windows: [
+    { key: 'five_hour', label: '5시간', usedPercent, resetsAt: Date.now() + 3600000 }, { key: 'seven_day', label: '주간', usedPercent: 40, resetsAt: Date.now() + 86400000 }] });
+  const [source, target] = ['Limited', 'Available'].map(name => ({ ...state.accounts[0], id: randomUUID(), provider: 'claude', name, email: null,
+    directory: join(state.home, '.claude-' + name), auth: 'connected', authError: undefined, subscription: true, usage: reading(100) }));
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), accountId: source.id, provider: 'claude', name: 'Waiting work', state: 'idle' };
+  Object.assign(state, { accounts: [...state.accounts, source, target], sessions: [work], sessionCache: { id: randomUUID(), size: 1, omitted: false },
+    terminalGenerations: { [work.id]: 1 }, cli: { ...state.cli, claude: { ...state.cli.codex } } });
+  const { publish, hold, reply, terminal } = failLater(page, state);
+  await terminal(work.id);
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  await button(page.locator('.terminal-panel > div:not([hidden])'), '다른 계정으로 전환').click();
+  const dialog = page.getByRole('dialog'), preview = dialog.getByRole('region', { name: '전환 미리보기' });
+  const refusal = '같은 서비스의 다른 계정에 있고 보관하지 않은 작업만 전환할 수 있습니다.';
+  const check = async (eligible = true) => {
+    await hold('session.switch.preview');
+    await button(dialog, '선택한 작업 전환 확인').click();
+    await reply({ id: randomUUID(), revision: 'r1', targetId: target.id, expiresAt: Date.now() + 60000, sessions: [
+      { id: work.id, name: work.name, cwd: work.cwd, accountId: source.id, state: work.state, eligible, ...(eligible ? {} : { reason: refusal }) }] });
+    await expect(preview).toContainText(eligible ? '전환 가능' : refusal);
+  };
+  const notice = preview.getByText(/리셋 뒤 자동으로 이어가지 않으니 전환한 뒤 다시 요청하세요/);
+  await check();
+  await expect(notice).toBeVisible();
+  // Without a current reading of a used-up limit there is nothing certain to say.
+  for (const usage of [reading(99), reading(100, Date.now() - 3600000), { ...reading(100), error: 'Unavailable' }]) {
+    source.usage = usage;
+    await publish();
+    await expect(notice).toHaveCount(0);
+    await expect(preview).toContainText('전환 가능');
+  }
+  source.usage = reading(100);
+  await publish();
+  await expect(notice).toBeVisible();
+  await check(false);
+  await expect(notice).toHaveCount(0);
+  await page.keyboard.press('Escape');
+}
+
+async function limitForecast(page, state) {
+  const account = state.accounts[0], HOUR = 3_600_000, now = Date.now(), dialog = page.getByRole('dialog');
+  const limit = (key, label, usedPercent, hours) => ({ key, label, usedPercent, resetsAt: now + hours * HOUR });
+  Object.assign(account, { auth: 'connected', authError: undefined, subscription: true, usage: { ...account.usage, source: 'codex', updatedAt: now, error: undefined,
+    windows: [limit('codex:primary:300', '5시간', 70, 3), limit('codex:secondary:10080', '주간', 32, 90)] } });
+  const { publish, hold, reply } = rendererActions(page, state);
+  await publish();
+  await page.keyboard.press('Meta+1');
+  await hold('analytics.forecast');
+  await page.locator('#table-account-' + account.id).click();
+  assert.deepEqual(await reply([{ key: 'codex:primary:300', basis: 40 * 60_000, fullAt: now + HOUR }, { key: 'codex:secondary:10080', basis: 24 * HOUR, fullAt: null }]),
+    { type: 'analytics.forecast', id: account.id });
+  const [short, weekly] = [0, 1].map(index => dialog.locator('.meter').nth(index));
+  await expect(short).toContainText(/지금 속도면 .+쯤 다 씁니다\(최근 40분 기준 예상\)/);
+  await expect(weekly).toContainText('지금 속도면 리셋 전까지 남습니다(최근 24시간 기준 예상)');
+  // The next read replaces the estimate, and one without enough history removes it.
+  await hold('analytics.forecast');
+  account.usage = { ...account.usage, updatedAt: now + 1 };
+  await publish();
+  await page.waitForFunction(() => !!window.replyToAction);
+  await reply([]);
+  await expect(dialog).not.toContainText('지금 속도면');
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Meta+3');
+}
+
+async function failedAssets(page, state) {
+  const { publish } = rendererActions(page, state);
+  const toast = page.locator('.toast');
+  await page.route('**/assets/messages-zh-*.js', route => route.abort('failed'));
+  await publish({ ...state, settings: { ...state.settings, language: 'zh-CN' } });
+  await expect(toast).toHaveAttribute('role', 'alert');
+  await expect(toast).toContainText('无法加载中文');
+  await page.unroute('**/assets/messages-zh-*.js');
+  await publish();
+  await toast.getByRole('button').click();
+  await page.route('**/assets/HelpCenter-*.js', route => route.abort('failed'));
+  await button(page.locator('.topbar'), '도움말').click();
+  const failure = page.getByRole('alert').filter({ hasText: '화면을 표시하는 중 문제가 발생했습니다.' });
+  await expect(failure).toContainText(/HelpCenter-.*\.js/);
+  await page.unroute('**/assets/HelpCenter-*.js');
+}
+
+async function failedRecoveryCheck(page, state) {
+  Object.assign(state.terminalIntegration, { installed: true, registered: true, checking: false, recoveryRequired: true });
+  const { publish, hold, reply, park, fail } = failLater(page, state);
+  await publish();
+  await hold('terminal.recovery.inspect');
+  await button(page, '터미널 연동 복구').click();
+  await page.waitForFunction(() => !!window.replyToAction);
+  await reply({ revision: 'r1', transactions: [{ id: 'record', phase: 'conflict', recoverable: true, choices: ['restore-original', 'keep-current'], files: [] }] });
+  const dialog = page.getByRole('dialog');
+  await button(dialog, '현재 파일 유지').click();
+  await hold('terminal.recovery.resolve');
+  await button(dialog, '선택한 복구 실행').click();
+  await park('resolve');
+  await hold('terminal.recovery.inspect');
+  await fail('resolve', 'The record is locked');
+  await page.waitForFunction(() => !!window.replyToAction);
+  await park('inspect');
+  await fail('inspect', 'The files are unreadable');
+  await expect(dialog.getByRole('alert')).toContainText('The record is locked');
+  await expect(dialog.getByRole('alert')).toContainText('The files are unreadable');
   await page.keyboard.press('Escape');
 }
 
@@ -2208,10 +3147,7 @@ async function reconnectFocus(page, state, commands) {
     await page.keyboard.down('Enter');
     if (leave) await search.focus();
     await publish({ ...state, sessions: state.sessions.map(s => s === selected ? restarting : s) });
-    const restarted = await reply(restarting);
-    assert.equal(restarted.type, 'session.restart');
-    assert.equal(restarted.id, selected.id);
-    assert.ok(Number.isInteger(restarted.cols) && restarted.cols >= 20 && Number.isInteger(restarted.rows) && restarted.rows >= 5);
+    assert.deepEqual(await reply(restarting), { type: 'session.restart', id: selected.id });
     await expect(button(panel, '종료')).toBeEnabled();
     await page.keyboard.up('Enter');
     await expect(leave ? search : group).toBeFocused();
@@ -2287,6 +3223,35 @@ async function launchCliReadback(page, state, start) {
   await start.click();
   await publish(pending);
   const find = button(dialog, 'CLI 다시 찾기');
+
+  // Picking the executable here keeps what was typed for the new work.
+  await label(dialog, '세션 이름').fill('Kept name');
+  const choose = button(dialog, '실행 파일 선택');
+  await hold('cli.choose');
+  await choose.click();
+  await expect(find).toBeDisabled();
+  await hold('settings.update');
+  assert.deepEqual(await reply('/opt/codex'), { type: 'cli.choose', provider: 'codex' });
+  await page.waitForFunction(() => !!window.replyToAction);
+  await hold('cli.refresh');
+  assert.deepEqual(await reply(pending), { type: 'settings.update', settings: { codexPath: '/opt/codex' }, expected: { codexPath: state.settings.codexPath } });
+  await page.waitForFunction(() => !!window.replyToAction);
+  const found = { ...pending, cli: { ...pending.cli, codex: state.cli.codex } };
+  await publish(found);
+  assert.equal((await reply(found)).type, 'cli.refresh');
+  await expect(choose).toHaveCount(0);
+  await expect(label(dialog, '세션 이름')).toHaveValue('Kept name');
+
+  // A signed-out default account shows the command to run.
+  const native = { ...found, accounts: [...state.accounts.map(account => ({ ...account, owned: false, auth: 'signed-out' })), other] };
+  await publish(native);
+  await expect(dialog.locator('code').filter({ hasText: /^codex login$/ })).toBeVisible();
+  await hold('clipboard.copy');
+  await button(dialog, '로그인 명령 복사').click();
+  assert.deepEqual(await reply(null), { type: 'clipboard.copy', text: 'codex login' });
+  await expect(button(dialog, '계정 상태 다시 확인')).toBeVisible();
+  await publish(pending);
+
   await hold('cli.refresh');
   await find.click();
   await reject('CLI 확인 실패');
@@ -2295,6 +3260,7 @@ async function launchCliReadback(page, state, start) {
   await find.click();
   const lookup = await page.evaluateHandle(() => window.replyToAction);
   await label(dialog, '계정').selectOption(other.id);
+  await label(dialog, '프로젝트 폴더').fill(state.home);
   await hold('session.start');
   await button(dialog, '세션 시작').click();
   assert.equal((await reject('작업 시작 실패')).id, other.id);
@@ -2353,6 +3319,7 @@ async function firstSetup(page, state) {
         await expect(choose).toBeDisabled();
         assert.equal((await reply(action === choose ? null : state)).type, type);
         await expect(action).toBeEnabled();
+        await expect(guide.getByRole('alert')).toHaveCount(action === find ? 1 : 0);
       }
     }
     await find.focus();
@@ -2369,6 +3336,7 @@ async function firstSetup(page, state) {
       await publish();
     }
     await expect(login).toBeEnabled();
+    await expect(guide.getByRole('alert')).toHaveCount(0);
     await expect(step).toBeFocused();
     await expect(step).toBeInViewport({ ratio: 1 });
     await expect(login).toBeInViewport({ ratio: 1 });
@@ -2384,6 +3352,13 @@ async function firstSetup(page, state) {
   await expect(page.locator('.session-item.selected')).toBeFocused();
   await expect(button(guide, '로그인 시작')).toHaveCount(0);
   await expect(button(page.locator('header'), '터미널로 이동')).toHaveCount(0);
+  const card = page.getByRole('article', { name: profile.name, exact: true });
+  await expect(button(guide, '로그인 화면으로 이동')).toHaveCount(0);
+  for (const back of [button(guide, '로그인 화면으로 이동'), button(card, '로그인 연결')]) {
+    await page.keyboard.press('Meta+2');
+    await back.press('Enter');
+    await expect(page.locator('.session-item.selected')).toBeFocused();
+  }
   profile.auth = 'connected'; profile.usage = { ...source.usage, updatedAt: Date.now(), windows: [
     { key: 'codex:primary:300', label: '5시간', usedPercent: 12, resetsAt: Date.now() + 3_600_000 },
     { key: 'codex:secondary:10080', label: '주간', usedPercent: 84, resetsAt: Date.now() + 86_400_000 },
@@ -2458,9 +3433,10 @@ async function lostResetReply(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const viewport = page.viewportSize();
   await page.setViewportSize({ width: 490, height: 350 });
-  const credit = { id: randomUUID(), source: 'server', resetType: 'codexRateLimits', status: 'available', expiresAt: null, title: 'QA unique pass' };
+  const credit = { id: randomUUID(), source: 'server', resetType: 'codexRateLimits', status: 'available', expiresAt: Date.now() + 5 * 86_400_000, title: 'QA unique pass' };
   delete target.pendingRedemption;
-  target.usage = { ...target.usage, source: 'codex', updatedAt: Date.now(), resetCount: 1, resetCreditDetailsProvided: true, credits: [credit] };
+  target.usage = { ...target.usage, source: 'codex', updatedAt: Date.now(), resetCount: 1, resetCreditDetailsProvided: true, credits: [credit],
+    windows: [{ key: 'codex:secondary:10080', label: '주간', usedPercent: 88, resetsAt: Date.now() + 2.5 * 3_600_000 }] };
   await publish();
   await button(page, '서버 리셋권').press('Enter');
   const search = label(page, '계정, 이메일, 리셋권 이름 검색');
@@ -2469,6 +3445,9 @@ async function lostResetReply(page, state) {
   const check = button(card, '계정만 조회');
   const loseReply = async (retry, beforeReadback) => {
     await button(retry ? card : page, retry ? '이전 요청 확인' : '리셋권 사용').press('Enter');
+    await expect(dialog.getByRole('listitem')).toHaveText([
+      '리셋 대상: Codex 사용 한도. 어느 구간이 리셋되는지는 서비스가 알려 주지 않습니다.',
+      /^주간 12% 남음 · 2시간 \d+분 후 리셋$/, /^만료: .*\d/, ...(retry ? [] : ['이 계정의 리셋권: 1개'])]);
     await hold('reset.use');
     await button(dialog, retry ? '같은 요청 다시 보내기' : '확인').press('Enter');
     await expect(dialog.getByRole('status')).toBeVisible();
@@ -2535,17 +3514,31 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   // Isolate the renderer-only scenarios from later single-account analytics updates.
   const state = await snapshot();
   await detachControllerEvents();
+  // Accounts that exist only in the renderer have no saved reads.
+  await page.evaluate(ids => {
+    const host = window.invokeController;
+    window.invokeController = (channel, command, ...args) => command?.type === 'analytics.forecast' && !ids.includes(command.id)
+      ? Promise.resolve({ ok: true, value: [] }) : host(channel, command, ...args);
+  }, state.accounts.map(account => account.id));
   await retainedTerminal(page, structuredClone(state));
   await reconnectFocus(page, structuredClone(state), commands);
+  for (const flow of [failureAfterLeaving, failureOfAnotherSession, failureAfterClosingTerminal, overlappingFailures, failureAfterFiltering, terminalCopyFailure, externalResume, limitedWorkSwitch, limitForecast, failedRecoveryCheck])
+    await flow(page, structuredClone(state));
   await jumpWorkReadback(page, structuredClone(state));
   await jumpFocusReadback(page, structuredClone(state));
   await jumpDuplicateWork(page, structuredClone(state));
   await jumpRecentProjects(page, structuredClone(state));
+  await folderDefaults(page, structuredClone(state));
+  await hiddenEmails(page, structuredClone(state));
   await usageReadback(page, structuredClone(state));
   await settingsReadback(page, structuredClone(state));
   await unavailableWorkspace(page, structuredClone(state));
   await noticeActions(page, structuredClone(state));
   await savedTerminalChoice(page, structuredClone(state));
+  await firstScheduleEnable(page, structuredClone(state));
+  await signedOutAccount(page, structuredClone(state));
+  await reopenSetupGuide(page, structuredClone(state));
+  await wholeTableHeadings(page, structuredClone(state));
   await schedulePresses(page, structuredClone(state));
   await dashboardChoices(page, structuredClone(state), commands);
   await firstSetup(page, structuredClone(state));
@@ -2665,7 +3658,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await page.keyboard.press('Escape');
   await expect(badge).toHaveText('조회 결과');
   await expect(badge).toBeFocused();
-  assert.deepEqual(commands.slice(mark), []);
+  assert.deepEqual(commands.slice(mark), ['analytics.forecast']);
   await hold('accounts.refresh');
   await refresh.click();
   await reply({ results: state.accounts.map(({ id }) => ({ accountId: id, status: 'success' })) });
@@ -2806,6 +3799,25 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await expect(inspectFolder).toBeInViewport({ ratio: 1 });
   await expect(dialog.getByRole('alert').filter({ hasText: warning })).toBeInViewport({ ratio: 1 });
   await page.setViewportSize(initialViewport);
+  // One approval covers every folder replaced by the same restore and shows what stays unconnected.
+  const mismatch = '폴더의 로그인 계정이 원래 등록된 계정과 일치하지 않습니다. 기존 등록 기록을 보존했습니다.';
+  await hold('account.reconnect.preview');
+  await inspectFolder.press('Enter');
+  await reply({ directory: owner.directory, identity: owner.name, revision, terminal: true,
+    shared: [{ directory: '/Users/test/.swapdesk/workspaces/codex', conversations: 12, missing: 2 }],
+    accounts: [{ name: names[0] }, { name: names[1], error: mismatch }] });
+  await expect(dialog).toContainText('기록된 대화 12개 중 2개가 이 폴더에 없습니다');
+  await expect(dialog.getByRole('listitem').filter({ hasText: names[1] })).toContainText(mismatch);
+  await expect(reconnect).toBeDisabled();
+  await dialog.getByRole('checkbox', { name: '복원한 폴더의 출처와 내용을 확인했습니다.' }).check();
+  await hold('account.reconnect.apply');
+  await reconnect.press('Enter');
+  await hold('snapshot');
+  const approved = await page.evaluate(() => window.replyToAction(null, { code: 'failed', retryable: true, message: '폴더나 등록 정보가 변경됐습니다. 다시 확인하세요.' }));
+  assert.deepEqual(approved, { type: 'account.reconnect.apply', id: owner.id, revision, acceptBackup: true });
+  await page.waitForFunction(() => !!window.replyToAction);
+  await reply();
+  await expect(reconnect).toHaveCount(0);
   await page.keyboard.press('Escape');
   await button(automation, '확인 필요 1').click();
   await expect(automation.locator('.automation-row')).toHaveCount(1);
@@ -3221,24 +4233,27 @@ async function reviewedArchive(page, state) {
   await button(page, '작업').click();
 }
 
-async function reviewedRemoval({ page, snapshot, commands }) {
+async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
+  await invoke({ type: 'folder.account.set', id: (await snapshot()).accounts[0].id, cwd: root });
   const state = await snapshot();
   const { publish } = rendererActions(page, state);
   const [profile] = state.accounts;
   const dialog = page.getByRole('dialog');
-  const review = async () => {
+  const webProfile = join(root, '.swapdesk/browser-profiles', profile.id);
+  const review = async (...kept) => {
     await page.keyboard.press('Meta+k');
     const search = dialog.getByRole('combobox');
     await search.fill(profile.name);
     await search.press('Enter');
     await button(dialog, '목록에서 제거').click();
     const impactCode = dialog.locator('.removal-impact code');
-    await expect(impactCode).toHaveText(`~/${basename(profile.directory)}`);
-    await expect(impactCode).toHaveAttribute('title', profile.directory);
+    await expect(impactCode).toHaveText(kept.map(path => path.replace(root, '~')));
+    assert.deepEqual(await impactCode.evaluateAll(nodes => nodes.map(node => node.title)), kept);
     await expect(button(dialog, '취소')).toBeFocused();
   };
   await publish();
-  await review();
+  await review(profile.directory);
+  await expect(dialog.locator('.removal-impact')).toContainText('폴더 기본 계정 지정 1개');
   const changed = structuredClone(state);
   changed.sessions.find(s => s.accountId === profile.id && s.kind === 'work').id = randomUUID();
   await publish(changed);
@@ -3246,17 +4261,69 @@ async function reviewedRemoval({ page, snapshot, commands }) {
   await expect(page.getByText(/계정이나 함께 지워질 기록이 바뀌어/)).toBeVisible();
   assert.ok(!commands.includes('account.remove'));
   await publish();
-  await review();
-  await button(dialog, '확인').click();
+  mkdirSync(webProfile, { recursive: true });
+  const running = structuredClone(state), work = running.sessions.find(s => s.accountId === profile.id && s.kind === 'work');
+  work.state = 'idle';
+  await publish(running);
+  await review(profile.directory, webProfile);
+  await expect(button(dialog, '목록에서 제거')).toBeDisabled();
+  await button(dialog, `${work.name} 작업 열기`).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('main')).toContainText('작업 세션');
+  const applied = structuredClone(state), spare = { ...structuredClone(profile), id: randomUUID(), name: 'Spare' };
+  applied.accounts.push(spare);
+  applied.active = { [profile.provider]: profile.id };
+  applied.terminalIntegration = { ...applied.terminalIntegration, installed: true, routing: 'managed', routingByProvider: { claude: 'managed', codex: 'managed' } };
+  await publish(applied);
+  await review(profile.directory, webProfile);
+  const next = dialog.getByRole('combobox', { name: '제거한 뒤 사용할 계정' });
+  await expect(next).toHaveValue('');
+  await expect(dialog).toContainText('기본 CLI와 그 로그인으로 실행됩니다');
+  await next.selectOption(spare.id);
+  await expect(dialog).toContainText('선택한 계정을 적용합니다');
+  await button(dialog, '취소').click();
+  await publish();
+  await review(profile.directory, webProfile);
+  await button(dialog, '목록에서 제거').click();
   await expect(dialog).toHaveCount(0);
   assert.equal(commands.filter(type => type === 'account.remove').length, 1);
   const after = await snapshot();
   assert.deepEqual(after.accounts, []);
   assert.deepEqual(after.sessions, []);
-  assert.ok(existsSync(profile.directory));
+  assert.deepEqual(after.folderAccounts, []);
+  assert.ok(existsSync(profile.directory) && existsSync(webProfile));
+  // Leave the published fixture for the saved state.
+  await page.reload();
+  await expect(page.locator('nav')).toBeVisible();
+  await page.keyboard.press('Meta+7');
+  await expect(page.locator('.activity-row').filter({ hasText: '계정을 목록에서 제거했습니다.' })).toContainText(`${profile.name} · 제거된 계정 (`);
+
+  // The same name asks which folder is meant, and nothing is registered before the answer.
+  const added = () => commands.filter(type => type === 'account.add').length, before = added();
+  const left = profile.directory.replace(root, '~'), shown = dialog.locator('.folder-preview');
+  await page.keyboard.press('Meta+2');
+  await button(page.locator('header'), '계정 추가').click();
+  await button(dialog, profile.provider === 'codex' ? 'Codex' : 'Claude Code').click();
+  await label(dialog, '계정 이름').fill(profile.slug);
+  const folder = label(dialog, '로그인 폴더');
+  await expect(folder).toHaveValue('');
+  await button(dialog, '계정 등록').click();
+  await expect(dialog.getByRole('alert')).toHaveText('남아 있는 폴더를 다시 연결할지, 새 폴더를 만들지 선택하세요.');
+  await expect(folder).toBeFocused();
+  assert.equal(added(), before);
+  await folder.selectOption('new');
+  await expect(shown).toHaveText(`생성할 폴더${left}-2`);
+  await folder.selectOption(profile.id);
+  await expect(shown).toHaveText(`연결할 폴더${left}`);
+  await expect(dialog.getByRole('status')).toHaveText(`로그인된 계정: ${profile.email}. 이 계정이 맞으면 등록하세요.`);
+  await button(dialog, '계정 등록').click();
+  await expect(dialog).toHaveCount(0);
+  const { accounts } = await snapshot();
+  assert.deepEqual(accounts.map(account => [account.id, account.directory, account.email, account.auth]), [[profile.id, profile.directory, profile.email, 'connected']]);
+  assert.ok(!existsSync(`${profile.directory}-2`));
 }
 
-async function concurrentTerminals({ page, root, invoke, detachControllerEvents }) {
+async function concurrentTerminals({ page, root, invoke, commands, detachControllerEvents }) {
   const account = await invoke({ type: 'account.add', provider: 'codex', name: 'Terminals' });
   assert.equal(account.directory, join(root, '.codex-terminals'));
   writeFileSync(join(account.directory, '.fixture-auth.json'), '{}');
@@ -3265,7 +4332,7 @@ async function concurrentTerminals({ page, root, invoke, detachControllerEvents 
   for (let index = 0; index < 5; index++) {
     const session = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Headless terminal ' + index });
     const buffer = () => invoke({ type: 'session.buffer', id: session.id });
-    await expect.poll(async () => (await buffer()).data, wait).toContain('\x1b]0;Ready\x07');
+    await expect.poll(async () => (await buffer()).data, wait).toMatch(/\x1b\]0;Ready[^\x07]*\x07/);
     const text = Array.from({ length: 26 }, (_, n) => `[${index}-${n}한😀]`).join('');
     tasks.push({ session, buffer, before: await buffer(), text });
   }
@@ -3322,6 +4389,19 @@ async function concurrentTerminals({ page, root, invoke, detachControllerEvents 
   }
   await expect(page.locator('.terminal-panel .xterm')).toHaveCount(4);
   assert.equal(await resizeListeners(), retainedListeners, 'Replacing a retained terminal leaked a window resize listener');
+
+  // The CLI set its modes once, before the output that is still retained.
+  writeFileSync(join(account.directory, '.fixture-session-mode'), 'terminal-modes');
+  const long = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Long output' });
+  await expect.poll(async () => (await invoke({ type: 'session.buffer', id: long.id })).data, wait).toContain('MODES SET');
+  const longItem = page.locator('.session-item').filter({ hasText: long.name });
+  await longItem.click();
+  await expect(panel.locator('.xterm-rows')).toContainText('MODES SET');
+  await expect(panel.locator('.xterm')).toHaveClass(/enable-mouse-events/);
+  const reports = commands.filter(type => type === 'session.focus-report').length;
+  await panel.locator('.xterm-helper-textarea').focus();
+  await expect.poll(() => commands.filter(type => type === 'session.focus-report').length).toBe(reports + 1);
+  await expect(panel.locator('.xterm-cursor')).toHaveCount(0);
 
   // Only the middle query has already been answered when this terminal opens.
   writeFileSync(join(account.directory, '.fixture-session-mode'), 'terminal-queries');
@@ -3422,11 +4502,19 @@ async function concurrentTerminals({ page, root, invoke, detachControllerEvents 
   await expect.poll(text).toMatch(/xAFTER-BURST$/);
   await expect(panel.locator('.terminal-error')).toHaveCount(0);
 
-  // A shorter reconnect snapshot clamps scrollTop. Send a new line after the
-  // browser has clamped the thumb but before it delivers the scroll event.
   const fullHeight = await height();
+  // Scroll to the top in the frame where new output moves the thumb.
+  await viewport.evaluate(element => new MutationObserver((_, observer) => { observer.disconnect(); element.scrollTop = 0; })
+    .observe(element, { attributes: true, subtree: true, attributeFilter: ['style'] }));
   await page.evaluate(event => window.dispatchRelayEvent({ ...event, sequence: event.sequence + 2, data: '\r\n'.repeat(80) }), packet);
   await expect.poll(height).toBeGreaterThan(fullHeight);
+  await expect.poll(text).toMatch(/^x+$/);
+  await expect(viewport).toHaveJSProperty('scrollTop', 0);
+  await viewport.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await expect.poll(text).toBe('');
+
+  // A shorter reconnect snapshot clamps scrollTop. Send a new line after the
+  // browser has clamped the thumb but before it delivers the scroll event.
   await hold('session.buffer');
   const gap = { ...packet, sequence: packet.sequence + 4 };
   await page.evaluate(event => window.dispatchRelayEvent({ ...event, data: 'x' }), gap);
@@ -3442,6 +4530,24 @@ async function concurrentTerminals({ page, root, invoke, detachControllerEvents 
   }, gap);
   assert.equal((await reply({ sequence: gap.sequence, generation: gap.generation, data: 'x'.repeat(160_000) })).id, session.id);
   await expect.poll(text).toMatch(/xAFTER-CLAMP$/);
+
+  // Each new line drops the oldest one from a full scrollback. Reading back must
+  // move by the wheel steps only, not by the lines that arrive meanwhile.
+  const moved = await viewport.evaluate(async (element, event) => {
+    const rows = element.closest('.xterm').querySelector('.xterm-rows'), frame = () => new Promise(requestAnimationFrame);
+    const settle = async () => { for (let i = 0; i < 20; i++) await frame(); };
+    const top = () => Number(/L(\d{5})/.exec(rows.textContent)?.[1]);
+    let line = 0;
+    const send = count => window.dispatchRelayEvent({ ...event, sequence: ++event.sequence,
+      data: Array.from({ length: count }, () => '\r\nL' + String(line++).padStart(5, '0')).join('') });
+    const wheel = lines => element.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true,
+      deltaY: lines * rows.firstElementChild.getBoundingClientRect().height }));
+    send(3400); await settle(); wheel(-600); await settle();
+    const before = top();
+    for (let i = 0; i < 10; i++) { send(20); await new Promise(done => setTimeout(done)); wheel(-3); await frame(); }
+    await settle(); return top() - before;
+  }, { ...gap, sequence: gap.sequence + 1 });
+  assert.equal(moved, -30);
   await expect(panel.locator('.terminal-error')).toHaveCount(0);
   await input.press('q');
   await expect.poll(echo).toBe(prefix + draft + 'v한글x' + history + 'q');
@@ -3456,6 +4562,34 @@ async function concurrentTerminals({ page, root, invoke, detachControllerEvents 
   await expect(panel.locator('.xterm-rows')).toContainText('TEST TERMINAL');
   await expect(input).toBeFocused();
   assert.equal((await tasks[0].buffer()).generation, tasks[0].before.generation);
+
+  // A CLI starts with an estimated size. Report the real one even when it equals xterm's default.
+  const fitted = () => panel.locator('.xterm-screen').evaluate(screen => {
+    const measure = screen.parentElement.querySelector('.xterm-char-measure-element'), { width, height } = screen.getBoundingClientRect();
+    const rows = screen.querySelector('.xterm-rows').children.length, cell = measure.getBoundingClientRect().width / measure.textContent.length;
+    return { cols: Math.round(width / cell), rows, cell, line: height / rows };
+  });
+  const isDefault = ({ cols, rows }) => cols === 80 && rows === 24;
+  await expect.poll(async () => {
+    const { cols, rows, cell, line } = await fitted(), { width, height } = page.viewportSize();
+    if (isDefault({ cols, rows })) return true;
+    await page.setViewportSize({ width: Math.round(width + (80 - cols) * cell), height: Math.round(height + (24 - rows) * line) });
+    return false;
+  }, wait).toBe(true);
+  const estimated = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Default size', cols: 71, rows: 20 });
+  await expect.poll(async () => (await invoke({ type: 'session.buffer', id: estimated.id })).data, wait).toContain('\x1b]0;Ready');
+  await rendererActions(page, await invoke({ type: 'snapshot' })).publish();
+  await page.evaluate(() => {
+    const host = window.invokeController;
+    window.reportedSizes = [];
+    window.invokeController = (channel, command, ...rest) => {
+      if (command?.type === 'session.resize') window.reportedSizes.push(command);
+      return host(channel, command, ...rest);
+    };
+  });
+  await pick({ session: estimated });
+  assert.ok(isDefault(await fitted()));
+  await expect.poll(() => page.evaluate(() => window.reportedSizes)).toEqual([{ type: 'session.resize', id: estimated.id, cols: 80, rows: 24 }]);
 }
 
 async function storageFirstLoad({ page, commands }) {
@@ -3499,6 +4633,8 @@ await withHeadlessUI(async ui => {
   await resumeAndStop(ui, id);
   await removeRecentProject(ui);
   await pendingResetDestination(ui);
+  await ui.page.reload();
+  await failedAssets(ui.page, await ui.snapshot());
   await ui.page.reload();
   await expect(ui.page.locator('html[lang=ko] .dashboard-accounts:lang(ko)')).toBeVisible();
   await expect(ui.page.locator('.notification-trigger')).toHaveAccessibleName(/^알림/);

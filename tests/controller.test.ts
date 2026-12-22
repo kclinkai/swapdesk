@@ -1,9 +1,10 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, symlinkSync, fsyncSync, fstatSync, unlinkSync, readdirSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { existsSync, statSync, writeFileSync, readFileSync, mkdirSync, renameSync, rmSync, symlinkSync, fsyncSync, fstatSync, unlinkSync, readdirSync, realpathSync, chmodSync } from 'node:fs';
+import { basename, dirname, join, relative, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
+import { UsageLedger } from '../electron/usage-ledger';
 import { Controller, commandSchema, findChromiumBrowser, type Host } from '../electron/controller';
 import { ReadonlyStatus } from '../electron/readonly-status';
 import { safeError } from '../electron/runtime';
@@ -12,10 +13,10 @@ import { directoryIdentity } from '../electron/file-publication';
 import { operationError } from '../electron/operation-error';
 import { localizeMessage } from '../shared/localization';
 import { Store } from '../electron/store';
-import { account, readStoredState, temporary, fixtureClaudeCredentialReader, removeAccount } from './helpers';
-import type { Account, ManagedSession, Provider, Snapshot } from '../shared/types';
-import { unwrapCommandResult } from '../shared/response-schema';
-import { scheduleExpectation } from '../shared/schedule-change';
+import { account, claudeLimit, readStoredState, temporary, removeAccount } from './helpers';
+import type { Account, ManagedSession, Provider, Snapshot, SwitchOperation, SwitchPreview, WorkspaceInspection } from '../shared/types';
+import { unwrapCommandResult, validateSnapshot } from '../shared/response-schema';
+import { firstSchedule, scheduleExpectation } from '../shared/schedule-change';
 import { accountRemovalRecords, prepareAccountRemoval } from '../shared/account-removal';
 import { usageStatus, visibleUsageWindows } from '../shared/usage-status';
 import { ProviderReadUnavailableError } from '../electron/providers';
@@ -363,10 +364,11 @@ test('Codex login completion shares account readback and preserves a separate us
 test('settings preserve shared skill application failure until its readback confirms recovery', async t => {
   let c!: Controller; t.after(() => c.shutdown());
   const root = temporary(t); c = new Controller(root, join(root, '.swapdesk'), host, () => {});
+  const accounts = ['Work', 'Home'].map(name => account(root, { name })); c.store.commit({ accounts });
   let recovered = false; t.mock.method(c.sharedSkills, 'sync', () => {});
-  t.mock.method(c.sharedSkills, 'refreshStatus', async () => recovered ? [] : [{ accountId: randomUUID(), status: 'conflict', error: 'preserved skill conflict' }]);
+  t.mock.method(c.sharedSkills, 'refreshStatus', async () => recovered ? [] : ['Work', 'Home'].map(name => ({ accountId: accounts.find(a => a.name === name)!.id, status: 'conflict' as const, error: 'preserved skill conflict' })));
   const failed = await c.invoke({ type: 'settings.update', settings: { sharedSkills: true } }) as Snapshot;
-  assert.deepEqual(failed.settingsApplication?.pending, { sharedSkills: true }); assert.match(failed.settingsApplication!.error!, /preserved skill conflict/);
+  assert.deepEqual(failed.settingsApplication?.pending, { sharedSkills: true }); assert.match(failed.settingsApplication!.error!, /이유를 확인하세요\. 계정: Work · Home$/);
   assert.deepEqual(readStoredState(c.dataDirectory).settingsApplication, failed.settingsApplication);
   recovered = true; const result = await c.invoke({ type: 'settings.update', settings: {}, expected: { sharedSkills: true } }) as Snapshot;
   assert.equal(result.settingsApplication, undefined); assert.equal(readStoredState(c.dataDirectory).settingsApplication, undefined);
@@ -494,7 +496,10 @@ for (const boundary of ['before', 'during'] as const) test(`work identity change
   t.mock.method(c.sessions, 'restart', async () => { dispatches++; throw new Error('must not restart'); });
   await assert.rejects(c.invoke({ type: 'session.start', id: a.id, cwd: root, name: 'Identity check' }), /로그인 계정이 다릅니다/);
   const session: ManagedSession = { id: randomUUID(), accountId: a.id, provider: a.provider, kind: 'work', name: 'Stopped work', cwd: root, nativeId: null, transcript: null, state: 'stopped', startedAt: Date.now() };
-  c.store.commit({ sessions: [session] }); current = boundary === 'before' ? 'other-B' : 'registered-A';
+  c.store.commit({ sessions: [session] });
+  // The refusal is kept on the account until a later check confirms the registered login again.
+  assert.equal(a.auth, 'error'); current = 'registered-A'; await c.refresh(a); assert.equal(a.auth, 'connected');
+  current = boundary === 'before' ? 'other-B' : 'registered-A';
   await assert.rejects(c.invoke({ type: 'session.restart', id: session.id }), /로그인 계정이 다릅니다/);
   assert.equal(dispatches, 0); assert.equal(preparations, boundary === 'before' ? 0 : 2);
   assert.equal(a.identity, 'registered-A'); assert.equal(readStoredState(c.dataDirectory).accounts[0].identity, 'registered-A');
@@ -805,7 +810,7 @@ test('CLI path application retries both paths if the shared result cannot be pub
   assert.equal(readStoredState(data).settingsApplication, undefined);
 });
 
-test('app-only settings publish once with their notification changes and preserve earlier pending work', async t => {
+test('app-only settings publish once and preserve earlier pending work', async t => {
   let c!: Controller; t.after(() => c.shutdown());
   const home = temporary(t), directory = join(home, '.swapdesk'), states: Snapshot[] = [];
   const applied: Snapshot['settingsApplication'][] = [];
@@ -814,10 +819,10 @@ test('app-only settings publish once with their notification changes and preserv
   } }, event => { if (event.type === 'state') states.push(event.snapshot); });
   const a = account(home, { provider: 'claude' });
   a.usage.error = 'usage unavailable';
-  c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, claudeUsageEnabled: true } });
+  c.store.commit({ accounts: [a] });
   assert.equal(c.store.state.notifications?.length, 1);
   const writes = t.mock.method(storageIO(c.store), 'renameSync');
-  const settings = { language: 'ko', closeToTray: false, terminalScreenReaderMode: 'on', unifiedStatusline: false, accountBanner: false, claudeUsageEnabled: false };
+  const settings = { language: 'ko', closeToTray: false, terminalScreenReaderMode: 'on', unifiedStatusline: false, accountBanner: false };
   const result = await c.invoke({ type: 'settings.update', settings, expected: { language: 'en' } }) as Snapshot;
   await nextTurn();
   assert.equal(writes.mock.callCount(), 1);
@@ -825,7 +830,6 @@ test('app-only settings publish once with their notification changes and preserv
   assert.equal(states.at(-1)?.settings.language, 'ko');
   const saved = readStoredState(directory);
   assert.deepEqual(saved.settings, result.settings);
-  assert.deepEqual(saved.notifications, []);
   assert.equal(saved.settingsApplication, undefined);
   await assert.rejects(c.invoke({ type: 'settings.update', settings: { language: 'en' }, expected: { language: 'en' } }), /설정이 다른 창/);
   assert.equal(writes.mock.callCount(), 1);
@@ -867,6 +871,31 @@ test('settings save precedes setup and returns durable pending application after
   controllers.push(restarted);
   await restarted.init(); assert.equal(successfulCalls, 1); assert.equal(restarted.snapshot().settingsApplication, undefined);
   assert.equal(readStoredState(restarted.store.directory).settingsApplication, undefined);
+});
+
+test('launch at login stays pending until macOS reports the registration', async t => {
+  const root = temporary(t, () => c.shutdown()); let status = 'requires-approval';
+  const c = new Controller(root, join(root, '.swapdesk'), { ...host, launchAtLoginStatus: () => status }, () => {});
+  const update = async (settings: Partial<Snapshot['settings']>) => (await c.invoke({ type: 'settings.update', settings }) as Snapshot).settingsApplication;
+  let application = await update({ launchAtLogin: true });
+  assert.deepEqual(application?.pending, { launchAtLogin: true });
+  assert.match(application!.error!, /로그인 항목에서 SwapDesk를 허용/);
+  status = 'not-found'; application = await update({});
+  assert.match(application!.error!, /macOS에 반영하지 못했습니다/);
+  status = 'enabled'; assert.equal(await update({}), undefined);
+  application = await update({ launchAtLogin: false });
+  assert.deepEqual(application?.pending, { launchAtLogin: false });
+  status = 'not-registered'; assert.equal(await update({}), undefined);
+});
+
+test('a shell profile that cannot be read is reported and does not hold app updates', async t => {
+  const root = temporary(t, () => c.shutdown()), c = new Controller(root, join(root, '.swapdesk'), host, () => {});
+  symlinkSync(join(root, '.zshrc'), join(root, '.zshrc'));
+  await c.terminalIntegration.refreshStatus();
+  const { terminalIntegration } = c.snapshot();
+  assert.equal(terminalIntegration.checking, undefined);
+  assert.match(terminalIntegration.error!, /ELOOP.*\.zshrc/);
+  assert.deepEqual(c.updateBlockers(), []);
 });
 
 function accountWithResetCredit(root: string) {
@@ -1164,12 +1193,9 @@ for (const provider of ['codex', 'claude'] as const) test(`raw ${provider} quota
   if (provider === 'codex') writeFileSync(join(a.directory, '.fixture-auth.json'), '{}');
   else {
     writeFileSync(join(a.directory, '.fixture-auth.json'), JSON.stringify({ email: 'owned@example.test', accountUuid: 'owned-claude', subscriptionType: 'max' }));
-    writeFileSync(join(a.directory, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-owned-token', expiresAt: Date.now() + 60000 } }));
-    c.store.state.settings.claudeUsageEnabled = true;
-    Object.assign(c.providers, { claudeCredentialReader: fixtureClaudeCredentialReader });
-    t.mock.method(c.providers, 'usageFetch', async () => new Response(JSON.stringify({ five_hour: { utilization: '100', resets_at: '0' } }), { status: 200 }));
+    writeFileSync(join(a.directory, '.fixture-usage.json'), JSON.stringify({ limits: [{ kind: 'session', percent: '100', resets_at: '0' }] }));
   }
-  a.usage = { ...blankUsage(), source: provider === 'codex' ? 'codex' : 'claude-oauth', updatedAt: 12345, resetCount: provider === 'codex' ? 2 : null,
+  a.usage = { ...blankUsage(), source: provider === 'codex' ? 'codex' : 'claude', updatedAt: 12345, resetCount: provider === 'codex' ? 2 : null,
     windows: [{ key: provider === 'codex' ? 'codex:secondary:10080' : 'five_hour', label: 'Owned exhausted limit', usedPercent: 100, resetsAt: Date.now() + 60000 }],
     credits: provider === 'codex' ? [{ id: 'owned-credit', title: 'Owned credit', expiresAt: null, source: 'server', status: 'available' }] : [] };
   c.store.state.accounts.push(a); c.store.save();
@@ -1301,31 +1327,64 @@ for (const publication of ['not-published', 'published-verified', 'publication-u
   }
   if (publication !== 'publication-unknown') await c.invoke({ type: 'account.update', id: a.id, name: 'Still writable' });
 });
-test('Claude credential failure invalidates obsolete cooldown only after durable error publication', async t => {
+test('the forecast of a limit comes from the saved reads of that account', async t => {
+  const { root, c } = temporaryController(t), a = account(root), other = account(root), HOUR = 3_600_000, now = Date.now(), resetsAt = now + 2 * HOUR;
+  c.store.state.accounts.push(a, other); c.store.save();
+  await c.analytics.prepareLedger('initialize');
+  const ledger = new UsageLedger(c.dataDirectory), read = (accountId: string, at: number, usedPercent: number) => ({ id: randomUUID(), value: { accountId, accountName: 'A', provider: 'claude' as const, at, status: 'ready' as const,
+    windows: [{ key: 'five_hour', label: '5시간', usedPercent, resetsAt }] } });
+  try { ledger.writeSamples([read(a.id, now - HOUR, 20), read(other.id, now - HOUR, 0), read(a.id, now, 60), read(other.id, now, 0)]); } finally { ledger.close(); }
+  assert.deepEqual(await c.invoke({ type: 'analytics.forecast', id: a.id }), [{ key: 'five_hour', basis: HOUR, fullAt: now + HOUR }]);
+  assert.deepEqual(await c.invoke({ type: 'analytics.forecast', id: other.id }), []);
+});
+
+test('a running Claude work updates the limits of its account between two reads', async t => {
+  const { root, c } = temporaryController(t), a = account(root), reset = Math.floor(Date.now() / 1000) + 3600;
+  c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs');
+  writeFileSync(join(a.directory, '.fixture-auth.json'), '{}');
+  const fable = { key: 'seven_day_fable', label: 'Fable', usedPercent: 71, resetsAt: reset * 1000 }, updatedAt = Date.now() - 1000;
+  a.usage = { ...blankUsage(), source: 'claude', updatedAt, windows: [{ key: 'five_hour', label: '5시간', usedPercent: 40, resetsAt: reset * 1000 }, fable] };
+  c.store.state.accounts.push(a); c.store.save();
+  a.email = a.identity = (await c.providers.identity(a)).identity; c.store.save();
+  a.organization = { id: 'org-a', name: 'Team' }; c.store.save();
+  const work = await c.invoke({ type: 'session.start', id: a.id, cwd: root, name: 'Limits' }) as ManagedSession;
+  const used = () => a.usage.windows.find(window => window.key === 'five_hour')?.usedPercent;
+  const answer = async (used_percentage: number, settled: () => boolean) => {
+    writeFileSync(join(a.directory, '.fixture-rate-limits.json'), JSON.stringify({ five_hour: { used_percentage, resets_at: reset } }));
+    c.sessions.terminals.get(work.id)!.write('hello\r');
+    for (const end = performance.now() + 10000; !settled() && performance.now() < end;) { await c.pollSessions(); await delay(50); }
+  };
+  await answer(52, () => used() === 52);
+  assert.equal(used(), 52); assert.equal(a.usage.updatedAt, updatedAt); assert.deepEqual(a.usage.windows.find(window => window.key === fable.key), fable);
+  assert.deepEqual(readStoredState(c.store.directory).accounts[0].usage.windows, a.usage.windows);
+  const replies = () => c.sessions.buffer(work.id).data.split('test reply').length - 1;
+  // The process keeps the login it started with.
+  const login = a.identity; a.identity = 'someone-else@example.test'; const before = replies();
+  await answer(77, () => replies() > before); await delay(300); await c.pollSessions(); assert.equal(used(), 52);
+  a.identity = login; await answer(80, () => used() === 80); assert.equal(used(), 80);
+  a.organization = { id: 'org-b', name: 'Personal' }; const other = replies();
+  await answer(85, () => replies() > other); await delay(300); await c.pollSessions(); assert.equal(used(), 80, 'another organization with the same email');
+});
+test('a failed Claude check keeps the previous limits and its reason only after durable error publication', async t => {
   t.after(async () => { await c.analytics.close(); await c.providers.scope.shutdown(); c.devices.close(); });
   const root = temporary(t), c = new Controller(root, join(root, '.swapdesk'), host, () => {}), a = account(root);
-  c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs'); c.store.state.settings.claudeUsageEnabled = true;
+  c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs');
   writeFileSync(join(a.directory, '.fixture-auth.json'), '{}');
-  Object.assign(c.providers, { claudeCredentialReader: fixtureClaudeCredentialReader });
-  const credential = join(a.directory, '.credentials.json'); writeFileSync(credential, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-owned-token', expiresAt: Date.now() + 60000 } }));
-  c.store.state.accounts.push(a); c.store.save(); let requests = 0;
-  t.mock.method(c.providers, 'usageFetch', async () => { requests++; return new Response(JSON.stringify({ five_hour: { utilization: 12, resets_at: null } })); });
-  await c.invoke({ type: 'account.refresh', id: a.id });
-  Object.assign(a.usage, { error: 'HTTP 429', retryAt: Date.now() + 60000, rateLimitCount: 2, rateLimitTokenExpiresAt: Date.now() - 10000 }); c.store.save();
-  writeFileSync(credential, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-owned-token', expiresAt: Date.now() - 1 } }));
+  c.store.state.accounts.push(a); c.store.save();
+  await c.invoke({ type: 'account.refresh', id: a.id }); assert.equal(a.usage.error, undefined);
+  writeFileSync(join(a.directory, '.fixture-usage.json'), 'null');
   const before = structuredClone(a.usage), bytes = readFileSync(c.store.file), read = c.providers.usage.bind(c.providers), io = storageIO(c.store); let failed = false;
   c.providers.usage = async current => {
     try { return await read(current); }
     catch (error) {
-      io.fsyncSync = fd => { if (!failed && fstatSync(fd).isFile()) { failed = true; throw new Error('controlled auth error publication failure'); } fsyncSync(fd); };
+      io.fsyncSync = fd => { if (!failed && fstatSync(fd).isFile()) { failed = true; throw new Error('controlled error publication failure'); } fsyncSync(fd); };
       throw error;
     }
   };
-  await assert.rejects(c.invoke({ type: 'account.refresh', id: a.id }), /controlled auth/);
-  assert.deepEqual(a.usage, before); assert.deepEqual(readFileSync(c.store.file), bytes); assert.equal(requests, 1);
+  await assert.rejects(c.invoke({ type: 'account.refresh', id: a.id }), /controlled error/);
+  assert.deepEqual(a.usage, before); assert.deepEqual(readFileSync(c.store.file), bytes);
   c.providers.usage = read; await c.invoke({ type: 'account.refresh', id: a.id });
-  assert.equal(a.usage.retryAt, undefined); assert.equal(a.usage.rateLimitCount, undefined); assert.equal(a.usage.rateLimitTokenExpiresAt, undefined);
-  assert.match(a.usage.error!, /Claude 인증/); assert.equal(requests, 1); assert.deepEqual(a.usage.windows, before.windows);
+  assert.match(a.usage.error!, /사용 한도를 알려 주지 않았습니다/); assert.deepEqual({ ...a.usage, error: undefined }, { ...before, error: undefined });
   assert.deepEqual(readStoredState(c.store.directory).accounts[0].usage, a.usage);
 });
 for (const publication of ['not-published', 'published-verified', 'publication-unknown'] as const) test(`public identity ${publication} rejects storage failures before reading usage`, async t => {
@@ -1363,7 +1422,6 @@ test('an old detail-form schedule request cannot reactivate an ambiguous send', 
   const root = temporary(t), c = new Controller(root, join(root, '.swapdesk'), host, () => {}), a = account(root);
   c.store.state.accounts.push(a);
   a.usage.windows = [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: Date.now() - 1000 }];
-  c.store.state.settings.claudeUsageEnabled = true;
   const oldForm = { enabled: a.schedule.enabled, model: a.schedule.model };
   let sends = 0;
   c.scheduler.driver.refresh = async () => {};
@@ -1383,6 +1441,32 @@ test('an old detail-form schedule request cannot reactivate an ambiguous send', 
   await assert.rejects(c.invoke({ type: 'schedule.update', id: a.id, expected, enabled: true }), /이전 전송/);
   assert.equal(sends, 1); assert.deepEqual(a.schedule, stopped);
   assert.equal(readStoredState(c.store.directory).accounts[0].name, 'Renamed');
+});
+
+for (const type of ['schedule.update', 'account.update'] as const) test(`${type} remembers that an automatic start has been on`, async t => {
+  const { root, data, c } = temporaryController(t), [a, other] = [account(root), account(root)];
+  for (const item of [a, other]) Object.assign(item.schedule, { enabled: false, state: 'off', nextRunAt: null });
+  c.store.commit({ accounts: [a, other] });
+  const change = (target: Account, fields: { enabled?: boolean; model?: string }) => {
+    const schedule = { expected: scheduleExpectation(c.account(target.id).schedule), ...fields };
+    return c.invoke(type === 'account.update' ? { type, id: target.id, schedule } : { type, id: target.id, ...schedule });
+  };
+  await change(a, { model: 'sonnet' });
+  assert.equal(firstSchedule(readStoredState(data)), true);
+  await change(a, { enabled: true });
+  await change(a, { enabled: false });
+  assert.equal(firstSchedule(await c.invoke({ type: 'snapshot' }) as Snapshot), false);
+  assert.equal(firstSchedule(new Store(data).state), false);
+
+  // An earlier version saved only the schedules themselves.
+  const { scheduleUsed, ...earlier } = readStoredState(data);
+  assert.equal(scheduleUsed, true);
+  earlier.accounts[0].schedule.enabled = true;
+  c.store.commit({ accounts: earlier.accounts, scheduleUsed: undefined });
+  assert.ok(!('scheduleUsed' in readStoredState(data)));
+  assert.equal(firstSchedule(c.store.state), false);
+  await change(a, { enabled: false });
+  assert.equal(firstSchedule(c.store.state), false);
 });
 
 test('account metadata and schedule changes commit together only against the expected schedule', async t => {
@@ -1414,7 +1498,6 @@ test('usage readback releases an unknown quota wait without reviving an uncertai
   const root = temporary(t), c = new Controller(root, join(root, '.swapdesk'), host, () => {}), a = account(root);
   c.store.state.accounts.push(a); a.schedule.state = 'waiting'; a.schedule.nextRunAt = null;
   a.usage.windows = [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: Date.now() - 1000 }, { key: 'seven_day', label: '', usedPercent: 100, resetsAt: null }];
-  c.store.state.settings.claudeUsageEnabled = true;
   c.providers.identity = async () => ({ connected: true, subscription: true, email: null, identity: 'verified-id', plan: 'max' });
   c.providers.usage = async () => structuredClone(a.usage);
   await c.invoke({ type: 'account.refresh', id: a.id }); assert.equal(a.schedule.state, 'waiting');
@@ -1505,6 +1588,104 @@ test('terminal input frames are delivered only to the PTY that accepted the past
   assert.deepEqual(messages(), [original, 'fresh input']);
 });
 
+test('a start or reconnect refused by a login change shows that change on the account', async t => {
+  const { c, root } = temporaryController(t);
+  const cli = resolve('tests/fixtures/fake-cli.mjs');
+  for (const provider of ['claude', 'codex'] as const) {
+    const a = account(root, { provider, identity: 'registered', email: 'registered@example.test', name: provider });
+    const session: ManagedSession = { id: randomUUID(), accountId: a.id, provider, kind: 'work', name: '새 작업', cwd: root, nativeId: null, transcript: null, state: 'stopped', startedAt: Date.now() };
+    c.store.commit({ accounts: [...c.store.state.accounts, a], sessions: [...c.store.state.sessions, session], settings: { ...c.store.state.settings, [`${provider}Path`]: cli } });
+    const saved = () => readStoredState(c.dataDirectory).accounts.find(item => item.id === a.id)!;
+    for (const attempt of [
+      () => c.invoke({ type: 'session.start', id: a.id, cwd: root, name: 'Refused' }),
+      () => c.invoke({ type: 'session.restart', id: session.id }),
+    ]) {
+      signInFixture(a);
+      await c.refresh(a);
+      assert.equal(a.auth, 'connected');
+      // An unanswered check is not a logout.
+      const answer = join(a.directory, provider === 'codex' ? '.fixture-rpc-errors.json' : '.fixture-identity-response.json'), before = saved();
+      const logged = c.store.state.activities.length, titles = () => c.store.state.activities.slice(0, c.store.state.activities.length - logged).map(event => event.title).reverse();
+      const previous = existsSync(answer) ? readFileSync(answer) : undefined;
+      writeFileSync(answer, JSON.stringify(provider === 'codex' ? { 'account/read': { code: 503, message: 'unavailable' } } : { code: 1, stdout: 'network error' }));
+      await assert.rejects(attempt(), /못했습니다/);
+      assert.deepEqual([a.auth, a.authError], ['connected', undefined]);
+      assert.deepEqual(saved(), before);
+      // The same refusal again adds no second record, even when the work was named in between.
+      const work = c.sessions.get(session.id);
+      c.store.commitSession(work, { ...work, name: 'Keep this request out of activity', autoName: true });
+      await assert.rejects(attempt(), /못했습니다/);
+      assert.deepEqual(titles(), ['작업을 시작하지 못했습니다.']);
+      if (previous) writeFileSync(answer, previous); else unlinkSync(answer);
+      // Another login is not the registered account, but nobody signed out.
+      const { identity, email } = a;
+      signInFixture({ ...a, identity: 'other', email: 'other@example.test' });
+      await assert.rejects(attempt(), /registered@example\.test.*other@example\.test/);
+      assert.equal(a.auth, 'error'); assert.match(a.authError!, /registered@example\.test.*other@example\.test/);
+      assert.deepEqual([a.identity, a.email], [identity, email]);
+      signInFixture(a);
+      await c.refresh(a);
+      for (const file of ['.fixture-auth.json', '.fixture-account-response.json', '.fixture-identity-response.json']) if (existsSync(join(a.directory, file))) unlinkSync(join(a.directory, file));
+      await assert.rejects(attempt(), /로그인이 필요합니다/);
+      assert.deepEqual([a.auth, a.authError, a.usage.error], ['signed-out', '로그인이 필요합니다.', '로그인이 필요합니다.']);
+      assert.deepEqual([saved().auth, saved().identity, saved().email], ['signed-out', identity, email]);
+      await c.refresh(a).catch(() => {});
+      assert.deepEqual(titles(), ['작업을 시작하지 못했습니다.', '로그인 연결을 확인하지 못했습니다.', '작업을 시작하지 못했습니다.', '로그인이 풀렸습니다.', '작업을 시작하지 못했습니다.']);
+      assert.ok(c.store.state.activities.slice(0, 5).every(event => event.accountId === a.id));
+      assert.ok(['Refused', basename(root)].some(name => c.store.state.activities[0].detail!.startsWith(`${name}: 로그인이 필요합니다`)));
+      assert.doesNotMatch(JSON.stringify(c.store.state.activities), /Keep this request/);
+    }
+  }
+});
+
+test('comparing and settling a forked conversation leaves its text out of activity and saved files', async t => {
+  const { c, root, data } = temporaryController(t);
+  const [source, target] = ['Personal', 'Company'].map(name => account(root, { provider: 'claude', name })), cwd = join(root, 'shop');
+  mkdirSync(cwd); [source, target].forEach(signInFixture);
+  c.store.commit({ accounts: [source, target], settings: { ...c.store.state.settings, claudePath: resolve('tests/fixtures/fake-cli.mjs') } });
+  await c.refresh(source); await c.refresh(target);
+  const { id } = await c.invoke({ type: 'session.start', id: source.id, cwd, name: '새 작업' }) as ManagedSession;
+  const until = async (ready: () => boolean) => { for (const end = Date.now() + 20_000; !ready(); await delay(50)) { assert.ok(Date.now() < end, 'the work did not answer'); await c.sessions.poll(); } };
+  await until(() => /TEST TERMINAL/.test(c.sessions.buffers.get(id) ?? ''));
+  assert.ok(c.sessions.input(id, 'Keep this request out of activity\r'));
+  await until(() => c.sessions.get(id).autoName === true && c.sessions.get(id).state === 'idle');
+  assert.equal(c.sessions.get(id).name, 'Keep this request out of activity');
+  const shared = realpathSync(c.sessions.get(id).transcript!), path = relative(realpathSync(join(data, 'workspaces', 'claude')), shared), copy = join(target.directory, path);
+  const row = (type: string, content: string) => JSON.stringify({ type, timestamp: '2026-12-20T03:10:00.000Z', message: { role: type, content } }) + '\n';
+  mkdirSync(dirname(copy), { recursive: true });
+  writeFileSync(copy, readFileSync(shared, 'utf8').trimEnd().split('\n').slice(0, 1).join('\n') + '\n' + row('user', 'compared request') + row('assistant', 'compared reply'));
+
+  const inspect = () => c.invoke({ type: 'account.workspace.inspect', id: target.id }) as Promise<WorkspaceInspection>;
+  const choose = async () => { const { revision } = await inspect(); return c.invoke({ type: 'account.workspace.resolve', id: target.id, revision, selections: [{ path, use: 'original' }] }); };
+  assert.deepEqual((await inspect()).conflicts.map(({ copies }) => [copies?.original.request, copies?.original.reply]), [['compared request', 'compared reply']]);
+  await assert.rejects(choose(), /공통본을 쓰고 있습니다: shop\./);
+  assert.match(c.store.state.activities[0].detail!, /공통본을 쓰고 있습니다: shop\./);
+  await c.invoke({ type: 'session.stop', id });
+  await choose();
+  assert.deepEqual((await inspect()).conflicts, []);
+  assert.match(readFileSync(shared, 'utf8'), /compared reply/);
+  assert.doesNotMatch(JSON.stringify([c.store.state.activities, c.store.state.notifications]), /Keep this request|compared re/);
+  await c.shutdown();
+  // The shared conversations themselves are the only place for this text.
+  const files = readdirSync(data, { recursive: true, withFileTypes: true }).filter(entry => entry.isFile()).map(entry => join(entry.parentPath, entry.name)).filter(file => !relative(data, file).startsWith('workspaces'));
+  assert.ok(files.some(file => basename(file) === 'state.json'));
+  assert.deepEqual(files.filter(file => /compared re(?:quest|ply)/.test(readFileSync(file, 'utf8'))), []);
+});
+
+test('a refresh that finds a logout records it once', async t => {
+  const { c, root } = temporaryController(t);
+  const cli = resolve('tests/fixtures/fake-cli.mjs');
+  const accounts = (['claude', 'codex'] as const).map(provider => account(root, { provider, name: provider }));
+  c.store.commit({ accounts, settings: { ...c.store.state.settings, claudePath: cli, codexPath: cli } });
+  accounts.forEach(a => signInFixture(a));
+  await c.refreshAll();
+  assert.deepEqual(accounts.map(a => a.auth), ['connected', 'connected']);
+  for (const a of accounts) for (const file of ['.fixture-auth.json', '.fixture-account-response.json', '.fixture-identity-response.json']) if (existsSync(join(a.directory, file))) unlinkSync(join(a.directory, file));
+  await c.refreshAll(); await c.refreshAll();
+  assert.deepEqual(accounts.map(a => a.auth), ['signed-out', 'signed-out']);
+  assert.deepEqual(c.store.state.activities.filter(event => event.title === '로그인이 풀렸습니다.').map(event => event.accountId).sort(), accounts.map(a => a.id).sort());
+});
+
 test('a queued start or restart cannot follow an ordinary directory replacement during account verification', async t => {
   const { c, root, data } = temporaryController(t);
   const a = account(root, { provider: 'codex' }), cwd = join(root, 'project');
@@ -1553,6 +1734,143 @@ test('a queued start or restart cannot follow an ordinary directory replacement 
   assert.equal(saved.sessions[0].state, 'stopped');
 });
 
+for (const provider of ['claude', 'codex'] as const) test(`${provider} work whose project folder moved continues the same conversation in the folder the user chooses`, async t => {
+  const { c, root, data } = temporaryController(t);
+  const a = account(root, { provider }), project = join(root, 'project'), moved = join(root, 'renamed project');
+  mkdirSync(project); signInFixture(a);
+  c.store.state.settings[provider === 'claude' ? 'claudePath' : 'codexPath'] = resolve('tests/fixtures/fake-cli.mjs');
+  c.store.commit({ accounts: [a], active: { [provider]: a.id } });
+  if (provider === 'claude') {
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true }));
+    writeFileSync(join(a.directory, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: a.email } }));
+  }
+  const { id } = await c.invoke({ type: 'session.start', id: a.id, cwd: project, name: 'Moved' }) as ManagedSession;
+  const current = () => c.sessions.get(id), output = () => c.sessions.buffers.get(id) ?? '';
+  const waitFor = async (check: () => boolean) => {
+    const end = Date.now() + 15_000;
+    while (!check()) { assert.ok(Date.now() < end, 'Timed out waiting for the owned CLI'); await delay(25); await c.sessions.poll(); }
+  };
+  const says = (text: string) => () => !!current().transcript && readFileSync(current().transcript!, 'utf8').includes(text);
+  await waitFor(() => output().includes('TEST TERMINAL'));
+  c.sessions.input(id, 'before the move\r'); await waitFor(says('before the move'));
+  await c.invoke({ type: 'session.stop', id });
+  const { nativeId, transcript } = current(), original = readFileSync(transcript!), saved = () => readStoredState(data).sessions[0];
+
+  renameSync(project, moved);
+  const missing = { message: /기존 프로젝트 폴더/ };
+  await assert.rejects(c.invoke({ type: 'session.restart', id }), missing);
+  assert.match(saved().error!, missing.message, 'the work itself says what is missing, wherever it was reopened from');
+  assert.equal(saved().cwd, project);
+  await assert.rejects(c.invoke({ type: 'session.folder', sessionId: id }), missing);
+  await assert.rejects(c.invoke({ type: 'session.restart', id, cwd: join(root, 'nowhere') }), /존재하는 프로젝트 폴더/);
+  assert.equal(saved().cwd, project);
+  assert.deepEqual(readFileSync(transcript!), original);
+
+  await c.invoke({ type: 'session.restart', id, cwd: moved });
+  assert.equal(current().cwd, moved); assert.equal(saved().cwd, moved); assert.equal(saved().error, undefined);
+  await waitFor(() => /Conversation resumed/.test(output()));
+  c.sessions.input(id, 'after the move\r'); await waitFor(says('after the move'));
+  assert.deepEqual([current().nativeId, current().transcript, current().error], [nativeId, transcript, undefined]);
+  assert.deepEqual(readFileSync(transcript!).subarray(0, original.length), original);
+  await c.invoke({ type: 'session.stop', id });
+  await c.invoke({ type: 'session.restart', id });
+  await waitFor(() => /Conversation resumed/.test(output()));
+  await c.invoke({ type: 'session.stop', id });
+
+  // Another folder now has the name. Only the user can say that it is the same project.
+  renameSync(moved, moved + ' old'); mkdirSync(moved);
+  await assert.rejects(c.invoke({ type: 'session.restart', id }), missing);
+  await c.invoke({ type: 'session.restart', id, cwd: moved });
+  await waitFor(() => /Conversation resumed/.test(output()));
+  assert.equal(current().nativeId, nativeId);
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} work whose folder moved continues on another account while its own account is signed out`, async t => {
+  const { c, root, data } = temporaryController(t);
+  const a = account(root, { provider }), target = account(root, { provider }), project = join(root, 'project'), moved = join(root, 'moved');
+  mkdirSync(project); signInFixture(a); signInFixture(target);
+  c.store.state.settings[provider === 'claude' ? 'claudePath' : 'codexPath'] = resolve('tests/fixtures/fake-cli.mjs');
+  c.store.commit({ accounts: [a, target], active: { [provider]: a.id } });
+  if (provider === 'claude') {
+    writeFileSync(join(root, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true }));
+    for (const item of [a, target]) writeFileSync(join(item.directory, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: item.email } }));
+  }
+  const { id } = await c.invoke({ type: 'session.start', id: a.id, cwd: project, name: 'Moved' }) as ManagedSession;
+  const current = () => c.sessions.get(id), saved = () => readStoredState(data).sessions[0];
+  const waitFor = async (check: () => boolean) => {
+    const end = Date.now() + 15_000;
+    while (!check()) { assert.ok(Date.now() < end, 'Timed out waiting for the owned CLI'); await delay(25); await c.sessions.poll(); }
+  };
+  await waitFor(() => (c.sessions.buffers.get(id) ?? '').includes('TEST TERMINAL'));
+  await assert.rejects(c.invoke({ type: 'session.relocate', id, cwd: root }), /실행 중/);
+  c.sessions.input(id, 'before the move\r');
+  await waitFor(() => !!current().transcript && readFileSync(current().transcript!, 'utf8').includes('before the move'));
+  await c.invoke({ type: 'session.stop', id });
+  const { nativeId, transcript } = current(), original = readFileSync(transcript!);
+  renameSync(project, moved);
+  rmSync(join(a.directory, '.fixture-auth.json'), { force: true });
+  c.store.commit({ accounts: [{ ...c.store.state.accounts[0], auth: 'signed-out' }, c.store.state.accounts[1]] });
+
+  const check = () => c.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [id] }) as Promise<SwitchPreview>;
+  assert.match((await check()).sessions[0].reason!, /기존 프로젝트 폴더/);
+  assert.match(saved().error!, /기존 프로젝트 폴더/, 'the work offers its new location after the switch was refused');
+  await assert.rejects(c.invoke({ type: 'session.restart', id, cwd: moved }), /로그인/);
+  await assert.rejects(c.invoke({ type: 'session.relocate', id, cwd: join(root, 'nowhere') }), /존재하는 프로젝트 폴더/);
+  assert.equal(saved().cwd, project);
+
+  await c.invoke({ type: 'session.relocate', id, cwd: moved });
+  assert.deepEqual([saved().cwd, saved().error, saved().nativeId, saved().transcript, saved().accountId], [moved, undefined, nativeId, transcript, a.id]);
+  assert.equal(c.sessions.terminals.size, 0);
+  assert.deepEqual(readFileSync(transcript!), original);
+  const preview = await check();
+  assert.equal(preview.sessions[0].reason, undefined);
+  const operation = await c.invoke({ type: 'session.switch.execute', previewId: preview.id, revision: preview.revision }) as SwitchOperation;
+  assert.equal(operation.status, 'complete');
+  await waitFor(() => /Conversation resumed/.test(c.sessions.buffers.get(id) ?? ''));
+  assert.deepEqual([current().accountId, current().cwd, current().nativeId], [target.id, moved, nativeId]);
+  assert.deepEqual(readFileSync(current().transcript!).subarray(0, original.length), original);
+  await c.invoke({ type: 'session.stop', id });
+});
+
+test('choosing a folder never changes work whose Codex conversation cannot be confirmed', async t => {
+  const { c, root, data } = temporaryController(t);
+  const a = account(root, { provider: 'codex' }), project = join(root, 'project'), moved = join(root, 'moved');
+  mkdirSync(project); signInFixture(a);
+  c.store.state.settings.codexPath = resolve('tests/fixtures/fake-cli.mjs');
+  c.store.commit({ accounts: [a], active: { codex: a.id } });
+  const { id } = await c.invoke({ type: 'session.start', id: a.id, cwd: project, name: 'Lost' }) as ManagedSession;
+  const end = Date.now() + 15_000;
+  while (!c.sessions.get(id).transcript) { assert.ok(Date.now() < end); await delay(25); await c.sessions.poll(); }
+  await c.invoke({ type: 'session.stop', id });
+  const { transcript, cwd } = c.sessions.get(id);
+  renameSync(project, moved); renameSync(transcript!, transcript + '.kept');
+  await assert.rejects(c.invoke({ type: 'session.restart', id, cwd: moved }), /대화/);
+  assert.equal(readStoredState(data).sessions[0].cwd, cwd);
+  assert.equal(c.sessions.terminals.size, 0);
+  renameSync(transcript + '.kept', transcript!);
+  await c.invoke({ type: 'session.restart', id, cwd: moved });
+  assert.equal(readStoredState(data).sessions[0].cwd, moved);
+  await c.invoke({ type: 'session.stop', id });
+});
+
+test('a typed project folder loses a trailing space only when no folder has that name', async t => {
+  const { c, root } = temporaryController(t);
+  const a = account(root, { provider: 'codex' }), spaced = join(root, 'Space ');
+  mkdirSync(join(root, 'Space')); signInFixture(a);
+  c.store.state.settings.codexPath = resolve('tests/fixtures/fake-cli.mjs');
+  c.store.commit({ accounts: [a], active: { codex: a.id } });
+  const start = async (typedCwd?: true) => {
+    const session = await c.invoke({ type: 'session.start', id: a.id, cwd: spaced, typedCwd, name: 'Folder' }) as ManagedSession;
+    await c.invoke({ type: 'session.stop', id: session.id });
+    return basename(session.cwd);
+  };
+  await assert.rejects(start(), /존재하는 프로젝트 폴더/);
+  assert.equal(await start(true), 'Space');
+  mkdirSync(spaced);
+  assert.equal(await start(true), 'Space ');
+  assert.equal(await start(), 'Space ');
+});
+
 test('work restart holds the same preparation reservation through native spawn', async t => {
   let c: Controller;
   t.after(async () => { for (const s of c.store.state.sessions) await c.sessions.stop(s.id); });
@@ -1594,6 +1912,7 @@ test('provider switch protects source metadata after its PTY exits and rejects c
   const { setTimeout: delay } = await import('node:timers/promises');
   const deadline = Date.now() + 10000;
   while (!s.transcript) { assert.ok(Date.now() < deadline); await delay(25); await c.sessions.poll(); }
+  c.store.commitSession(s, { ...s, name: 'Keep this request out of activity', autoName: true });
   let entered!: () => void, release!: () => void;
   const gate = new Promise<void>(r => { release = r; }), waiting = new Promise<void>(r => { entered = r; });
   const preview = await c.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [s.id] }) as import('../shared/types').SwitchPreview;
@@ -1617,6 +1936,9 @@ test('provider switch protects source metadata after its PTY exits and rejects c
     assert.equal(c.store.state.accounts.length, 2);
   } finally { release(); await switching; c.sessions.stop = stop; }
   assert.equal(s.accountId, target.id); assert.ok(c.sessions.terminals.has(s.id));
+  assert.deepEqual(c.store.state.activities.map(event => [event.title, event.accountId, event.detail?.split(':')[0]]).slice(0, 3).reverse(),
+    [['계정 전환을 완료하지 못했습니다.', target.id, 'Codex가 일반 사용을 허용하지 않았습니다. 사용량을 새로고침하여 허용 상태를 확인하세요.'], ['작업을 시작하지 못했습니다.', target.id, 'Denied'], ['작업의 계정을 전환했습니다.', target.id, basename(root)]]);
+  assert.doesNotMatch(JSON.stringify(c.store.state.activities), /Keep this request/);
 });
 
 test('Codex profile reconnect rejects a different workspace with the same email at preview and apply', async t => {
@@ -1657,6 +1979,37 @@ test('Codex profile reconnect rejects a different workspace with the same email 
   assert.notDeepEqual(readFileSync(registry), binding);
 });
 
+for (const provider of ['claude', 'codex'] as const) test(`a linked default ${provider} folder is refused before the account is registered`, async t => {
+  const { root, c } = temporaryController(t), directory = join(root, `.${provider}`), target = join(root, 'dotfiles', provider);
+  mkdirSync(target, { recursive: true }); writeFileSync(join(target, 'notes'), 'kept'); symlinkSync(target, directory);
+  c.store.state.settings[provider === 'claude' ? 'claudePath' : 'codexPath'] = resolve('tests/fixtures/fake-cli.mjs');
+  const add = () => c.invoke({ type: 'account.add', provider, name: 'Default', existing: true }) as Promise<Account>;
+  await assert.rejects(add(), (error: Error) => {
+    assert.equal(error.message, `기본 CLI 폴더(~/.${provider})가 링크이거나 일반 폴더가 아니어서 연결할 수 없습니다. 실제 폴더로 바꾼 뒤 다시 연결하거나, 새 계정을 추가해 로그인하세요.`);
+    for (const language of ['en', 'zh-CN'] as const) {
+      const text = localizeMessage(error.message, language);
+      assert.match(text, new RegExp(`~/\\.${provider}`)); assert.doesNotMatch(text, /[가-힣]/);
+    }
+    return true;
+  });
+  assert.deepEqual([c.store.state.accounts, c.store.state.activities], [[], []]);
+  assert.deepEqual(readdirSync(target), ['notes']);
+  unlinkSync(directory); renameSync(target, directory);
+  const added = await add();
+  assert.deepEqual([added.directory, added.auth, added.authError], [directory, 'signed-out', '로그인이 필요합니다.']);
+});
+
+test('a folder of the earlier app is reported without being read or changed', async t => {
+  let old = ''; const root = temporary(t, async () => chmodSync(old, 0o700)); old = join(root, '.relaydesk');
+  const without = new Controller(root, join(root, '.swapdesk'), host, () => {}); assert.equal(without.snapshot().earlierData, undefined); await without.shutdown();
+  mkdirSync(old); writeFileSync(join(old, 'state.json'), 'owned original'); chmodSync(old, 0o000);
+  const c = new Controller(root, join(root, '.swapdesk'), host, () => {}); await c.init();
+  assert.equal(c.snapshot().earlierData, old);
+  assert.doesNotThrow(() => validateSnapshot(c.snapshot()));
+  await c.shutdown(); chmodSync(old, 0o700);
+  assert.deepEqual(readdirSync(old), ['state.json']); assert.equal(readFileSync(join(old, 'state.json'), 'utf8'), 'owned original');
+});
+
 test('profile collision creates a separate directory and registration persists with private permissions', async t => {
   const root = temporary(t), controller = new Controller(root, join(root, '.swapdesk'), host, () => {});
   const first = await controller.invoke({ type: 'account.add', provider: 'claude', name: 'Work' }) as Account;
@@ -1670,7 +2023,6 @@ test('profile collision creates a separate directory and registration persists w
 test('usage adapter outage preserves connected identity and surfaces a separate usage error', async t => {
   t.after(() => c.shutdown());
   const root = temporary(t), c = new Controller(root, join(root, '.swapdesk'), host, () => {}), a = account(root); c.store.state.accounts.push(a);
-  c.store.state.settings.claudeUsageEnabled = true;
   c.providers.identity = async () => ({ connected: true, subscription: true, email: null, identity: 'original', plan: 'max' });
   c.providers.usage = async () => { throw new Error('usage temporarily unavailable'); };
   await assert.rejects(c.refresh(a, true)); assert.equal(a.auth, 'connected'); assert.equal(a.authError, undefined); assert.match(a.usage.error!, /unavailable/);
@@ -1694,6 +2046,54 @@ test('reset retry after transport loss and restart reuses its durable idempotenc
   await c.invoke({ type: 'reset.use', id: a.id, expectedKey: keys[0] });
   await assert.rejects(c.invoke({ type: 'reset.use', id: a.id, expectedKey: keys[0] }), /변경/);
   assert.equal(keys.length, 2); assert.equal(keys[0], keys[1]); assert.equal(c.account(a.id).pendingRedemption, undefined);
+});
+test('an automatic kickoff survives an unreachable Codex service but stops after a send without a result', async t => {
+  const { c, data, root } = temporaryController(t), a = account(root, { provider: 'codex', identity: 'owned-account' });
+  signInFixture(a);
+  c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, codexPath: resolve('tests/fixtures/fake-cli.mjs') } });
+  const file = (name: string) => join(a.directory, `.fixture-${name}`);
+  const reset = (days: number) => writeFileSync(file('rate-limits-response.json'), JSON.stringify({ rateLimits: { secondary: { usedPercent: 0, windowDurationMins: 10080, resetsAt: Math.floor(Date.now() / 1000) + days * 86400 } } }));
+  const fail = (method: string, message: string) => writeFileSync(file('rpc-errors.json'), JSON.stringify({ [method]: { code: -32603, message } }));
+  const starts = () => existsSync(file('kickoff-starts.jsonl')) ? readFileSync(file('kickoff-starts.jsonl'), 'utf8').trim().split('\n').length : 0;
+  const saved = () => readStoredState(data).accounts[0].schedule;
+  const usage = 'https://chatgpt.com/backend-api/wham/usage';
+  reset(7);
+  for (const [method, message] of [
+    ['account/rateLimits/read', `failed to fetch codex rate limits: GET ${usage} failed: 429 Too Many Requests; content-type=application/json; body={}`],
+    ['account/rateLimits/read', `failed to fetch codex rate limits: GET ${usage} failed: 503 Service Unavailable; content-type=application/json; body={}`],
+    ['account/rateLimits/read', `failed to fetch codex rate limits: error sending request for url (${usage})`],
+    ['account/read', 'workspace routing discovery failed'],
+  ]) {
+    fail(method, message);
+    const due = a.schedule.nextRunAt!;
+    await c.scheduler.tick(Math.max(due, Date.now()));
+    assert.deepEqual([saved().enabled, saved().state], [true, 'scheduled'], message);
+    assert.ok(saved().nextRunAt! > due, message); assert.equal(starts(), 0);
+  }
+  unlinkSync(file('rpc-errors.json'));
+  await c.scheduler.tick(a.schedule.nextRunAt!);
+  assert.equal(starts(), 1); assert.deepEqual([saved().enabled, saved().state, saved().error], [true, 'scheduled', undefined]);
+  writeFileSync(file('kickoff-error'), 'lost'); reset(8);
+  await c.scheduler.tick(a.schedule.nextRunAt!);
+  assert.equal(starts(), 2); assert.deepEqual([saved().enabled, saved().state, saved().nextRunAt], [false, 'uncertain', null]);
+  unlinkSync(file('kickoff-error'));
+  await c.scheduler.tick(Date.now() + 30 * 86400000); assert.equal(starts(), 2);
+});
+test('an automatic kickoff stops when Codex refuses the login or sends an unreadable quota', async t => {
+  for (const [method, message] of [
+    ['account/read', 'workspace routing discovery unauthorized (401)'],
+    ['account/rateLimits/read', 'failed to fetch codex rate limits: GET https://chatgpt.com/backend-api/wham/usage failed: 401 Unauthorized; content-type=application/json; body={}'],
+    ['account/rateLimits/read', 'failed to fetch codex rate limits: Decode error for https://chatgpt.com/backend-api/wham/usage: expected value at line 1 column 1; content-type=text/html; body=<html>'],
+  ]) {
+    const { c, data, root } = temporaryController(t), a = account(root, { provider: 'codex', identity: 'owned-account' });
+    signInFixture(a);
+    c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, codexPath: resolve('tests/fixtures/fake-cli.mjs') } });
+    writeFileSync(join(a.directory, '.fixture-rpc-errors.json'), JSON.stringify({ [method]: { code: -32603, message } }));
+    await c.scheduler.tick();
+    const { enabled, state, nextRunAt } = readStoredState(data).accounts[0].schedule;
+    assert.deepEqual([enabled, state, nextRunAt], [false, 'error', null], message);
+    assert.equal(existsSync(join(a.directory, '.fixture-kickoff-starts.jsonl')), false);
+  }
 });
 test('bulk refresh after restart preserves a pending automatic retry for an empty window', async t => {
   let c!: Controller;
@@ -1740,15 +2140,12 @@ for (const provider of ['codex', 'claude'] as const) test(`${provider} preserves
       limitId: 'codex', primary: omitted ? null : { usedPercent: 100, windowDurationMins: 300, resetsAt: reset === null ? null : reset / 1000 },
       secondary: { usedPercent: sends, windowDurationMins: 10080, resetsAt: target / 1000 },
     } }) });
-    c.providers.usage = async () => normalizeClaudeUsage({
-      five_hour: { utilization: sends, resets_at: new Date(target).toISOString() },
-      seven_day: omitted ? null : { utilization: 100, resets_at: reset === null ? null : new Date(reset).toISOString() },
-    });
+    c.providers.usage = async () => normalizeClaudeUsage([claudeLimit('session', sends, target), ...(omitted ? [] : [claudeLimit('weekly_all', 100, reset)])]);
     c.providers.kickoff = async (current, check) => { check?.(); assert.equal(current.schedule.model, model); sends++; };
   }
   open();
   const a = account(root, { provider, identity: identity.identity });
-  c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, claudeUsageEnabled: true } });
+  c.store.commit({ accounts: [a] });
   await c.scheduler.tick();
   assert.equal(a.schedule.nextRunAt, release + 3000);
   now += 60000; reset = null;
@@ -1775,14 +2172,12 @@ test('an omitted model limit still holds a kickoff after repeated reads but does
   t.mock.method(Date, 'now', () => now);
   const a = account(root, { identity: 'verified' }); a.schedule.model = 'sonnet';
   const target = now + 18000000, weekly = now + 1800000, sonnet = now + 4500000;
-  c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, claudeUsageEnabled: true } });
+  c.store.commit({ accounts: [a] });
   t.mock.method(c as any, 'ensureCli', async () => {});
   c.providers.identity = c.providers.assertExecutionIdentity = async () => ({ connected: true, subscription: true, email: null, identity: a.identity, plan: 'max' });
-  c.providers.usage = async () => normalizeClaudeUsage({
-    five_hour: { utilization: sends, resets_at: new Date(target).toISOString() },
-    seven_day: { utilization: now < weekly ? 100 : 0, resets_at: new Date(weekly).toISOString() },
-    seven_day_sonnet: missing ? null : { utilization: 100, resets_at: new Date(sonnet).toISOString() },
-  });
+  c.providers.usage = async () => normalizeClaudeUsage([
+    claudeLimit('session', sends, target), claudeLimit('weekly_all', now < weekly ? 100 : 0, weekly), ...(missing ? [] : [claudeLimit({ model: 'Sonnet' }, 100, sonnet)]),
+  ]);
   c.providers.kickoff = async (_, check) => { check?.(); sends++; };
   await c.scheduler.tick(); assert.equal(a.schedule.nextRunAt, sonnet + 3000);
   missing = true; await c.refreshAll(); await c.refreshAll();
@@ -1869,10 +2264,9 @@ test('the final provider check restores the unsent reservation when its readback
 test('a new server reset updates an upcoming schedule while a due empty window remains eligible', async t => {
   t.after(() => c.shutdown());
   const root = temporary(t), c = new Controller(root, join(root, '.swapdesk'), host, () => {}), a = account(root); c.store.state.accounts.push(a);
-  c.store.state.settings.claudeUsageEnabled = true;
   c.providers.identity = async () => ({ connected: true, subscription: true, email: null, identity: 'original', plan: 'max' });
   const next = Date.now() + 7200000;
-  c.providers.usage = async () => ({ windows: [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: next }], updatedAt: Date.now(), source: 'claude-oauth', resetCount: null, credits: [] });
+  c.providers.usage = async () => ({ windows: [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: next }], updatedAt: Date.now(), source: 'claude', resetCount: null, credits: [] });
   a.schedule.nextRunAt = Date.now() + 3600000;
   await c.refresh(a); assert.equal(a.schedule.nextRunAt, next + 3000);
   const due = Date.now() - 1000; a.schedule.nextRunAt = due;
@@ -1894,12 +2288,11 @@ test('failed target confirmation persists through ordinary usage refresh and Con
   const root = temporary(t), directory = join(root, '.swapdesk'); c = new Controller(root, directory, host, () => {});
   c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs');
   const a = account(root); c.store.state.accounts.push(a); let sends = 0, reads = 0;
-  c.store.state.settings.claudeUsageEnabled = true;
   c.providers.identity = async () => ({ connected: true, subscription: true, email: null, identity: 'fixture', plan: 'max' });
   c.providers.usage = async () => ({ windows: ++reads === 1 ? [] : [
     { key: 'five_hour', label: '', usedPercent: 1, resetsAt: Date.now() - 1 },
     { key: 'seven_day', label: '', usedPercent: 100, resetsAt: Date.now() + 3600000 },
-  ], updatedAt: Date.now(), source: 'claude-oauth', resetCount: null, credits: [] });
+  ], updatedAt: Date.now(), source: 'claude', resetCount: null, credits: [] });
   c.providers.kickoff = async () => { sends++; };
   await c.invoke({ type: 'schedule.run', id: a.id }); await c.invoke({ type: 'account.refresh', id: a.id });
   await c.shutdown();
@@ -1969,6 +2362,7 @@ test(`a queued switch ${retry ? 'retry' : 'execution'} holds only its current PT
     const failed = await c.invoke(initial) as import('../shared/types').SwitchOperation;
     stopping.mock.restore();
     assert.equal(failed.entries[0].phase, 'failed');
+    assert.deepEqual([c.store.state.activities[0].title, c.store.state.activities[0].detail], ['계정 전환을 완료하지 못했습니다.', 'selected: owned stop failure']);
     cmd = { type: 'session.switch.retry', operationId: failed.id, revision: failed.revision, sessionIds: [work.id] };
   }
   let release!: () => void;
@@ -2157,16 +2551,21 @@ test('account.usagePage detects Chromium-based macOS browsers and launches with 
   const brave = join(apps, 'Brave Browser.app/Contents/MacOS/Brave Browser');
   mkdirSync(dirname(brave), { recursive: true });
   const argsLog = join(home, 'brave-args.txt');
-  writeFileSync(brave, `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(argsLog)}\nexit 0\n`, { mode: 0o700 });
+  writeFileSync(brave, `#!/bin/sh\nprintf '%s\\n' "$@" > ${JSON.stringify(`${argsLog}.partial`)}\nmv ${JSON.stringify(`${argsLog}.partial`)} ${JSON.stringify(argsLog)}\n`, { mode: 0o700 });
   assert.deepEqual(findChromiumBrowser(home, [apps]), { name: 'Brave Browser', path: brave });
 
   const data = join(home, '.swapdesk');
   c = new Controller(home, data, host, () => {});
   const profile = account(home, { provider: 'claude' });
   c.store.commit({ accounts: [profile] });
+  const webProfile = join(data, 'browser-profiles', profile.id);
+  assert.equal(await c.invoke({ type: 'account.webProfile', id: profile.id }), null);
+  assert.ok(!existsSync(webProfile));
   await c.invoke({ type: 'account.usagePage', id: profile.id });
+  assert.equal(await c.invoke({ type: 'account.webProfile', id: profile.id }), webProfile);
+  await waitForProbe(argsLog);
   const recorded = readFileSync(argsLog, 'utf8').trim().split('\n');
-  assert.ok(recorded.includes(`--user-data-dir=${join(data, 'browser-profiles', profile.id)}`));
+  assert.ok(recorded.includes(`--user-data-dir=${webProfile}`));
   assert.ok(recorded.includes('https://claude.ai/settings/usage'));
 });
 
@@ -2204,6 +2603,8 @@ test('controller validates session start/restart dimensions, archiveMany schema,
   c.store.commit({ accounts: [a], sessions: [s1, s2] });
   const archived = await c.invoke({ type: 'session.archiveMany', ids: [s1.id, s2.id] }) as Snapshot;
   assert.ok(archived.sessions.every(s => typeof s.archivedAt === 'number'));
+  const restored = await c.invoke({ type: 'session.restoreMany', ids: [s1.id, s2.id] }) as Snapshot;
+  assert.ok(restored.sessions.every(s => s.archivedAt === undefined));
   assert.equal(unsubscribed, 0);
   await c.shutdown();
   assert.equal(unsubscribed, 1);

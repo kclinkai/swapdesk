@@ -1,7 +1,7 @@
 import { parentPort, receiveMessageOnPort, workerData } from 'node:worker_threads';
 import { CliSettings } from './cli-settings';
 import { ProfileRoots } from './profile-roots';
-import { inspectCliSettings, unconfirmedSettings, workspaceStatus, type SettingsPermission, type SettingsWork } from './cli-settings-job';
+import { inspectCliSettings, resolveConflicts, unconfirmedSettings, workspaceStatus, type SettingsPermission, type SettingsWork } from './cli-settings-job';
 import { WorkspaceLinks } from './workspace-links';
 import { rebindLegacyProfilePublications, verifyDirectory, type DirectoryIdentity } from './file-publication';
 import { OperationError, operationError } from './operation-error';
@@ -61,7 +61,11 @@ try {
     }
   };
   const settings = new CliSettings(directory.requested, entry);
-  const view = command.type === 'cliSettings.get'
+  const statusAccess = (profile: typeof profiles[number]) => access(profile, true);
+  const workspace = new WorkspaceLinks(home, directory.requested, entry, statusAccess);
+  if (command.type === 'cliSettings.resolve') resolveConflicts(settings, workspace, command, profiles, access);
+  if (command.type === 'cliSettings.follow') workspace.settings.follow(profiles.find(profile => profile.id === command.id)!, access);
+  const view = command.type !== 'cliSettings.update' && command.type !== 'cliSettings.account'
     ? inspectCliSettings(settings, profiles, access, refresh, verify)
     : settings.update(profiles, command.provider, command.values, command.expected, access, version,
       command.type === 'cliSettings.update' && command.applyAll,
@@ -69,8 +73,6 @@ try {
       command.type === 'cliSettings.account' && command.adoptCurrent,
       command.observations, verify);
   verify();
-  const statusAccess = (profile: typeof profiles[number]) => access(profile, true);
-  const workspace = new WorkspaceLinks(home, directory.requested, entry, statusAccess);
   workspaceStatus(workspace, view, profiles, statusAccess);
   verify();
   controller.postMessage({ kind: 'result', view });

@@ -5,13 +5,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
 import type { Provider, Settings } from '../shared/types';
-import { CAPABILITY_DISK_CACHE_FILE, CAPABILITY_DISK_CACHE_MAX_BYTES, cliCandidates, cliEnv, codexNpmMetadata, codexNpmNativePayloadStamp, isNativeBinary, readCapabilityDiskEntries, resolveCapabilityCacheDirectory, run, safeError, type ChildScope, type DiskCapabilityRecord } from './runtime';
+import { CAPABILITY_DISK_CACHE_FILE, CAPABILITY_DISK_CACHE_MAX_BYTES, cliCandidates, cliEnv, codexNpmMetadata, codexNpmNativePayloadStamp, isNativeBinary, missingCliReason, readCapabilityDiskEntries, resolveCapabilityCacheDirectory, run, safeError, type ChildScope, type DiskCapabilityRecord } from './runtime';
 export type CliStatus = { available: boolean; path: string; version?: string; reason?: string; unsupported?: boolean };
-export type CliCapability = 'full' | 'interactive' | 'codex-rpc' | 'claude-identity' | 'claude-renewal' | 'native';
+export type CliCapability = 'full' | 'interactive' | 'codex-rpc' | 'claude-identity' | 'claude-usage' | 'native';
 type Runner = typeof run;
 const codexRpcRequirements = [{ args: ['--help'], tokens: ['app-server'] }];
 const claudeIdentityRequirements = [{ args: ['auth', 'status', '--help'], tokens: ['--json'] }];
-const claudeRenewalRequirements = [{ args: ['--help'], tokens: ['--print', '--input-format', '--output-format', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '--tools', '--safe-mode', '--setting-sources', '--settings'] }];
+const claudeUsageRequirements = [{ args: ['--help'], tokens: ['--print', '--model', '--input-format', '--output-format', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '--tools', '--safe-mode', '--setting-sources', '--settings'] }];
+// The first version that reports limits in a structured form. An older one could send `/usage` to the model as a message.
+const claudeUsageVersion = [2, 1, 273];
+function reportsClaudeUsage(version = '') {
+  const parts = /(?<![\d.])(\d+)\.(\d+)\.(\d+)/.exec(version)?.slice(1).map(Number);
+  const differs = parts?.findIndex((part, index) => part !== claudeUsageVersion[index]) ?? -1;
+  return !!parts && (differs < 0 || parts[differs] > claudeUsageVersion[differs]);
+}
 const requirements: Record<Provider, Array<{ args: string[]; tokens: string[] }>> = {
   codex: [
     { args: ['--help'], tokens: ['app-server', 'resume', 'login', '--no-daemon', '--no-alt-screen'] },
@@ -140,7 +147,7 @@ export async function resolveCliCapabilities(provider: Provider, home: string, s
     if (status.available) return status;
     firstFailure ??= status;
   }
-  return firstFailure ?? probeCliCapabilities(provider, '', home, scope, options.force, undefined, options.capability, options.cacheDirectory);
+  return firstFailure ?? { available: false, path: '', reason: missingCliReason(provider, home, settings) };
 }
 /** Only help/version commands run, in an owned empty provider directory; real HOME is never changed. */
 export function probeCliCapabilities(provider: Provider, path: string, home: string, scope: ChildScope, force = false, runner: Runner = run, capability: CliCapability = 'full', cacheDirectory?: string): Promise<CliStatus> {
@@ -190,7 +197,7 @@ export function probeCliCapabilities(provider: Provider, path: string, home: str
         : capability === 'interactive' ? interactiveRequirements[provider]
         : capability === 'codex-rpc' && provider === 'codex' ? codexRpcRequirements
         : capability === 'claude-identity' && provider === 'claude' ? claudeIdentityRequirements
-        : capability === 'claude-renewal' && provider === 'claude' ? claudeRenewalRequirements
+        : capability === 'claude-usage' && provider === 'claude' ? claudeUsageRequirements
         : requirements[provider];
       const [versionOutcome, ...helpOutcomes] = await Promise.allSettled([
         read(['--version']),
@@ -215,6 +222,7 @@ export function probeCliCapabilities(provider: Provider, path: string, home: str
         if (outcome.status === 'rejected') throw outcome.reason;
         if (outcome.value) return { available: false, path, version, unsupported: true, reason: `${provider === 'codex' ? 'Codex' : 'Claude Code'} CLI가 필요한 기능을 지원하지 않습니다 (${outcome.value}). 감지한 버전: ${version}. 실행 파일: ${path}. 설정에서 터미널과 같은 실행 파일을 선택하거나 공식 CLI를 업데이트한 뒤 다시 찾으세요.` };
       }
+      if (capability === 'claude-usage' && !reportsClaudeUsage(version)) return { available: false, path, version, unsupported: true, reason: `Claude 한도 확인에는 Claude Code ${claudeUsageVersion.join('.')} 이상이 필요합니다. 감지한 버전: ${version}. Claude Code를 업데이트한 뒤 다시 조회하세요.` };
       if (probeStamp(provider, path).stamp !== identity.stamp) return changed();
       status = verified(version);
     } catch (error) { return { available: false, path, version, reason: `CLI 실행을 확인하지 못했습니다. ${safeError(error)}` }; }

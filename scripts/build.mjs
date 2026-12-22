@@ -1,6 +1,6 @@
 import { build } from 'esbuild';
 import { execFileSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { buildNative } from './build-native.mjs';
@@ -76,6 +76,11 @@ await publishElectronBuild('dist-electron', async output => {
     ['./codex-goals', './launcher-codex-goals.cjs'],
     ...resumeModules.map(mod => [mod, './launcher-resume.cjs']),
   ]);
+  // The app and the launcher read the same dictionary file.
+  const sharedLocalization = () => ({
+    name: 'shared-localization',
+    setup(pluginBuild) { pluginBuild.onResolve({ filter: /^\.\.\/shared\/localization$/ }, () => ({ path: './launcher-localization.cjs', external: true })); },
+  });
   const launcherChunks = (exclude = new Set()) => ({
     name: 'launcher-chunks',
     setup(pluginBuild) {
@@ -83,9 +88,7 @@ await publishElectronBuild('dist-electron', async output => {
         const target = args.path === 'zod' ? './launcher-zod.cjs' : './launcher-toml.cjs';
         return exclude.has(target) ? null : { path: target, external: true };
       });
-      pluginBuild.onResolve({ filter: /^\.\.\/shared\/localization$/ }, () => (
-        exclude.has('./launcher-localization.cjs') ? null : { path: './launcher-localization.cjs', external: true }
-      ));
+      sharedLocalization().setup(pluginBuild);
       pluginBuild.onResolve({ filter: /^\.\/[a-z-]+$/ }, args => {
         if (!args.importer || dirname(args.importer) !== electronDir) return null;
         const target = electronChunkMap.get(args.path);
@@ -96,7 +99,8 @@ await publishElectronBuild('dist-electron', async output => {
   const baseDefine = { 'import.meta.env': 'undefined', __SWAPDESK_VERSION__: JSON.stringify(appVersion) };
   const chunkCommon = { bundle: true, platform: 'node', format: 'cjs', minify: true, keepNames: false, define: baseDefine };
   await Promise.all([
-    build({ entryPoints: ['shared/localization.ts'], outfile: join(output, 'launcher-localization.cjs'), ...chunkCommon }),
+    // Almost every string here is Korean or Chinese, so escaping would only make the file and its source in memory larger.
+    build({ entryPoints: ['shared/localization.ts'], outfile: join(output, 'launcher-localization.cjs'), ...chunkCommon, charset: 'utf8' }),
     build({
       stdin: {
         contents: "export { array, boolean, custom, discriminatedUnion, email, enum, guid, instanceof, int, iso, literal, null, number, object, partialRecord, record, strictObject, string, tuple, union, unknown, ZodError } from 'zod';",
@@ -138,7 +142,7 @@ await publishElectronBuild('dist-electron', async output => {
     build({ entryPoints: ['electron/cli-presentation.ts'], outfile: join(output, 'launcher-presentation.cjs'), ...chunkCommon, plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-presentation.cjs']))] }),
     build({ entryPoints: ['electron/claude-settings.ts'], outfile: join(output, 'launcher-claude-settings.cjs'), ...chunkCommon, plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-claude-settings.cjs']))] }),
     build({ entryPoints: ['electron/external-sessions.ts'], outfile: join(output, 'launcher-external-sessions.cjs'), ...chunkCommon, plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-external-sessions.cjs']))] }),
-    build({ entryPoints: ['electron/providers.ts'], outfile: join(output, 'launcher-providers.cjs'), ...chunkCommon, external: ['undici'], plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-providers.cjs']))] }),
+    build({ entryPoints: ['electron/providers.ts'], outfile: join(output, 'launcher-providers.cjs'), ...chunkCommon, plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-providers.cjs']))] }),
     build({ entryPoints: ['electron/usage-ledger.ts'], outfile: join(output, 'launcher-usage-ledger.cjs'), ...chunkCommon, plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-usage-ledger.cjs']))] }),
     build({ entryPoints: ['electron/shared-workspace.ts'], outfile: join(output, 'launcher-workspace.cjs'), ...chunkCommon, plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-workspace.cjs']))] }),
     build({ entryPoints: ['electron/cli-settings.ts'], outfile: join(output, 'launcher-cli-settings.cjs'), ...chunkCommon, plugins: [packageVersionPlugin, launcherChunks(new Set(['./launcher-cli-settings.cjs']))] }),
@@ -157,12 +161,17 @@ await publishElectronBuild('dist-electron', async output => {
     }),
   ]);
   for (const [entry, name = entry, options] of [
-    ['main', 'main', { external: ['electron', 'node-pty', 'electron-updater'], sourcemap: process.env.SWAPDESK_SOURCEMAP === '1' }],
+    // Lowered templates keep String.raw text in ordinary strings, so the escaping below cannot change it.
+    ['main', 'main', { external: ['electron', 'node-pty', 'electron-updater'], sourcemap: process.env.SWAPDESK_SOURCEMAP === '1', supported: { 'template-literal': false }, plugins: [packageVersionPlugin, sharedLocalization()] }],
     ['preload', 'preload', { external: ['electron'] }],
-    ['launcher', 'launcher', { external: ['undici'], keepNames: false, plugins: [packageVersionPlugin, launcherChunks()] }], ['claude-relaunch-entry', 'claude-relaunch'],
+    ['launcher', 'launcher', { keepNames: false, plugins: [packageVersionPlugin, launcherChunks()] }], ['claude-relaunch-entry', 'claude-relaunch'],
     ['conversation-worker'], ['cli-settings-worker'], ['device-cache-worker'], ['status-watch-worker'], ['usage-worker'], ['codex-storage-worker'], ['statusline', 'statusline', { keepNames: false }],
   ]) {
     const plugins = options?.plugins ? options.plugins : [packageVersionPlugin];
     await build({ entryPoints: [`electron/${entry}.ts`], outfile: join(output, `${name}.cjs`), bundle: true, platform: 'node', format: 'cjs', minify: true, keepNames: true, define: baseDefine, ...options, plugins });
   }
+  // Node keeps a source with any non-ASCII character as UTF-16 for as long as the app runs, twice the size.
+  // esbuild escapes strings and names itself and leaves only regular expressions and comments.
+  const main = join(output, 'main.cjs');
+  writeFileSync(main, readFileSync(main, 'utf8').replace(/[^\x00-\x7f]/g, unit => `\\u${unit.charCodeAt(0).toString(16).padStart(4, '0')}`));
 });

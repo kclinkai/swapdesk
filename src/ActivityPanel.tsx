@@ -1,7 +1,9 @@
 import { formatFullDateTime, t, displayMessage, useLocale } from './i18n';
 import { memo, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
 import type { Activity, Snapshot } from '../shared/types';
-import { accountLabels } from '../shared/account-label';
+import { accountLabels, accountSearchLabels } from '../shared/account-label';
+import { accountRemoved } from '../shared/account-removal';
+import { emailsHidden } from '../shared/email-display';
 import { Button } from './Button';
 import { displayPath } from './display-path';
 import { Icon } from './icons';
@@ -51,22 +53,28 @@ export function ActivityPanel({ accounts: registered, activities, home, visible,
   }, [period, activities, visible]);
   const reset = () => { setQuery(''); setAccount('all'); setProvider('all'); setLevel('all'); setPeriod('all'); };
   const accountSignature = useMemo(
-    () => JSON.stringify(registered.map(a => [a.id, a.provider, a.name, a.directory, a.createdAt])),
+    () => JSON.stringify(registered.map(a => [a.id, a.provider, a.name, a.email, a.directory, a.createdAt])),
     [registered],
   );
   const owners = useMemo(() => new Map(registered.map(value => [value.id, value])), [accountSignature]);
-  const labels = useMemo(() => accountLabels(registered), [accountSignature]);
+  const hidden = emailsHidden();
+  const labels = useMemo(() => accountLabels(registered), [accountSignature, hidden]);
+  const searched = useMemo(() => accountSearchLabels(registered), [accountSignature]);
   const locale = useLocale();
-  const rows = useMemo(() => activities.map(event => {
+  const rows = useMemo(() => {
+    const removedNames = new Map(activities.flatMap(event => event.accountId && event.title === accountRemoved && event.detail ? [[event.accountId, event.detail]] : []));
+    return activities.map(event => {
     const owner = owners.get(event.accountId ?? ''), service = owner?.provider ?? event.provider;
+    const removedLabel = service ? t('제거된 계정 ({0})', [service === 'claude' ? 'Claude' : 'Codex']) : t('제거된 계정');
     const ownerName = labels.get(event.accountId ?? '') ?? (!event.accountId ? 'SwapDesk'
-      : service ? t('제거된 계정 ({0})', [service === 'claude' ? 'Claude' : 'Codex']) : t('제거된 계정'));
-    const title = displayMessage(event.title), rawDetail = displayMessage(event.detail);
+      : [removedNames.get(event.accountId), removedLabel].filter(Boolean).join(' · '));
+    const title = displayMessage(event.title), rawDetail = event.title === accountRemoved ? '' : displayMessage(event.detail);
     const pathDetail = isPathDetail(event.level, rawDetail);
     const detail = pathDetail ? displayPath(rawDetail, home ?? '') : rawDetail;
-    const search = `${title} ${rawDetail} ${detail} ${ownerName}`.normalize('NFKC').trim().toLocaleLowerCase();
+    const search = `${title} ${rawDetail} ${detail} ${ownerName} ${event.title} ${event.detail ?? ''} ${searched.get(event.accountId ?? '') ?? ''}`.normalize('NFKC').trim().toLocaleLowerCase();
     return { event, owner, ownerName, service, title, detail, rawDetail, pathDetail, search, removed: !!event.accountId && !owner };
-  }), [activities, owners, labels, home, locale]);
+    });
+  }, [activities, owners, labels, searched, home, locale, hidden]);
   const hasRemoved = rows.some(row => row.removed);
   const accountFilter = owners.has(account) || account === 'removed' && hasRemoved ? account : 'all';
   const accounts = provider === 'all' ? registered : registered.filter(a => a.provider === provider);

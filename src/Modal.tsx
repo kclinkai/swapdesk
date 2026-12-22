@@ -1,9 +1,12 @@
 import { createContext, useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { displayEmails } from '../shared/email-display';
+import { ConflictAction } from './ConflictAction';
 import { ErrorBoundary } from './ErrorBoundary';
 import { displayMessage, t } from './i18n';
 import { Icon } from './icons';
 
-export type OperationNotice = { message: string; error?: boolean };
+// A kept notice comes from a screen the user had left, so it also names what it is about there.
+export type OperationNotice = { message: string; error?: boolean; about?: string; accountId?: string; keep?: boolean; serial: number };
 export const OperationNoticeContext = createContext<OperationNotice | null>(null);
 export const OperationNoticeDismissContext = createContext<(() => void) | null>(null);
 
@@ -74,9 +77,10 @@ export function Modal({ title, description, children, close, wide, className, ar
     else if (pending === false && !dialog.contains(document.activeElement))
       focusInDialog(dialog, dialog.querySelector<HTMLElement>('[data-initial-focus]:enabled'));
   }, [pending]);
-  const notice = useContext(OperationNoticeContext), initial = useRef(includeNotice ? null : notice);
+  const notice = useContext(OperationNoticeContext), initial = useRef(includeNotice ? 0 : notice?.serial ?? 0);
   const dismissNotice = useContext(OperationNoticeDismissContext);
-  const feedback = notice && notice !== initial.current && notice !== dismissed ? notice : null;
+  // Closing a newer notice can bring back one from before this dialog.
+  const feedback = notice && notice.serial > initial.current && notice !== dismissed ? notice : null;
   const dialogClass = [wide ? 'wide' : '', className ?? ''].filter(Boolean).join(' ');
   const lockClose = Boolean(pending && !allowCloseWhilePending);
   return <dialog aria-label={ariaLabel ?? title} aria-describedby={description ? descriptionId : undefined}
@@ -99,7 +103,8 @@ export function Modal({ title, description, children, close, wide, className, ar
         ? t("창을 닫아도 작업은 백그라운드에서 계속 진행됩니다.")
         : t("요청을 보냈습니다. 결과를 기다리는 동안에는 취소할 수 없습니다.")}</p>}
       {feedback && <div className={`modal-feedback ${feedback.error ? 'inline-error' : ''}`} role={feedback.error ? 'alert' : 'status'}>
-        <Icon name={feedback.error ? 'alert' : 'check'}/><span>{displayMessage(feedback.message)}</span>
+        <Icon name={feedback.error ? 'alert' : 'check'}/><span>{feedback.keep && feedback.about && <strong>{displayEmails(feedback.about)} · </strong>}{displayMessage(feedback.message)}</span>
+        {feedback.error && <ConflictAction message={feedback.message} accountId={feedback.accountId}/>}
         {feedback.error && <button type="button" className="icon-button" style={{ marginLeft: 'auto', flexShrink: 0 }} aria-label={t("오류 닫기")} title={t("오류 닫기")} onClick={() => { setDismissed(feedback); dismissNotice?.(); }}><Icon name="close"/></button>}
       </div>}
       <ErrorBoundary inline resetKey={visible ? 1 : 0}>{children}</ErrorBoundary>

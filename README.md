@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.3.31" src="https://img.shields.io/badge/version-0.3.31-14b8a6?style=flat-square">
+  <img alt="Version 0.3.33" src="https://img.shields.io/badge/version-0.3.33-14b8a6?style=flat-square">
   <img alt="macOS 13+ on Apple Silicon" src="https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square&logo=apple">
   <img alt="Free" src="https://img.shields.io/badge/price-Free-16a34a?style=flat-square">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square"></a>
@@ -65,7 +65,7 @@ It is **free**, **open source (MIT)** and runs entirely on your Mac. There is no
 - Add a Claude Code or Codex account with a readable name. SwapDesk creates a dedicated profile folder such as `~/.claude-personal` or `~/.codex-studio`.
 - Sign-in is handled by the **official CLI** (**Start sign-in**). You can also connect the CLI account you already use (**Connect the current default CLI account**).
 - Before work starts or a reset credit is used, SwapDesk confirms that the live sign-in still matches the registered account. A different or unverified identity stops the request.
-- **Remove from list** clears SwapDesk's own records for that account. The profile folder, conversations and usage history stay on disk.
+- **Remove from list** clears SwapDesk's own records for that account. The profile folder, conversations and usage history stay on disk, and you can reconnect that folder from **Add account**. If new terminals used that account, choose the next default account or let them run the original CLI.
 
 ### Dashboard: know what's left before you start
 
@@ -130,7 +130,7 @@ It is **free**, **open source (MIT)** and runs entirely on your Mac. There is no
 **Requirements**
 
 - macOS 13 Ventura or later on Apple Silicon (M1 or newer)
-- The official [Claude Code](https://code.claude.com/docs/en/setup) CLI, the [Codex](https://developers.openai.com/codex/cli/) CLI, or both, installed separately
+- The official [Claude Code](https://code.claude.com/docs/en/setup) CLI, the [Codex](https://developers.openai.com/codex/cli/) CLI, or both, installed separately. Claude limits and automatic starts need Claude Code 2.1.273 or later
 - An account for each service you want to use
 
 **Steps**
@@ -143,9 +143,8 @@ It is **free**, **open source (MIT)** and runs entirely on your Mac. There is no
 
 1. **Add an account.** Choose **Add account**, pick Claude Code or Codex, give it a name such as `personal` or `work`, and choose **Register account**.
 2. **Sign in.** Choose **Start sign-in** and finish the official CLI login, or connect the CLI account you already use.
-3. **Turn on usage readings for Claude** (optional). Choose **Enable and check usage** to show Claude's remaining limits. Codex readings work without this step.
-4. **Start working.** Choose **New work**, check the account and project folder, then **Start session**.
-5. **Use your own terminal** (optional). Open **Terminal integration**, pick your shell and turn it on. New terminals then run `claude` and `codex` with the default account you selected.
+3. **Start working.** Choose **New work**, check the account and project folder, then **Start session**.
+4. **Use your own terminal** (optional). Open **Terminal integration**, pick your shell and turn it on. New terminals then run `claude` and `codex` with the default account you selected.
 
 ### Keyboard shortcuts
 
@@ -164,7 +163,7 @@ SwapDesk has no sign-up and no cloud service of its own. Everything it stores st
 
 | Data | Where it lives | Notes |
 | --- | --- | --- |
-| Sign-in credentials | Each account's CLI profile folder or Keychain | Managed by the official CLI. SwapDesk never copies or sends them. |
+| Sign-in credentials | Each account's CLI profile folder or Keychain | Managed by the official CLI. SwapDesk never copies or sends them, and it does not read the Claude sign-in token at all: Claude Code checks your limits with its own sign-in. SwapDesk compares the Codex sign-in file on this Mac only to notice when it changes. |
 | Conversations and ordinary settings | One shared workspace per provider in `~/.swapdesk` | Shared by the accounts of that provider on this Mac. |
 | Usage history | Local database in `~/.swapdesk` | Token counts, models, times, account and project names, IDs and working folders. No prompts, responses or credentials. |
 | Paired Macs | Only Macs you approve | Account names and emails, usage, running work and historical usage records. No prompts, responses, credentials or remote control. |
@@ -200,7 +199,14 @@ Your existing CLI sign-in is left as it is. You can connect it as an account, an
 <details>
 <summary><strong>How do I uninstall SwapDesk?</strong></summary>
 
-Open **Terminal integration** and complete the full disconnection. The preview lists what is kept and where. Then quit SwapDesk and delete the app. Shared conversations and settings move to a portable workspace in each provider's default directory, and your account folders stay in place.
+1. End all work running in the app and in your terminals.
+2. In **Terminal integration → Disconnect fully and prepare for removal**, review what is kept and where, then disconnect. Shared conversations and settings move to a `swapdesk-workspace-…` folder in each provider's default directory. Your account folders and sign-ins stay in place.
+3. On the same screen, choose **Remove shell integration only**. It clears only the lines SwapDesk added to shell files such as `.zshrc`. Disconnecting alone leaves them there.
+4. Quit SwapDesk and move the app to the Trash in Finder.
+
+If you have not disconnected, do not delete `~/.swapdesk`. It holds the original conversations your accounts share.
+
+To use SwapDesk again, open the app and choose **Reconnect to SwapDesk** on the same screen. Conversations you added while disconnected are kept.
 </details>
 
 <details>

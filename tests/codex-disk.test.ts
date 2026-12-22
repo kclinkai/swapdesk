@@ -7,6 +7,7 @@ import test from 'node:test';
 import { Worker } from 'node:worker_threads';
 import { codexRemovalGuard, matches, scanCodexDisk, sameCodexFile, sameCodexFiles, sameCodexFolders } from '../electron/codex-disk';
 import { volumeAddon } from '../electron/native-volume';
+import { incomplete } from '../electron/codex-storage-list';
 import { readStorageDisk } from '../electron/codex-storage-read';
 import { directoryIdentity } from '../electron/file-publication';
 import { temporary } from './helpers';
@@ -78,6 +79,30 @@ test('relationships survive ID mismatches, forks, tree and subagent metadata wit
     assert.deepEqual(new Set(file.parents), new Set([base, parent, tree, fork, attached, side]));
     assert.equal(file.issue, file.physicalId === physical ? 'unrecognized' : undefined);
   }
+});
+
+test('a fork or an attached thread depends on its source without making the whole inventory incomplete', async t => {
+  const root = directoryIdentity(temporary(t)), dir = join(root.path, 'sessions');
+  mkdirSync(dir);
+  const source = randomUUID(), fork = randomUUID(), attached = randomUUID();
+  // Fields and value types as Codex 0.179.0 records them for thread/fork.
+  const fields = {
+    forked_from_id: source, forked_from_ordinal_exclusive: 27, history_mode: 'paginated',
+    history_base: { thread_id: source, end_ordinal_exclusive: 27, end_byte_offset: 85925 },
+  };
+  writeFileSync(join(dir, `rollout-${source}.jsonl`), header(source, { history_mode: 'paginated' }));
+  writeFileSync(join(dir, `rollout-${fork}.jsonl`), header(fork, fields));
+  writeFileSync(join(dir, `rollout-${attached}.jsonl`), header(attached, { ...fields, attached_thread: true }));
+  const disk = await scanCodexDisk(root);
+  assert.equal(incomplete(disk), false);
+  for (const id of [fork, attached]) {
+    const file = disk.files.find(value => value.id === id)!;
+    assert.equal(file.issue, undefined);
+    assert.deepEqual(file.parents, [source]);
+  }
+  // A fork that does not name its source can hide a dependency.
+  writeFileSync(join(dir, `rollout-${fork}.jsonl`), header(fork, { forked_from_ordinal_exclusive: 27 }));
+  assert.equal(incomplete(await scanCodexDisk(root)), true);
 });
 
 test('a physical base matching the logical ID is distinct from a self session_id', async t => {

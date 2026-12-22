@@ -8,7 +8,7 @@ export type DeviceAccountGroup = DeviceQuota & { key: string; account: DeviceAcc
 export const DEVICE_MAX_AGE = 30_000;
 export const deviceIsCurrent = (device: DeviceView, now: number) => device.online && device.fetchedAt !== null && device.fetchedAt > now - DEVICE_MAX_AGE && device.fetchedAt <= now + 60_000;
 export function deviceUsageStatus(device: DeviceView, account: DeviceAccount, now: number): UsageStatus {
-  return account.usageStatus !== 'ready' ? account.usageStatus ?? 'unknown'
+  return account.auth === 'signed-out' ? 'signed-out' : account.usageStatus !== 'ready' ? account.usageStatus ?? 'unknown'
     : !deviceIsCurrent(device, now) || account.usageAt === null || now - account.usageAt > USAGE_MAX_AGE || account.usageAt > (device.fetchedAt ?? 0) + 60_000 ? 'stale' : 'ready';
 }
 // A verified provider ID wins. Email fallback is merged only when it is unambiguous.
@@ -19,17 +19,28 @@ export function groupDeviceAccounts(devices: DeviceView[], now = Date.now(), ord
     const identity=stable(a);
     if (a.email && identity) { const key = `${a.provider}:${a.email.toLowerCase()}`; const values = ids.get(key) ?? new Set(); values.add(identity); ids.set(key, values); }
   }
+  const loginKey = (device: DeviceView, account: DeviceAccount) => {
+    const emailKey = account.email ? `${account.provider}:${account.email.toLowerCase()}` : null;
+    const known = emailKey ? ids.get(emailKey) : undefined;
+    const identity = stable(account) ?? (known?.size === 1 ? [...known][0] : null);
+    return identity ? `${account.provider}:id:${identity}` : emailKey && !known?.size ? emailKey : `${device.id}:${account.id}`;
+  };
+  // Older versions and CLIs send no Claude organization. The email stays enough until two organizations use it.
+  const organizations = new Map<string, Set<string>>();
+  for (const device of devices) for (const account of device.data?.accounts ?? []) if (account.provider === 'claude' && account.workspaceKey) {
+    const login = loginKey(device, account), keys = organizations.get(login) ?? new Set();
+    keys.add(account.workspaceKey); organizations.set(login, keys);
+  }
   const groups = new Map<string, DeviceAccountGroup>();
   for (const device of devices) {
     const workIndex = new Map<string, DeviceWork[]>();
     const workKey = (id:string,item: Pick<DeviceWork, 'provider' | 'identity' | 'email'>) => JSON.stringify([id, item.provider, item.identity, item.email]);
     for (const work of device.data?.work ?? []) { const key = workKey(work.accountId,work), entries = workIndex.get(key) ?? []; entries.push(work); workIndex.set(key, entries); }
     for (const account of device.data?.accounts ?? []) {
-      const emailKey = account.email ? `${account.provider}:${account.email.toLowerCase()}` : null;
-      const known = emailKey ? ids.get(emailKey) : undefined;
-      const identity = stable(account) ?? (known?.size === 1 ? [...known][0] : null);
-      const login = identity ? `${account.provider}:id:${identity}` : emailKey && !known?.size ? emailKey : `${device.id}:${account.id}`;
-      const key = account.provider==='codex'&&account.workspaceKey ? JSON.stringify([login,account.workspaceKey]) : login;
+      const login = loginKey(device, account);
+      const separated = account.provider === 'codex' ? account.workspaceKey
+        : (organizations.get(login)?.size ?? 0) > 1 && (account.workspaceKey ?? `${device.id}:${account.id}`);
+      const key = separated ? JSON.stringify([login, separated]) : login;
       const group = groups.get(key) ?? { key, account, usageAt: null, usageStatus: 'unknown', localRegistered: false, windows: [], members: [] };
       group.localRegistered ||= device.local && !account.id.startsWith('launch:');
       if (!group.account.email && account.email) group.account = account;

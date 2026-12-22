@@ -8,6 +8,7 @@ import type {
   StorageReason, StorageReview, StorageScan,
 } from '../shared/codex-storage';
 import { OperationError } from '../shared/operation-error';
+import { failureDetail } from './operation-error';
 import type { ChildScope } from './runtime';
 import { directoryIdentity, verifyDirectory } from './file-publication';
 import { volumeAddon } from './native-volume';
@@ -33,6 +34,8 @@ type Host = {
   ready(): Promise<void>;
   assertIdle(): void;
   forget(ids: string[]): void;
+  deleted(count: number, automatic: boolean, path: string): void;
+  report(error?: unknown): void;
 };
 type Selection = Map<string, string>;
 type Checks = {
@@ -253,7 +256,7 @@ export class CodexStorage {
     let client: StorageConnection | undefined, index: CodexStorageIndex | undefined;
     let protect: ReturnType<typeof openStorageGuard> | undefined;
     let terminal: Checks['external'] | undefined;
-    let issue: StorageScan['issue'];
+    let issue: StorageScan['issue'], failure: unknown;
     try {
       if (incomplete(disk) || source.unverifiedProfiles || source.origins?.includes(undefined)) issue = 'incomplete';
       // The index can only raise the catalogue timestamp. The final cutoff
@@ -274,7 +277,7 @@ export class CodexStorage {
             this.progress.scanStep = 'index';
             index = await readStorageIndex(client.rpc, signal);
           }
-        } catch { issue = 'index'; }
+        } catch (error) { issue = client ? 'index' : 'connect'; failure = error; }
       }
       signal.throwIfAborted();
       this.progress.scanStep = 'references';
@@ -297,6 +300,9 @@ export class CodexStorage {
       if (!matches(source, this.source(source.location.id))) throw stale();
       const saved = await catalogue(source, disk, index, issue, this.host.context(), signal, checks?.external.held, protect);
       signal.throwIfAborted();
+      const detail = failure === undefined ? protect?.detail() : failureDetail(failure);
+      if (detail) saved.scan.detail = detail;
+      this.host.report(detail ? new Error(detail) : undefined);
       return await use(saved, checks);
     } finally {
       try { terminal?.close(); } finally { await Promise.all([client?.close(), protect?.close()]); }
@@ -472,6 +478,7 @@ export class CodexStorage {
           if (!started && error instanceof StorageSpaceError) result.receiptSpaceError = 'before';
           stop = sent ? 'uncertain' : signal.aborted ? 'cancelled' : 'failed';
           skip(key, stop);
+          if (stop !== 'cancelled') { result.detail = failureDetail(error); this.host.report(error); }
         } finally {
           retained?.close();
           remaining.delete(key);
@@ -498,6 +505,7 @@ export class CodexStorage {
       return result;
     } finally {
       this.writing = false;
+      if (result.deleted) this.host.deleted(result.deleted, automatic, location.path);
     }
   }
 
@@ -578,7 +586,8 @@ export class CodexStorage {
           cutoff: now - retention,
           noCandidates() { last = { ...totals(), at: Date.now(), status: 'done' }; },
         });
-      } catch {
+      } catch (error) {
+        if (!signal.aborted) this.host.report(error);
         if (!applying) last = { ...totals(), at: Date.now(), status: 'unavailable' };
       }
       this.next = 0;

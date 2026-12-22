@@ -89,7 +89,7 @@ function requestDaemon(socketPath: string, payload: Record<string, unknown>): Pr
     const socket = createConnection(socketPath);
     let data = '';
     const timer = setTimeout(() => { socket.destroy(); rejectReply(new Error('Daemon request timeout')); }, 3000);
-    socket.on('connect', () => { socket.write(JSON.stringify(payload) + '\n'); });
+    socket.on('connect', () => { socket.write(JSON.stringify({ sentAt: Date.now(), ...payload }) + '\n'); });
     socket.on('data', chunk => { data += chunk.toString('utf8'); });
     socket.on('error', err => { clearTimeout(timer); rejectReply(err); });
     socket.on('close', () => {
@@ -374,8 +374,10 @@ test('LauncherDaemon does not cross-contaminate request-scoped binaries across c
     envKeys: [],
   });
 
-  const [reply1, reply2] = await Promise.all([makeReq(binDir1), makeReq(binDir2)]);
-  assert.equal(reply1.executable, cli1);
-  assert.equal(reply2.executable, cli2);
+  // A late answer sends the terminal down the ordinary path, so a failure needs the time as well.
+  const sent = performance.now(), took: number[] = [];
+  const [reply1, reply2] = await Promise.all([binDir1, binDir2].map((binDir, i) => makeReq(binDir).finally(() => { took[i] = Math.round(performance.now() - sent); })));
+  assert.equal(reply1.executable, cli1, `answered after ${took[0]} ms`);
+  assert.equal(reply2.executable, cli2, `answered after ${took[1]} ms`);
   assert.equal(existsSync(join(directory, 'launcher.sock')), true);
 });

@@ -121,8 +121,8 @@ try {
   await invoke({ type: 'session.stop', id: session.id }); rmSync(path);
   await page.getByRole('button', { name: '재접속', exact: true }).click(); await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-error')).toContainText('원본 대화');
   assert.equal(readFileSync(join(claude.directory, '.fixture-session-starts.jsonl'), 'utf8'), starts);
-  await expect(page.getByRole('button', { name: '계정 상세 열기', exact: true })).toBeVisible(); await expect(page.getByRole('button', { name: '새 세션 시작', exact: true })).toBeVisible();
-  for (const name of ['계정 상세 열기', '새 세션 시작']) { const box = await page.getByRole('button', { name, exact: true }).boundingBox(); assert.ok(box.height >= 24 && box.width >= 24); }
+  await expect(page.getByRole('button', { name: '계정 상세 열기', exact: true })).toBeVisible(); await expect(page.getByRole('button', { name: '새 작업 시작', exact: true })).toBeVisible();
+  for (const name of ['계정 상세 열기', '새 작업 시작']) { const box = await page.getByRole('button', { name, exact: true }).boundingBox(); assert.ok(box.height >= 24 && box.width >= 24); }
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 740));
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ animations: 'disabled', path: join(output, 'ui/claude-original-missing.png') });

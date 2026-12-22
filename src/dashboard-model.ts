@@ -1,8 +1,9 @@
 import type { Account, AppState, ManagedSession, Snapshot, TerminalIntegrationStatus } from '../shared/types';
 import { workStartBlock, workStartReason } from '../shared/work-availability';
-import { displayUsageWindows, USAGE_CLOCK_SKEW, USAGE_MAX_AGE, type UsageDisplayContext } from '../shared/usage-status';
+import { USAGE_CLOCK_SKEW, USAGE_MAX_AGE, visibleUsageWindows } from '../shared/usage-status';
 import { CREDIT_REMINDER_WINDOW, creditAvailable } from '../shared/reset-credits';
 import { quotaWindow, quotaWindows } from '../shared/usage-windows';
+import { startLoginBlock } from '../shared/schedule-change';
 import { cachedCollator } from './i18n';
 
 export type DashboardFilters = { query: string; provider: string; auth: string; automation: string; usage: string; sort: string };
@@ -10,11 +11,15 @@ export const defaultFilters: DashboardFilters = { query: '', provider: 'all', au
 export function dashboardAvailability(accounts: readonly Account[], cli: Snapshot['cli'], active: AppState['active']) {
   let ready = 0, pending = 0;
   let first: Account | undefined, preferred: Account | undefined, firstPending: Account | undefined;
-  let blocked: { account: Account } & NonNullable<ReturnType<typeof workStartBlock>> | undefined;
+  let blocked: { account: Account; same: number } & NonNullable<ReturnType<typeof workStartBlock>> | undefined;
   for (const account of accounts) {
     if (account.pendingRedemption) { pending++; firstPending ??= account; }
     const block = workStartBlock(account, cli);
-    if (block) { blocked ??= { account, ...block }; continue; }
+    if (block) {
+      blocked ??= { account, same: 0, ...block };
+      if (blocked.kind === block.kind) blocked.same++;
+      continue;
+    }
     ready++;
     first ??= account;
     if (active[account.provider] === account.id) preferred ??= account;
@@ -49,7 +54,6 @@ export function nextAccountUpdate(accounts: readonly Account[], now: number) {
   for (const account of accounts) {
     const { schedule, usage } = account;
     if (schedule.enabled) countdown(schedule.nextRunAt);
-    at(usage.retryAt);
     credits(account.manualCredits);
     if (usage.updatedAt === null || usage.updatedAt + USAGE_MAX_AGE < now) continue;
     at(usage.updatedAt - USAGE_CLOCK_SKEW);
@@ -64,14 +68,17 @@ export function accountSearch(text: string) {
   const query = text.normalize('NFKC').trim().toLocaleLowerCase();
   return (account: Account) => !query || `${account.name} ${account.email ?? ''}`.normalize('NFKC').toLocaleLowerCase().includes(query);
 }
-export function scheduleNeedsReview(account: Account, claudeUsageEnabled: boolean) {
+export function scheduleNeedsReview(account: Account) {
   const { enabled, state, error } = account.schedule;
   return state === 'uncertain' || state === 'error' || state === 'waiting'
-    || enabled && (!!error || account.provider === 'claude' && !claudeUsageEnabled);
+    || enabled && (!!error || !!startLoginBlock(account));
 }
-export function upcomingStarts(accounts: readonly Account[], claudeUsageEnabled: boolean) {
-  return accounts.filter(({ schedule, provider }) => schedule.enabled && schedule.state === 'scheduled'
-    && schedule.nextRunAt !== null && (provider !== 'claude' || claudeUsageEnabled))
+export function upcomingStarts(accounts: readonly Account[]) {
+  return reservedStarts(accounts).filter(account => !startLoginBlock(account));
+}
+/** Includes reservations that cannot run until the account is signed in again. */
+export function reservedStarts(accounts: readonly Account[]) {
+  return accounts.filter(({ schedule }) => schedule.enabled && schedule.state === 'scheduled' && schedule.nextRunAt !== null)
     .sort((a, b) => a.schedule.nextRunAt! - b.schedule.nextRunAt!);
 }
 export function recentAccountWork(sessions: readonly ManagedSession[]) {
@@ -84,9 +91,7 @@ export function recentAccountWork(sessions: readonly ManagedSession[]) {
   return latest;
 }
 const exhaustedResetOffset = 1e15;
-export function dashboardGroups(accounts: Account[], filters: DashboardFilters, context: UsageDisplayContext & {
-  cli?: Snapshot['cli']; managedUnavailable?: boolean;
-}) {
+export function dashboardGroups(accounts: Account[], filters: DashboardFilters, context: { now: number; cli?: Snapshot['cli']; managedUnavailable?: boolean }) {
   const nameOrder = cachedCollator({ numeric: true });
   const matches = accountSearch(filters.query);
   const groups = new Map<string, { key: string; accounts: Account[]; rank: number }>();
@@ -101,8 +106,8 @@ export function dashboardGroups(accounts: Account[], filters: DashboardFilters, 
     if (filters.auth === 'ready' && (context.managedUnavailable || workStartBlock(account, context.cli))) continue;
     if (filters.automation === 'on' && !account.schedule.enabled) continue;
     if (filters.automation === 'off' && account.schedule.enabled) continue;
-    if (filters.automation === 'attention' && !scheduleNeedsReview(account, context.claudeUsageEnabled)) continue;
-    const windows = byQuota || byWeek ? displayUsageWindows(account, context) : [];
+    if (filters.automation === 'attention' && !scheduleNeedsReview(account)) continue;
+    const windows = byQuota || byWeek ? visibleUsageWindows(account, context.now) : [];
     const quotas = byQuota ? quotaWindows(account.provider, windows) : [];
     if (filters.usage === 'low' && !quotas.some(w => w.usedPercent >= 80)) continue;
     const week = byWeek ? quotaWindow(account.provider, windows, 'weekly') : undefined;

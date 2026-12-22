@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import {
-  appendFileSync, closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync,
+  appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, mkdirSync, openSync, readFileSync, realpathSync,
   renameSync, statSync, symlinkSync, utimesSync, writeFileSync,
 } from 'node:fs';
 import { basename, join } from 'node:path';
@@ -751,6 +751,31 @@ test('the next file stays on disk if a new automation refers to it while the fir
   assert(!existsSync(first.path) && existsSync(next.path));
 });
 
+test('a conversation continued after its project moved can be deleted, and work in either folder protects it', async t => {
+  const { c, make, root, call, locations, review } = setup(t), moved = join(root, 'moved project');
+  const file = make(), profile = account(root, { provider: 'codex' });
+  c.store.state.accounts.push(profile);
+  c.profileRoots.access(profile, [profile]);
+  const folder = join(profile.directory, 'sessions/2026/04/01'), path = join(folder, basename(file.path));
+  mkdirSync(folder, { recursive: true });
+  renameSync(file.path, path);
+  writeFileSync(join(profile.directory, 'mode'), 'moved:' + moved);
+  const scan = async () => call({ type: 'codexStorage.scan', location: (await locations()).find(item => item.kind === 'account')!.id });
+
+  const [row] = (await scan()).rows;
+  assert.equal(row.reason, undefined); assert.equal(row.project, moved);
+  t.mock.method(c.externalSessions, 'poll', async () => {}); // Keep the observed work below through each scan.
+  for (const project of [root, moved].map(folder => basename(folder))) {
+    c.externalSessions.work = [{ id: randomUUID(), accountId: profile.id, provider: 'codex', name: '', email: null, identity: null, project, state: 'running', startedAt: 1 }];
+    assert.equal((await scan()).rows[0].reason, 'active', project);
+  }
+  c.externalSessions.work = [];
+
+  const list = await scan(), ticket = await review(list, list.rows);
+  assert.equal((await call({ type: 'codexStorage.delete', ticket: ticket.ticket })).status, 'done');
+  assert(!existsSync(path));
+});
+
 test('external resumes before and after selection protect only their exact conversation', async t => {
   const { make, root, data, requested, scan, call, review } = setup(t);
   const first = make(), second = make();
@@ -1041,9 +1066,7 @@ test('a nonempty or read-only cleanup file still serializes launches but never a
     try { assert.equal(await Promise.race([ready, delay(30, false)]), false); }
     finally { closeSync(fd); }
     assert(await ready);
-    const removal = beginCodexRemoval(data);
-    removal?.();
-    assert.equal(removal, undefined);
+    assert.throws(() => beginCodexRemoval(data), /codex-cleanup\.lock/);
     const after = statSync(file);
     assert.equal(after.ino, before.ino);
     assert.equal(after.ctimeMs, before.ctimeMs);
@@ -1060,10 +1083,62 @@ test('launch and removal both require a readable single-link regular cleanup fil
       writeFileSync(file, '', { mode: kind === 'unreadable' ? 0 : 0o600 });
       if (kind === 'linked') linkSync(file, join(data, 'copy'));
     }
-    await assert.rejects(waitForCodexRemoval(data), error =>
-      error instanceof Error && error.message.includes('codex-cleanup.lock') && !error.message.includes(data));
-    assert.equal(beginCodexRemoval(data), undefined);
+    const guided = (error: unknown) => error instanceof Error && error.message.includes('codex-cleanup.lock') && !error.message.includes(data);
+    await assert.rejects(waitForCodexRemoval(data), guided);
+    assert.throws(() => beginCodexRemoval(data), guided);
   }
+});
+
+test('an unusable cleanup file names itself in the result and activity instead of an unexplained failure', async t => {
+  const { c, make, data, scan, call, review, requested } = setup(t);
+  const file = make(), inventory = await scan(), approval = await review(inventory, inventory.rows);
+  writeFileSync(join(data, 'codex-cleanup.lock'), 'preserve me', { mode: 0o600 });
+  const result = await call({ type: 'codexStorage.delete', ticket: approval.ticket });
+  assert(existsSync(file.path) && !existsSync(requested));
+  assert.deepEqual(result.omitted.map(item => item.reason), ['failed']);
+  assert.match(result.detail!, /codex-cleanup\.lock/);
+  assert.match(c.store.state.activities[0].detail!, /codex-cleanup\.lock/);
+});
+
+test('a scan reports why the CLI could not be checked instead of asking for another CLI', async t => {
+  const { c, binary, make, locations, call } = setup(t); make();
+  const [target] = await locations();
+  // The schema was written, but reading it back fails.
+  writeFileSync(binary, readFileSync(binary, 'utf8').replace('const args =', `
+if (process.argv.includes('generate-json-schema')) {
+  const { mkdirSync } = await import('node:fs');
+  mkdirSync(process.argv.at(-1) + '/v2/ThreadDeleteParams.json', { recursive: true });
+  process.exit(0);
+}
+const args =`));
+  const blocked = await call({ type: 'codexStorage.scan', location: target.id });
+  assert.equal(blocked.issue, 'connect');
+  assert.match(blocked.detail!, /EISDIR/);
+  assert.match(c.store.state.activities[0].detail!, /EISDIR/);
+});
+
+test('what Codex wrote before it stopped stays out of the activity, and the same failure is recorded once', async t => {
+  const { c, binary, make, locations, call } = setup(t); make();
+  const [target] = await locations();
+  writeFileSync(binary, readFileSync(binary, 'utf8').replace('const args =', `
+if (process.argv[2] === 'app-server' && process.argv[3] !== 'generate-json-schema') {
+  process.stderr.write(new Date().toISOString() + ' ERROR login owner@example.test failed while sending "private question about my work"\\n');
+  process.exit(3);
+}
+const args =`));
+  for (let round = 0; round < 3; round++) await call({ type: 'codexStorage.scan', location: target.id });
+  const records = readStoredState(c.dataDirectory).activities;
+  assert.doesNotMatch(JSON.stringify(records), /owner@example\.test|private question/);
+  assert.deepEqual(records.map(record => record.detail), ['Codex 연결이 종료되었습니다.\nexit 3']);
+});
+
+test('a protection record that blocks cleanup is named with its path', async t => {
+  const { make, home, scan } = setup(t); make();
+  mkdirSync(join(home, 'automations/daily'), { recursive: true, mode: 0o700 });
+  writeFileSync(join(home, 'automations/daily/automation.toml'), 'name = "x"\n'); chmodSync(join(home, 'automations/daily/automation.toml'), 0o664);
+  const inventory = await scan();
+  assert.deepEqual(inventory.rows.map(row => row.reason), ['incomplete']);
+  assert.match(inventory.detail!, /권한.*automations\/daily\/automation\.toml/);
 });
 
 test('a simultaneous Codex launch check prevents handing a removal to the CLI', async t => {

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { appendFileSync, existsSync, readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { CodexRpc } from '../electron/rpc';
 import { Controller } from '../electron/controller';
 import { scanCodexDisk } from '../electron/codex-disk';
@@ -67,6 +68,13 @@ test('period cleanup checks every event before approval and during automatic sel
   const outcome = await call({ type: 'codexStorage.delete', ticket: manual.ticket });
   assert.deepEqual(outcome.deletedKeys, [keys[1]]);
   assert(!existsSync(recent.path));
+  // A run that deletes nothing leaves no entry.
+  await c.storageTick();
+  assert.deepEqual(c.snapshot().activities.filter(event => event.title.includes('영구 삭제')).map(event => [event.title, event.detail, event.level]), [
+    ['Codex 대화 1개를 영구 삭제했습니다.', location.path, 'info'],
+    ['자동 삭제로 Codex 대화 1개를 영구 삭제했습니다.', location.path, 'info'],
+    ['Codex 대화 1개를 영구 삭제했습니다.', location.path, 'info'],
+  ]);
 });
 
 test('a restored session header newer than the cached listing is visible before period approval', async t => {
@@ -115,6 +123,57 @@ test('age worker streams oversized rows, validates dates and file identity and s
   const pending = readStorageAges(root, files, cutoff, abort.signal);
   abort.abort();
   await assert.rejects(pending, { name: 'AbortError' });
+});
+
+/** After arm(), the 25 second limit of a date check passes once its first result is in and again before the second file has one. */
+function slowSecondFile(t: TestContext) {
+  const schedule = globalThis.setTimeout, emit = Worker.prototype.emit;
+  let expire = () => {}, limits = 2;
+  t.mock.method(globalThis, 'setTimeout', ((run: () => void, ms?: number, ...args: unknown[]) => {
+    if (ms === 25_000) expire = run;
+    return schedule(run, ms, ...args);
+  }) as typeof setTimeout);
+  t.mock.method(Worker.prototype, 'emit', function (this: Worker, name: string, ...args: unknown[]) {
+    const handled = emit.call(this, name, ...args);
+    const result = name === 'message' && typeof (args[0] as { batch?: unknown } | null)?.batch === 'string';
+    if (limits === 0 && result || limits === 1 && name === 'online') { limits++; expire(); }
+    return handled;
+  });
+  return { arm() { limits = 0; }, passed: () => limits };
+}
+
+test('a date check that reaches its time limit continues with the files that are left', async t => {
+  const { home, make } = storageFixture(realpathSync(temporary(t)));
+  const root = directoryIdentity(home), limit = slowSecondFile(t);
+  for (let i = 0; i < 5; i++) make();
+  restore(make().path, event(iso(2)));
+  const { files } = await scanCodexDisk(root), recent = files.findIndex(file => readFileSync(join(home, file.relative), 'utf8').includes(iso(2).slice(0, 10)));
+  // The recent conversation is read last, by the third worker.
+  files.push(...files.splice(recent, 1));
+  limit.arm();
+  const held = await readStorageAges(root, files, Date.now() - day * 30, new AbortController().signal);
+  assert.equal(limit.passed(), 2);
+  assert.deepEqual([...held], [[files[1], 'incomplete'], [files.at(-1), 'recent']]);
+});
+
+test('period cleanup removes the conversations it could check in time and keeps the one it could not', async t => {
+  const { make, c, call } = fixture(t), limit = slowSecondFile(t);
+  const left = [make(), make(), make(), make()], existing = () => left.filter(file => existsSync(file.path)).length;
+  const [location] = (await call({ type: 'codexStorage.locations' })).locations;
+  const list = await call({ type: 'codexStorage.scan', location: location.id });
+  limit.arm();
+  const review = await call({ type: 'codexStorage.review', scan: list.scan, days: 30, keys: list.rows.map(row => row.key) });
+  assert.equal(limit.passed(), 2);
+  assert.equal(review.keys.length, 3);
+  assert.deepEqual(review.skipped.map(item => item.reason), ['incomplete']);
+  await call({ type: 'codexStorage.policy', location: location.id, days: 30, expected: null });
+  await call({ type: 'codexStorage.release', scan: list.scan });
+  limit.arm();
+  await c.storageTick();
+  assert.equal(limit.passed(), 2);
+  assert.equal(existing(), 1);
+  const receipt = (await call({ type: 'codexStorage.locations' })).locations[0].rule!.last!;
+  assert.deepEqual([receipt.status, receipt.deleted, receipt.skipped], ['partial', 3, 1]);
 });
 
 test('listing and final read protect fresh creation or update times even when the other timestamp is old', async () => {

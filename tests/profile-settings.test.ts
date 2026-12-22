@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { cpSync, realpathSync, rmSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, symlinkSync, unlinkSync, renameSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, cpSync, realpathSync, rmSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, existsSync, readdirSync, statSync, symlinkSync, unlinkSync, renameSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { parse } from 'smol-toml';
 import { Providers } from '../electron/providers';
@@ -11,7 +11,7 @@ import { Controller } from '../electron/controller';
 import { ProfileRoots } from '../electron/profile-roots';
 import { profilePermissionChange } from '../electron/profile-settings';
 import { readStoredState, temporary } from './helpers';
-import type { Account, PermissionPreview, ProfileReconnect } from '../shared/types';
+import type { Account, Command, CommandResult, PermissionPreview, ProfileReconnect } from '../shared/types';
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' };
 
 test('public permission commands reject a registered root replaced with the default directory link', async t => {
@@ -72,7 +72,7 @@ for (const provider of ['codex', 'claude'] as const) test(`${provider} permissio
   mkdirSync(source); mkdirSync(destination);
   const file = provider === 'codex' ? 'config.toml' : 'settings.json';
   const text = provider === 'codex' ? 'sandbox_mode="read-only"' : '{"sandbox":{"enabled":true}}'; writeFileSync(join(source, file), text);
-  const pending = profilePermissionChange(provider, source, destination, home);
+  const pending = profilePermissionChange(provider, source, destination);
   renameSync(destination, destination + '-original'); symlinkSync(source, destination);
   assert.throws(() => pending.apply(pending.preview.revision), /폴더|변경/);
   assert.equal(readFileSync(join(source, file), 'utf8'), text); assert.deepEqual(readdirSync(source), [file]); assert.deepEqual(readdirSync(destination + '-original'), []);
@@ -153,9 +153,10 @@ test('Codex agent limits and multi-agent toggles are portable settings without i
     assert.deepEqual(JSON.parse(JSON.stringify(parse(readFileSync(join(a.directory, 'config.toml'), 'utf8')))), { features: { multi_agent_v2: {} }, agents: { max_concurrent_threads_per_session: 13 } });
   }
   const roleOnly = '[agents.private]\ndescription="private role"\nconfig_file="agents/private.toml"\n'; writeFileSync(source, roleOnly);
-  await assert.rejects(c.invoke({ type: 'account.add', provider: 'codex', name: 'Role only', settingsSource: 'default' }), /가져올/);
+  const roles = await c.invoke({ type: 'account.add', provider: 'codex', name: 'Role only', settingsSource: 'default' }) as CommandResult<{ type: 'account.add' } & Command>;
+  assert.equal(roles.settingsMissing, true);
   assert.equal(readFileSync(source, 'utf8'), roleOnly);
-  assert.equal(existsSync(join(home, '.codex-role-only')), false);
+  assert.doesNotMatch(readFileSync(join(roles.directory, 'config.toml'), 'utf8'), /private/);
   await c.shutdown();
 });
 
@@ -195,11 +196,51 @@ test('new Codex accounts import native permission profiles and proxy enforcement
   writeFileSync(source, 'default_permissions=":read-only"'); assert.equal(readFileSync(join(a.directory, 'config.toml'), 'utf8'), text);
 });
 
-test('missing, corrupt and unsupported imports leave no profile or directory behind', async t => {
+for (const provider of ['claude', 'codex'] as const) test(`importing from a default ${provider} folder without settings registers the account and reports it`, async t => {
+  let c: Controller;
+  const home = temporary(t, () => c.shutdown());
+  c = new Controller(home, join(home, '.swapdesk'), host, () => {});
+  const folder = join(home, `.${provider}`), file = join(folder, provider === 'claude' ? 'settings.json' : 'config.toml');
+  const add = async (name: string) => {
+    const command = { type: 'account.add' as const, provider, name, settingsSource: 'default' };
+    return unwrapCommandResult(command, { ok: true, value: JSON.parse(JSON.stringify(await c.invoke(command))) });
+  };
+  for (const [name, prepare] of [
+    ['No folder', () => {}], ['No file', () => mkdirSync(folder, { recursive: true })],
+    ['Nothing to copy', () => writeFileSync(file, provider === 'claude' ? '{"env":{"TOKEN":"secret"}}' : '[mcp_servers.private]\nurl="secret"')],
+  ] as const) {
+    prepare();
+    const account = await add(name);
+    assert.equal(account.settingsMissing, true, name);
+    assert.ok(c.store.state.accounts.some(item => item.id === account.id && !('settingsMissing' in item)));
+    assert.equal(existsSync(join(account.directory, basename(file))), false);
+  }
+  writeFileSync(file, provider === 'claude' ? '{"model":"opus"}' : 'model="gpt-6"');
+  assert.equal((await add('Copied')).settingsMissing, undefined);
+  const count = c.store.state.accounts.length;
+  chmodSync(file, 0);
+  await assert.rejects(add('Unreadable'), (error: Error) => error.message.includes(file) && /권한/.test(error.message) && !/EACCES/.test(error.message));
+  chmodSync(file, 0o600); unlinkSync(file); symlinkSync(join(home, 'gone'), file);
+  await assert.rejects(add('Broken link'));
+  assert.equal(c.store.state.accounts.length, count);
+});
+
+test('a permission import from a folder without settings says there is nothing to import', async t => {
+  let c: Controller;
+  const home = temporary(t, () => c.shutdown());
+  c = new Controller(home, join(home, '.swapdesk'), host, () => {});
+  const account = await c.invoke({ type: 'account.add', provider: 'claude', name: 'Target' }) as Account;
+  for (const prepare of [() => {}, () => mkdirSync(join(home, '.claude'), { recursive: true }), () => writeFileSync(join(home, '.claude/settings.json'), '{"model":"opus"}')]) {
+    prepare();
+    await assert.rejects(c.invoke({ type: 'account.permissions.preview', id: account.id, source: 'default' }), /가져올 실행 권한 설정이 없습니다/);
+  }
+});
+
+test('corrupt and unsupported imports leave no profile or directory behind', async t => {
   const home = temporary(t), c = new Controller(home, join(home, '.swapdesk'), host, () => {});
   mkdirSync(join(home, '.codex'));
-  for (const text of [null, 'private-token="unterminated', 'profile="special"', 'model_provider="custom"', '[mcp_servers.private]\nurl="secret"']) {
-    if (text !== null) writeFileSync(join(home, '.codex/config.toml'), text);
+  for (const text of ['private-token="unterminated', 'profile="special"', 'model_provider="custom"']) {
+    writeFileSync(join(home, '.codex/config.toml'), text);
     await assert.rejects(c.invoke({ type: 'account.add', provider: 'codex', name: 'Failed', settingsSource: 'default' }), e => e instanceof Error && !e.message.includes('private-token'));
     assert.equal(c.store.state.accounts.length, 0); assert.equal(existsSync(join(home, '.codex-failed')), false);
   }
@@ -249,19 +290,19 @@ test('editing permissions requires a fresh preview, preserves unrelated settings
   const backup = readdirSync(a.directory).find(name => name.startsWith('config.toml.swapdesk-backup-'))!;
   assert.equal(readFileSync(join(a.directory, backup), 'utf8'), original);
   assert.equal(readFileSync(join(a.directory, 'auth.json'), 'utf8'), 'auth-sentinel');
-  const same = profilePermissionChange('codex', join(home, '.codex'), a.directory, home);
+  const same = profilePermissionChange('codex', join(home, '.codex'), a.directory);
   const inode = statSync(path).ino;
   let scopeChanged = false;
   same.apply(same.preview.revision, () => { scopeChanged = true; });
   assert.ok(scopeChanged);
   assert.equal(statSync(path).ino, inode);
   assert.deepEqual(readdirSync(a.directory).filter(name => name.startsWith('config.toml.swapdesk-backup-')), [backup]);
-  const pending = profilePermissionChange('codex', join(home, '.codex'), a.directory, home);
+  const pending = profilePermissionChange('codex', join(home, '.codex'), a.directory);
   writeFileSync(path, 'model="concurrent-edit"');
   assert.throws(() => pending.apply(pending.preview.revision, () => { scopeChanged = false; }), /변경/);
   assert.ok(scopeChanged);
   unlinkSync(path); symlinkSync(source, path);
-  assert.throws(() => profilePermissionChange('codex', join(home, '.codex'), a.directory, home), /수정할 수 없습니다/);
+  assert.throws(() => profilePermissionChange('codex', join(home, '.codex'), a.directory), /수정할 수 없습니다/);
 });
 
 test('Claude manual permission import changes only permissions and sandbox', t => {
@@ -270,7 +311,7 @@ test('Claude manual permission import changes only permissions and sandbox', t =
   writeFileSync(join(source, 'settings.json'), JSON.stringify({ permissions: { defaultMode: 'acceptEdits', allow: ['Read'] }, sandbox: { enabled: true }, model: 'ignore-model' }));
   const path = join(destination, 'settings.json');
   writeFileSync(path, JSON.stringify({ model: 'keep-model', statusLine: { type: 'command', command: 'keep-command' }, permissions: { deny: ['Bash'] } }));
-  const change = profilePermissionChange('claude', source, destination, home); change.apply(change.preview.revision);
+  const change = profilePermissionChange('claude', source, destination); change.apply(change.preview.revision);
   assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')), { model: 'keep-model', statusLine: { type: 'command', command: 'keep-command' }, permissions: { defaultMode: 'acceptEdits', allow: ['Read'] }, sandbox: { enabled: true } });
 });
 
@@ -283,12 +324,12 @@ test('explicit profile reconnect pins folder and registry and requires the origi
   const auth = join(a.directory, 'auth.json'); writeFileSync(auth, 'provider-owned-sentinel');
   assert.throws(() => roots.verify(a, [a]), /폴더가 변경/);
   const preview = roots.inspectRebind(a, [a]), registry = join(data, 'profile-roots.json'), saved = readFileSync(registry);
-  assert.throws(() => roots.rebind(a, [a], preview.revision, { connected: true, identity: 'different-account', email: a.email }), /일치하지/);
+  assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: 'different-account', email: a.email } }], [a]), /일치하지/);
   assert.deepEqual(readFileSync(registry), saved);
-  roots.rebind(a, [a], preview.revision, { connected: true, identity: a.identity, email: a.email });
+  roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], [a]);
   assert.equal(roots.verify(a, [a]).path, preview.root.path); assert.equal(readFileSync(auth, 'utf8'), 'provider-owned-sentinel');
   renameSync(a.directory, a.directory + '-second-preserved'); mkdirSync(a.directory);
-  assert.throws(() => roots.rebind(a, [a], preview.revision, { connected: true, identity: a.identity, email: a.email }), /변경/);
+  assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], [a]), /변경/);
   symlinkSync(a.directory, join(home, '.codex-other'));
   assert.throws(() => roots.inspectRebind(a, [{ ...a, id: '00000000-0000-4000-8000-000000000001', directory: join(home, '.codex-other') }, a]), /같은 프로필/);
   assert.equal(readFileSync(join(a.directory + '-second-preserved', 'auth.json'), 'utf8'), 'provider-owned-sentinel');
@@ -319,12 +360,12 @@ for (const first of ['target', 'peer', 'import']) test(`explicit permissions sta
   assert.equal((read(b).features as any).multi_agent, false);
   assert.equal(read(a).approval_policy, 'never'); assert.equal(read(b).approval_policy, 'on-request');
   assert.equal((read(a).features as any).network_proxy, false); assert.equal((read(b).features as any).network_proxy, true);
-  assert.ok(c.workspace.settings.localPermissions().has(a.id));
+  assert.ok(c.workspace.settings.localAccounts().permissions.has(a.id));
   await apply('shared');
   c.workspace.settings.sync([a,b], a, verify, root);
   assert.equal(read(a).approval_policy, 'on-request'); assert.equal((read(a).features as any).network_proxy, true);
   assert.equal((read(a).features as any).multi_agent, false);
-  assert.ok(!c.workspace.settings.localPermissions().has(a.id));
+  assert.ok(!c.workspace.settings.localAccounts().permissions.has(a.id));
 });
 
 test('copied profile rebind requires explicit approval of the restored workspace backup and refuses stale copies', async t => {

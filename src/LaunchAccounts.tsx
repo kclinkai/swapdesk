@@ -1,11 +1,12 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import type { Account, Snapshot, UsageWindow } from '../shared/types';
-import { accountFolderHint } from '../shared/account-label';
-import { displayUsageWindows, type UsageDisplayContext } from '../shared/usage-status';
+import { accountFolderHint, loginWorkspace } from '../shared/account-label';
+import { displayEmail } from '../shared/email-display';
+import { visibleUsageWindows } from '../shared/usage-status';
 import { codexMainWindow, quotaWindow } from '../shared/usage-windows';
 import { workStartReason } from '../shared/work-availability';
 import { useAccountPages } from './AccountPages';
-import { accountQuotas, Meter, quotaReading } from './AccountUsage';
+import { accountEmail, accountQuotas, Meter, quotaReading } from './AccountUsage';
 import { Button } from './Button';
 import { displayPath } from './display-path';
 import { displayMessage, formatShortDateTime, t } from './i18n';
@@ -58,38 +59,38 @@ export function LaunchTarget({ account, accounts, label, compact }: { account?: 
     : undefined, [name, duplicate, folder]);
   return <span className="launch-target" title={service && !duplicate ? `${service} · ${name}` : label}>
     {service && (!compact || duplicate && !folder) && <span>{service} · </span>}
-    <bdi>{name.slice(0, tail)}{!compact && duplicate && account.email && ` · ${account.email.replace(/\s+/g, ' ')}`}</bdi>
+    <bdi>{name.slice(0, tail)}{!compact && duplicate && account.email && ` · ${displayEmail(account.email).replace(/\s+/g, ' ')}`}</bdi>
     {tail !== undefined && <bdi className="launch-name-tail">{name.slice(tail)}</bdi>}
     {folder && <span className="launch-folder"> <Icon key={account?.id} name="folder"/><code><bdi>{folder}</bdi></code></span>}
   </span>;
 }
 
-export function LaunchQuota({ account, context }: { account: Account; context: UsageDisplayContext }) {
-  const { short, weekly, fable, absent, status } = accountQuotas(account, context);
+export function LaunchQuota({ account, now }: { account: Account; now: number }) {
+  const { short, weekly, fable, absent, status } = accountQuotas(account, now);
   if (!short && !weekly && !fable) {
-    return <p className="launch-reading">{t("남은 사용량 · {0}", [absent])}</p>;
+    return <p className="launch-reading">{t("남은 사용량 · {0}", [absent.weekly])}</p>;
   }
   return <div className="launch-quotas">
-    {(short || account.provider === 'claude') && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} now={context.now} absent={absent} status={status}/>}
-    <Meter window={weekly} label={displayMessage(weekly?.label) || t("주간")} now={context.now} absent={absent} status={status}/>
-    {fable && <Meter window={fable} label="Fable" now={context.now} status={status}/>}
+    {(short || account.provider === 'claude') && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} now={now} absent={absent.short} status={status}/>}
+    <Meter window={weekly} label={displayMessage(weekly?.label) || t("주간")} now={now} absent={absent.weekly} status={status}/>
+    {fable && <Meter window={fable} label="Fable" now={now} status={status}/>}
   </div>;
 }
 
 type Limits = { short: UsageWindow; weekly: UsageWindow; used: number };
 
-function launchLimits(account: Account, context: UsageDisplayContext, cli?: Snapshot['cli']): Limits | undefined {
-  const windows = displayUsageWindows(account, context);
+function launchLimits(account: Account, now: number, cli?: Snapshot['cli']): Limits | undefined {
+  const windows = visibleUsageWindows(account, now);
   if (windows.length < 2 || workStartReason(account, cli)) return;
   const short = quotaWindow(account.provider, windows, 'short');
   const weekly = quotaWindow(account.provider, windows, 'weekly');
   if (short && weekly) return { short, weekly, used: Math.max(short.usedPercent, weekly.usedPercent) };
 }
 
-export function rankLaunchAccounts(accounts: Account[], context: UsageDisplayContext, cli?: Snapshot['cli']) {
+export function rankLaunchAccounts(accounts: Account[], now: number, cli?: Snapshot['cli']) {
   const ranked: { account: Account; used: number }[] = [], rest: Account[] = [];
   for (const account of accounts) {
-    const limits = launchLimits(account, context, cli);
+    const limits = launchLimits(account, now, cli);
     if (limits) ranked.push({ account, used: limits.used });
     else rest.push(account);
   }
@@ -97,11 +98,11 @@ export function rankLaunchAccounts(accounts: Account[], context: UsageDisplayCon
   return { count: ranked.length, accounts: ranked.map(entry => entry.account).concat(rest) };
 }
 
-export function launchAlternatives(selected: Account, accounts: Account[], context: UsageDisplayContext, cli: Snapshot['cli'], busy: (id: string) => boolean) {
+export function launchAlternatives(selected: Account, accounts: Account[], now: number, cli: Snapshot['cli'], busy: (id: string) => boolean) {
   const codex = selected.provider === 'codex';
   const read = (account: Account) => {
-    if (account.pendingRedemption || account.usage.source !== (codex ? 'codex' : 'claude-oauth') || busy(account.id)) return;
-    const limits = launchLimits(account, context, cli);
+    if (account.pendingRedemption || ['manual', 'none'].includes(account.usage.source) || busy(account.id)) return;
+    const limits = launchLimits(account, now, cli);
     if (limits && limits.short.resetsAt !== null && limits.weekly.resetsAt !== null && limits.short.usedPercent >= 0 &&
         limits.weekly.usedPercent >= 0 && limits.used <= 100) return limits;
   };
@@ -109,13 +110,13 @@ export function launchAlternatives(selected: Account, accounts: Account[], conte
   if (!current || current.used < 80) return;
   const short = codexMainWindow(current.short)?.minutes, weekly = codexMainWindow(current.weekly)?.minutes;
   if (codex && (!short || !weekly || short === weekly)) return;
-  const workspace = selected.usage.codexAccess?.accountId;
+  const workspace = loginWorkspace(selected);
   const peers: Account[] = [];
   let best: Limits | undefined;
   for (const account of accounts) {
     if (account.id === selected.id || account.provider !== selected.provider) continue;
-    const other = account.usage.codexAccess?.accountId;
-    if (account.identity === selected.identity && !(codex && workspace && other && workspace !== other)) continue;
+    const other = loginWorkspace(account);
+    if (account.identity === selected.identity && !(workspace && other && workspace !== other)) continue;
     const pair = read(account);
     if (!pair || pair.used >= 80) continue;
     if (codex && (codexMainWindow(pair.short)?.minutes !== short || codexMainWindow(pair.weekly)?.minutes !== weekly)) continue;
@@ -133,7 +134,7 @@ type Props = {
   accounts: Account[];
   labels: ReadonlyMap<string, string>;
   cli: Snapshot['cli'];
-  context: UsageDisplayContext;
+  now: number;
   current: string;
   alternatives?: { selected?: Account; limits?: Limits };
   home: string;
@@ -141,7 +142,7 @@ type Props = {
   choose: (id: string) => void;
 };
 
-export function LaunchAccounts({ accounts, labels, cli, context, current, alternatives, home, cancel, choose }: Props) {
+export function LaunchAccounts({ accounts, labels, cli, now, current, alternatives, home, cancel, choose }: Props) {
   const [query, setQuery] = useState('');
   const [byBalance, setByBalance] = useState(!!alternatives);
   const comparingPeers = !!alternatives;
@@ -160,9 +161,8 @@ export function LaunchAccounts({ accounts, labels, cli, context, current, altern
     return `${account.name} ${account.email ?? ''} ${provider} ${folder} ${account.directory} ${label}`
       .normalize('NFKC').toLocaleLowerCase().includes(term);
   }) : accounts, [accounts, term, labels, home]);
-  const { now, claudeUsageEnabled } = context;
-  const comparison = useMemo(() => byBalance ? rankLaunchAccounts(matches, { now, claudeUsageEnabled }, cli) : null,
-    [byBalance, matches, now, claudeUsageEnabled, cli]);
+  const comparison = useMemo(() => byBalance ? rankLaunchAccounts(matches, now, cli) : null,
+    [byBalance, matches, now, cli]);
   const { groups, pager, scroll } = useAccountPages([{ key: 'matches', accounts: comparison?.accounts ?? matches }],
     `${byBalance}:${term}`, term || byBalance ? undefined : current);
   useLayoutEffect(() => {
@@ -229,11 +229,11 @@ export function LaunchAccounts({ accounts, labels, cli, context, current, altern
           return <div className="launch-option" key={account.id} data-selected={selected || undefined}>
             <div>
               <div className="launch-identity"><ProviderMark decorative provider={account.provider}/>
-                <span><strong>{alternatives ? account.name : label}</strong><span id={`${info}-provider`}>{[provider, account.email, alternatives && account.plan, checked(account)].filter(Boolean).join(' · ')}</span>
+                <span><strong>{alternatives ? account.name : label}</strong><span id={`${info}-provider`}>{[provider, accountEmail(account, profile ? [...accounts, profile] : accounts), alternatives && account.plan, checked(account)].filter(Boolean).join(' · ')}</span>
                   <code id={`${info}-folder`}>{displayPath(account.directory, home)}</code>
                 </span>
               </div>
-              <div id={info}>{reason ? <p className="launch-reading">{displayMessage(reason)}</p> : <LaunchQuota account={account} context={context}/>}</div>
+              <div id={info}>{reason ? <p className="launch-reading">{displayMessage(reason)}</p> : <LaunchQuota account={account} now={now}/>}</div>
             </div>
             <Button type="button" small icon={selected ? 'check' : 'arrow-right'} disabled={!!reason}
               aria-pressed={selected} aria-label={t("{0} 작업 계정 선택", [label])}

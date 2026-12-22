@@ -5,7 +5,8 @@ import { join, resolve } from 'node:path';
 import { finished } from 'node:stream/promises';
 import childProcess, { spawnSync, spawn } from 'node:child_process';
 import { TerminalIntegration, shellQuote } from '../electron/terminal-integration';
-import { TerminalRouting, terminalRoutingFile, terminalRoutingMode, nativeCliExecutor, nativeLauncher } from '../electron/terminal-routing';
+import { TerminalRouting, terminalRoutingFile, terminalRoutingSelection, nativeCliExecutor, nativeLauncher } from '../electron/terminal-routing';
+import { exclusiveStagingLock } from '../electron/staging-files';
 import { temporary, account } from './helpers';
 import { TerminalFileNative, terminalFilesBinary } from '../electron/integration-files';
 import { buildSync } from 'esbuild';
@@ -75,11 +76,11 @@ test('managed wrappers choose native before damaged state and preserve explicit 
   await integration.install('zsh', { codex: binary });
   rmSync(app); writeFileSync(join(integration.directory, 'state.json'), '{broken');
   const run = (args: string[]) => spawnSync(join(integration.bin, 'codex'), args, { cwd: home, env: { ...process.env, PATH: integration.bin }, encoding: 'utf8' });
-  assert.equal(run(['--version']).status, 0);
+  const fallback = run(['--version']); assert.equal(fallback.status, 0); assert.match(fallback.stderr, /launcher is unavailable.*default codex CLI account/);
   assert.equal(run(['resume', 'selected-account-session']).status, 2);
   assert.equal(run(['--swapdesk-account', 'private-id']).status, 2);
   await integration.nativeRouting();
-  const native = run(['resume', 'native-session']); assert.equal(native.status, 0, native.stderr); assert.deepEqual(JSON.parse(native.stdout).args, ['resume', 'native-session']);
+  const native = run(['resume', 'native-session']); assert.equal(native.status, 0, native.stderr); assert.equal(native.stderr, ''); assert.deepEqual(JSON.parse(native.stdout).args, ['resume', 'native-session']);
   writeFileSync(integration.configFile, '{broken');
   assert.equal(run(['--help']).status, 0);
 });
@@ -101,7 +102,7 @@ test('uninstall disables routing before refusing modified shell configuration an
   await integration.install('zsh', { claude: binary });
   const rc = join(home, '.zshrc'), changed = readFileSync(rc, 'utf8').replace('# >>> SwapDesk terminal integration >>>', '# >>> SwapDesk terminal integration >>>\n# user edit'); writeFileSync(rc, changed);
   await assert.rejects(integration.uninstall());
-  assert.equal(terminalRoutingMode(integration.directory, 'claude'), 'native'); assert.equal(readFileSync(rc, 'utf8'), changed);
+  assert.equal(terminalRoutingSelection(integration.directory, 'claude'), 'native'); assert.equal(readFileSync(rc, 'utf8'), changed);
   const result = spawnSync('/bin/sh', ['-c', `${integration.nativeCommand('claude')} --resume owned-native-session`], { cwd: home, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
 });
@@ -284,14 +285,14 @@ test('first terminal sync attempts both routes after a provider failure and acce
 
 test('ordinary shutdown restores managed routing on restart while explicit native selections persist', async t => {
   const home = temporary(t), integration = integrationFor(home), binary = fixture(home);
-  await integration.install('zsh', { claude: binary }); assert.equal(integration.routingMode(), 'managed');
-  await integration.shutdown(); assert.equal(terminalRoutingMode(integration.directory, 'claude'), 'native');
+  await integration.install('zsh', { claude: binary }); assert.equal(integration.status().routing, 'managed');
+  await integration.shutdown(); assert.equal(terminalRoutingSelection(integration.directory, 'claude'), 'native');
   const restarted = integrationFor(home); t.after(() => restarted.terminateOwned());
-  await restarted.sync({ claude: binary }); assert.equal(restarted.routingMode(), 'managed');
-  await restarted.nativeRouting(); await restarted.sync({ claude: binary }); assert.equal(restarted.routingMode(), 'native');
+  await restarted.sync({ claude: binary }); assert.equal(restarted.status().routing, 'managed');
+  await restarted.nativeRouting(); await restarted.sync({ claude: binary }); assert.equal(restarted.status().routing, 'native');
   await restarted.shutdown();
   const disabled = integrationFor(home); t.after(() => disabled.terminateOwned());
-  await disabled.sync({ claude: binary }); assert.equal(disabled.routingMode(), 'native');
+  await disabled.sync({ claude: binary }); assert.equal(disabled.status().routing, 'native');
 });
 
 test('standalone disable during shutdown preserves native intent for only that provider after restart', async t => {
@@ -302,21 +303,21 @@ test('standalone disable during shutdown preserves native intent for only that p
   assert.equal(disabled.status, 0, disabled.stderr);
   const restarted = integrationFor(home); t.after(() => restarted.terminateOwned());
   await restarted.sync({ claude: binary }, ['claude']);
-  assert.equal(terminalRoutingMode(integration.directory, 'claude'), 'native');
-  assert.equal(terminalRoutingMode(integration.directory, 'codex'), 'managed');
+  assert.equal(terminalRoutingSelection(integration.directory, 'claude'), 'native');
+  assert.equal(terminalRoutingSelection(integration.directory, 'codex'), 'managed');
   const native = spawnSync(join(integration.bin, 'claude'), ['--version'], { env: { ...process.env, PATH: '/unavailable' }, encoding: 'utf8' });
   assert.equal(native.status, 0, native.stderr); assert.deepEqual(JSON.parse(native.stdout).args, ['--version']);
 });
 
-test('suspending a single managed service leaves an unconfigured service untouched', t => {
+test('suspending a single managed service leaves an unconfigured service untouched', async t => {
   const directory = temporary(t), routing = new TerminalRouting(directory);
   routing.suspend();
   assert.deepEqual(readdirSync(directory), []);
   routing.setMode('managed', ['codex']);
   routing.suspend();
   assert.deepEqual(routing.suspendedProviders(), ['codex']);
-  routing.restore(['codex', 'claude']);
-  assert.equal(terminalRoutingMode(directory, 'codex'), 'managed');
+  await routing.restore(['codex', 'claude']);
+  assert.equal(terminalRoutingSelection(directory, 'codex'), 'managed');
   assert.equal(fs.existsSync(terminalRoutingFile(directory, 'claude')), false);
 });
 
@@ -327,9 +328,9 @@ test('restart keeps suspended routing native until damaged launchers have been r
   await integration.shutdown(); writeFileSync(launcher, Buffer.concat([original, Buffer.from('# user edit\n')]));
   const restarted = integrationFor(home); t.after(() => restarted.terminateOwned());
   await assert.rejects(restarted.sync({ claude: binary }));
-  assert.equal(restarted.routingMode(), 'native');
+  assert.equal(restarted.status().routing, 'native');
   writeFileSync(launcher, original); await restarted.sync({ claude: binary });
-  assert.equal(restarted.routingMode(), 'managed');
+  assert.equal(restarted.status().routing, 'managed');
 });
 
 test('explicit native choice during startup sync wins over suspended managed restoration', async t => {
@@ -341,9 +342,9 @@ test('explicit native choice during startup sync wins over suspended managed res
   t.after(() => restarted.terminateOwned());
   const changed = fixture(home, 'updated-claude'), sync = restarted.sync({ claude: changed });
   await blocked; await restarted.nativeRouting(); release(); await sync;
-  assert.equal(restarted.routingMode(), 'native');
+  assert.equal(restarted.status().routing, 'native');
   const again = integrationFor(home); t.after(() => again.terminateOwned());
-  await again.sync({ claude: changed }); assert.equal(again.routingMode(), 'native');
+  await again.sync({ claude: changed }); assert.equal(again.status().routing, 'native');
 });
 
 for (const provider of ['claude', 'codex'] as const) test(`native automatic ${provider} follows the terminal PATH and retains an offline fallback while explicit paths stay pinned`, async t => {
@@ -374,9 +375,9 @@ test('standalone per-provider changes immediately read back mixed routing while 
   const home = temporary(t), integration = integrationFor(home); t.after(() => integration.terminateOwned());
   await integration.install('zsh', {}); assert.equal(integration.status().routing, 'managed');
   assert.equal(spawnSync(join(integration.bin, 'swapdesk-native'), ['--disable', 'claude']).status, 0);
-  assert.equal(integration.status().routing, 'mixed'); assert.equal(integration.routingMode(), 'mixed');
+  assert.equal(integration.status().routing, 'mixed'); assert.equal(integration.status().routing, 'mixed');
   assert.deepEqual(integration.status().routingByProvider, { claude: 'native', codex: 'managed' });
-  assert.equal(terminalRoutingMode(integration.directory, 'claude'), 'native'); assert.equal(terminalRoutingMode(integration.directory, 'codex'), 'managed');
+  assert.equal(terminalRoutingSelection(integration.directory, 'claude'), 'native'); assert.equal(terminalRoutingSelection(integration.directory, 'codex'), 'managed');
   assert.equal(spawnSync(join(integration.bin, 'swapdesk-native'), ['--disable', 'codex']).status, 0);
   assert.equal(integration.status().routing, 'native');
 });
@@ -397,9 +398,9 @@ test('one hundred warm routing status reads use metadata without byte reads or h
 test('packaged wrapper checks its exact outer app.asar while preserving the virtual launcher argv', async t => {
   const home = temporary(t), resources = join(home, 'SwapDesk.app/Contents/Resources'); mkdirSync(resources, { recursive: true });
   const archive = join(resources, 'app.asar'), virtual = join(archive, 'dist-electron/launcher.cjs'), runtime = join(home, 'owned-electron'); writeFileSync(archive, 'owned archive sentinel');
-  writeFileSync(runtime, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(2)));\n`, { mode: 0o700 });
+  writeFileSync(runtime, `#!${process.execPath}\nconsole.log(JSON.stringify(process.argv.slice(-4)));\n`, { mode: 0o700 });
   const integration = integrationFor(home, runtime, virtual); t.after(() => integration.terminateOwned());
-  integration.prepareNative(); assert.equal(integration.routingMode(), 'native');
+  integration.prepareNative(); assert.equal(integration.status().routing, 'native');
   await integration.install('zsh', {});
   const result = spawnSync(join(integration.bin, 'claude'), ['--version'], { env: { PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout), [virtual, integration.configFile, 'claude', '--version']);
@@ -411,16 +412,19 @@ test('packaged wrapper checks its exact outer app.asar while preserving the virt
 test('actual Electron ASAR view preserves physical regular-file availability and terminal installation', async t => {
   const root = temporary(t), source = join(root, 'archive-source'), archive = join(root, 'app.asar'), home = join(root, 'home');
   mkdirSync(join(source, 'dist-electron'), { recursive: true }); mkdirSync(home);
-  writeFileSync(join(source, 'dist-electron/launcher.cjs'), '// owned archive entry\n');
+  writeFileSync(join(source, 'dist-electron/launcher.cjs'), 'console.log(JSON.stringify(process.argv.slice(1)));\n');
   await finished(await createPackage(source, archive));
   const bundle = join(root, 'terminal-owner.cjs');
   buildSync({ stdin: { contents: "export { TerminalIntegration } from './electron/terminal-integration'; export { TerminalFileNative } from './electron/integration-files';", resolveDir: process.cwd() }, outfile: bundle, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   const probe = join(root, 'probe.cjs');
-  writeFileSync(probe, `const fs=require('node:fs');const original=process.getBuiltinModule('original-fs');const {TerminalIntegration,TerminalFileNative}=require(${JSON.stringify(bundle)});\nconst archive=${JSON.stringify(archive)},home=${JSON.stringify(home)};const integration=new TerminalIntegration(home,require('node:path').join(home,'.swapdesk'),process.execPath,archive+'/dist-electron/launcher.cjs',{native:new TerminalFileNative(${JSON.stringify(terminalFilesBinary())})});\n(async()=>{try{integration.prepareNative();const before=integration.routingMode();await integration.install('zsh',{});const status=await integration.refreshStatus();console.log(JSON.stringify({patchedDirectory:fs.statSync(archive).isDirectory(),physicalFile:original.statSync(archive).isFile(),before,routing:integration.routingMode(),installed:status.installed}));}finally{await integration.shutdown();}})().catch(error=>{console.error(error.stack);process.exitCode=1;});\n`);
+  writeFileSync(probe, `const fs=require('node:fs');const original=process.getBuiltinModule('original-fs');const {TerminalIntegration,TerminalFileNative}=require(${JSON.stringify(bundle)});\nconst archive=${JSON.stringify(archive)},home=${JSON.stringify(home)};const integration=new TerminalIntegration(home,require('node:path').join(home,'.swapdesk'),process.execPath,archive+'/dist-electron/launcher.cjs',{native:new TerminalFileNative(${JSON.stringify(terminalFilesBinary())})});\n(async()=>{try{integration.prepareNative();const before=integration.status().routing;await integration.install('zsh',{});const status=await integration.refreshStatus();console.log(JSON.stringify({patchedDirectory:fs.statSync(archive).isDirectory(),physicalFile:original.statSync(archive).isFile(),before,routing:integration.status().routing,installed:status.installed}));}finally{await integration.shutdown();}})().catch(error=>{console.error(error.stack);process.exitCode=1;});\n`);
   const binary = createRequire(import.meta.url)('electron') as string;
   const result = spawnSync(binary, [probe], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', SWAPDESK_TEST_ROOT: home }, encoding: 'utf8', timeout: 15000 });
   assert.equal(result.status, 0, JSON.stringify({ error: result.error?.message, signal: result.signal, stderr: result.stderr }));
   assert.deepEqual(JSON.parse(result.stdout), { patchedDirectory: true, physicalFile: true, before: 'native', routing: 'managed', installed: true });
+  const args = [join(archive, 'dist-electron/launcher.cjs'), 'config', 'claude', '--version', ''];
+  const started = spawnSync(nativeCliExecutor(), ['--swapdesk-node', binary, ...args], { env: { NODE_OPTIONS: '--openssl-legacy-provider' }, encoding: 'utf8', timeout: 15000 });
+  assert.equal(started.status, 0, started.stderr); assert.deepEqual(JSON.parse(started.stdout), args);
 });
 
 test('standalone disable persists native routing without Electron, state, recovery or PATH tools', t => {
@@ -429,11 +433,29 @@ test('standalone disable persists native routing without Electron, state, recove
   routing.prepare({ claude, codex }, 'managed'); writeFileSync(join(directory, 'terminal.json'), '{broken');
   writeFileSync(join(directory, 'state.json'), '{broken'); mkdirSync(join(directory, 'terminal-recovery')); writeFileSync(join(directory, 'terminal-recovery/broken'), 'unreadable recovery');
   const disable = (...args: string[]) => spawnSync(routing.command, ['--disable', ...args], { env: { PATH: '/unavailable' }, encoding: 'utf8' });
-  assert.equal(disable('claude').status, 0); assert.equal(terminalRoutingMode(directory, 'claude'), 'native'); assert.equal(terminalRoutingMode(directory, 'codex'), 'managed');
-  assert.equal(disable().status, 0); assert.equal(terminalRoutingMode(directory, 'codex'), 'native');
+  assert.equal(disable('claude').status, 0); assert.equal(terminalRoutingSelection(directory, 'claude'), 'native'); assert.equal(terminalRoutingSelection(directory, 'codex'), 'managed');
+  assert.equal(disable().status, 0); assert.equal(terminalRoutingSelection(directory, 'codex'), 'native');
   const result = spawnSync(routing.command, ['codex', 'resume', 'native-session'], { env: { PATH: '/unavailable' }, encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout).args, ['resume', 'native-session']);
   assert.equal(readFileSync(join(directory, 'terminal.json'), 'utf8'), '{broken');
+});
+
+test('standalone disable names the step that failed and leaves the record unchanged', t => {
+  const directory = join(temporary(t), '.swapdesk'), routing = new TerminalRouting(directory), route = terminalRoutingFile(directory, 'codex');
+  routing.prepare({}, 'managed');
+  const disable = () => spawnSync(routing.command, ['--disable', 'codex'], { encoding: 'utf8' });
+  const refused = (reason: RegExp) => {
+    const before = statSync(route), result = disable();
+    assert.equal(result.status, 1); assert.match(result.stderr, reason); assert.equal(result.stdout, ''); assert.equal(statSync(route).ino, before.ino);
+  };
+  chmodSync(directory, 0o500);
+  try { refused(/codex: could not create a new routing record: Permission denied/); } finally { chmodSync(directory, 0o700); }
+  chmodSync(route, 0); refused(/codex: could not read the routing record: Permission denied/); chmodSync(route, 0o600);
+  const locked = fs.openSync(route, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | exclusiveStagingLock);
+  try { refused(/codex: could not lock the routing record: Resource temporarily unavailable/); } finally { fs.closeSync(locked); }
+  fs.linkSync(route, `${route}.link`); refused(/codex: the routing record belongs to another user or has another link\. Preserve/); fs.unlinkSync(`${route}.link`);
+  writeFileSync(route, 'damaged'); refused(/codex: could not read the routing record\. Preserve/);
+  assert.equal(readFileSync(route, 'utf8'), 'damaged');
 });
 
 test('standalone provisioning preserves a replaced launcher directory and its external target', t => {
@@ -446,7 +468,7 @@ test('standalone provisioning preserves a replaced launcher directory and its ex
 test('native mode persistence survives an independently modified helper and replaced bin directory', async t => {
   const home = temporary(t), integration = integrationFor(home); t.after(() => integration.terminateOwned());
   integration.prepareNative(); writeFileSync(join(integration.bin, 'swapdesk-native'), '# user-owned changed helper\n');
-  await integration.nativeRouting(); assert.equal(integration.routingMode(), 'native'); assert.equal(readFileSync(join(integration.bin, 'swapdesk-native'), 'utf8'), '# user-owned changed helper\n');
+  await integration.nativeRouting(); assert.equal(integration.status().routing, 'native'); assert.equal(readFileSync(join(integration.bin, 'swapdesk-native'), 'utf8'), '# user-owned changed helper\n');
   rmSync(integration.bin, { recursive: true }); const external = join(home, 'external'); mkdirSync(external); symlinkSync(external, integration.bin);
   await integration.nativeRouting(); assert.deepEqual(readdirSync(external), []);
 });
@@ -519,7 +541,7 @@ test('native request wins over an install already waiting to publish and refuses
   t.after(() => integration.terminateOwned());
   const install = integration.install('zsh', {}), rejected = assert.rejects(install, /터미널 실행 방식/);
   await checkpoint; await integration.nativeRouting(); release(); await rejected;
-  assert.equal(integration.routingMode(), 'native');
+  assert.equal(integration.status().routing, 'native');
 });
 
 test('sync provisions the native escape before unreadable legacy terminal configuration is rejected', async t => {
@@ -541,7 +563,7 @@ test('successful guarded sync upgrades a legacy wrapper and keeps persisted nati
   writeFileSync(integration.configFile, JSON.stringify(config)); await integration.nativeRouting();
   await integration.sync({ claude: binary });
   const result = spawnSync(join(integration.bin, 'claude'), ['--help'], { cwd: home, encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr); assert.equal(integration.routingMode(), 'native');
+  assert.equal(result.status, 0, result.stderr); assert.equal(integration.status().routing, 'native');
   await integration.uninstall(); assert.deepEqual(readFileSync(join(integration.bin, 'swapdesk-native')), readFileSync(nativeCliExecutor()));
 });
 
@@ -569,7 +591,7 @@ test('managed admission and separation check the same PID-bound fence without ch
   assert.equal(gui.activeRuns().length, 1);
   assert.throws(() => launcher.admit('claude'), /분리/);
   assert.throws(() => launcher.admit('claude', true), /분리/);
-  inFlight.release(); release(); assert.equal(terminalRoutingMode(directory, 'codex'), 'managed');
+  inFlight.release(); release(); assert.equal(terminalRoutingSelection(directory, 'codex'), 'managed');
   launcher.admit('codex').release();
   const stale = { pid: process.pid, birth: 'old process with reused PID', id: randomUUID() };
   writeFileSync(join(directory, 'terminal-separation'), JSON.stringify(stale));
@@ -620,9 +642,9 @@ test('turning off a provider never depends on the other routing record', t => {
   const directory = join(temporary(t), '.swapdesk'), routing = new TerminalRouting(directory);
   routing.prepare({}, 'managed');
   const broken = terminalRoutingFile(directory, 'claude'), sentinel = 'x'.repeat(17000); writeFileSync(broken, sentinel);
-  routing.setMode('native', ['codex']); assert.equal(terminalRoutingMode(directory, 'codex'), 'native');
+  routing.setMode('native', ['codex']); assert.equal(terminalRoutingSelection(directory, 'codex'), 'native');
   routing.setMode('managed', ['codex']); assert.throws(() => routing.suspend(), /claude/);
-  assert.equal(terminalRoutingMode(directory, 'codex'), 'native'); assert.equal(readFileSync(broken, 'utf8'), sentinel);
+  assert.equal(terminalRoutingSelection(directory, 'codex'), 'native'); assert.equal(readFileSync(broken, 'utf8'), sentinel);
 });
 
 test('stale GUI identity and damaged managed state route ordinary arguments offline and preserve resume intent', async t => {
@@ -700,7 +722,7 @@ test('standalone disable independently reports changed peers and preserves the d
   const broken=terminalRoutingFile(directory,'claude'); writeFileSync(broken,'bad route');
   const result=spawnSync(routing.command,['--disable'],{encoding:'utf8'});
   assert.equal(result.status,1); assert.match(result.stderr,/claude/); assert.match(result.stdout,/codex/);
-  assert.equal(readFileSync(broken,'utf8'),'bad route'); assert.equal(terminalRoutingMode(directory,'codex'),'native');
+  assert.equal(readFileSync(broken,'utf8'),'bad route'); assert.equal(terminalRoutingSelection(directory,'codex'),'native');
 });
 
 test('an owned GUI process killed without shutdown releases ordinary calls and keeps resume guarded', async t => {
@@ -769,4 +791,85 @@ test('native and managed routing readers agree on Unicode path validity and pres
   for (const malformed of [Buffer.concat([Buffer.from('managed\n/'), Buffer.from([255]), Buffer.from('\n')]), Buffer.from('managed\n/'+ 'x'.repeat(1024) +'\n')]) {
     writeFileSync(file,malformed); assert.equal(mode(),'automatic'); assert.equal(routing.invocationMode('codex'),'automatic'); assert.deepEqual(readFileSync(file),malformed);
   }
+});
+
+test('a launch that cannot confirm the selected account says so on both launch paths and stays quiet when the default was intended', async t => {
+  const home = temporary(t), integration = integrationFor(home), binary = fixture(home), { directory } = integration;
+  t.after(() => integration.terminateOwned());
+  await integration.install('zsh', { claude: binary });
+  const launcher = join(home, 'launcher.cjs'), route = terminalRoutingFile(directory, 'claude'), owner = join(directory, 'terminal-owner');
+  buildSync({ entryPoints: [resolve('electron/launcher.ts')], outfile: launcher, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
+  const env = { HOME: home, PATH: `${join(home, 'original CLI')}:/usr/bin:/bin` }, managed = readFileSync(route), alive = readFileSync(owner);
+  const hidden = ['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny process-info*)(allow process-info* (target self))'];
+  const paths: [string, string[]][] = [['native dispatch', [join(integration.bin, 'claude')]], ['Node launcher', [process.execPath, launcher, integration.configFile, 'claude']]];
+  const launch = (label: string, command: string[], prefix: string[] = []) => {
+    const [file, ...args] = [...prefix, ...command, '--version'], result = spawnSync(file, args, { cwd: home, env, encoding: 'utf8' });
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`);
+    const ran = JSON.parse(result.stdout); assert.deepEqual([ran.args, ran.claude], [['--version'], undefined], label);
+    return result.stderr;
+  };
+  const cases: [string, () => void, RegExp | null, string[]?][] = [
+    ['damaged route', () => writeFileSync(route, 'managed\nrelative\n'), /routing record/],
+    ['unreadable route', () => chmodSync(route, 0), /routing record/],
+    ['damaged owner', () => writeFileSync(owner, 'not a process\n'), /SwapDesk app/],
+    ['refused owner lookup', () => {}, /SwapDesk app/, hidden],
+    ['no route', () => rmSync(route), null],
+    ['native selected', () => writeFileSync(route, managed.toString().replace('managed', 'native')), null],
+    ['app closed normally', () => writeFileSync(route, managed.toString().replace('managed', 'native') + 'managed-on-restart\n'), null],
+    ['app stopped', () => writeFileSync(owner, `${process.pid}\nMon Jan  1 00:00:00 2024\n`), null],
+    ['PID reused by another user', () => writeFileSync(owner, '1\nMon Jan  1 00:00:00 2024\n'), null],
+    ['no owner', () => rmSync(owner), null],
+  ];
+  for (const [label, arrange, reason, prefix] of cases) {
+    rmSync(route, { force: true }); writeFileSync(route, managed, { mode: 0o600 }); writeFileSync(owner, alive, { mode: 0o600 }); arrange();
+    for (const [path, command] of paths) {
+      const stderr = launch(`${label} through ${path}`, command, prefix);
+      if (!reason) assert.equal(stderr, '', `${label} through ${path}`);
+      else { assert.match(stderr, reason, `${label} through ${path}`); assert.match(stderr, /^SwapDesk: [^\n]*default claude CLI account[^\n]*\n$/, `${label} through ${path}`); }
+    }
+  }
+});
+
+test('app files damaged while SwapDesk runs leave ordinary commands to the original CLI and never replace an explicit account', async t => {
+  const home = temporary(t), binary = join(home, 'claude'), runtime = join(home, 'runtime'), entry = join(home, 'dist-electron/launcher.cjs');
+  writeFileSync(binary, '#!/bin/sh\nprintf "%s|" "$@" "$CLAUDE_CONFIG_DIR" "$NODE_OPTIONS" "$SWAPDESK_NODE_OPTIONS" "$ELECTRON_RUN_AS_NODE"\n', { mode: 0o700 });
+  mkdirSync(join(home, 'dist-electron')); writeFileSync(entry, ''); symlinkSync(process.execPath, runtime);
+  const integration = integrationFor(home, runtime, entry); t.after(() => integration.terminateOwned());
+  await integration.install('zsh', { claude: binary }, [], ['claude']);
+  const options = '--no-warnings', launch = (...args: string[]) => spawnSync(join(integration.bin, 'claude'), args, { cwd: home, encoding: 'utf8', env: { HOME: home, PATH: '/usr/bin:/bin', NODE_OPTIONS: options } });
+  const damage: [string, () => void, RegExp][] = [
+    ['truncated launcher', () => writeFileSync(entry, 'broken('), /launcher: missing \) after argument list|launcher: Unexpected end of input/],
+    ['launcher without its parts', () => writeFileSync(entry, "require('./launcher-core.cjs');"), /launcher: Cannot find module '\.\/launcher-core\.cjs'/],
+    ['damaged app executable', () => { rmSync(runtime); writeFileSync(runtime, 'not a program', { mode: 0o700 }); }, /launcher: Exec format error/],
+  ];
+  for (const [label, arrange, cause] of damage) {
+    arrange();
+    const result = launch('spaced value', '', '--version');
+    assert.equal(result.status, 0, `${label}: ${result.stderr}`); assert.equal(result.stdout, `spaced value||--version||${options}|||`, label);
+    assert.match(result.stderr, cause, label); assert.match(result.stderr, /default claude CLI account/, label); assert.equal(result.stderr.trim().split('\n').length, 2, result.stderr);
+    for (const args of [['--swapdesk-once', '--swapdesk-account', randomUUID(), 'hello'], ['--resume', randomUUID()]]) {
+      const refused = launch(...args); assert.equal(refused.status, 2, `${label}: ${refused.stderr}`); assert.equal(refused.stdout, '', label);
+    }
+  }
+});
+
+test('an unreadable routing record is shown as needing recovery and its file, not as a native choice, until it is moved away', async t => {
+  const home = temporary(t), integration = integrationFor(home), binary = fixture(home, 'codex'), route = terminalRoutingFile(integration.directory, 'codex');
+  t.after(() => integration.terminateOwned());
+  await integration.install('zsh', { codex: binary });
+  const view = async () => { const { installed, recoveryRequired, error, routingByProvider } = await integration.refreshStatus(); return { installed, recoveryRequired: !!recoveryRequired, names: !!error?.includes(route), codex: routingByProvider?.codex ?? integration.status().routingByProvider?.codex }; };
+  const healthy = { installed: true, recoveryRequired: false, names: false, codex: 'managed' };
+  assert.deepEqual(await view(), healthy);
+  for (const damage of [() => writeFileSync(route, 'managed\nrelative\n'), () => chmodSync(route, 0)]) {
+    damage();
+    assert.deepEqual(await view(), { installed: false, recoveryRequired: true, names: true, codex: 'native' });
+    assert.throws(() => new TerminalRouting(integration.directory).assertAdmission('codex'), error => !/기본 CLI 실행 모드/.test((error as Error).message));
+    fs.renameSync(route, `${route}.moved`);
+    assert.deepEqual(await view(), { ...healthy, codex: 'native' });
+    await integration.select('codex', () => {});
+    assert.deepEqual(await view(), healthy);
+  }
+  await integration.nativeRouting(['codex']);
+  assert.deepEqual(await view(), { ...healthy, codex: 'native' });
+  assert.throws(() => new TerminalRouting(integration.directory).assertAdmission('codex'), /기본 CLI 실행 모드/);
 });

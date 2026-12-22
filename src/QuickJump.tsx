@@ -1,6 +1,7 @@
 import { Fragment, memo, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Snapshot } from '../shared/types';
-import { accountLabels } from '../shared/account-label';
+import { accountLabels, accountSearchLabels } from '../shared/account-label';
+import { displayEmail } from '../shared/email-display';
 import { workStartReason } from '../shared/work-availability';
 import { Button } from './Button';
 import { dashboardAvailability } from './dashboard-model';
@@ -9,17 +10,18 @@ import { formatShortDateTime, t, useLocale } from './i18n';
 import { Icon, ProviderMark, type IconName } from './icons';
 import { useDialog } from './Modal';
 import { navigation, navTitle, type Page } from './Navigation';
-import { isWorkMarker, sessionLabel, workIdMatcher } from './session-label';
+import { isWorkMarker, lastUsed, newestFirst, sessionLabel, shownState, workIdMatcher } from './session-label';
 
-export type SettingsSectionId = 'language' | 'appearance' | 'common' | 'cli-paths' | 'cli-display' | 'launch' | 'claude-usage' | 'data' | 'conversations' | 'devices' | 'updates';
+export type SettingsSectionId = 'language' | 'appearance' | 'common' | 'cli-paths' | 'cli-display' | 'launch' | 'alerts' | 'data' | 'conversations' | 'devices' | 'updates';
 export type QuickJumpTarget = { type: 'page'; id: Page } | { type: 'account' | 'work'; id: string }
   | { type: 'setting'; id: SettingsSectionId }
-  | { type: 'launch'; id: string; cwd?: string }
-  | { type: 'add' | 'terminal' | 'terminal-selection' | 'help' | 'storage' | 'refresh-all' | 'native-cli' };
+  | { type: 'launch'; id: string; cwd?: string; suggested?: boolean }
+  | { type: 'add' | 'terminal' | 'terminal-selection' | 'separation' | 'help' | 'storage' | 'refresh-all' | 'native-cli' };
 type Target = QuickJumpTarget;
 type EntryGroup = 'running' | 'actions' | 'nav' | 'accounts' | 'sessions' | 'projects';
 type Entry = { name: string; nameLength: number; note: string; icon: IconName; provider?: 'claude' | 'codex'; running?: boolean; shortcut?: string; group?: EntryGroup; target: Target; search: string;
-  duplicate?: { startedAt: number; id: string }; projectTitle?: string };
+  usedAt?: number; duplicate?: string; projectTitle?: string };
+type WorkLabels = { names: ReadonlyMap<string, string>; searched: ReadonlyMap<string, string> };
 type Selection = { row: Entry; automatic?: boolean };
 
 const pageSize = 8;
@@ -33,26 +35,27 @@ function entry(name: string, note: string, icon: IconName, target: Target, path 
   return { name, nameLength: normalizedName.length, note, icon, shortcut, group, target, search: normalizedName + ' ' + normalize(note + ' ' + path) };
 }
 
-function workEntries(sessions: Snapshot['sessions'], labels: ReadonlyMap<string, string>, home: string, archivedMarker?: string) {
+function workEntries(sessions: Snapshot['sessions'], labels: WorkLabels, home: string, waiting?: readonly string[], archivedMarker?: string) {
   const work: Entry[] = [], statuses = new Map<string, string>();
   const archived = workIdMatcher(archivedMarker);
-  const rows = sessions.filter(s => s.kind === 'work' && (archived ? s.archivedAt && archived(s.id) : !s.archivedAt));
+  const rows = sessions.filter(s => s.kind === 'work' && (archived ? s.archivedAt && archived(s.id) : !s.archivedAt)).reverse().sort(newestFirst);
   // Many jobs share an account and project. Keep only the last label per account for this pass.
   const contexts = new Map<string, { cwd: string; state: string; note: string; search: string }>();
   const first = new Map<string, number>(), groups = new Map<string, Set<number>>();
   for (const s of rows) {
     let context = contexts.get(s.accountId);
-    if (!context || context.cwd !== s.cwd || context.state !== s.state) {
-      if (!statuses.has(s.state)) statuses.set(s.state, sessionLabel(s));
-      const account = labels.get(s.accountId);
+    const state = shownState(s, waiting);
+    if (!context || context.cwd !== s.cwd || context.state !== state) {
+      if (!statuses.has(state)) statuses.set(state, sessionLabel(s, waiting));
+      const account = labels.names.get(s.accountId);
       const shownCwd = s.cwd ? displayPath(s.cwd, home) : '';
-      const note = (archived ? t("보관함") + ' · ' : '') + statuses.get(s.state)! + (account ? ' · ' + account : '') + (shownCwd ? ' · ' + shownCwd : '');
-      context = { cwd: s.cwd, state: s.state, note, search: normalize(note + ' ' + s.cwd) };
+      const note = (archived ? t("보관함") + ' · ' : '') + statuses.get(state)! + (account ? ' · ' + account : '') + (shownCwd ? ' · ' + shownCwd : '');
+      context = { cwd: s.cwd, state, note, search: normalize(note + ' ' + s.cwd + ' ' + (labels.searched.get(s.accountId) ?? '')) };
       contexts.set(s.accountId, context);
     }
     const name = normalizeName(s.name), index = work.length, previous = first.get(name);
     const running = !archived && s.state !== 'stopped' && s.state !== 'error';
-    work.push({ name: s.name, nameLength: name.length, note: context.note, search: name + ' ' + context.search, icon: 'terminal', running, group: running ? 'running' : 'sessions', target: { type: 'work', id: s.id } });
+    work.push({ name: s.name, nameLength: name.length, note: context.note, search: name + ' ' + context.search, icon: 'terminal', running, group: running ? 'running' : 'sessions', target: { type: 'work', id: s.id }, usedAt: lastUsed(s) });
     if (previous === undefined) { first.set(name, index); continue; }
     for (const i of [previous, index]) {
       const match = work[i].search, group = groups.get(match);
@@ -64,9 +67,9 @@ function workEntries(sessions: Snapshot['sessions'], labels: ReadonlyMap<string,
     if (group.size < 2) continue;
     const short = new Set(Array.from(group, i => rows[i].id.slice(-8))).size === group.size;
     for (const index of group) {
-      const session = rows[index], id = short ? session.id.slice(-8) : session.id;
-      work[index].duplicate = { id, startedAt: session.startedAt };
-      work[index].search += ' #' + id.toLowerCase();
+      const { id } = rows[index], marker = '#' + (short ? id.slice(-8) : id);
+      work[index].duplicate = marker;
+      work[index].search += ' ' + marker.toLowerCase();
     }
   }
   return work;
@@ -77,8 +80,8 @@ function visibleEntries(matches: Entry[], offset: number, recentOnly: boolean, i
     if (recentOnly && row.projectTitle) return { ...row, name: row.projectTitle };
     if (offset + index < identified && row.target.type === 'work')
       return { ...row, note: '#' + row.target.id + ' · ' + row.note };
-    if (!row.duplicate) return row;
-    return { ...row, note: `${formatShortDateTime(row.duplicate.startedAt)} · #${row.duplicate.id} · ${row.note}` };
+    if (row.usedAt === undefined) return row;
+    return { ...row, note: [formatShortDateTime(row.usedAt), row.duplicate, row.note].filter(Boolean).join(' · ') };
   });
 }
 
@@ -107,19 +110,21 @@ function actions(state: Snapshot) {
     main.push(entry(t("Codex 대화 저장 공간"), t("자동 삭제 설정"), 'database', { type: 'storage' },
       [t("보존"), '오래된 코덱스 대화 삭제 디스크 용량 정리 저장공간',
         'disk space cleanup clean up delete old chats conversations', '磁盘空间 磁盘清理 清理磁盘 清理对话 删除对话 删除聊天'].join(' '), undefined, 'actions'));
+  main.push(entry(t("완전 분리·삭제 준비"), t("터미널 연동"), 'terminal', { type: 'separation' },
+    ['앱 삭제 제거 지우기 연결 해제', 'uninstall remove delete app disconnect separate', '卸载 删除应用 移除应用 断开 分离'].join(' '), undefined, 'actions'));
   main.push(entry(t("도움말"), t("전체 도움말·용어 검색"), 'help', { type: 'help' }, '', undefined, 'actions'));
   for (const a of state.accounts) {
     const shownDir = displayPath(a.directory, state.home);
-    const note = [a.provider === 'claude' ? 'Claude Code' : 'Codex', a.email, shownDir].filter(Boolean).join(' · ');
-    main.push({ ...entry(a.name, note, 'users', { type: 'account', id: a.id }, a.directory, undefined, 'accounts'), provider: a.provider });
+    const note = [a.provider === 'claude' ? 'Claude Code' : 'Codex', displayEmail(a.email), shownDir].filter(Boolean).join(' · ');
+    main.push({ ...entry(a.name, note, 'users', { type: 'account', id: a.id }, [a.directory, a.email].filter(Boolean).join(' '), undefined, 'accounts'), provider: a.provider });
   }
   const launches: Entry[] = [], shortcuts: Entry[] = [
     entry(t("앱 언어"), t("설정 바로가기"), 'globe', { type: 'setting', id: 'language' }, 'language locale', undefined, 'actions'),
     entry(t("화면"), t("설정 바로가기"), 'monitor', { type: 'setting', id: 'appearance' }, [t("테마"), t("화면 밀도"), t("움직임 줄이기")].join(' '), undefined, 'actions'),
     entry(t("CLI 연결"), t("설정 바로가기"), 'terminal', { type: 'setting', id: 'cli-paths' }, 'claude codex path', undefined, 'actions'),
     entry(t("CLI 표시와 스킬"), t("설정 바로가기"), 'sliders', { type: 'setting', id: 'cli-display' }, [t("공통 상태줄 사용"), t("기본 폴더의 스킬 공유")].join(' '), undefined, 'actions'),
-    entry(t("실행과 연결"), t("설정 바로가기"), 'play', { type: 'setting', id: 'launch' }, [t("터미널 화면 읽기"), t("Mac 로그인 시 실행")].join(' '), undefined, 'actions'),
-    entry(t("Claude 사용량 자동 조회"), t("설정 바로가기"), 'activity', { type: 'setting', id: 'claude-usage' }, 'claude usage', undefined, 'actions'),
+    entry(t("실행과 연결"), t("설정 바로가기"), 'play', { type: 'setting', id: 'launch' }, [t("터미널 화면 읽기"), t("Mac 로그인 시 실행"), t("이메일 가리기")].join(' '), undefined, 'actions'),
+    entry(t("알림"), t("설정 바로가기"), 'bell', { type: 'setting', id: 'alerts' }, [t("한도 알림"), t("작업 알림")].join(' '), undefined, 'actions'),
     entry(t("데이터 저장 위치"), t("설정 바로가기"), 'folder', { type: 'setting', id: 'data' }, state.dataDirectory, undefined, 'actions'),
     entry(t("앱 업데이트"), t("설정 바로가기"), 'download', { type: 'setting', id: 'updates' }, 'update version', undefined, 'actions'),
   ];
@@ -132,12 +137,12 @@ function actions(state: Snapshot) {
     );
     const { first } = dashboardAvailability(state.accounts, state.cli, state.active);
     if (first) {
-      launches.push(entry(t("새 작업"), t("새 세션"), 'plus', { type: 'launch', id: first.id }, '', '⌘N', 'actions'));
+      launches.push(entry(t("새 작업"), t("작업 세션"), 'plus', { type: 'launch', id: first.id, suggested: true }, '', '⌘N', 'actions'));
       for (const { cwd, name, parent } of projectChoices(state.recentProjects ?? [], state.home)) {
         const folder = parent ? name + ' · ' + parent : name;
         const title = [folder, t("최근 프로젝트"), t("새 작업")].join(' · ');
         const shownCwd = cwd === state.home ? cwd : displayPath(cwd, state.home);
-        launches.push({ ...entry(title, shownCwd, 'folder', { type: 'launch', id: first.id, cwd }, `${cwd} ${displayPath(cwd, state.home)}`, undefined, 'projects'),
+        launches.push({ ...entry(title, shownCwd, 'folder', { type: 'launch', id: first.id, cwd, suggested: true }, `${cwd} ${displayPath(cwd, state.home)}`, undefined, 'projects'),
           projectTitle: folder + ' · ' + t("새 작업") });
       }
     }
@@ -179,8 +184,8 @@ export const QuickJump = memo(function QuickJump({ state, close, choose }: { sta
   const { main, launches, shortcuts } = useMemo(() => actions(state), [state.accounts, state.cliSeparation.status, state.terminalIntegration.installed, state.terminalIntegration.routing, Boolean(state.refreshProgress), state.cli, state.active, state.recentProjects, state.home, state.dataDirectory, locale]);
   // A usage refresh clones accounts, but only the displayed label per ID affects work search.
   const labels = useMemo(() => {
-    const names = accountLabels(state.accounts);
-    return { names, signature: JSON.stringify([...names]) };
+    const names = accountLabels(state.accounts), searched = accountSearchLabels(state.accounts);
+    return { names, searched, signature: JSON.stringify([...names, ...searched]) };
   }, [state.accounts]);
   const isRunningWork = (s: Snapshot['sessions'][number]) => s.kind === 'work' && !s.archivedAt && s.state !== 'stopped' && s.state !== 'error';
   // Even PageDown from the first item lands in main. A project-only search needs no full work index.
@@ -188,15 +193,16 @@ export const QuickJump = memo(function QuickJump({ state, close, choose }: { sta
   const preview = !browsedWork && main.length > pageSize;
   const workCount = useMemo(() => preview
     ? state.sessions.reduce((count, s) => count + Number(s.kind === 'work' && !s.archivedAt && !isRunningWork(s)), 0) : 0, [preview, state.sessions]);
+  const waitingWork = state.waitingSessions?.join();
   const current = useMemo(() => preview
-    ? workEntries(state.sessions.filter(isRunningWork), labels.names, state.home)
-    : workEntries(state.sessions, labels.names, state.home),
-    [preview, state.sessions, labels.signature, state.home, locale]);
+    ? workEntries(state.sessions.filter(isRunningWork), labels, state.home, state.waitingSessions)
+    : workEntries(state.sessions, labels, state.home, state.waitingSessions),
+    [preview, state.sessions, waitingWork, labels.signature, state.home, locale]);
   const terms = useMemo(() => normalize(query).split(/\s+/), [query]);
   const marker = terms.find(isWorkMarker);
   const work = useMemo(() => {
     if (!marker || preview) return current;
-    const archived = workEntries(state.sessions, labels.names, state.home, marker);
+    const archived = workEntries(state.sessions, labels, state.home, state.waitingSessions, marker);
     return archived.length ? current.concat(archived) : current;
   }, [current, marker, preview]);
   const found = useMemo(() => recentOnly ? null : matchingWork(work, terms, marker), [work, terms, marker, recentOnly]);
@@ -255,7 +261,7 @@ export const QuickJump = memo(function QuickJump({ state, close, choose }: { sta
       : undefined;
   const launch = launchAccount ? () => {
     close();
-    choose({ type: 'launch', id: launchAccount.id });
+    choose({ type: 'launch', id: launchAccount.id, suggested: !account });
   } : undefined;
   const pendingIndex = useRef<number | null>(null);
   const offset = Math.max(0, Math.floor(index / pageSize) * pageSize);

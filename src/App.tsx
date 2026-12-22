@@ -2,12 +2,16 @@ import { managedWorkReason } from '../shared/settings-availability';
 import { localizeMessage } from '../shared/localization';
 import { Modal, OperationNoticeContext, OperationNoticeDismissContext, type OperationNotice } from './Modal';
 import { Empty } from './Empty';
-import { RemovalImpact } from './RemovalImpact';
+import { RemovalImpact, RemovalTerminal } from './RemovalImpact';
+import { RunningWork } from './RunningWork';
+import { isRunning } from '../shared/running-work';
+import { ResetImpact } from './ResetImpact';
 import { accountRemovalScope, prepareAccountRemoval } from '../shared/account-removal';
 import { Button } from './Button';
 import { ErrorBoundary } from './ErrorBoundary';
 import { completeSnapshot } from './snapshot';
 import { WorkspaceConflictPanel } from './WorkspaceConflictPanel';
+import { ConflictAction, ConflictContext } from './ConflictAction';
 import { AppUpdatesPanel } from './AppUpdatesPanel';
 import { ensureLocaleLoaded, formatShortDateTime, intlLocale, isLocaleLoaded, t, displayMessage, useLocale, setLocale } from './i18n';
 import { displayPath } from './display-path';
@@ -15,14 +19,14 @@ import { DEFAULT_CLAUDE_AUTOMATION_MODEL, DEFAULT_CODEX_AUTOMATION_MODEL } from 
 import { SUGGESTED_MODELS } from '../shared/usage-pricing';
 import { LanguageSettings } from './LanguageSettings';
 import { ProfilePermissions } from './ProfilePermissions';
-import { createElement, lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, useLayoutEffect, type ComponentProps, type ComponentType, type KeyboardEvent, type ReactNode } from 'react';
-import type { Account, AppearanceOptions, Command, ManagedSession, ProfileReconnect, Provider, RefreshReport, Snapshot } from '../shared/types';
+import { createElement, Fragment, lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useId, useMemo, useRef, useState, useLayoutEffect, type ComponentProps, type ComponentType, type KeyboardEvent, type ReactNode } from 'react';
+import type { Account, AppearanceOptions, Command, ManagedSession, ProfileFolders, ProfileReconnect, Provider, RefreshReport, RemovedLogin, Snapshot } from '../shared/types';
 import { missingResetOwner, resetCredits, unconfirmedResetMessage } from '../shared/reset-credits';
 import { canConfirmReset, pendingResetRowId, sameResetRequest, type ResetRequest } from './reset-model';
 import { calendarDate, calendarTimestamp, CALENDAR_DATE_MIN, CALENDAR_DATE_MAX } from '../shared/calendar-date';
-import { scheduleExpectation, scheduleMatches, scheduleEnableReason } from '../shared/schedule-change';
+import { firstSchedule, scheduleExpectation, scheduleMatches, scheduleEnableReason } from '../shared/schedule-change';
 import { AccountCards, type AccountCardSort } from './AccountCards';
-import { ClockProvider, Meter, accountQuotas, authLabel, useNow } from './AccountUsage';
+import { ClockProvider, Meter, accountEmail, accountQuotas, authLabel, pastUsage, sameLoginNote, useNow } from './AccountUsage';
 import { Icon, ProviderMark } from './icons';
 import { Navigation, focusPageHeading, navTitle, navigation, type Page } from './Navigation';
 import { Onboarding } from './Onboarding';
@@ -31,16 +35,21 @@ import { SessionWorkspace } from './SessionWorkspace';
 import { GeneralSettings } from './GeneralSettings';
 import { CliSettingsPanel } from './CliSettingsPanel';
 import { accountLabel, accountLabels } from '../shared/account-label';
+import { displayEmail, displayEmails, setEmailsHidden } from '../shared/email-display';
+import type { QuotaForecast } from '../shared/quota-forecast';
+import { operationName } from './operation-name';
+import { loginInProgress, sessionDisplayName } from './session-label';
+import { defaultLoginCommand } from './default-login';
 import { accountSearch, dashboardAvailability, terminalAccountSelection } from './dashboard-model';
-import { DashboardUpdates, FirstConnection, WorkOverview } from './DashboardOverview';
+import { DashboardUpdates, FirstConnection, UnfinishedSwitches, WorkOverview } from './DashboardOverview';
 import { DashboardAccounts } from './DashboardAccounts';
 import { DeviceSettings } from './DeviceSettings';
 import { Notifications } from './Notifications';
-import { RefreshBadge, RefreshResults, refreshReview } from './RefreshResults';
-import { prefetchTerminal } from './TerminalLoader';
+import { RefreshBadge, RefreshResults, refreshReview, settleReview } from './RefreshResults';
+import { focusTerminal, prefetchTerminal } from './TerminalLoader';
 import { reconcileTerminalInputs } from './terminal-input';
 import { slugify } from '../shared/profile-name';
-import { displayUsageWindows, usageStatus, usageStatusLabel, usageRetryAt } from '../shared/usage-status';
+import { usageStatus, usageStatusLabel, visibleUsageWindows } from '../shared/usage-status';
 import { codexAccessBlockReason } from '../shared/codex-access';
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -115,18 +124,33 @@ function LazyFocusTarget({ target, revision }: { target?: Destination; revision:
   return null;
 }
 
+const scheduleUse = (account: Account) => (account.provider === 'claude'
+  ? t("5시간 한도가 리셋될 때마다 {0} 계정에서 짧은 메시지를 자동으로 보냅니다. 보낼 때마다 구독 사용량을 씁니다.", [account.name])
+  : t("주간 한도가 리셋될 때마다 {0} 계정에서 짧은 메시지를 자동으로 보냅니다. 보낼 때마다 구독 사용량을 씁니다.", [account.name]))
+  + ' ' + t("이 확인은 처음 켤 때만 표시합니다.");
 const SCHEDULE_MODEL_PATTERN = /^[a-zA-Z0-9._:-]{1,100}$/;
 let strippedDefaultTokens = false;
 
-type Confirmation = { title: string; message: string; command: Command; removalScope?: string; onSuccess?: () => void; onPending?: (pending: boolean) => void };
+type Confirmation = { title: string; message: string; command: Command; removalScope?: string; webProfile?: string | null; onSuccess?: () => void; onPending?: (pending: boolean) => void };
 type PendingLogin = Pick<ManagedSession, 'id' | 'startedAt'> & { dialog: { navigation: number; launch: number; detail: number; add: number; foreground: number } };
-type Destination = 'onboarding' | 'expiring' | 'active-session' | 'language' | 'appearance' | 'common' | 'cli-paths' | 'cli-display' | 'launch' | 'claude-usage' | 'data' | 'conversations' | 'devices' | 'updates' | { pendingAccount: string; checkAccountFirst?: boolean; recovery?: ResetRequest };
+type Destination = 'onboarding' | 'expiring' | 'active-session' | 'language' | 'appearance' | 'common' | 'cli-paths' | 'cli-display' | 'launch' | 'alerts' | 'data' | 'conversations' | 'devices' | 'updates' | { pendingAccount: string; checkAccountFirst?: boolean; recovery?: ResetRequest };
+type Toast = OperationNotice & { operation?: string; recover?: ResetRequest; checked?: Account['pendingRedemption']; credit?: { id: string; label: string }; archived?: string[] };
+// Another notice must not replace a failure. A pending reset is kept with its account instead.
+const lasting = ({ error, recover, checked }: Toast) => !!error && !recover && !checked;
+// Nothing depends on a read the user has left.
+const inspects = ({ type }: Command) => type === 'snapshot' || /\.(?:inspect|preview)$/.test(type);
 type AddDialog = { instanceId: number; initial: Provider | 'choose' };
 function resetCheckFailure(account: Account) {
   return missingResetOwner(account) || account.authError || account.usage.error || (account.auth !== 'connected' || account.pendingRedemption?.verifyWorkspace
     ? t("원래 계정과 작업 공간을 확인하세요.") : undefined);
 }
 const providerName = (provider: Provider) => provider === 'claude' ? 'Claude Code' : 'Codex';
+function forecastNote(forecast: QuotaForecast | undefined, now: number) {
+  if (!forecast || forecast.fullAt !== null && forecast.fullAt <= now) return;
+  const minutes = Math.round(forecast.basis / 60_000), basis = minutes < 60 ? t("{0}분", [minutes]) : t("{0}시간", [Math.round(minutes / 60)]);
+  return forecast.fullAt === null ? t("지금 속도면 리셋 전까지 남습니다(최근 {0} 기준 예상)", [basis])
+    : t("지금 속도면 {0}쯤 다 씁니다(최근 {1} 기준 예상)", [formatShortDateTime(forecast.fullAt), basis]);
+}
 const date = (timestamp: number | null | undefined) => timestamp ? formatShortDateTime(timestamp) : t("아직 없음");
 // Scroll padding handles subsequent Tab moves. A notice may also appear over an already focused field.
 function reserveToast(node: HTMLDivElement | null) {
@@ -184,10 +208,8 @@ const ClockedResetCredits = memo(function ClockedResetCredits({ visible = true, 
   return <LazyResetCredits {...props} now={frozen.current}/>;
 });
 
-const ClockedLaunchSession = memo(function ClockedLaunchSession({ claudeUsageEnabled, ...props }: Omit<ComponentProps<typeof LazyLaunchSession>, 'context'> & { claudeUsageEnabled: boolean }) {
-  const now = useNow();
-  const context = useMemo(() => ({ now, claudeUsageEnabled }), [now, claudeUsageEnabled]);
-  return <LazyLaunchSession {...props} context={context}/>;
+const ClockedLaunchSession = memo(function ClockedLaunchSession(props: Omit<ComponentProps<typeof LazyLaunchSession>, 'now'>) {
+  return <LazyLaunchSession {...props} now={useNow()}/>;
 });
 
 function ResetClockGuard({ onTick }: { onTick: (now: number) => void }) {
@@ -205,7 +227,7 @@ const OverviewPage = memo(function OverviewPage({
   openAdd, fire, openDevices, pageVisible, pageActive,
 }: {
   state: Snapshot; activeSessions: ManagedSession[]; selectedSession: string | null;
-  openWork: (id: string) => void; setLaunch: (id: string | null, cwd?: string) => void;
+  openWork: (id: string) => void; setLaunch: (id: string | null, cwd?: string, suggested?: boolean) => void;
   readyOnly: boolean; toggleReady: () => void; setReadyOnly: (value: boolean) => void;
   setDetailId: (id: string | null, focus?: boolean | DetailFocusSection) => void;
   setPage: (next: Page, target?: Destination) => void;
@@ -222,13 +244,14 @@ const OverviewPage = memo(function OverviewPage({
     {remoteView && <ErrorBoundary inline resetKey="devices"><Suspense fallback={<PageLoading/>}><LazyDeviceDashboard visible={pageVisible} data={state.devices} terminalIntegration={state.terminalIntegration} accounts={state.accounts} active={state.active} cli={state.cli} select={selectLocalDefault} busy={busyDevices} busyAccount={busyAccount} refresh={() => fire({ type: 'devices.refresh' })} settings={() => { setPage('settings', 'devices'); openDevices(); }}/></Suspense></ErrorBoundary>}
     {!remoteView && <ErrorBoundary inline resetKey="overview">
       {state.accounts.length ? <>
+        <UnfinishedSwitches state={state} open={() => setPage('sessions')}/>
         <WorkOverview state={state} active={activeSessions} selected={selectedSession} openSession={openWork} launch={setLaunch}
-          readyOnly={readyOnly} toggleReady={toggleReady} details={setDetailId} resets={pendingAccount => setPage('resets', { pendingAccount })}
+          readyOnly={readyOnly} toggleReady={toggleReady} login={loginAccount} details={setDetailId} resets={pendingAccount => setPage('resets', { pendingAccount })}
           usage={() => setPage('usage')} cliSettings={() => setPage('settings', 'cli-paths')}/>
         <DashboardAccounts terminalIntegration={state.terminalIntegration} managedReason={managedReason} accounts={state.accounts} cli={state.cli}
           readyOnly={readyOnly} onReadyOnlyChange={setReadyOnly} pageActive={pageActive}
           active={state.active} select={selectLocalDefault} busy={false} busyAccount={busyAccount}
-          claudeUsageEnabled={state.settings.claudeUsageEnabled} details={setDetailId} toggle={toggleSchedule}
+          details={setDetailId} toggle={toggleSchedule}
           login={loginAccount} launch={launchAccount} resume={resumeAccount} sessions={state.sessions}/>
       </> : <FirstConnection cli={state.cli} add={openAdd} unavailable={managedReason}/>}
       <DashboardUpdates state={state} automation={() => setPage('automation')} activity={() => setPage('activity')}/>
@@ -236,7 +259,7 @@ const OverviewPage = memo(function OverviewPage({
   </>;
 });
 
-type DetailFocusSection = 'usage' | 'schedule';
+type DetailFocusSection = 'usage' | 'schedule' | 'workspace';
 
 // Retained pages can hold this action while hidden. Keep its closure independent of App's snapshot.
 function useAccountDetails() {
@@ -250,8 +273,8 @@ function useAccountDetails() {
   return { detailId: detail?.id ?? null, detailFocus: detail?.focusSection, usageFirst: detail?.focusSection === 'usage', detailInstance, setDetailId };
 }
 
-function usePanelControls(act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>, managed: boolean) {
-  const [terminalSetup, setTerminalSetup] = useState<boolean | 'selection' | 'focus-selection'>(false);
+function usePanelControls(act: (command: Command, success?: string, callerHandlesError?: boolean | (() => boolean)) => Promise<unknown>, managed: boolean) {
+  const [terminalSetup, setTerminalSetup] = useState<boolean | 'selection' | 'focus-selection' | 'separation'>(false);
   const [deviceSettingsFocus, setDeviceSettingsFocus] = useState(0);
   // A reconnected panel must not replay a request. A retained one still remembers the previous ID.
   const deviceRequest = useRef(0);
@@ -265,8 +288,8 @@ function usePanelControls(act: (command: Command, success?: string, callerHandle
   return { terminalSetup, setTerminalSetup, deviceSettingsFocus, openDevices, openTerminal, runPanelCommand };
 }
 
-function useWorkspaceActions(first: string | undefined, launch: (id: string, cwd?: string) => void, inFlight: Command[]) {
-  const startSession = useCallback((id = first, cwd?: string) => { if (id) launch(id, cwd); }, [first, launch]);
+function useWorkspaceActions(first: string | undefined, launch: (id: string, cwd?: string, suggested?: boolean) => void, inFlight: Command[]) {
+  const startSession = useCallback((id?: string, cwd?: string) => { if (id ?? first) launch((id ?? first)!, cwd, !id); }, [first, launch]);
   const sessionBusyKey = inFlight
     .filter(command => command.type === 'app.restart' || command.type.startsWith('session.'))
     .map(command => 'id' in command ? `${command.type}:${command.id}` : command.type)
@@ -291,14 +314,21 @@ export function App() {
   const language = useLocale();
   const latest = useRef<Snapshot | null>(null);
   const setState = (value: Snapshot) => {
-    latest.current = value; setLocale(value.settings.language); void ensureLocaleLoaded(value.settings.language).catch(() => {}); writeState(value);
-    setToast(previous => {
-      if (!previous?.checked || !previous.credit) return previous;
-      const account = value.accounts.find(a => a.id === previous.credit?.id);
+    latest.current = value;
+    // Memoized views translate their text only when the state redraws them, so the
+    // language file has to arrive first. The savedLanguage effect reports a failed load.
+    if (isLocaleLoaded(value.settings.language)) showState(value);
+    else void ensureLocaleLoaded(value.settings.language).catch(() => {}).then(() => { if (latest.current === value) showState(value); });
+  };
+  const showState = (value: Snapshot) => {
+    setLocale(value.settings.language); setEmailsHidden(value.settings.hideEmails); writeState(value);
+    setToasts(previous => previous.filter(({ checked, credit, message }) => {
+      if (!checked || !credit) return true;
+      const account = value.accounts.find(a => a.id === credit.id);
       const pending = account?.pendingRedemption;
-      return account && pending && pending.idempotencyKey === previous.checked.idempotencyKey &&
-        pending.creditId === previous.checked.creditId && resetCheckFailure(account) === previous.message ? previous : null;
-    });
+      return account && pending && pending.idempotencyKey === checked.idempotencyKey &&
+        pending.creditId === checked.creditId && resetCheckFailure(account) === message;
+    }));
   };
   const [help, setHelp] = useState(false);
   const [jump, setJump] = useState(false);
@@ -340,8 +370,8 @@ export function App() {
   const setPage = useCallback((next: Page, target?: Destination) => {
     writePage({ page: next, target, revision: ++navigationRevision.current });
     setAddedCredit(undefined);
-    if (typeof target === 'object') setToast(previous =>
-      previous?.credit && !previous.error && previous.credit.id !== target.pendingAccount ? null : previous);
+    if (typeof target === 'object') setToasts(previous =>
+      previous.filter(({ credit, error }) => !credit || error || credit.id === target.pendingAccount));
   }, []);
   useLayoutEffect(() => {
     if (!route.revision || route.target === 'devices' || route.target === 'active-session' || typeof route.target === 'object') return;
@@ -390,8 +420,14 @@ export function App() {
       return command.type.startsWith(`${scope}.`);
     });
   };
-  const [toast, setToast] = useState<(OperationNotice & { recover?: ResetRequest; checked?: Account['pendingRedemption']; credit?: { id: string; label: string } }) | null>(null);
-  const dismissToast = useCallback(() => setToast(null), []);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const toast = toasts.at(-1) ?? null;
+  const toastSerial = useRef(0);
+  const setToast = useCallback((next: Omit<Toast, 'serial'>) => {
+    const added = { ...next, serial: ++toastSerial.current };
+    setToasts(previous => [...previous.filter(notice => lasting(notice) && (notice.operation !== next.operation || notice.message !== next.message)), added]);
+  }, []);
+  const dismissToast = useCallback(() => setToasts(previous => previous.filter(notice => notice !== toast)), [toast]);
   const [toastPaused, setToastPaused] = useState(false);
   const [sessionModalOpen, setSessionModalOpen] = useState(false);
   const [readyOnly, setReadyOnly] = useState(false);
@@ -399,6 +435,9 @@ export function App() {
   const [review, setReview] = useState<ReturnType<typeof refreshReview>>();
   const refreshOwner = useRef(0);
   const [showReview, setShowReview] = useState(false);
+  // Rows stay put while the results are open.
+  const settledReview = review && state && !showReview ? settleReview(review, state.accounts) : review;
+  if (settledReview !== review) setReview(settledReview);
   const [add, setAdd] = useState<AddDialog | null>(null);
   const addInstance = useRef(0), addCurrent = useRef<AddDialog | null>(null), addRequest = useRef(0), busyOwner = useRef(0);
   const openAdd = useCallback((initial: AddDialog['initial']) => { const dialog = { instanceId: ++addInstance.current, initial }; addCurrent.current = dialog; setAdd(dialog); }, []);
@@ -413,9 +452,9 @@ export function App() {
   const { detailId, detailFocus, usageFirst, detailInstance, setDetailId } = useAccountDetails();
   const { terminalSetup, setTerminalSetup, deviceSettingsFocus, openDevices, openTerminal, runPanelCommand } = usePanelControls(act, state?.cliSeparation.status === 'connected');
   const [allDevices, setAllDevices] = useState(false);
-  const [launch, writeLaunch] = useState<{ id: string; cwd?: string } | null>(null);
+  const [launch, writeLaunch] = useState<{ id: string; cwd?: string; suggested?: boolean } | null>(null);
   const launchInstance = useRef(0);
-  const setLaunch = useCallback((id: string | null, cwd?: string) => { launchInstance.current++; writeLaunch(id ? { id, cwd } : null); }, []);
+  const setLaunch = useCallback((id: string | null, cwd?: string, suggested?: boolean) => { launchInstance.current++; writeLaunch(id ? { id, cwd, suggested } : null); }, []);
   const sessionAction = useRef<HTMLSpanElement>(null);
   const [selectedSession, writeSelectedSession] = useState<string | null>(null);
   const setSelectedSession = useCallback((id: string) => { navigationRevision.current++; writeSelectedSession(id); }, []);
@@ -426,8 +465,9 @@ export function App() {
   const [onboardingId, setOnboardingId] = useState<string | null>(null);
   const guidedSession = onboardingId && page === 'sessions'
     ? state?.sessions.find(s => s.id === selectedSession && s.accountId === onboardingId) : undefined;
-  const [switchTarget, setSwitchTarget] = useState<{ targetId: string; sessionId?: string } | null>(null);
-  const openSwitch = useCallback((targetId: string, sessionId?: string) => setSwitchTarget({ targetId, sessionId }), []);
+  const [switchTarget, setSwitchTarget] = useState<{ accountId?: string; sessionId?: string } | null>(null);
+  const openSwitch = useCallback((accountId: string) => setSwitchTarget({ accountId }), []);
+  const switchWork = useCallback((sessionId: string) => setSwitchTarget({ sessionId }), []);
   const closeSwitch = useCallback(() => setSwitchTarget(null), []);
   const resetInstance = useRef(0);
   const [resetPicker, setResetPicker] = useState<number | null>(null);
@@ -497,6 +537,7 @@ export function App() {
     openHelp: () => {},
     refreshAll: () => {},
     openSession: (_id: string) => {},
+    openAccount: (_id: string) => {},
     openTerminalIntegration: () => {},
   });
   useLayoutEffect(() => reconcileTerminalInputs(state?.terminalGenerations), [state?.terminalGenerations]);
@@ -509,10 +550,9 @@ export function App() {
       loading = true;
       try {
         const value = await window.relay.invoke({ type: 'snapshot' });
-        if (!disposed && !latest.current) await ensureLocaleLoaded(value.settings.language).catch(() => {});
         if (!disposed && epoch === stateEvents.current) setState(value);
       } catch (error) {
-        if (!disposed && epoch === stateEvents.current) setToast({ message: (error as Error).message, error: true });
+        if (!disposed && epoch === stateEvents.current) setToast({ message: (error as Error).message, error: true, operation: 'snapshot' });
       } finally {
         loading = false;
         if (refreshAgain && !disposed) { refreshAgain = false; void readAll(); }
@@ -523,13 +563,6 @@ export function App() {
         const next = completeSnapshot(latest.current, event.snapshot);
         if (!next) { void readAll(); return; }
         refreshAgain = false; stateEvents.current++;
-        if (!latest.current && !isLocaleLoaded(next.settings.language)) {
-          const targetEpoch = stateEvents.current;
-          void ensureLocaleLoaded(next.settings.language).catch(() => {}).then(() => {
-            if (!disposed && targetEpoch === stateEvents.current) setState(next);
-          });
-          return;
-        }
         setState(next);
       } else if (event.type === 'visibility') setWindowVisible(event.visible);
       else if (event.type === 'show-expiring-credits' && !document.querySelector('dialog[open]')) {
@@ -548,6 +581,8 @@ export function App() {
         menuEventsRef.current.refreshAll();
       } else if (event.type === 'open-session') {
         menuEventsRef.current.openSession(event.id);
+      } else if (event.type === 'open-account') {
+        menuEventsRef.current.openAccount(event.id);
       } else if (event.type === 'open-terminal-integration') {
         menuEventsRef.current.openTerminalIntegration();
       }
@@ -582,14 +617,21 @@ export function App() {
             stripped = true;
           }
         }
-      } catch { /* Ignore unreadable stylesheets. */ }
+      } catch (error) {
+        // Another origin's rules are unreadable by design.
+        if ((error as DOMException).name !== 'SecurityError') console.error('SwapDesk could not apply the theme to a stylesheet:', error);
+      }
     }
     if (stripped) strippedDefaultTokens = true;
   }, [state?.appearance.digest, state?.appearance.css]);
+  const savedLanguage = state?.settings.language;
+  useEffect(() => {
+    if (savedLanguage) void ensureLocaleLoaded(savedLanguage).catch(error => setToast({ message: (error as Error).message, error: true, keep: true }));
+  }, [savedLanguage]);
   useEffect(() => { setToastPaused(false); }, [toast]);
   useEffect(() => {
     if (!toast || toast.error || terminalSetup === 'selection' || toastPaused) return;
-    const timer = setTimeout(() => setToast(null), 4500);
+    const timer = setTimeout(dismissToast, toast.archived ? 10_000 : 4500);
     return () => clearTimeout(timer);
   }, [toast, terminalSetup, toastPaused]);
   useEffect(() => {
@@ -615,8 +657,12 @@ export function App() {
     setConfirm(null);
     setPage('resets', { pendingAccount: recovery.id, checkAccountFirst: true, recovery });
   }
-  async function act(command: Command, success?: string, callerHandlesError = false) {
+  // Leaving the screen only withholds a success message. A caller that shows its own
+  // error can pass a function to tell whether it is still showing the request.
+  async function act(command: Command, success?: string, callerHandlesError: boolean | (() => boolean) = false) {
     const owner = ++busyOwner.current;
+    const subject = 'sessionId' in command ? command.sessionId : 'id' in command ? command.id : undefined;
+    const operation = subject ? `${command.type}:${subject}` : command.type;
     const account = page === 'resets' && (command.type === 'reset.use' || command.type === 'account.refresh')
       ? state?.accounts.find(a => a.id === command.id) : undefined;
     const credit = account && state && (account.pendingRedemption || command.type === 'reset.use')
@@ -635,37 +681,50 @@ export function App() {
     if (terminalSetup && (command.type === 'terminal.install' || command.type === 'terminal.uninstall' ||
         command.type === 'terminal.native' || command.type === 'terminal.nativeQuit' || command.type === 'terminal.recovery.inspect'))
       setTerminalOwner(owner);
-    setRequests(previous => new Map(previous).set(owner, command)); setToast(null);
+    setRequests(previous => new Map(previous).set(owner, command));
+    // Starting other work clears the failure on show, but not one from a screen the user had left.
+    setToasts(previous => previous.filter((notice, index) =>
+      lasting(notice) && notice.operation !== operation && (notice.keep || index < previous.length - 1)));
+    const failed = (message: string, extra?: Partial<Toast>) => {
+      const { accounts = [], sessions = [] } = latest.current ?? {};
+      const target = accounts.find(a => a.id === subject), work = sessions.find(s => s.id === subject);
+      const about = [operationName(command), !credit && (target ? accountLabel(target, accounts) : work && sessionDisplayName(work))].filter(Boolean).join(' · ');
+      setToast({ credit, operation, about, message, accountId: target?.id ?? work?.accountId, error: true, keep: !!callerHandlesError || !ownsDialog(), ...extra });
+    };
     try {
       const base = latest.current;
-      const reply = await window.relay.invoke(command, base?.sessionCache?.id);
+      const provider = command.type === 'account.login' ? base?.accounts.find(account => account.id === command.id)?.provider : undefined;
+      // One sign-in per service can run. Return to it instead of asking for another.
+      const running = provider && base?.sessions.find(session => session.provider === provider && loginInProgress(session));
+      const reply = running || await window.relay.invoke(command, base?.sessionCache?.id);
       const result = reply && typeof reply === 'object' && 'sessionCache' in reply ? completeSnapshot(base, reply as Snapshot) : reply;
       if (reply && result === null) throw new Error(t("세션 목록을 다시 확인하세요."));
       const replyOwnsDialog = ownsDialog() && (!loginTrigger || document.activeElement === loginTrigger || document.activeElement === document.body);
       if ((command.type === 'snapshot' || command.type === 'settings.update' || command.type.startsWith('reset.')) && stateEpoch === stateEvents.current && result && typeof result === 'object' && 'accounts' in result) setState(result as Snapshot);
       if (command.type === 'account.remove' || command.type === 'session.start') setOnboardingId(current => current === command.id ? null : current);
-      if (startsSession && replyOwnsDialog) { openWork((result as ManagedSession).id); if (detailOwner === detailInstance.current) setDetailId(null); if (launchOwner === launchInstance.current) setLaunch(null); }
+      if (running && running.accountId !== subject) setToast({ message: t("진행 중인 로그인을 먼저 완료하거나 종료해 주세요.") });
+      if (startsSession && replyOwnsDialog) { openWork((result as ManagedSession).id); if (command.type === 'session.start') focusTerminal((result as ManagedSession).id); if (detailOwner === detailInstance.current) setDetailId(null); if (launchOwner === launchInstance.current) setLaunch(null); }
       if (command.type === 'account.login' || (command.type === 'session.restart' && (result as ManagedSession).kind === 'login')) { const session = result as ManagedSession; if (loginRequestOwner.current === owner && replyOwnsDialog) setPendingLogin({ id: session.id, startedAt: session.startedAt, dialog: { navigation: navigationRevision.current, launch: launchInstance.current, detail: detailInstance.current, add: addInstance.current, foreground } }); }
       if (command.type === 'reset.use' && result && ownsDialog()) {
         const after = (result as Snapshot).accounts.find(account => account.id === command.id);
         setToast({ credit, message: !after || resetCredits(after).serverCount === null ? t("리셋권 사용은 확인됐지만 최신 잔량을 확인하지 못했습니다.") : t("리셋권 사용을 확인했습니다.") });
-      } else if (command.type === 'account.refresh' && page === 'resets' && result && ownsDialog()) {
+      } else if (command.type === 'account.refresh' && page === 'resets' && result) {
         const after = (result as Snapshot).accounts.find(account => account.id === command.id);
-        if (after) {
-          const failure = resetCheckFailure(after);
-          if (failure) setToast({ credit, checked: after.pendingRedemption, message: failure, error: true });
-          else if (detailId || after.pendingRedemption) setToast({ credit, message: displayUsageWindows(after, { now: Date.now(), claudeUsageEnabled: (result as Snapshot).settings.claudeUsageEnabled }).length
+        const failure = after && resetCheckFailure(after);
+        if (failure) failed(failure, { checked: after.pendingRedemption });
+        else if (after && ownsDialog()) {
+          if (detailId || after.pendingRedemption) setToast({ credit, message: visibleUsageWindows(after).length
             ? t("계정과 사용량을 조회했습니다. 리셋 요청은 보내지 않았습니다.")
             : t("계정을 조회했지만 현재 사용량은 확인하지 못했습니다. 리셋 요청은 보내지 않았습니다.") });
           else setToast({ credit, message: resetCredits(after).serverCount === null
             ? t("계정을 조회했지만 서버 잔량은 확인하지 못했습니다. 리셋 요청은 보내지 않았습니다.")
             : t("서버 잔량을 확인했습니다. 리셋 요청은 보내지 않았습니다.") });
         }
-      } else if (command.type === 'schedule.run' && result && ownsDialog()) {
+      } else if (command.type === 'schedule.run' && result) {
         const schedule = (result as Snapshot).accounts.find(a => a.id === command.id)?.schedule;
         if (!schedule || schedule.state === 'uncertain' || schedule.state === 'error') {
-          setToast({ message: t("자동 개시가 중단됐습니다. 다시 보내기 전에 이전 결과를 확인하세요."), error: true });
-        } else setToast({ message: t("개시 결과를 확인했습니다.") });
+          failed(t("자동 개시가 중단됐습니다. 다시 보내기 전에 이전 결과를 확인하세요."));
+        } else if (ownsDialog()) setToast({ message: t("개시 결과를 확인했습니다.") });
       } else if (command.type === 'accounts.refresh' && result && refreshOwner.current === owner) {
         const report = result as RefreshReport;
         const review = refreshReview(report, base?.accounts ?? []);
@@ -677,11 +736,10 @@ export function App() {
       } else if (success && ownsDialog()) setToast({ message: success });
       return result;
     } catch (error) {
-      const csv = command.type === 'analytics.export';
       let readback: Snapshot | undefined;
       // A failed file export changes no app state. Keep recovery for connection
       // conflicts, unavailable storage and failures without a known code.
-      if (!csv || (error as { code?: string })?.code !== 'failed') {
+      if (command.type !== 'analytics.export' || (error as { code?: string })?.code !== 'failed') {
         try {
           const epoch = stateEvents.current;
           const recoveryBase = latest.current;
@@ -690,10 +748,11 @@ export function App() {
           if (epoch === stateEvents.current) setState(readback);
         } catch { /* Keep the last readback if the host is unavailable. */ }
       }
-      if (!csv && !callerHandlesError && ownsDialog()) {
+      const shown = typeof callerHandlesError === 'function' ? callerHandlesError() : ownsDialog() ? callerHandlesError : inspects(command);
+      if (!shown) {
         const message = (error as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '');
         let recover: ResetRequest | undefined;
-        if (credit && command.type === 'reset.use') {
+        if (credit && command.type === 'reset.use' && ownsDialog()) {
           const current = latest.current?.accounts.find(a => a.id === command.id);
           const pending = current?.pendingRedemption;
           // A newer state event can supersede a snapshot while retaining the same credit ID.
@@ -712,7 +771,7 @@ export function App() {
             throw error;
           }
         }
-        setToast({ credit, message, error: true, recover });
+        failed(message, { recover });
       }
       throw error;
     }
@@ -780,13 +839,25 @@ export function App() {
     return state.accounts.filter(a => (filter === 'all' || a.provider === filter) && matches(a));
   }, [page, state?.accounts, filter, deferredQuery]);
   const openWork = useCallback((id: string) => { setSelectedSession(id); setPage('sessions', 'active-session'); }, [setSelectedSession, setPage]);
+  const archivedWork = useCallback((ids: string[]) => setToast({ message: t("종료된 세션 {0}개를 보관했습니다.", [ids.length]), archived: ids }), [setToast]);
+  async function restoreArchived(ids: string[]) {
+    try {
+      for (let offset = 0; offset < ids.length; offset += 10_000)
+        await act({ type: 'session.restoreMany', ids: ids.slice(offset, offset + 10_000) }, t("세션 {0}개를 보관함에서 꺼냈습니다.", [ids.length]));
+    } catch { /* The notice for the failed command says what happened. */ }
+  }
   const loginAccount = useCallback((a: Account) => fire({ type: a.owned ? 'account.login' : 'account.refresh', id: a.id }), [fire]);
   const launchAccount = useCallback((a: Account) => setLaunch(a.id), [setLaunch]);
-  const resumeAccount = useCallback((_: Account, id: string) => openWork(id), [openWork]);
+  const resumeAccount = useCallback((_: Account, id: string) => {
+    openWork(id); focusTerminal(id);
+    const work = latest.current?.sessions.find(session => session.id === id);
+    if (work && ['stopped', 'error'].includes(work.state)) fire({ type: 'session.restart', id });
+  }, [openWork, fire]);
   const refreshAccount = useCallback((id: string) => runPanelCommand({ type: 'account.refresh', id }).then(result => result as Snapshot, () => undefined), [runPanelCommand]);
   const toggleSchedule = useCallback((a: Account) => {
     const command: Command = { type: 'schedule.update', id: a.id, enabled: !a.schedule.enabled, expected: scheduleExpectation(a.schedule) };
     if (a.schedule.state === 'uncertain' && !a.schedule.enabled) setConfirm({ title: t("자동 개시를 다시 켤까요?"), message: t("이전 메시지가 전송됐을 수 있습니다. 사용량과 대화에서 이전 결과를 확인한 뒤 다시 켜세요."), command: { ...command, acknowledgeUncertain: true } });
+    else if (!a.schedule.enabled && latest.current && firstSchedule(latest.current)) setConfirm({ title: t("자동 개시를 켤까요?"), message: scheduleUse(a), command });
     else fire(command);
   }, [fire]);
   const selectDefaultRef = useRef<(a: Account) => void>(() => {});
@@ -798,7 +869,7 @@ export function App() {
     newSession: () => {
       if (!state || state.cliSeparation.status !== 'connected' || !state.accounts.length) return;
       const ready = dashboardAvailability(state.accounts, state.cli, state.active).first;
-      setLaunch((ready ?? state.accounts[0]).id);
+      setLaunch((ready ?? state.accounts[0]).id, undefined, true);
     },
     refreshAll: () => {
       if (!state || state.cliSeparation.status !== 'connected' || !state.accounts.length || state.refreshProgress || busyFor('accounts')) return;
@@ -829,6 +900,7 @@ export function App() {
     openHelp: () => { if (!canInterrupt()) return; dismissOverlays(); setHelp(true); },
     refreshAll: () => onRefreshAll(),
     openSession: id => { if (!canInterrupt()) return; dismissOverlays(); openWork(id); },
+    openAccount: id => { if (!canInterrupt()) return; dismissOverlays(); setDetailId(id, true); },
     openTerminalIntegration: () => { if (!canInterrupt()) return; dismissOverlays(); setTerminalSetup(true); },
   };
   const deferUpdate = useCallback(() => {
@@ -837,6 +909,8 @@ export function App() {
     setPage('overview');
   }, [setPage]);
   const appearanceState = useMemo(() => state ? { appearance: state.appearance } : null, [state?.appearance]);
+  const conflictState = useMemo(() => ({ accounts: state?.accounts ?? [], open: (id: string) => setDetailId(id, 'workspace'),
+    openSettings: () => { setLaunch(null); closeSwitch(); setDetailId(null); dismissToast(); setPage('settings', 'common'); } }), [state?.accounts, setDetailId, setPage, dismissToast]);
   const cliSettingsState = useMemo(() => state ? { accounts: state.accounts } : null, [state?.accounts]);
   const generalSettingsState = useMemo(() => state ? {
     accounts: state.accounts, cli: state.cli, cliSeparation: state.cliSeparation, dataDirectory: state.dataDirectory,
@@ -852,15 +926,20 @@ export function App() {
   const managedReason = managedUnavailable ? displayMessage(managedWorkReason(state.cliSeparation.status)) : undefined;
   const sessionStartReason = sessionOptions?.startReason ? displayMessage(sessionOptions.startReason) : managedReason;
   const detail = detailId === null ? undefined : state.accounts.find(a => a.id === detailId);
+  const confirmedReset = confirm?.command.type === 'reset.use' ? confirm.command : undefined;
+  const resetAccount = confirmedReset && state.accounts.find(a => a.id === confirmedReset.id);
   const reviewRemoval = async () => {
     if (!detail || detail.pendingRedemption) return;
     const owner = detailInstance.current;
     try {
-      const approval = await prepareAccountRemoval(state, detail.id);
+      const [approval, webProfile] = await Promise.all([
+        prepareAccountRemoval(state, detail.id),
+        window.relay.invoke({ type: 'account.webProfile', id: detail.id }),
+      ]);
       if (owner !== detailInstance.current) return;
       setDetailId(null);
       setConfirm({ title: t("계정을 목록에서 제거할까요?"),
-        message: t("{0}의 등록을 제거합니다. 이 작업은 되돌릴 수 없습니다.", [accountLabel(detail, state.accounts)]), ...approval });
+        message: t("{0}의 등록을 제거합니다. 이 작업은 되돌릴 수 없습니다.", [accountLabel(detail, state.accounts)]), ...approval, webProfile });
     } catch {
       if (owner === detailInstance.current) setToast({ message: t("제거할 기록을 확인하지 못했습니다. 계정 상세를 다시 여세요."), error: true });
     }
@@ -870,6 +949,13 @@ export function App() {
     : detail.auth !== 'connected' ? t("로그인 연결이 필요합니다.")
     : !detail.subscription ? t("지원하는 구독 계정인지 확인하지 못했습니다. 사용량을 다시 확인하거나 로그인 연결을 확인하세요.") : undefined) : undefined;
   const showOnboarding = onboardingId && !managedUnavailable && (page === 'accounts' || page === 'overview' || guidedSession);
+  // Recent projects outlive deleted sessions, so either one means that work has started.
+  const beforeFirstWork = !state.recentProjects?.length && !state.sessions.some(s => s.kind === 'work');
+  const openOnboarding = () => {
+    const { first, blocked } = dashboardAvailability(state.accounts, state.cli, state.active);
+    setOnboardingId((first ?? blocked?.account ?? state.accounts[0]).id);
+    setPage(page, 'onboarding');
+  };
   const terminalScreenReaderMode = state.settings.terminalScreenReaderMode === 'on' || state.settings.terminalScreenReaderMode === 'auto' && state.terminalAccessibilitySupported;
   const title = navTitle(navigation.find(n => n.id === page)!);
   const descriptions: Record<Page, string> = { overview: t("모든 계정, 하나의 작업 공간."), accounts: t("로그인은 따로, 관리는 한곳에서."), sessions: t("작업의 흐름을 이어가세요."), usage: t("기기와 프로젝트별 사용량, 비용, 대화 이력."), automation: t("다음 사용 구간을 미리 준비하세요."), resets: t("필요할 때 쓰고, 만료 전에 챙기세요."), activity: t("계정과 작업의 최근 변화를 확인하세요."), settings: t("나에게 맞는 로컬 작업 환경.") };
@@ -886,7 +972,6 @@ export function App() {
       return terminalAccountSelection(a, active, status);
     };
     void act({ type: 'terminal.select', id: a.id }).then(async result => {
-      if (!current()) return;
       const reply = result as Snapshot;
       const observed = epoch !== stateEvents.current ? latest.current : null;
       let snapshot = observed ?? reply;
@@ -894,12 +979,12 @@ export function App() {
       if (observed && outcome(observed) !== outcome(reply)) {
         const before = stateEvents.current;
         const readback = await act({ type: 'snapshot' }) as Snapshot;
-        if (!current()) return;
         snapshot = before !== stateEvents.current && latest.current ? latest.current : readback;
       }
       const choice = snapshot.accounts.find(account => account.id === a.id && account.provider === a.provider && account.createdAt === a.createdAt);
       const label = choice ? accountLabel(choice, snapshot.accounts) : a.name;
       const status = choice ? outcome(snapshot) : 'unselected';
+      if (!current() && status !== 'inactive') return;
       if (status === 'saved') {
         setToast({ message: label + ' · ' + t("계정 선택을 저장했습니다. 터미널 연동에서 적용 상태를 확인하세요.") });
       } else if (status === 'install') {
@@ -917,9 +1002,10 @@ export function App() {
       onFocus={() => setToastPaused(true)}
       onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setToastPaused(false); }}>
       <Icon name={toast.error ? 'alert' : 'check'}/>
-      {toast.credit ? <span><strong>{toast.credit.label} · </strong><span>{displayMessage(toast.message)}</span></span>
-        : <span>{displayMessage(toast.message)}</span>}
-      <button className="icon-button" aria-label={t("알림 닫기")} title={t("알림 닫기")} onClick={() => setToast(null)}><Icon name="close"/></button>
+      <span>{[toast.credit?.label, toast.about].map(label => label && <strong key={label}>{displayEmails(label)} · </strong>)}<span>{displayMessage(toast.message)}</span></span>
+      {toast.error && <ConflictAction message={toast.message} accountId={toast.accountId}/>}
+      {toast.archived && <button type="button" className="button small" onClick={() => void restoreArchived(toast.archived!)}>{t("되돌리기")}</button>}
+      <button className="icon-button" aria-label={t("알림 닫기")} title={t("알림 닫기")} onClick={dismissToast}><Icon name="close"/></button>
     </div>;
   const creditNotice = page === 'resets' && toast?.credit && notice
     ? { accountId: toast.credit.id, message: toast.message, error: toast.error, recover: !!recover, fallback: notice } : undefined;
@@ -928,16 +1014,18 @@ export function App() {
   const showNativeReturn = state.terminalIntegration.installed && state.terminalIntegration.routing !== 'native';
   const storageErrorText = state.storageError ? displayMessage(state.storageError) : undefined;
   const storageHasGuidance = !!storageErrorText && (/보존|다시 시작|preserve|restart|保留|重启/i.test(state.storageError ?? '') || /보존|다시 시작|preserve|restart|保留|重启/i.test(storageErrorText));
+  const removal = confirm?.command.type === 'account.remove' ? confirm.command : undefined;
+  const removalWork = removal ? state.sessions.filter(session => session.accountId === removal.id) : [];
   const destructiveConfirm = !!confirm && ['account.remove', 'reset.remove', 'session.stop', 'session.remove'].includes(confirm.command.type);
   const clockActive = Boolean(windowVisible && state.accounts.length && (['overview', 'accounts', 'automation', 'resets'].includes(page) || detailId || launch || guidedSession || confirm || recover));
-  return <OperationNoticeContext.Provider value={toast}><OperationNoticeDismissContext.Provider value={dismissToast}><ClockProvider accounts={state.accounts} active={clockActive} snapshotNow={snapshotNow}>{(confirm || recover) && <ResetClockGuard onTick={reconcileResetTimers}/>}<div className={hasToast ? 'app-shell has-toast' : 'app-shell'} data-reduced-motion={state.appearance.reduceMotion || undefined}>
+  return <ConflictContext.Provider value={conflictState}><OperationNoticeContext.Provider value={toast}><OperationNoticeDismissContext.Provider value={dismissToast}><ClockProvider accounts={state.accounts} active={clockActive} snapshotNow={snapshotNow}>{(confirm || recover) && <ResetClockGuard onTick={reconcileResetTimers}/>}<div className={hasToast ? 'app-shell has-toast' : 'app-shell'} data-reduced-motion={state.appearance.reduceMotion || undefined}>
     <Navigation page={page} navigate={setPage} jump={openJump} accounts={state.accounts.length} running={activeSessions.length} version={state.appVersion} onNewSession={onNewSession} onRefreshAll={onRefreshAll}/>
     <main className="main">
       <div className="topbar">
         <button className="quick-trigger" onClick={openJump} onPointerEnter={() => void LazyQuickJump.preload().catch(() => {})} onFocus={() => void LazyQuickJump.preload().catch(() => {})} aria-keyshortcuts="Meta+k" aria-label={t("빠른 이동")} title={`${t("메뉴, 계정, 작업 검색")} (⌘K)`}>
           <Icon name="search"/><span>{t("빠른 이동")}</span><kbd aria-hidden="true">⌘K</kbd>
         </button>
-        <div className="topbar-right">{state.updates.enabled && ['available', 'ready'].includes(state.updates.status) && state.updates.version !== deferredUpdate && <Button small icon="download" className="topbar-update" onClick={() => setPage('settings', 'updates')}>{t(state.updates.status === 'ready' ? '업데이트 준비됨' : '새 업데이트')}</Button>}{showNativeReturn && <Button small disabled={nativePending} onClick={() => fire({ type: 'terminal.native' }, t("기본 CLI로 돌아갔습니다. 새로 실행하는 CLI부터 적용됩니다."))}>{t("기본 CLI로 돌아가기")}</Button>}<Button small icon="help" onPointerEnter={() => void LazyHelpCenter.preload().catch(() => {})} onFocus={() => void LazyHelpCenter.preload().catch(() => {})} onClick={() => setHelp(true)}>{t("도움말")}</Button><Notifications state={state} busy={!!busy} act={act} details={setDetailId}/></div></div><div data-page={page} className={`page ${page === 'usage' ? 'usage-page' : page === 'overview' && (state.accounts.length || remoteView) ? 'dashboard-page' : ''}`}><header className="page-heading"><div><h1 tabIndex={-1}>{title}<span className="title-dot">.</span></h1><p>{descriptions[page]}</p></div><div className="heading-actions">{['overview', 'accounts'].includes(page) && <><Button icon="terminal" onPointerEnter={() => void LazyTerminalIntegration.preload().catch(() => {})} onFocus={() => void LazyTerminalIntegration.preload().catch(() => {})} onClick={() => setTerminalSetup(true)}>{t("터미널 연동")}</Button>
+        <div className="topbar-right">{state.updates.enabled && ['available', 'ready'].includes(state.updates.status) && state.updates.version !== deferredUpdate && <Button small icon="download" className="topbar-update" onClick={() => setPage('settings', 'updates')}>{t(state.updates.status === 'ready' ? '업데이트 준비됨' : '새 업데이트')}</Button>}{showNativeReturn && <Button small disabled={nativePending} onClick={() => fire({ type: 'terminal.native' }, t("기본 CLI로 돌아갔습니다. 새로 실행하는 CLI부터 적용됩니다."))}>{t("기본 CLI로 돌아가기")}</Button>}{beforeFirstWork && !showOnboarding && !managedUnavailable && state.accounts.length > 0 && ['overview', 'accounts'].includes(page) && <Button small icon="play" onClick={openOnboarding}>{t("시작 안내")}</Button>}<Button small icon="help" onPointerEnter={() => void LazyHelpCenter.preload().catch(() => {})} onFocus={() => void LazyHelpCenter.preload().catch(() => {})} onClick={() => setHelp(true)}>{t("도움말")}</Button><Notifications state={state} busy={!!busy} act={act} details={setDetailId}/></div></div><div data-page={page} className={`page ${page === 'usage' ? 'usage-page' : page === 'overview' && (state.accounts.length || remoteView) ? 'dashboard-page' : ''}`}><header className="page-heading"><div><h1 tabIndex={-1}>{title}<span className="title-dot">.</span></h1><p>{descriptions[page]}</p></div><div className="heading-actions">{['overview', 'accounts'].includes(page) && <><Button icon="terminal" onPointerEnter={() => void LazyTerminalIntegration.preload().catch(() => {})} onFocus={() => void LazyTerminalIntegration.preload().catch(() => {})} onClick={() => setTerminalSetup(true)}>{t("터미널 연동")}</Button>
           {review && <RefreshBadge review={review} open={() => {
             if (!review.read) setReview({ ...review, read: true });
             setShowReview(true);
@@ -956,11 +1044,12 @@ export function App() {
           {zeroAccountOverview && <LanguageSettings compact language={language} busy={busyFor('settings')} act={runPanelCommand}/>}</>}
         {page === 'sessions' && <><span className="session-action" ref={sessionAction}/>
           <Button primary icon="plus" disabled={!sessionOptions?.first} onPointerEnter={() => void LazyLaunchSession.preload().catch(() => {})} onFocus={() => void LazyLaunchSession.preload().catch(() => {})}
-            title={sessionStartReason ?? `${t("로그인한 계정에서 새 세션을 시작하세요.")} (⌘N)`} onClick={() => startSession()}>{t("새 세션")}</Button></>}
+            title={sessionStartReason ?? `${t("로그인한 계정에서 새 작업을 시작하세요.")} (⌘N)`} onClick={() => startSession()}>{t("새 작업")}</Button></>}
         {page === 'resets' && <Button primary icon="plus" disabled={managedUnavailable || !state.accounts.length} onPointerEnter={() => void LazyManualCreditDialog.preload().catch(() => {})} onFocus={() => void LazyManualCreditDialog.preload().catch(() => {})} title={managedReason ?? (!state.accounts.length ? t("계정을 먼저 등록하세요.") : undefined)} onClick={showResetPicker}>{t("리셋권 등록")}</Button>}</div></header>
-    {state.cliSeparation.status === 'detached' && <section className="info-strip" role="status"><Icon name="check"/><p>{t("SwapDesk 연결을 분리했습니다. 앱을 다시 열어도 자동으로 연결하지 않습니다.")}</p><Button onClick={() => setTerminalSetup(true)}>{t("보존 폴더·계정 명령 확인")}</Button></section>}
+    {state.cliSeparation.status === 'detached' && <section className="info-strip" role="status"><Icon name="check"/><p>{t("SwapDesk 연결을 분리했습니다. 앱을 다시 열어도 자동으로 연결하지 않습니다.")}</p><Button onClick={() => setTerminalSetup('separation')}>{t("다시 연결·보존 폴더 확인")}</Button></section>}
+    {state.earlierData && !state.accounts.length && <section className="info-strip warning" role="status"><Icon name="alert"/><p><strong>{t("이전 앱 RelayDesk의 폴더가 있습니다.")}</strong><br/>{t("{0}의 계정과 대화는 SwapDesk에 자동으로 나타나지 않으며, SwapDesk는 이 폴더를 바꾸지 않습니다. 대화 원본이 들어 있을 수 있으니 지우지 마세요. 새로 시작하려면 이전에 쓰지 않은 이름으로 계정을 추가하세요. 이전 앱에 연결했던 로그인 폴더로는 작업을 시작하지 못할 수 있습니다.", [displayPath(state.earlierData, state.home)])}</p></section>}
     {!state.terminalIntegration.checking && state.terminalIntegration.recoveryRequired && <section className="info-strip warning" role="status"><Icon name="alert"/><p><strong>{t("터미널 연동을 확인해 주세요.")}</strong><br/>{t("계정과 대화는 보존됩니다. 복구 화면에서 계속 사용할 설정을 선택하세요.")}</p><Button onClick={() => setTerminalSetup(true)}>{t("터미널 연동 복구")}</Button></section>}
-    {showOnboarding && <Onboarding key={onboardingId} state={state} session={guidedSession} accountId={onboardingId} inFlight={inFlight} busy={busyFor(`account:${onboardingId}`)} act={act} launch={id => setLaunch(id)} close={() => setOnboardingId(null)} settings={() => setPage('settings', 'claude-usage')}/>}
+    {showOnboarding && <Onboarding key={onboardingId} state={state} session={guidedSession} accountId={onboardingId} inFlight={inFlight} busy={busyFor(`account:${onboardingId}`)} act={act} launch={id => setLaunch(id)} close={() => setOnboardingId(null)} openSession={openWork}/>}
     {(storageErrorText || state.cliSeparation.status === 'unavailable') && <div className="info-strip warning" role="alert"><Icon name="alert"/>
       <div style={{ display: 'grid', gap: 'var(--dos-space-4)', flex: 1, minWidth: 0 }}>
         {storageErrorText && <p>{storageErrorText}{!storageHasGuidance && t(" 상태 파일을 보존한 뒤 앱을 종료하고 다시 시작하세요. ")}</p>}
@@ -982,15 +1071,15 @@ export function App() {
     {page === 'accounts' && <><div className="filter-bar"><div className="segmented" role="group" aria-label={t("서비스 필터")}>{(['all', 'claude', 'codex'] as const).map(value => <button key={value} type="button" aria-pressed={filter === value} onClick={() => setFilter(value)}>{value === 'all' ? t("전체 계정") : providerName(value)}</button>)}</div><label className="search-input"><Icon name="search"/><input ref={accountSearchInput} type="search" placeholder={t("이름 또는 이메일 검색")} aria-label={t("계정 검색")} value={query} onChange={event => setQuery(event.target.value)}/></label>{accounts.length > 1 && <label className="account-sort-control"><span>{t("정렬")}</span><select aria-label={t("계정 정렬")} value={accountSort} onChange={event => setAccountSort(event.target.value as AccountCardSort)}><option value="default">{t("기본순")}</option><option value="name">{t("이름순")}</option><option value="quota">{t("잔여량 많은 순")}</option><option value="service">{t("서비스별")}</option></select></label>}</div><ErrorBoundary inline resetKey="accounts">{accounts.length ? <AccountCards rememberSettings={rememberSettings} filters={`${filter}:${deferredQuery}`} sort={accountSort} accounts={accounts} state={state} onboardingId={onboardingId} managedReason={managedReason} busyAccount={busyAccount} details={setDetailId} launch={setLaunch} switchTo={openSwitch} select={selectLocalDefault} fire={fire} refresh={refreshAccount}/> : state.accounts.length ? <Empty icon="search" title={t("검색 결과가 없습니다.")} action={<Button onClick={() => { setFilter('all'); setQuery(''); accountSearchInput.current?.focus(); }}>{query && filter === 'all' ? t("검색 지우기") : t("필터 초기화")}</Button>}>{t("조건에 맞는 계정이 없습니다.")}</Empty> : <Empty icon="users" title={t("아직 연결된 계정이 없습니다.")} action={<Button primary icon="plus" disabled={managedUnavailable} title={managedReason} onClick={() => openAdd('choose')}>{t("계정 추가")}</Button>}>{t("계정 이름을 정하고 Claude Code 또는 Codex에 로그인하세요.")}</Empty>}<div className="info-strip"><Icon name="folder"/><p>{t("로그인은 계정별 폴더에 보관하고 설정과 대화는 같은 서비스의 공통 저장소를 사용합니다. 표시 이름을 바꿔도 로그인 폴더 경로는 유지됩니다.")}</p></div></ErrorBoundary></>}
     {page === 'automation' && <>
       {managedUnavailable && <p role="status">{managedReason}</p>}
-      <ErrorBoundary inline resetKey="automation">{state.accounts.length ? <Suspense fallback={<PageLoading/>}><LazyAutomationAccounts accounts={state.accounts} claudeUsageEnabled={state.settings.claudeUsageEnabled} managedReason={managedReason} busyAccount={busyAccount} details={setDetailId} toggle={toggleSchedule} act={runPanelCommand}/><div className="info-strip"><Icon name="alert"/><p>{t("메시지 전송 후 서버의 다음 리셋 시각을 확인합니다. 결과가 불명확하면 중복 전송 없이 멈추고 알려드립니다. 잠자기 중에는 실행되지 않습니다.")}</p></div></Suspense> : <><Empty icon="clock" title={t("개시할 계정을 먼저 연결하세요.")} action={<Button primary icon="plus" disabled={managedUnavailable} title={managedReason} onClick={() => openAdd('choose')}>{t("계정 연결")}</Button>}>{t("계정마다 개시 모델과 예약을 따로 관리할 수 있습니다.")}</Empty><div className="info-strip"><Icon name="alert"/><p>{t("메시지 전송 후 서버의 다음 리셋 시각을 확인합니다. 결과가 불명확하면 중복 전송 없이 멈추고 알려드립니다. 잠자기 중에는 실행되지 않습니다.")}</p></div></>}</ErrorBoundary>
+      <ErrorBoundary inline resetKey="automation">{state.accounts.length ? <Suspense fallback={<PageLoading/>}><LazyAutomationAccounts accounts={state.accounts} managedReason={managedReason} busyAccount={busyAccount} details={setDetailId} toggle={toggleSchedule} act={runPanelCommand}/><div className="info-strip"><Icon name="alert"/><p>{t("메시지 전송 후 서버의 다음 리셋 시각을 확인합니다. 결과가 불명확하면 중복 전송 없이 멈추고 알려드립니다. 잠자기 중에는 실행되지 않습니다.")}</p></div></Suspense> : <><Empty icon="clock" title={t("개시할 계정을 먼저 연결하세요.")} action={<Button primary icon="plus" disabled={managedUnavailable} title={managedReason} onClick={() => openAdd('choose')}>{t("계정 연결")}</Button>}>{t("계정마다 개시 모델과 예약을 따로 관리할 수 있습니다.")}</Empty><div className="info-strip"><Icon name="alert"/><p>{t("메시지 전송 후 서버의 다음 리셋 시각을 확인합니다. 결과가 불명확하면 중복 전송 없이 멈추고 알려드립니다. 잠자기 중에는 실행되지 않습니다.")}</p></div></>}</ErrorBoundary>
     </>}
     {openedWorkspace && <RetainedPage visible={page === 'sessions'}>
       <ErrorBoundary inline resetKey={selectedSession}>
-        {page === 'sessions' && !managedUnavailable && Boolean(state.switchOperations?.length) && <Suspense fallback={<ModalLoading/>}><LazySwitchPanel state={state} target={null} close={() => {}} busy={busyFor('sessions')} act={runPanelCommand}/></Suspense>}
+        {page === 'sessions' && !managedUnavailable && Boolean(state.switchOperations?.length) && <Suspense fallback={<ModalLoading/>}><LazySwitchPanel state={state} close={() => {}} busy={busyFor('sessions')} act={runPanelCommand}/></Suspense>}
         <SessionWorkspace latestSnapshot={latest} openStorage={openStorage} actionSlot={sessionAction} reveal={route.target === 'active-session' ? route.revision : undefined} state={state}
           pageVisible={page === 'sessions'} guided={!!guidedSession && !managedUnavailable} currentRows={currentRows} busy={busyFor('app')} busySession={busySession}
           selectedSession={selectedSession} select={setSelectedSession} act={runPanelCommand} screenReaderMode={terminalScreenReaderMode}
-          details={setDetailId} startReason={sessionStartReason} launch={startSession} openAccounts={openAccounts} switchAccount={openSwitch} onModalChange={setSessionModalOpen}/>
+          details={setDetailId} startReason={sessionStartReason} launch={startSession} openAccounts={openAccounts} switchWork={switchWork} archivedWork={archivedWork} onModalChange={setSessionModalOpen}/>
       </ErrorBoundary>
     </RetainedPage>}
     {page === 'resets' && <ErrorBoundary inline resetKey={route.revision}><Suspense fallback={<PageLoading/>}><ClockedResetCredits notice={creditNotice} accounts={state.accounts} expiring={route.target === 'expiring' && !addedCredit} details={setDetailId} confirming={confirm?.command.type === 'reset.use'} busy={managedUnavailable || busyFor('app')} busyAccount={busyAccount} fire={fire} act={runPanelCommand} confirm={setConfirm} register={showResetPicker} reveal={revealCredit} checkAccountFirst={typeof route.target === 'object' && route.target.checkAccountFirst} routeRevision={route.revision} key={addedCredit ?? 'resets'}/></Suspense></ErrorBoundary>}
@@ -999,7 +1088,7 @@ export function App() {
     </RetainedPage>}
     {page === 'usage' && managedUnavailable && <p role="status">{managedReason}</p>}
     {!managedUnavailable && visitedPages.current.has('usage') && <RetainedPage visible={page === 'usage'}>
-      <ErrorBoundary inline resetKey={page}><Suspense fallback={<PageLoading/>}><LazyUsageAnalytics sessions={state.sessions} accounts={state.accounts} devices={state.devices} active={usageWork} busy={busyFor('analytics')}
+      <ErrorBoundary inline resetKey={page}><Suspense fallback={<PageLoading/>}><LazyUsageAnalytics sessions={state.sessions} accounts={state.accounts} devices={state.devices} convertingUsage={state.convertingUsage} active={usageWork} busy={busyFor('analytics')}
         visible={windowVisible && page === 'usage'} act={runPanelCommand}/></Suspense></ErrorBoundary>
     </RetainedPage>}
     {visitedPages.current.has('settings') && <RetainedPage visible={page === 'settings'}>
@@ -1010,7 +1099,7 @@ export function App() {
           busy={busyFor('devices')} onDirtyChange={setDevicesDirty} act={runPanelCommand} terminalInstalled={state.terminalIntegration.installed} terminalSetup={openTerminal}/>}
         {retainSettings && cliSettingsState && <CliSettingsPanel suspended={managedUnavailable} selected={page === 'settings'} windowVisible={windowVisible} state={cliSettingsState} busy={busyFor('settings')} onDirtyChange={setCommonDirty} act={runPanelCommand}/>}
         {generalSettingsState && <GeneralSettings openStorage={openStorage} state={generalSettingsState} busy={busyFor('settings')} act={runPanelCommand}/>}
-        <AppUpdatesPanel state={state} busy={busyFor('updates')} deferred={Boolean(state.updates.version && state.updates.version === deferredUpdate)} act={runPanelCommand} defer={deferUpdate}/>
+        <AppUpdatesPanel state={state} openWork={openWork} busy={busyFor('updates')} deferred={Boolean(state.updates.version && state.updates.version === deferredUpdate)} act={runPanelCommand} defer={deferUpdate}/>
       </LazySettingsLayout><LazyFocusTarget target={page === 'settings' ? route.target : undefined} revision={route.revision}/></Suspense></ErrorBoundary>
     </RetainedPage>}
     <footer className="page-footer"><span>SwapDesk <span className="footer-separator">/</span> {t("내 계정, 내 흐름대로.")}</span><span><Icon name="link"/>{t("로그인 분리 · 설정·대화 공유")}</span></footer>
@@ -1026,9 +1115,10 @@ export function App() {
         break;
       case 'account': setDetailId(target.id); break;
       case 'work': openWork(target.id); break;
-      case 'launch': setLaunch(target.id, target.cwd); break;
+      case 'launch': setLaunch(target.id, target.cwd, target.suggested); break;
       case 'terminal': setTerminalSetup(true); break;
       case 'terminal-selection': setTerminalSetup('focus-selection'); break;
+      case 'separation': setTerminalSetup('separation'); break;
       case 'storage': openStorage(); break;
       case 'add': openAdd('choose'); break;
       case 'help': setHelp(true); break;
@@ -1041,49 +1131,55 @@ export function App() {
   </Modal> : storageView ? <ErrorBoundary inline resetKey="storage" onReset={closeStorage}><storageView.CodexStorage home={state.home} close={closeStorage}/></ErrorBoundary>
     : <div role="status" className="toast">{t("처리 중…")}</div>)}
   {help && <ErrorBoundary inline resetKey="help" onReset={() => setHelp(false)}><Suspense fallback={<ModalLoading/>}><LazyHelpCenter page={page} close={() => setHelp(false)} navigate={next => { setPage(next); setHelp(false); }}/></Suspense></ErrorBoundary>}
-  {add && <ErrorBoundary inline resetKey={add.instanceId} onReset={() => closeAdd(add.instanceId)}><AddAccount key={add.instanceId} accounts={state.accounts} initial={add.initial} managedReason={managedReason} close={() => closeAdd(add.instanceId)} submit={async values => {
+  {add && <ErrorBoundary inline resetKey={add.instanceId} onReset={() => closeAdd(add.instanceId)}><AddAccount key={add.instanceId} home={state.home} accounts={state.accounts} initial={add.initial} statusline={state.settings.unifiedStatusline} managedReason={managedReason} close={() => closeAdd(add.instanceId)} submit={async values => {
     const request = ++addRequest.current;
+    const current = () => addCurrent.current?.instanceId === add.instanceId && addRequest.current === request;
     try {
-      const registered = await act({ type: 'account.add', ...values }, undefined, true) as Account;
-      if (addCurrent.current?.instanceId === add.instanceId && addRequest.current === request) { closeAdd(add.instanceId); setOnboardingId(registered.id); setFilter('all'); setQuery(''); setPage('accounts', 'onboarding'); }
-      else setToast({ message: t("계정을 등록했습니다.") });
+      const registered = await act({ type: 'account.add', ...values }, undefined, current) as Account & { settingsMissing?: true };
+      if (registered.settingsMissing) setToast({ message: t("가져올 설정이 없어 공통 설정으로 등록했습니다.") });
+      if (current()) { closeAdd(add.instanceId); setOnboardingId(registered.id); setFilter('all'); setQuery(''); setPage('accounts', 'onboarding'); }
+      else if (!registered.settingsMissing) setToast({ message: t("계정을 등록했습니다.") });
     } catch (error) {
       const message = (error instanceof Error ? error.message : String(error)).replace(/^Error invoking remote method '[^']+': Error: /, '');
       if (isPostCommitAddWarning(message)) {
-        if (addCurrent.current?.instanceId === add.instanceId && addRequest.current === request) {
+        if (current()) {
           closeAdd(add.instanceId);
           setFilter('all'); setQuery(''); setPage('accounts');
+          setToast({ message, error: true });
         }
-        setToast({ message, error: true });
         return;
-      }
-      if (addCurrent.current?.instanceId !== add.instanceId || addRequest.current !== request) {
-        setToast({ message: message || t("처리하지 못했습니다. 다시 시도하세요."), error: true });
       }
       throw error;
     }
   }} busy={busyFor('account')}/></ErrorBoundary>}
-  {detail && <ErrorBoundary inline resetKey={`${detail.id}:${detailInstance.current}`} onReset={() => setDetailId(null)}><AccountDetails usageFirst={usageFirst} focusSection={detailFocus} home={state.home} reviewRedemptions={() => { setDetailId(null); setPage('resets', { pendingAccount: detail.id, checkAccountFirst: true }); }} managedReason={managedReason} copyReason={copyReason} key={`${detail.id}:${detailInstance.current}`} confirm={setConfirm} accounts={state.accounts} terminalSetup={() => { setDetailId(null); setTerminalSetup(true); }} claudeUsageEnabled={state.settings.claudeUsageEnabled} settings={() => { setDetailId(null); setPage('settings', 'claude-usage'); }} account={detail} close={(() => { const owner = detailInstance.current; return () => { if (owner === detailInstance.current) setDetailId(null); }; })()} busy={busyFor(`account:${detail.id}`)} act={act} remove={() => void reviewRemoval()}/></ErrorBoundary>}
-  {(terminalSetup || (terminalOwner !== undefined && requests.has(terminalOwner))) && <Modal visible={!!terminalSetup} title={t("터미널 연동")} description={t("터미널에서 쓰는 CLI 계정을 여기에서 선택하세요.")} close={() => setTerminalSetup(false)} includeNotice={terminalSetup === 'selection'} wide stickyHeader><ErrorBoundary inline resetKey={String(terminalSetup)} onReset={() => setTerminalSetup(false)}><Suspense fallback={<ModalLoading/>}><LazyTerminalIntegration state={state} nativePending={nativePending} focusSelection={terminalSetup === 'focus-selection'} reviewRedemptions={pendingAccount => { setTerminalSetup(false); setPage('resets', { pendingAccount, checkAccountFirst: true }); }} editPaths={() => { setTerminalSetup(false); setPage('settings', 'cli-paths'); }} busy={busyFor('terminal') || busyFor('separation')} act={act}/></Suspense></ErrorBoundary></Modal>}
-  {switchTarget && !managedUnavailable && <ErrorBoundary inline resetKey={`${switchTarget.targetId}:${switchTarget.sessionId ?? ''}`} onReset={closeSwitch}><Suspense fallback={<ModalLoading/>}><LazySwitchPanel state={state} target={state.accounts.find(a => a.id === switchTarget.targetId) ?? null} initialSessionId={switchTarget.sessionId} close={closeSwitch} openTerminal={() => { setSwitchTarget(null); setTerminalSetup(true); }} busy={busyFor('sessions') || busyFor('terminal')} act={act}/></Suspense></ErrorBoundary>}
+  {detail && <ErrorBoundary inline resetKey={`${detail.id}:${detailInstance.current}`} onReset={() => setDetailId(null)}><AccountDetails loginCommand={detail.owned || detail.auth === 'connected' ? undefined : defaultLoginCommand(detail.provider, state)} firstEnable={firstSchedule(state)} usageFirst={usageFirst} focusSection={detailFocus} home={state.home} reviewRedemptions={() => { setDetailId(null); setPage('resets', { pendingAccount: detail.id, checkAccountFirst: true }); }} managedReason={managedReason} copyReason={copyReason} key={`${detail.id}:${detailInstance.current}`} confirm={setConfirm} accounts={state.accounts} terminalSetup={() => { setDetailId(null); setTerminalSetup(true); }} account={detail} close={(() => { const owner = detailInstance.current; return () => { if (owner === detailInstance.current) setDetailId(null); }; })()} busy={busyFor(`account:${detail.id}`)} act={act} remove={() => void reviewRemoval()}/></ErrorBoundary>}
+  {(terminalSetup || (terminalOwner !== undefined && requests.has(terminalOwner))) && <Modal visible={!!terminalSetup} title={t("터미널 연동")} description={t("터미널에서 쓰는 CLI 계정을 여기에서 선택하세요.")} close={() => setTerminalSetup(false)} includeNotice={terminalSetup === 'selection'} wide stickyHeader><ErrorBoundary inline resetKey={String(terminalSetup)} onReset={() => setTerminalSetup(false)}><Suspense fallback={<ModalLoading/>}><LazyTerminalIntegration state={state} nativePending={nativePending} focusSelection={terminalSetup === 'focus-selection'} focusSeparation={terminalSetup === 'separation'} reviewRedemptions={pendingAccount => { setTerminalSetup(false); setPage('resets', { pendingAccount, checkAccountFirst: true }); }} editPaths={() => { setTerminalSetup(false); setPage('settings', 'cli-paths'); }} openWork={id => { setTerminalSetup(false); openWork(id); }} busy={busyFor('terminal') || busyFor('separation')} act={act}/></Suspense></ErrorBoundary></Modal>}
+  {switchTarget && !managedUnavailable && <ErrorBoundary inline resetKey={switchTarget.sessionId ?? switchTarget.accountId} onReset={closeSwitch}><Suspense fallback={<ModalLoading/>}><LazySwitchPanel state={state} target={state.accounts.find(a => a.id === switchTarget.accountId)} sessionId={switchTarget.sessionId} close={closeSwitch}
+    finish={(id, message) => { closeSwitch(); openWork(id); focusTerminal(id); setToast({ message }); }} openAccount={id => { closeSwitch(); setDetailId(id); }} openTerminal={() => { setSwitchTarget(null); setTerminalSetup(true); }} busy={busyFor('sessions') || busyFor('terminal')} act={act}/></Suspense></ErrorBoundary>}
   {resetPicker && !managedUnavailable && <ErrorBoundary inline resetKey={resetPicker} onReset={() => finishPicker(resetPicker)}><Suspense fallback={<ModalLoading/>}><LazyManualCreditDialog key={resetPicker} accounts={state.accounts} busyAccount={busyAccount} act={act}
     close={() => finishPicker(resetPicker)} added={row => finishPicker(resetPicker, row)}/></Suspense></ErrorBoundary>}
-  {launch && <ErrorBoundary inline resetKey={launchInstance.current} onReset={() => setLaunch(null)}><Suspense fallback={<ModalLoading/>}><ClockedLaunchSession key={launchInstance.current} claudeUsageEnabled={state.settings.claudeUsageEnabled} cli={state.cli} settings={() => { setLaunch(null); setPage('settings', 'cli-paths'); }} recentProjects={state.recentProjects ?? []} accounts={state.accounts} initial={launch.id} initialFolder={launch.cwd} home={state.home} close={() => setLaunch(null)} busyAccount={id => managedUnavailable || busyAccount(id)} act={act}/></Suspense></ErrorBoundary>}
+  {launch && <ErrorBoundary inline resetKey={launchInstance.current} onReset={() => setLaunch(null)}><Suspense fallback={<ModalLoading/>}><ClockedLaunchSession key={launchInstance.current} cli={state.cli} settings={state.settings} terminalIntegration={state.terminalIntegration} recentProjects={state.recentProjects ?? []} folderAccounts={state.folderAccounts ?? []} accounts={state.accounts} initial={launch.id} suggested={launch.suggested} initialFolder={launch.cwd} home={state.home} close={() => setLaunch(null)} busyAccount={id => managedUnavailable || busyAccount(id)} act={act}/></Suspense></ErrorBoundary>}
   {confirm && <ErrorBoundary inline resetKey={confirm.title} onReset={() => setConfirm(null)}><Modal title={confirm.title} description={displayMessage(confirm.message)} pending={submitting} close={() => setConfirm(null)}>
     {recover === confirm.command && !submitting && <Button small data-initial-focus onClick={() => showPendingReset(recover)}>{t("확인할 리셋권 보기")}</Button>}
-    {confirm.command.type === 'account.remove' && <RemovalImpact state={state} id={confirm.command.id}/>}
+    {removal && <>
+      <RunningWork sessions={removalWork} message={t("아래 작업을 종료해야 계정을 제거할 수 있습니다.")} open={id => { setConfirm(null); openWork(id); }}/>
+      <RemovalTerminal state={state} id={removal.id} next={removal.nextDefault} disabled={submitting} choose={nextDefault => setConfirm({ ...confirm, command: { ...removal, nextDefault } })}/>
+      <RemovalImpact state={state} id={removal.id} webProfile={confirm.webProfile}/>
+    </>}
+    {confirmedReset && resetAccount && <ResetImpact account={resetAccount} creditId={confirmedReset.creditId}/>}
     <div className="modal-actions">
       <Button data-initial-focus disabled={submitting} onClick={() => setConfirm(null)}>{t("취소")}</Button>
       <Button primary danger={destructiveConfirm} busy={busyFor('id' in confirm.command ? `account:${confirm.command.id}` : confirm.command.type.split('.')[0])}
-        disabled={submitting} onClick={event => { if (event.detail <= 1) void runConfirmation(confirm); }}>
-        {confirm.command.type === 'reset.use' && confirm.command.expectedKey ? t("같은 요청 다시 보내기") : t("확인")}
+        disabled={submitting || removalWork.some(isRunning)} onClick={event => { if (event.detail <= 1) void runConfirmation(confirm); }}>
+        {confirm.command.type === 'reset.use' && confirm.command.expectedKey ? t("같은 요청 다시 보내기") : removal ? operationName(removal) : t("확인")}
       </Button>
     </div>
   </Modal></ErrorBoundary>}
-  </div></ClockProvider></OperationNoticeDismissContext.Provider></OperationNoticeContext.Provider>;
+  </div></ClockProvider></OperationNoticeDismissContext.Provider></OperationNoticeContext.Provider></ConflictContext.Provider>;
 }
 
-function AddAccount({ initial, accounts, close, submit, busy, managedReason }: { initial: Provider | 'choose'; accounts: Account[]; close: () => void; submit: (values: { provider: Provider; name: string; existing: boolean; settingsSource?: string }) => Promise<void>; busy: boolean; managedReason?: string }) {
+type AddValues = Omit<Extract<Command, { type: 'account.add' }>, 'type'>;
+function AddAccount({ initial, accounts, home, statusline, close, submit, busy, managedReason }: { initial: Provider | 'choose'; accounts: Account[]; home: string; statusline: boolean; close: () => void; submit: (values: AddValues) => Promise<void>; busy: boolean; managedReason?: string }) {
   const [provider, setProvider] = useState<Provider>(initial === 'choose' ? 'claude' : initial);
   const [name, setName] = useState(''); const [existing, setExisting] = useState(false); const [settingsSource, setSettingsSource] = useState(''); const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
@@ -1094,24 +1190,77 @@ function AddAccount({ initial, accounts, close, submit, busy, managedReason }: {
   const [invalidName, setInvalidName] = useState(false);
   let preview = '';
   try { preview = slugify(name); } catch { /* Show the name error only after submission. */ }
+  const [folders, setFolders] = useState<ProfileFolders & { provider: Provider; name: string }>(), [folderReads, setFolderReads] = useState(0);
+  const [folder, setFolder] = useState(''), [unchosen, setUnchosen] = useState(false);
+  const [login, setLogin] = useState<RemovedLogin>(), [loginError, setLoginError] = useState(''), loginRead = useRef(0);
+  const folderSelect = useRef<HTMLSelectElement>(null);
+  useEffect(() => {
+    let current = true;
+    if (!managedReason) window.relay.invoke({ type: 'account.folders', provider, ...(preview ? { name } : {}) }).then(
+      value => { if (current) setFolders({ ...value as ProfileFolders, provider, name }); },
+      failure => { if (current) setError(failure.message); });
+    return () => { current = false; };
+  }, [provider, name, managedReason, folderReads]);
+  const own = `${home}/.${provider}-${preview || 'account'}`;
+  const created = folders?.provider === provider && folders.name === name && folders.create || own;
+  const removed = !existing && folders?.provider === provider ? folders.removed : [];
+  const reconnect = removed.find(item => item.id === folder);
+  // The name alone does not say whether the folder it left or a new one is meant.
+  const undecided = !reconnect && folder !== 'new' && !!preview && removed.some(item => item.directory === own);
+  const target = reconnect ? reconnect.directory : undecided ? own : existing ? `${home}/.${provider}` : created;
+  const readLogin = (id: string) => {
+    const request = ++loginRead.current;
+    setLogin(undefined); setLoginError('');
+    window.relay.invoke({ type: 'account.folders.inspect', id }).then(
+      value => { if (request === loginRead.current) setLogin(value as RemovedLogin); },
+      failure => { if (request === loginRead.current) setLoginError(failure.message); });
+  };
+  const chooseFolder = (value: string) => {
+    setFolder(value); setUnchosen(false); setSettingsSource(''); setError('');
+    const chosen = removed.find(item => item.id === value);
+    if (!chosen) return;
+    if (!name) { setName(chosen.directory.slice(`${home}/.${provider}-`.length)); setInvalidName(false); }
+    readLogin(chosen.id);
+  };
   return <Modal title={t("계정 연결")} description={t("알아보기 쉬운 이름으로 계정을 관리하세요.")} pending={saving} close={() => { if (!savingRef.current) close(); }}><form noValidate onSubmit={e => {
     e.preventDefault();
     if (saving || savingRef.current || locked) return;
     setError('');
     if (!preview) { setInvalidName(true); nameInput.current?.focus(); return; }
+    if (undecided) { setUnchosen(true); folderSelect.current?.focus(); return; }
+    if (reconnect && !login) return;
+    const choice = reconnect && login ? { removed: { id: reconnect.id, revision: login.revision } } : existing ? {} : { directory: created };
     savingRef.current = true;
     setSaving(true);
-    void submit({ provider, name, existing, settingsSource: existing ? undefined : settingsSource || undefined }).catch(e => setError(e.message)).finally(() => { savingRef.current = false; setSaving(false); });
+    void submit({ provider, name, existing, settingsSource: existing ? undefined : settingsSource || undefined, ...choice }).catch(e => {
+      setError(e.message); setFolderReads(count => count + 1);
+      if (reconnect) readLogin(reconnect.id);
+    }).finally(() => { savingRef.current = false; setSaving(false); });
   }}>
     {managedReason && <p className="form-help" role="status">{managedReason}</p>}
-    <div className="provider-picker">{(['claude', 'codex'] as const).map(p => <button type="button" key={p} aria-label={providerName(p)} aria-pressed={provider === p} disabled={locked} onClick={() => { if (provider !== p) { setProvider(p); setSettingsSource(''); } if (!name) nameInput.current?.focus(); }}><ProviderMark decorative provider={p}/><strong>{providerName(p)}</strong>{provider === p && <Icon name="check"/>}</button>)}</div>
+    <div className="provider-picker">{(['claude', 'codex'] as const).map(p => <button type="button" key={p} aria-label={providerName(p)} aria-pressed={provider === p} disabled={locked} onClick={() => { if (provider !== p) { setProvider(p); chooseFolder(''); } if (!name) nameInput.current?.focus(); }}><ProviderMark decorative provider={p}/><strong>{providerName(p)}</strong>{provider === p && <Icon name="check"/>}</button>)}</div>
     <label className="field">{t("계정 이름")}<input ref={nameInput} data-initial-focus required readOnly={saving} disabled={!!managedReason} aria-invalid={invalidName} aria-describedby={invalidName ? 'account-name-error' : undefined} maxLength={80} placeholder={t("예: personal-work")} value={name} onChange={e => { setName(e.target.value); setInvalidName(false); }}/></label>
     {invalidName && <p id="account-name-error" className="inline-error" role="alert">{t("폴더 이름으로 사용할 수 있는 계정 이름을 입력하세요.")}</p>}
-    <label className="checkbox-field"><input type="checkbox" checked={existing} disabled={locked} onChange={e => { setExisting(e.target.checked); setSettingsSource(''); }}/><span>{t("현재 기본 CLI 계정 연결")}<small>{t("기존 기본 폴더를 사용합니다.")}</small></span></label>
-    {!existing && <><label className="field">{t("초기 설정")}<select aria-label={t("초기 설정")} disabled={locked} value={settingsSource} onChange={e => setSettingsSource(e.target.value)}><option value="">{t("공통 설정 사용")}</option><option value="default">{t("기본 ~/.{0} 설정 가져오기", [provider])}</option>{accounts.filter(a => a.provider === provider && a.owned).map(a => <option key={a.id} value={a.id}>{t("{0} 설정 가져오기", [labels.get(a.id)])}</option>)}</select></label>{!settingsSource && <p className="form-help">{t("같은 서비스의 공통 설정과 대화를 사용합니다. 로그인은 이 계정 폴더에 저장합니다.")}</p>}{settingsSource && <p className="form-help">{provider === 'claude' ? t("모델·권한 모드·샌드박스·화면 설정과 허용·거부·확인 규칙을 한 번 복사합니다. 로그인, 대화, 프로젝트 신뢰, 환경 변수, 훅·MCP는 제외됩니다.") : t("모델·실행 승인·샌드박스·권한 프로필·에이전트 상한·화면 설정을 한 번 복사합니다. 로그인, 대화, 프로젝트 신뢰, 별도 명령 허용 규칙 파일, 사용자 에이전트 역할, 훅·MCP는 제외됩니다.")}{t(" 스킬은 설정의 공유 기능을 따릅니다.")} {t("같은 서비스에 기존 계정이 있으면 가져오기로 공통값을 변경하지 않습니다. 이미 저장한 공통값이 우선합니다.")}</p>}</>}
-    <div className="folder-preview"><Icon name="folder"/><div><span>{existing ? t("연결할 폴더") : t("생성할 폴더")}</span><code>~/.{provider}{existing ? '' : `-${preview || 'account'}`}</code></div></div>
-    <p className="form-help">{t("등록 후 로그인과 첫 작업 시작을 안내합니다. 이름이 겹치면 폴더에 번호가 붙습니다.")}</p>
-    <div className="modal-actions">{error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}<Button type="button" onClick={close}>{t("취소")}</Button><Button type="submit" primary icon="plus" disabled={!!managedReason || saving} busy={busy || saving}>{t("계정 등록")}</Button></div>
+    <label className="checkbox-field"><input type="checkbox" checked={existing} disabled={locked} onChange={e => { setExisting(e.target.checked); chooseFolder(''); }}/><span>{t("현재 기본 CLI 계정 연결")}<small>{t("기존 기본 폴더를 사용합니다.")}</small></span></label>
+    {removed.length > 0 && <><label className="field">{t("로그인 폴더")}<select ref={folderSelect} aria-label={t("로그인 폴더")} aria-invalid={unchosen} aria-describedby={unchosen ? 'account-folder-error' : 'account-folder-help'} disabled={locked} value={reconnect?.id ?? (undecided ? '' : 'new')} onChange={e => chooseFolder(e.target.value)}>
+      {undecided && <option value="" disabled>{t("선택하세요")}</option>}
+      <option value="new">{t("새 폴더 만들기")}</option>
+      {removed.map(item => <option key={item.id} value={item.id}>{t("제거한 계정의 폴더 다시 연결: {0}", [displayPath(item.directory, home)])}</option>)}
+    </select><small id="account-folder-help">{t("다시 연결하면 그 폴더의 로그인과 대화를 이어 씁니다. 새 폴더를 만들면 새로 로그인합니다.")}</small></label>
+    {unchosen && undecided && <p id="account-folder-error" className="inline-error" role="alert">{t("남아 있는 폴더를 다시 연결할지, 새 폴더를 만들지 선택하세요.")}</p>}</>}
+    {!existing && !reconnect && <><label className="field">{t("초기 설정")}<select aria-label={t("초기 설정")} disabled={locked} value={settingsSource} onChange={e => setSettingsSource(e.target.value)}><option value="">{t("공통 설정 사용")}</option><option value="default">{t("기본 ~/.{0} 설정 가져오기", [provider])}</option>{accounts.filter(a => a.provider === provider && a.owned).map(a => <option key={a.id} value={a.id}>{t("{0} 설정 가져오기", [labels.get(a.id)])}</option>)}</select></label>{settingsSource && <p className="form-help">{provider === 'claude' ? t("모델·권한 모드·샌드박스·화면 설정과 허용·거부·확인 규칙을 한 번 복사합니다. 프로젝트 신뢰, 환경 변수, 훅·MCP는 복사하지 않습니다.") : t("모델·실행 승인·샌드박스·권한 프로필·에이전트 상한·화면 설정을 한 번 복사합니다. 프로젝트 신뢰, 별도 명령 허용 규칙 파일, 사용자 에이전트 역할, 훅·MCP는 복사하지 않습니다.")}{t(" 스킬은 설정의 공유 기능을 따릅니다.")} {t("같은 서비스에 기존 계정이 있으면 가져오기로 공통값을 변경하지 않습니다. 이미 저장한 공통값이 우선합니다.")}</p>}</>}
+    <div className="folder-preview"><Icon name="folder"/><div><span>{undecided ? t("남아 있는 폴더") : existing || reconnect ? t("연결할 폴더") : t("생성할 폴더")}</span><code>{displayPath(target, home)}</code></div></div>
+    {reconnect && (loginError ? <><p className="inline-error" role="alert">{displayMessage(loginError)}</p><Button type="button" small icon="refresh" disabled={locked} onClick={() => readLogin(reconnect.id)}>{t("다시 확인")}</Button></>
+      : !login ? <p className="form-help" role="status">{t("이 폴더에 로그인된 계정을 확인하고 있습니다.")}</p>
+      : <p className="form-help" role="status">{!login.connected ? t("이 폴더는 로그아웃되어 있습니다. 등록한 뒤 다시 로그인하면 대화를 이어 쓸 수 있습니다.")
+        : login.email ? t("로그인된 계정: {0}. 이 계정이 맞으면 등록하세요.", [displayEmail(login.email)]) : t("로그인되어 있지만 이메일을 확인하지 못했습니다. 이 폴더의 계정이 맞는지 확인하고 등록하세요.")}</p>)}
+    <p className="form-help">{t("같은 서비스의 계정끼리 대화와 공통 설정을 함께 사용합니다. 다른 계정의 대화도 이 계정에서 이어갈 수 있습니다. 로그인과 Claude 플러그인은 이 계정 폴더에만 저장합니다.")}</p>
+    {existing && <p className="form-help">{provider === 'claude'
+      ? t("첫 작업을 시작할 때 이 폴더의 대화·에이전트·명령을 {0} 폴더로 옮기고 원래 자리를 링크로 연결합니다. 기본 CLI에서도 그대로 쓸 수 있습니다. ‘터미널 연동 → 완전 분리·삭제 준비’에서 분리하면 {1} 아래로 다시 옮깁니다.", ['~/.swapdesk/workspaces/claude', '~/.claude'])
+      : t("첫 작업을 시작할 때 이 폴더의 대화·에이전트·명령 규칙을 {0} 폴더로 옮기고 원래 자리를 링크로 연결합니다. 기본 CLI에서도 그대로 쓸 수 있습니다. ‘터미널 연동 → 완전 분리·삭제 준비’에서 분리하면 {1} 아래로 다시 옮깁니다.", ['~/.swapdesk/workspaces/codex', '~/.codex'])}</p>}
+    {existing && statusline && <p className="form-help">{t("새로 실행하는 CLI에는 SwapDesk 상태줄을 표시합니다. 직접 만든 상태줄을 쓰려면 ‘설정 → CLI 표시와 스킬’에서 ‘공통 상태줄 사용’을 끄세요.")}</p>}
+    <p className="form-help">{t("등록 후 로그인과 첫 작업 시작을 안내합니다.")}{target === created && created !== own && <> {t("{0} 폴더가 이미 있어 번호를 붙입니다.", [displayPath(own, home)])}</>}</p>
+    <div className="modal-actions">{error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}<Button type="button" onClick={close}>{t("취소")}</Button><Button type="submit" primary icon="plus" disabled={!!managedReason || saving || !!reconnect && !login} busy={busy || saving}>{t("계정 등록")}</Button></div>
   </form></Modal>;
 }
 function useAccountField<T>(stored: T, displayed: string) {
@@ -1122,7 +1271,7 @@ function useAccountField<T>(stored: T, displayed: string) {
   return { value: draft?.value ?? displayed, edit, original: draft ? draft.original : stored };
 }
 
-function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, managedReason, copyReason, accounts, account: a, now: explicitNow, close, busy, act, remove, claudeUsageEnabled, settings, terminalSetup, confirm }: { usageFirst?: boolean; focusSection?: DetailFocusSection; home: string; reviewRedemptions: () => void; managedReason?: string; copyReason?: string; confirm: (value: Confirmation) => void; accounts: Account[]; terminalSetup: () => void; claudeUsageEnabled: boolean; settings: () => void; account: Account; now?: number; close: () => void; busy: boolean; act: (c: Command, s?: string, callerHandlesError?: boolean) => Promise<unknown>; remove: () => void }) {
+function AccountDetails({ loginCommand, usageFirst, focusSection, home, reviewRedemptions, managedReason, copyReason, accounts, account: a, now: explicitNow, close, busy, act, remove, terminalSetup, confirm, firstEnable }: { loginCommand?: string; firstEnable: boolean; usageFirst?: boolean; focusSection?: DetailFocusSection; home: string; reviewRedemptions: () => void; managedReason?: string; copyReason?: string; confirm: (value: Confirmation) => void; accounts: Account[]; terminalSetup: () => void; account: Account; now?: number; close: () => void; busy: boolean; act: (c: Command, s?: string, callerHandlesError?: boolean) => Promise<unknown>; remove: () => void }) {
   const now = useNow(explicitNow);
   const formId = useId();
   const modelListId = useId();
@@ -1133,7 +1282,7 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
   const [model, setModel] = useState(a.schedule.model); const [enabled, setEnabled] = useState(a.schedule.enabled);
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
-  const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [discard, setDiscard] = useState<{ next: () => void } | null>(null);
   const managedUnavailable = !!managedReason;
   const locked = managedUnavailable || saving;
   const nameInput = useRef<HTMLInputElement>(null);
@@ -1147,11 +1296,11 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
   const [renewalError, setRenewalError] = useState(() => { try { calendarTimestamp(calendarDate(a.renewalAt)); return ''; } catch (error) { return (error as Error).message; } });
   const [scheduleBase, setScheduleBase] = useState(() => scheduleExpectation(a.schedule));
   const scheduleDirty = model !== scheduleBase.model || enabled !== scheduleBase.enabled;
-  const scheduleConflict = scheduleDirty && !scheduleMatches(a.schedule, scheduleBase);
+  const scheduleConflict = !saving && scheduleDirty && !scheduleMatches(a.schedule, scheduleBase);
   const dirty = name.value !== a.name || renewal.value !== calendarDate(a.renewalAt) || renewalBadInput || scheduleDirty;
   useEffect(() => {
-    if (!dirty && confirmDiscard) setConfirmDiscard(false);
-  }, [dirty, confirmDiscard]);
+    if (!dirty && discard) setDiscard(null);
+  }, [dirty, discard]);
   useLayoutEffect(() => {
     const target = focusSection ?? (usageFirst ? 'usage' : undefined);
     if (target === 'usage' && usageSectionRef.current) {
@@ -1162,20 +1311,19 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
       scheduleModel.current?.focus({ preventScroll: true });
     }
   }, []);
-  const requestClose = () => {
-    if (saving || savingRef.current) { close(); return; }
-    if (dirty) {
-      if (confirmDiscard) close();
-      else setConfirmDiscard(true);
-      return;
-    }
-    close();
+  // Every action that closes this dialog asks before it drops an unsaved edit.
+  const leave = (next: () => void) => {
+    if (dirty && !saving && !savingRef.current) setDiscard({ next });
+    else next();
   };
+  const requestClose = () => { if (discard) close(); else leave(close); };
   useEffect(() => {
     if (!scheduleDirty) { setModel(a.schedule.model); setEnabled(a.schedule.enabled); setScheduleBase(scheduleExpectation(a.schedule)); }
   }, [a.schedule, scheduleDirty]);
   const [reconnect, setReconnect] = useState<ProfileReconnect | null>(null);
   const [acceptBackup, setAcceptBackup] = useState(false);
+  const approval = reconnect?.shared || reconnect?.accounts ? t("복원한 폴더의 출처와 내용을 확인했습니다. 파일을 교체하지 않고 이 폴더들을 다시 연결합니다.")
+    : reconnect?.backup ? t("보관 사본의 출처와 내용을 확인했습니다. 공통 파일을 교체하지 않고 이 사본을 다시 연결합니다.") : undefined;
   const [reconnectError, setReconnectError] = useState('');
   const reconnectAlert = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
@@ -1187,10 +1335,11 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
     retry.scrollIntoView({ block: 'nearest' });
     alert.scrollIntoView({ block: 'nearest' });
   }, [reconnectError]);
-  const windows = displayUsageWindows(a, { now, claudeUsageEnabled }), usageDisabled = a.provider === 'claude' && !claudeUsageEnabled;
-  const { status: quotaStatus } = accountQuotas(a, { now, claudeUsageEnabled });
+  const windows = visibleUsageWindows(a, now);
+  const { status: quotaStatus } = accountQuotas(a, now);
   const accessReason = codexAccessBlockReason(a);
   const fire = (c: Command, s?: string) => { void act(c, s).catch(() => {}); };
+  const login = () => { if (a.owned) leave(() => fire({ type: 'account.login', id: a.id })); else fire({ type: 'account.refresh', id: a.id }); };
   const runExpectation = scheduleExpectation(a.schedule);
   function runOnce() {
     const command = { type: 'schedule.run' as const, id: a.id, expected: runExpectation };
@@ -1229,17 +1378,28 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
     if (name.value !== a.name) command.name = trimmedName;
     if (renewal.value !== calendarDate(a.renewalAt)) command.renewalAt = renewalAt;
     if (scheduleDirty) command.schedule = { expected: scheduleBase, ...(model !== scheduleBase.model ? { model } : {}), ...(enabled !== scheduleBase.enabled ? { enabled } : {}) };
+    const onPending = (value: boolean) => { savingRef.current = value; setSaving(value); };
     if (command.schedule && enabled && scheduleBase.state === 'uncertain') {
-      confirm({ title: t("자동 개시를 다시 켤까요?"), message: t("이전 전송 결과를 사용량과 대화에서 확인한 뒤 다시 켜세요."), command: { ...command, schedule: { ...command.schedule, acknowledgeUncertain: true } }, onSuccess: close, onPending: value => { savingRef.current = value; setSaving(value); } }); return;
+      confirm({ title: t("자동 개시를 다시 켤까요?"), message: t("이전 전송 결과를 사용량과 대화에서 확인한 뒤 다시 켜세요."), command: { ...command, schedule: { ...command.schedule, acknowledgeUncertain: true } }, onSuccess: close, onPending }); return;
     }
+    if (command.schedule?.enabled && firstEnable) { confirm({ title: t("자동 개시를 켤까요?"), message: scheduleUse(a), command, onSuccess: close, onPending }); return; }
     savingRef.current = true;
     setSaving(true);
     try { await act(command, t("계정 설정을 저장했습니다.")); savingRef.current = false; close(); } catch { savingRef.current = false; setSaving(false); }
   }
-  const status = usageStatus(a, now);
-  const retryAt = usageRetryAt(a.usage, now);
-  const scheduleReason = scheduleEnableReason(a, claudeUsageEnabled);
-  const usageRefreshTitle = managedReason || (retryAt ? displayMessage(a.usage.error) || t("조회 대기 중입니다. 안내된 시각 이후 자동으로 다시 확인합니다.") : undefined);
+  const [forecasts, setForecasts] = useState<QuotaForecast[]>([]);
+  const [forecastError, setForecastError] = useState('');
+  const measured = windows.length > 0;
+  useEffect(() => {
+    if (!measured) return;
+    let current = true;
+    void window.relay.invoke({ type: 'analytics.forecast', id: a.id }).then(
+      value => { if (current) { setForecasts(value); setForecastError(''); } },
+      failure => { if (current) { setForecasts([]); setForecastError(failure.message); } });
+    return () => { current = false; };
+  }, [a.id, a.usage.updatedAt, measured]);
+  const status = usageStatus(a, now), issue = a.authError ?? a.usage.error, past = pastUsage(a, now);
+  const scheduleReason = scheduleEnableReason(a);
   const runDisabledTitle = managedReason || displayMessage(scheduleReason) || undefined;
   const removeDisabledTitle = managedReason || (a.pendingRedemption ? t("리셋 결과가 확인되지 않았습니다. 등록 이메일과 로그인 폴더를 확인하고 원래 계정과 작업 공간으로 로그인하세요. 리셋권 화면에서 먼저 ‘계정만 조회’를 누르세요.") : undefined);
   const modelSuggestions = [...new Set(SUGGESTED_MODELS[a.provider])];
@@ -1248,33 +1408,39 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
       <div className="section-heading">
         <h3>{t("서버에서 제공한 사용량")}</h3>
         <div className="row-controls">
-          {a.provider === 'claude' && !claudeUsageEnabled && <Button type="button" small onClick={settings}>{t("사용량 조회 켜기")}</Button>}
-          <Button type="button" small icon="refresh" disabled={busy || locked || !!retryAt} title={usageRefreshTitle} onClick={() => fire({ type: 'account.refresh', id: a.id })}>{t("사용량 새로고침")}</Button>
+          {status === 'signed-out' && a.owned && <Button type="button" small primary icon="link" disabled={busy || locked} onClick={login}>{t("로그인 연결")}</Button>}
+          <Button type="button" small icon="refresh" disabled={busy || locked} title={managedReason} onClick={() => fire({ type: 'account.refresh', id: a.id })}>{t("사용량 새로고침")}</Button>
         </div>
       </div>
       {accessReason && <p className="inline-error" role="status">{displayMessage(accessReason)}</p>}
-      {status !== 'ready' && <p className="inline-error">{displayMessage(usageStatusLabel[status])}{t(" · 이전 사용량을 현재 잔여량으로 표시하지 않습니다.")}</p>}
-      {(a.authError || a.usage.error) && <p className="inline-error">{displayMessage(a.authError ?? a.usage.error)}</p>}
-      {windows.length ? windows.map(w => <Meter key={w.key} window={w} label={displayMessage(w.label)} now={now} status={quotaStatus}/>) : <p>{usageDisabled ? t("설정에서 Claude 사용량 조회를 켜면 잔여량을 표시합니다.") : retryAt ? t("조회 대기 중입니다. 안내된 시각 이후 자동으로 다시 확인합니다.") : t("사용량을 아직 확인하지 못했습니다. 새로고침으로 조회하세요.")}</p>}
+      {status === 'signed-out' ? <p className="form-help" role="status">{t("로그인이 필요합니다.")} {a.owned && t("로그인하면 사용량을 조회합니다.")}</p>
+        : status !== 'ready' && status !== 'unknown' && <p className="inline-error">{displayMessage(usageStatusLabel[status])}{t(" · 이전 사용량을 현재 잔여량으로 표시하지 않습니다.")}</p>}
+      {issue && !(status === 'signed-out' && issue === '로그인이 필요합니다.') && <p className="inline-error">{displayMessage(issue)}</p>}
+      {forecastError && <p className="inline-error" role="status">{t("한도 소진 시각을 예상하지 못했습니다.")} {displayMessage(forecastError)}</p>}
+      {windows.length ? windows.map(w => <Meter key={w.key} window={w} label={displayMessage(w.label)} now={now} status={quotaStatus} note={forecastNote(forecasts.find(item => item.key === w.key), now)}/>) : status !== 'signed-out' && <p>{a.usage.updatedAt === null ? t("사용량을 아직 확인하지 못했습니다. 새로고침으로 조회하세요.") : t("지금 표시할 잔여량이 없습니다. 새로고침으로 다시 조회하세요.")}</p>}
+      {past && <p className="form-help">{past}</p>}
+      {a.provider === 'claude' && status !== 'signed-out' && <p className="form-help">{a.usage.source === 'claude-work' && status === 'ready' ? t("실행 중인 작업의 응답에서 받은 5시간·주간 한도입니다. 다른 한도는 다음 조회에서 확인합니다.") : t("공식 Claude Code가 이 계정의 로그인으로 확인합니다. 조회할 때 메시지는 보내지 않습니다.")}</p>}
     </div>
     <div className="detail-evidence" style={{ marginTop: 'var(--dos-space-5)', paddingTop: 'var(--dos-space-4)' }}>
       <code title={a.directory}>{displayPath(a.directory, home)}</code>
-      <span>{t("마지막 사용량 조회: ")}{date(a.usage.updatedAt)}{a.usage.updatedAt && now - a.usage.updatedAt > 300000 ? t(" · 새로고침 권장") : ''}</span>
+      <span>{t("마지막으로 성공한 사용량 조회: ")}{date(a.usage.updatedAt)}{a.usage.updatedAt && now - a.usage.updatedAt > 300000 ? t(" · 새로고침 권장") : ''}</span>
     </div>
   </>;
-  const footer = confirmDiscard ? <div role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 'var(--dos-space-4)' }}>
+  const footer = discard ? <div role="status" style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 'var(--dos-space-4)' }}>
     <span>{t("저장하지 않은 변경 사항이 있습니다. 저장하지 않고 닫을까요?")}</span>
     <div className="row-controls">
-      <Button type="button" small autoFocus onClick={() => setConfirmDiscard(false)}>{t("취소")}</Button>
-      <Button type="button" small primary danger onClick={close}>{t("닫기")}</Button>
+      <Button type="button" small autoFocus onClick={() => setDiscard(null)}>{t("취소")}</Button>
+      <Button type="button" small primary danger onClick={() => { setDiscard(null); discard.next(); }}>{t("닫기")}</Button>
     </div>
   </div> : <div className="modal-actions" style={{ marginTop: 0 }}>
-    <button type="button" className="text-button danger danger-text" disabled={busy || locked || !!a.pendingRedemption} title={removeDisabledTitle} onClick={remove}>{t("목록에서 제거")}</button>
+    <button type="button" className="text-button danger danger-text" disabled={busy || locked || !!a.pendingRedemption} title={removeDisabledTitle} onClick={() => leave(remove)}>{t("목록에서 제거")}</button>
     <Button type="button" disabled={saving} onClick={requestClose}>{t("취소")}</Button>
     <Button primary type="submit" form={formId} disabled={locked || !dirty} busy={busy || saving}>{t("설정 저장")}</Button>
   </div>;
-  return <Modal title={accountLabel(a, accounts)} description={`${providerName(a.provider)} · ${a.email ?? authLabel(a)}`} pending={saving} allowCloseWhilePending dirty={dirty} close={requestClose} wide stickyHeader footer={footer}>
-    {a.pendingRedemption && <p className="form-help" role="status">{displayMessage(missingResetOwner(a)) || t("리셋 결과가 확인되지 않았습니다. 등록 이메일과 로그인 폴더를 확인하고 원래 계정과 작업 공간으로 로그인하세요. 리셋권 화면에서 먼저 ‘계정만 조회’를 누르세요.")} <Button small disabled={busy || locked} onClick={reviewRedemptions}>{t("확인할 리셋권 보기")}</Button></p>}
+  const sameLogin = sameLoginNote(a, accounts);
+  return <Modal title={accountLabel(a, accounts)} description={`${providerName(a.provider)} · ${accountEmail(a, accounts) ?? authLabel(a)}`} pending={saving} allowCloseWhilePending dirty={dirty} close={requestClose} wide stickyHeader footer={footer}>
+    {a.pendingRedemption && <p className="form-help" role="status">{displayMessage(missingResetOwner(a)) || t("리셋 결과가 확인되지 않았습니다. 등록 이메일과 로그인 폴더를 확인하고 원래 계정과 작업 공간으로 로그인하세요. 리셋권 화면에서 먼저 ‘계정만 조회’를 누르세요.")} <Button small disabled={busy || locked} onClick={() => leave(reviewRedemptions)}>{t("확인할 리셋권 보기")}</Button></p>}
+    {sameLogin && <p className="form-help">{sameLogin}</p>}
     {usage}
     <div className="detail-toolbar detail-section compact" style={{ flexDirection: 'column', gap: 'var(--dos-space-4)' }}>
       <div style={{ display: 'grid', gap: 'var(--dos-space-2)' }}>
@@ -1282,7 +1448,7 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
         <div className="row-controls" style={{ flexWrap: 'wrap' }}>
           <Button type="button" small icon="copy" disabled={busy || locked || !!copyReason} title={copyReason} onClick={() => fire({ type: 'terminal.copyCommand', id: a.id }, t("실행 명령을 복사했습니다. 원하는 터미널에 붙여넣으세요."))}>{t("이 계정 실행 명령 복사")}</Button>
           <Button type="button" small icon="history" disabled={busy || locked || !!copyReason} title={copyReason} onClick={() => fire({ type: 'terminal.copyCommand', id: a.id, resume: true }, t("이 계정의 대화 목록을 여는 명령을 복사했습니다. 원하는 터미널에 붙여넣으세요."))}>{t("대화 이어가기 명령 복사")}</Button>
-          <Button type="button" small icon="terminal" onClick={terminalSetup}>{t("터미널 기본 계정 선택")}</Button>
+          <Button type="button" small icon="terminal" onClick={() => leave(terminalSetup)}>{t("터미널 기본 계정 선택")}</Button>
         </div>
       </div>
       <div style={{ display: 'grid', gap: 'var(--dos-space-2)' }}>
@@ -1290,13 +1456,15 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
         <div className="row-controls" style={{ flexWrap: 'wrap' }}>
           <Button type="button" small icon="folder" onClick={() => fire({ type: 'account.folder', id: a.id })}>{t("폴더 열기")}</Button>
           <Button type="button" small icon="external" disabled={busy || locked} title={t("웹 창은 CLI와 별도로 로그인합니다. 계정별 브라우저 프로필을 사용하며 Chrome·Brave·Arc·Edge 등 Chromium 브라우저가 필요합니다.")} onClick={() => fire({ type: 'account.usagePage', id: a.id })}>{t("계정별 웹 창")}</Button>
-          <Button type="button" small icon="link" disabled={busy || locked} onClick={() => fire({ type: a.owned ? 'account.login' : 'account.refresh', id: a.id })} title={!a.owned ? t("기본 계정의 로그인은 원래 CLI에서 갱신한 뒤 계정을 새로고침하세요.") : undefined}>{a.owned ? t("다시 로그인") : t("계정 상태 다시 확인")}</Button>
+          <Button type="button" small icon="link" disabled={busy || locked} onClick={login} title={!a.owned ? t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.") : undefined}>{a.owned ? t("다시 로그인") : t("계정 상태 다시 확인")}</Button>
+          {loginCommand && <Button type="button" small icon="copy" onClick={() => fire({ type: 'clipboard.copy', text: loginCommand }, t("로그인 명령을 복사했습니다. 터미널에 붙여넣으세요."))}>{t("로그인 명령 복사")}</Button>}
         </div>
+        {loginCommand && <p className="form-help">{t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 아래 명령으로 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.")}<br/><code>{loginCommand}</code></p>}
       </div>
     </div>
-    <form id={formId} noValidate onSubmit={save} className="detail-section compact"><h3 style={{ marginBottom: 'var(--dos-space-5)' }}>{t("기본")}</h3><div className="form-grid"><label className="field">{t("표시 이름")}<input ref={nameInput} required maxLength={80} disabled={locked} value={name.value} aria-invalid={!!nameError} aria-describedby={nameError ? "account-detail-name-error" : undefined} onChange={e => { name.edit(e.target.value); setNameError(''); }}/>{nameError && <p id="account-detail-name-error" className="inline-error" role="alert">{nameError}</p>}</label><label className="field">{t("구독 갱신일 · 수동 기록")}<input disabled={locked} ref={renewalInput} lang={intlLocale()} aria-label={t("구독 갱신일 · 수동 기록")} type="date" min={CALENDAR_DATE_MIN} max={CALENDAR_DATE_MAX} value={renewal.value} aria-invalid={!!renewalError} aria-describedby={renewalError ? "renewal-error" : undefined} onInput={e => setRenewalBadInput(e.currentTarget.validity.badInput)} onChange={e => { renewal.edit(e.target.value); setRenewalBadInput(e.currentTarget.validity.badInput); setRenewalError(''); }}/><small>{t("달력 아이콘으로 선택하거나 표시된 날짜 형식에 맞춰 입력하세요.")}</small>{renewalError && <p id="renewal-error" className="inline-error" role="alert">{displayMessage(renewalError)}</p>}</label></div><div ref={scheduleSectionRef} className="detail-section compact"><h3><Icon name="clock"/>{t("자동 개시")}</h3><p>{t("리셋 후 짧은 대화를 전송하고 다음 리셋 시각을 확인합니다.")}</p><label className="field">{t("개시 모델")}<input className="input-mono" required maxLength={100} list={modelListId} ref={scheduleModel} disabled={locked} value={model} aria-invalid={!!modelError} aria-describedby={modelError ? "schedule-model-error" : undefined} onChange={e => { setModel(e.target.value); setModelError(''); }} placeholder={a.provider === 'claude' ? DEFAULT_CLAUDE_AUTOMATION_MODEL : DEFAULT_CODEX_AUTOMATION_MODEL}/><datalist id={modelListId}>{modelSuggestions.map(item => <option key={item} value={item}/>)}</datalist>{modelError && <p id="schedule-model-error" className="inline-error" role="alert">{modelError}</p>}</label><label className="checkbox-field"><input type="checkbox" checked={enabled} disabled={busy || locked || (!enabled && !!scheduleReason)} onChange={e => setEnabled(e.target.checked)}/><span>{a.provider === 'claude' ? t("5시간 자동 개시") : t("주간 자동 개시")}<small>{displayMessage(scheduleReason) || (a.schedule.enabled ? t("다음 예약: {0}", [date(a.schedule.nextRunAt)]) : t("예약 없음"))}</small></span></label>{a.schedule.error && <p className="inline-error">{displayMessage(a.schedule.error)}</p>}{scheduleConflict && <p className="inline-error" role="alert">{t("자동 개시 상태가 변경됐습니다. 예약 편집을 취소하고 최신 상태에서 다시 설정하세요.")}</p>}<div className="row-controls">{scheduleDirty && <Button type="button" small disabled={locked} onClick={() => { setModel(a.schedule.model); setEnabled(a.schedule.enabled); setScheduleBase(scheduleExpectation(a.schedule)); setModelError(''); scheduleModel.current?.focus(); }}>{t("예약 편집 취소")}</Button>}<Button key={JSON.stringify(runExpectation)} id="schedule-run" onKeyDown={preventScheduleRepeat} onFocus={rememberRun} onBlur={rememberRun} type="button" small icon="play" disabled={busy || locked || !!scheduleReason} title={runDisabledTitle} onClick={runOnce}>{t("지금 한 번 개시")}</Button></div><p className="form-help">{t("저장된 개시 모델({0})로 메시지 1회를 전송하며 구독 사용량이 소모됩니다.", [a.schedule.model])}</p></div></form>
-    {managedUnavailable ? <p role="status" className="form-help">{managedReason}</p> : <div className="detail-section compact"><WorkspaceConflictPanel accountId={a.id} busy={busy || locked} act={act} onPending={setSaving}/></div>}
-    {a.owned && !managedUnavailable && (!a.identity?.trim() && !a.email?.trim()
+    <form id={formId} noValidate onSubmit={save} className="detail-section compact"><h3 style={{ marginBottom: 'var(--dos-space-5)' }}>{t("기본")}</h3><div className="form-grid"><label className="field">{t("표시 이름")}<input ref={nameInput} required maxLength={80} disabled={locked} value={name.value} aria-invalid={!!nameError} aria-describedby={nameError ? "account-detail-name-error" : undefined} onChange={e => { name.edit(e.target.value); setNameError(''); }}/>{nameError && <p id="account-detail-name-error" className="inline-error" role="alert">{nameError}</p>}</label><label className="field">{t("구독 갱신일 · 수동 기록")}<input disabled={locked} ref={renewalInput} lang={intlLocale()} aria-label={t("구독 갱신일 · 수동 기록")} type="date" min={CALENDAR_DATE_MIN} max={CALENDAR_DATE_MAX} value={renewal.value} aria-invalid={!!renewalError} aria-describedby={renewalError ? "renewal-error" : undefined} onInput={e => setRenewalBadInput(e.currentTarget.validity.badInput)} onChange={e => { renewal.edit(e.target.value); setRenewalBadInput(e.currentTarget.validity.badInput); setRenewalError(''); }}/><small>{t("달력 아이콘으로 선택하거나 표시된 날짜 형식에 맞춰 입력하세요.")}</small>{renewalError && <p id="renewal-error" className="inline-error" role="alert">{displayMessage(renewalError)}</p>}</label></div><div ref={scheduleSectionRef} className="detail-section compact"><h3><Icon name="clock"/>{t("자동 개시")}</h3><p>{t("리셋될 때마다 짧은 메시지를 보내며 구독 사용량을 씁니다. 보낸 뒤 다음 리셋 시각을 확인합니다.")}</p><label className="field">{t("개시 모델")}<input className="input-mono" required maxLength={100} list={modelListId} ref={scheduleModel} disabled={locked} value={model} aria-invalid={!!modelError} aria-describedby={modelError ? "schedule-model-error" : undefined} onChange={e => { setModel(e.target.value); setModelError(''); }} placeholder={a.provider === 'claude' ? DEFAULT_CLAUDE_AUTOMATION_MODEL : DEFAULT_CODEX_AUTOMATION_MODEL}/><datalist id={modelListId}>{modelSuggestions.map(item => <option key={item} value={item}/>)}</datalist>{modelError && <p id="schedule-model-error" className="inline-error" role="alert">{modelError}</p>}</label><label className="checkbox-field"><input type="checkbox" checked={enabled} disabled={busy || locked || (!enabled && !!scheduleReason)} onChange={e => setEnabled(e.target.checked)}/><span>{a.provider === 'claude' ? t("5시간 자동 개시") : t("주간 자동 개시")}<small>{displayMessage(scheduleReason) || (a.schedule.enabled ? t("다음 예약: {0}", [date(a.schedule.nextRunAt)]) : t("예약 없음"))}</small></span></label>{a.schedule.error && <p className="inline-error">{displayMessage(a.schedule.error)}</p>}{scheduleConflict && <p className="inline-error" role="alert">{t("자동 개시 상태가 변경됐습니다. 예약 편집을 취소하고 최신 상태에서 다시 설정하세요.")}</p>}<div className="row-controls">{scheduleDirty && <Button type="button" small disabled={locked} onClick={() => { setModel(a.schedule.model); setEnabled(a.schedule.enabled); setScheduleBase(scheduleExpectation(a.schedule)); setModelError(''); scheduleModel.current?.focus(); }}>{t("예약 편집 취소")}</Button>}<Button key={JSON.stringify(runExpectation)} id="schedule-run" onKeyDown={preventScheduleRepeat} onFocus={rememberRun} onBlur={rememberRun} type="button" small icon="play" disabled={busy || locked || !!scheduleReason} title={runDisabledTitle} onClick={runOnce}>{t("지금 한 번 개시")}</Button></div><p className="form-help">{t("저장된 개시 모델({0})로 메시지 1회를 전송하며 구독 사용량이 소모됩니다.", [a.schedule.model])}</p></div></form>
+    {managedUnavailable ? <p role="status" className="form-help">{managedReason}</p> : <div className="detail-section compact"><WorkspaceConflictPanel accountId={a.id} inspectNow={focusSection === 'workspace'} busy={busy || locked} act={act} onPending={setSaving}/></div>}
+    {!managedUnavailable && (a.owned && !a.identity?.trim() && !a.email?.trim()
       ? <p className="form-help">{t("저장된 계정 ID와 이메일이 모두 없어 로그인 폴더를 다시 연결할 수 없습니다.")}</p>
       : <details className="detail-section compact">
       <summary>{t("로그인 폴더 다시 연결")}</summary>
@@ -1305,18 +1473,26 @@ function AccountDetails({ usageFirst, focusSection, home, reviewRedemptions, man
         setReconnect(null); setAcceptBackup(false); setReconnectError('');
         void act({ type: 'account.reconnect.preview', id: a.id }, undefined, true).then(value => setReconnect(value as ProfileReconnect)).catch(failure => setReconnectError(failure.message));
       }}>{t("연결 폴더 검사")}</Button>
-      {reconnect && <div><code title={reconnect.directory}>{displayPath(reconnect.directory, home)}</code><p>{reconnect.identity}</p>{a.provider === 'codex' && a.email && a.identity === a.email && a.usage.codexAccess?.accountId && <p className="form-help">{t("같은 이메일과 작업 공간에서 고유 계정 ID가 확인되면 다시 연결할 때 해당 ID를 사용합니다.")}</p>}
+      {reconnect && <div><code title={reconnect.directory}>{displayPath(reconnect.directory, home)}</code><p>{displayEmail(reconnect.identity)}</p>{a.provider === 'codex' && a.email && a.identity === a.email && a.usage.codexAccess?.accountId && <p className="form-help">{t("같은 이메일과 작업 공간에서 고유 계정 ID가 확인되면 다시 연결할 때 해당 ID를 사용합니다.")}</p>}
         {reconnect.backup && <>
           <p className="form-help">{t("작업 공간 보관 폴더가 바뀌었습니다. 파일 {0}개 중 공통본과 다르거나 공통본이 없는 파일이 {1}개입니다.", [reconnect.backup.files, reconnect.backup.differences])}</p>
           <code title={reconnect.backup.directory}>{displayPath(reconnect.backup.directory, home)}</code>
-          <label className="checkbox-field"><input type="checkbox" checked={acceptBackup} disabled={busy || locked} onChange={event => setAcceptBackup(event.target.checked)}/>
-            <span>{t("보관 사본의 출처와 내용을 확인했습니다. 공통 파일을 교체하지 않고 이 사본을 다시 연결합니다.")}</span></label>
         </>}
-        <Button small disabled={busy || locked || !!reconnect.backup && !acceptBackup}
-          title={managedReason || (reconnect.backup && !acceptBackup ? t("보관 사본의 출처와 내용을 확인했습니다. 공통 파일을 교체하지 않고 이 사본을 다시 연결합니다.") : undefined)}
+        {reconnect.shared?.map(shared => <Fragment key={shared.directory}>
+          <p className="form-help">{t("공통 작업 공간 폴더가 바뀌었습니다. SwapDesk에 기록된 대화 {0}개 중 {1}개가 이 폴더에 없습니다.", [shared.conversations, shared.missing])}</p>
+          <code title={shared.directory}>{displayPath(shared.directory, home)}</code>
+        </Fragment>)}
+        {reconnect.accounts && <>
+          <p className="form-help">{t("함께 바뀐 다른 계정도 확인했습니다. 오류가 표시된 계정은 그대로 둡니다.")}</p>
+          <ul>{reconnect.accounts.map((account, index) => <li key={index}>{account.name}{account.error && <p className="inline-error">{displayMessage(account.error)}</p>}</li>)}</ul>
+        </>}
+        {reconnect.terminal && <p className="form-help">{t("터미널 연동도 복원한 파일에 다시 연결합니다. 이전 복구 기록은 보존합니다.")}</p>}
+        {approval && <label className="checkbox-field"><input type="checkbox" checked={acceptBackup} disabled={busy || locked} onChange={event => setAcceptBackup(event.target.checked)}/><span>{approval}</span></label>}
+        <Button small disabled={busy || locked || !!approval && !acceptBackup}
+          title={managedReason || (approval && !acceptBackup ? approval : undefined)}
           onClick={() => {
           setReconnectError('');
-          void act({ type: 'account.reconnect.apply', id: a.id, revision: reconnect.revision, ...(reconnect.backup ? { acceptBackup } : {}) }, t("기존 로그인 폴더 연결을 확인했습니다."), true)
+          void act({ type: 'account.reconnect.apply', id: a.id, revision: reconnect.revision, ...(approval ? { acceptBackup } : {}) }, t("기존 로그인 폴더 연결을 확인했습니다."), true)
             .then(() => setReconnect(null)).catch(failure => { setReconnect(null); setReconnectError(failure.message); });
         }}>{t("확인한 폴더 다시 연결")}</Button>
       </div>}

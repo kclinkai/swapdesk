@@ -1,3 +1,4 @@
+import { noticeAccountName } from '../shared/account-label';
 import type { Account } from '../shared/types';
 import { expiresWithinDay, resetCredits } from '../shared/reset-credits';
 
@@ -10,7 +11,8 @@ export type CreditReminder = {
 export class CreditReminders {
   private notified = new Map<string, number>();
 
-  check(accounts: readonly Account[], now: number, show: (notice: CreditReminder) => void) {
+  check(accounts: readonly Account[], now: number, show: (notice: CreditReminder, undelivered: () => void) => void) {
+    const added: string[] = [];
     const next = new Map<string, number>();
     const notice: CreditReminder = { server: 0, manual: 0 };
     for (const account of accounts) {
@@ -26,14 +28,15 @@ export class CreditReminders {
               serverConfirmed ??= Boolean(resetCredits(account, now).serverCount);
               if (!serverConfirmed) continue;
             }
-            notice[credit.source]++;
-            notice.single = notice.server + notice.manual === 1 ? { accountName: account.name, title: credit.title } : undefined;
+            notice[credit.source]++; added.push(key);
+            notice.single = notice.server + notice.manual === 1 ? { accountName: noticeAccountName(account, accounts), title: credit.title } : undefined;
           }
           next.set(key, credit.expiresAt);
         }
       }
     }
-    if (notice.server || notice.manual) show(notice);
+    // The system can refuse a notification after show() returned.
+    if (notice.server || notice.manual) show(notice, () => { for (const key of added) this.notified.delete(key); });
     this.notified = next;
   }
 }

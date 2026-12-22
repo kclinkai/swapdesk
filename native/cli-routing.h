@@ -109,77 +109,117 @@ static bool read_route(int root, const char *provider, Route *r) {
     strcpy(r->binary, binary);
     return true;
 }
-static bool live_owner(int root) {
+typedef enum { OWNER_GONE, OWNER_ALIVE, OWNER_UNKNOWN } Owner;
+static Owner terminal_owner(int root) {
     char bytes[1024], actual[64];
     struct stat st;
-    if (read_record(root, "terminal-owner", bytes, sizeof(bytes), &st) != 1) {
-        return false;
+    int read = read_record(root, "terminal-owner", bytes, sizeof(bytes), &st);
+    if (read == 0) {
+        return OWNER_GONE;
     }
     char *end = NULL;
-    long pid = strtol(bytes, &end, 10);
-    if (end == bytes || *end != '\n' || pid <= 0 || pid > INT_MAX) {
-        return false;
+    long pid = read < 0 ? 0 : strtol(bytes, &end, 10);
+    if (pid <= 0 || pid > INT_MAX || *end != '\n') {
+        return OWNER_UNKNOWN;
     }
     struct proc_bsdinfo info;
-    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info) ||
-        info.pbi_uid != geteuid()) {
-        return false;
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof(info)) != sizeof(info)) {
+        if (errno == ESRCH) {
+            return OWNER_GONE;
+        }
+        /* Another user's process refuses the full record but not the short one. A sandbox refuses both. */
+        struct proc_bsdshortinfo other;
+        return proc_pidinfo((int)pid, PROC_PIDT_SHORTBSDINFO, 0, &other, sizeof(other)) == sizeof(other) &&
+                       other.pbsi_uid != geteuid()
+                   ? OWNER_GONE
+                   : OWNER_UNKNOWN;
+    }
+    if (info.pbi_uid != geteuid()) {
+        return OWNER_GONE;
     }
     time_t start = (time_t)info.pbi_start_tvsec;
     struct tm utc;
     if (!gmtime_r(&start, &utc) || !strftime(actual, sizeof(actual), "%a %b %e %H:%M:%S %Y\n", &utc)) {
-        return false;
+        return OWNER_UNKNOWN;
     }
-    return !strcmp(end + 1, actual);
+    return strcmp(end + 1, actual) ? OWNER_GONE : OWNER_ALIVE;
 }
-static int disable_provider(int root, const char *provider) {
+/* Why an automatic launch cannot use the selected account, or NULL when the default CLI is the expected result. */
+static const char *unconfirmed_selection(int root, bool valid, const Route *route) {
+    if (!valid) {
+        return "its routing record is damaged or unreadable";
+    }
+    if (route->suspended || strcmp(route->mode, "managed")) {
+        return NULL;
+    }
+    switch (terminal_owner(root)) {
+    case OWNER_GONE:
+        return NULL;
+    case OWNER_UNKNOWN:
+        return "the running SwapDesk app could not be verified";
+    default:
+        return "the SwapDesk launcher is unavailable";
+    }
+}
+/* Returns NULL, or the step that failed. errno is 0 when no system call explains it. */
+static const char *disable_provider(int root, const char *provider) {
     Route route;
     char name[64], temp[128];
-    if (!read_route(root, provider, &route) ||
-        (route.exists && (route.identity.st_uid != geteuid() || route.identity.st_nlink != 1))) {
-        return 1;
+    errno = 0;
+    if (!read_route(root, provider, &route)) {
+        return "could not read the routing record";
+    }
+    if (route.exists && (route.identity.st_uid != geteuid() || route.identity.st_nlink != 1)) {
+        errno = 0;
+        return "the routing record belongs to another user or has another link";
     }
     snprintf(name, sizeof(name), "terminal-routing-%s", provider);
     snprintf(temp, sizeof(temp), ".%s.%08x%08x.tmp", name, arc4random(), arc4random());
     int fd = openat(root, temp, O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY, 0600);
     if (fd < 0) {
-        return 1;
+        return "could not create a new routing record";
     }
+    const char *failed = NULL;
     FILE *stream = fdopen(fd, "w");
-    if (!stream) {
-        close(fd);
-        unlinkat(root, temp, 0);
-        return 1;
+    if (!stream || fprintf(stream, "native\n%s\n%s", route.binary, route.discover ? "automatic\n" : "") <= 0 ||
+        fflush(stream) || fchmod(fd, 0600) || fsync(fd)) {
+        failed = "could not write a new routing record";
     }
-    bool ok = fprintf(stream, "native\n%s\n%s", route.binary, route.discover ? "automatic\n" : "") > 0 &&
-              fflush(stream) == 0 && fchmod(fd, 0600) == 0 && fsync(fd) == 0;
-    if (fclose(stream) != 0) {
-        ok = false;
+    int code = errno;
+    if ((stream ? fclose(stream) : close(fd)) && !failed) {
+        code = errno;
+        failed = "could not write a new routing record";
     }
     // Match StateFileWriter's commit lock. An absent route serializes on its parent.
     int lock = -1;
-    if (ok) {
+    if (!failed) {
         lock = openat(root, route.exists ? name : ".",
                       O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_EXLOCK | (route.exists ? 0 : O_DIRECTORY));
-        ok = lock >= 0;
+        if (lock < 0) {
+            code = errno;
+            failed = "could not lock the routing record";
+        }
     }
     struct stat target;
-    if (ok) {
-        ok = route.exists ? fstat(lock, &target) == 0 && same_revision(&route.identity, &target) &&
-                                fstatat(root, name, &target, AT_SYMLINK_NOFOLLOW) == 0 &&
-                                same_revision(&route.identity, &target)
-                          : fstatat(root, name, &target, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT;
+    if (!failed && !(route.exists ? fstat(lock, &target) == 0 && same_revision(&route.identity, &target) &&
+                                        fstatat(root, name, &target, AT_SYMLINK_NOFOLLOW) == 0 &&
+                                        same_revision(&route.identity, &target)
+                                  : fstatat(root, name, &target, AT_SYMLINK_NOFOLLOW) < 0 && errno == ENOENT)) {
+        code = 0;
+        failed = "the routing record changed";
     }
-    if (ok) {
-        ok = renameat(root, temp, root, name) == 0 && fsync(root) == 0;
+    if (!failed && (renameat(root, temp, root, name) || fsync(root))) {
+        code = errno;
+        failed = "could not save the routing record";
     }
     if (lock >= 0) {
         close(lock);
     }
-    if (!ok) {
+    if (failed) {
         unlinkat(root, temp, 0);
     }
-    return ok ? 0 : 1;
+    errno = code;
+    return failed;
 }
 static bool contains(const char *const *table, const char *arg) {
     while (*table) {
@@ -547,11 +587,15 @@ static int try_uds_fastpath(int root, const char *data_dir, const char *provider
     bool stdin_tty = isatty(STDIN_FILENO) != 0;
     bool stdout_tty = isatty(STDOUT_FILENO) != 0;
     bool stderr_tty = isatty(STDERR_FILENO) != 0;
-    char meta[192];
+    // A busy app may read this after the deadline below; by then the launcher has taken over.
+    struct timespec sent_at;
+    clock_gettime(CLOCK_REALTIME, &sent_at);
+    char meta[224];
     snprintf(meta, sizeof(meta),
-             "],\"tty\":%s,\"stdinTty\":%s,\"stdoutTty\":%s,\"stderrTty\":%s,\"pid\":%ld,\"env\":{",
-             (stdin_tty && stdout_tty) ? "true" : "false", stdin_tty ? "true" : "false",
-             stdout_tty ? "true" : "false", stderr_tty ? "true" : "false", (long)getpid());
+             "],\"sentAt\":%lld,\"tty\":%s,\"stdinTty\":%s,\"stdoutTty\":%s,\"stderrTty\":%s,\"pid\":%ld,\"env\":{",
+             (long long)sent_at.tv_sec * 1000 + sent_at.tv_nsec / 1000000, (stdin_tty && stdout_tty) ? "true" : "false",
+             stdin_tty ? "true" : "false", stdout_tty ? "true" : "false", stderr_tty ? "true" : "false",
+             (long)getpid());
     ok = ok && sl_buf_push_str(&req, meta);
 
     static const char *const allowed_env[] = {
@@ -701,6 +745,7 @@ static int try_uds_fastpath(int root, const char *data_dir, const char *provider
     const SlJson *env_node = sl_json_get(doc, "env");
     const SlJson *unset_node = sl_json_get(doc, "unsetEnv");
     const SlJson *banner_node = sl_json_get(doc, "banner");
+    const SlJson *notice_node = sl_json_get(doc, "notice");
 
     if (!exec_node || exec_node->type != SL_JSON_STRING || exec_node->u.string.len == 0 ||
         exec_node->u.string.len >= PATH_MAX || exec_node->u.string.ptr[0] != '/' ||
@@ -748,9 +793,10 @@ static int try_uds_fastpath(int root, const char *data_dir, const char *provider
             }
         }
     }
-    if (banner_node) {
-        if (banner_node->type != SL_JSON_STRING ||
-            memchr(banner_node->u.string.ptr, '\0', banner_node->u.string.len) != NULL) {
+    const SlJson *texts[] = {banner_node, notice_node};
+    for (size_t j = 0; j < 2; j++) {
+        if (texts[j] && (texts[j]->type != SL_JSON_STRING ||
+                         memchr(texts[j]->u.string.ptr, '\0', texts[j]->u.string.len) != NULL)) {
             sl_json_free(doc);
             return -1;
         }
@@ -768,6 +814,9 @@ static int try_uds_fastpath(int root, const char *data_dir, const char *provider
     }
     exec_argv[ac + 1] = NULL;
 
+    if (notice_node) {
+        fputs(notice_node->u.string.ptr, stderr);
+    }
     if (banner_node && banner_node->u.string.len > 0) {
         size_t boff = 0;
         while (boff < banner_node->u.string.len) {
@@ -781,15 +830,23 @@ static int try_uds_fastpath(int root, const char *data_dir, const char *provider
             boff += (size_t)w;
         }
     }
+    bool environment = true;
     if (unset_node) {
-        for (size_t j = 0; j < unset_node->u.array.count; j++) {
-            unsetenv(unset_node->u.array.items[j]->u.string.ptr);
+        for (size_t j = 0; environment && j < unset_node->u.array.count; j++) {
+            environment = unsetenv(unset_node->u.array.items[j]->u.string.ptr) == 0;
         }
     }
     if (env_node) {
-        for (size_t j = 0; j < env_node->u.object.count; j++) {
-            setenv(env_node->u.object.entries[j].key, env_node->u.object.entries[j].value->u.string.ptr, 1);
+        for (size_t j = 0; environment && j < env_node->u.object.count; j++) {
+            environment = setenv(env_node->u.object.entries[j].key, env_node->u.object.entries[j].value->u.string.ptr, 1) == 0;
         }
+    }
+    if (!environment) {
+        fprintf(stderr, "SwapDesk: could not prepare the selected account environment: %s. Nothing was started.\n",
+                strerror(errno));
+        free(exec_argv);
+        sl_json_free(doc);
+        return 126;
     }
 
     int result = exec_original(exec_argv);
@@ -843,9 +900,63 @@ static int exec_native_provider(int root, const char *bin, const char *provider,
         puts(target);
         return 0;
     }
+    const char *reason = automatic ? unconfirmed_selection(root, valid, &route) : NULL;
+    if (reason) {
+        fprintf(stderr,
+                "SwapDesk: could not use the selected %s account because %s. Running with the default %s CLI "
+                "account. Check terminal integration in SwapDesk.\n",
+                provider, reason, provider);
+    }
     setenv("SWAPDESK_NATIVE_PID", pid, 1);
     provider_argv[0] = (char *)target;
     return exec_original(provider_argv);
+}
+
+/* NODE_OPTIONS is meant for the user's CLI, and the app runtime refuses to start with some values the CLI
+ * accepts. It travels under another name until the runtime is up, then goes back before any script loads. */
+#define NODE_SCRIPT                                                                                                    \
+    "{const{env}=process;if(env.SWAPDESK_NODE_OPTIONS!==undefined)env.NODE_OPTIONS=env.SWAPDESK_NODE_OPTIONS;"         \
+    "delete env.SWAPDESK_NODE_OPTIONS;require(process.argv[1])}"
+/* Arguments are the launcher, its configuration, the provider and the user's own. A launcher that cannot load
+ * has started nothing, so the original CLI takes over as it does when the launcher is missing. */
+#define LAUNCHER_SCRIPT                                                                                                \
+    "try" NODE_SCRIPT "catch(error){const cause=String(error?.message).split('\\n')[0];"                               \
+    "require('fs').writeSync(2,`SwapDesk: Cannot start the SwapDesk launcher: ${cause}\\n`);"                          \
+    "delete process.env.ELECTRON_RUN_AS_NODE;"                                                                         \
+    "const native=require('path').join(process.argv[2],'../bin/swapdesk-native');"                                     \
+    "process.execve(native,[native,'--swapdesk-automatic',...process.argv.slice(3)])}"
+
+/* Returns only when the runtime cannot start, with the user's environment restored. */
+static int exec_node(char *runtime, char *script, char **args) {
+    size_t count = 0;
+    while (args[count]) {
+        count++;
+    }
+    char **node_argv = (char **)calloc(count + 4, sizeof(char *));
+    if (!node_argv) {
+        return 126;
+    }
+    node_argv[0] = runtime;
+    node_argv[1] = "-e";
+    node_argv[2] = script;
+    memcpy(&node_argv[3], args, count * sizeof(char *));
+    const char *options = getenv("NODE_OPTIONS");
+    if (options ? setenv("SWAPDESK_NODE_OPTIONS", options, 1) : unsetenv("SWAPDESK_NODE_OPTIONS")) {
+        free(node_argv);
+        return 126;
+    }
+    unsetenv("NODE_OPTIONS");
+    setenv("ELECTRON_RUN_AS_NODE", "1", 1);
+    execv(runtime, node_argv);
+    fprintf(stderr, "SwapDesk: Cannot start the SwapDesk launcher: %s\n", strerror(errno));
+    free(node_argv);
+    options = getenv("SWAPDESK_NODE_OPTIONS");
+    if (options) {
+        setenv("NODE_OPTIONS", options, 1);
+    }
+    unsetenv("SWAPDESK_NODE_OPTIONS");
+    unsetenv("ELECTRON_RUN_AS_NODE");
+    return 126;
 }
 
 static int run_native(int argc, char **argv, char *self) {
@@ -886,48 +997,36 @@ static int run_native(int argc, char **argv, char *self) {
         bool is_once = user_argc > 0 && !strcmp(user_args[0], "--swapdesk-once");
         Route r;
         bool valid = read_route(root, provider, &r);
-        const char *mode = (!valid || r.suspended || (!strcmp(r.mode, "managed") && !live_owner(root)))
+        const char *mode = (!valid || r.suspended || (!strcmp(r.mode, "managed") && terminal_owner(root) != OWNER_ALIVE))
                                ? "automatic"
                                : r.mode;
         bool launcher_ok = launcher_files_available(runtime, entry);
+        char **launch = (char **)calloc((size_t)user_argc + 4, sizeof(char *));
+        if (!launch) {
+            return 126;
+        }
+        launch[0] = (char *)entry;
+        launch[1] = (char *)config;
+        launch[2] = (char *)provider;
+        memcpy(&launch[3], user_args, (size_t)user_argc * sizeof(char *));
+        char **native_argv = &launch[2];
         if (!is_once && (!strcmp(mode, "native") || strcmp(mode, "managed") != 0 || !launcher_ok)) {
-            bool auto_mode = strcmp(mode, "native") != 0;
-            char **native_argv = (char **)calloc((size_t)user_argc + 2, sizeof(char *));
-            if (!native_argv) {
-                return 126;
-            }
-            native_argv[0] = (char *)provider;
-            for (int j = 0; j < user_argc; j++) {
-                native_argv[j + 1] = user_args[j];
-            }
-            native_argv[user_argc + 1] = NULL;
-            int rc = exec_native_provider(root, bin, provider, auto_mode, false, native_argv);
-            free(native_argv);
+            int rc = exec_native_provider(root, bin, provider, strcmp(mode, "native") != 0, false, native_argv);
+            free(launch);
             return rc;
         }
 
         if (launcher_ok) {
             int fast_rc = try_uds_fastpath(root, self, provider, user_argc, user_args);
             if (fast_rc >= 0) {
+                free(launch);
                 return fast_rc;
             }
         }
 
-        char **fallback_argv = (char **)calloc((size_t)user_argc + 5, sizeof(char *));
-        if (!fallback_argv) {
-            return 126;
-        }
-        fallback_argv[0] = (char *)runtime;
-        fallback_argv[1] = (char *)entry;
-        fallback_argv[2] = (char *)config;
-        fallback_argv[3] = (char *)provider;
-        for (int j = 0; j < user_argc; j++) {
-            fallback_argv[j + 4] = user_args[j];
-        }
-        fallback_argv[user_argc + 4] = NULL;
-        setenv("ELECTRON_RUN_AS_NODE", "1", 1);
-        int rc = exec_original(fallback_argv);
-        free(fallback_argv);
+        exec_node(argv[3], LAUNCHER_SCRIPT, launch);
+        int rc = exec_native_provider(root, bin, provider, true, false, native_argv);
+        free(launch);
         return rc;
     }
     bool automatic = argc > 1 && !strcmp(argv[1], "--swapdesk-automatic");
@@ -944,11 +1043,15 @@ static int run_native(int argc, char **argv, char *self) {
         int failed = 0;
         for (unsigned i = 0; i < 2; i++) {
             if (argc == 2 || !strcmp(argv[2], all[i])) {
-                int result = disable_provider(root, all[i]);
-                failed |= result;
-                fprintf(result ? stderr : stdout, "SwapDesk: %s %s\n", all[i],
-                        result ? "routing record changed; preserve it and inspect terminal integration."
-                               : "terminal routing is now native.");
+                const char *reason = disable_provider(root, all[i]);
+                int code = errno;
+                if (reason) {
+                    failed = 1;
+                    fprintf(stderr, "SwapDesk: %s: %s%s%s. Preserve the record and inspect terminal integration.\n",
+                            all[i], reason, code ? ": " : "", code ? strerror(code) : "");
+                } else {
+                    printf("SwapDesk: %s terminal routing is now native.\n", all[i]);
+                }
             }
         }
         return failed;
@@ -987,7 +1090,7 @@ static int run_native(int argc, char **argv, char *self) {
     if (argc == 3 && !strcmp(argv[1], "--routing-mode") && provider_name(argv[2])) {
         Route r;
         bool valid = read_route(root, argv[2], &r);
-        puts(!valid || r.suspended || (!strcmp(r.mode, "managed") && !live_owner(root)) ? "automatic" : r.mode);
+        puts(!valid || r.suspended || (!strcmp(r.mode, "managed") && terminal_owner(root) != OWNER_ALIVE) ? "automatic" : r.mode);
         return 0;
     }
     const bool inspect_target = argc == 3 && !strcmp(argv[1], "--routing-target");

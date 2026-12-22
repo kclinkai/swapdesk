@@ -2,7 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { fstatSync, mkdtempSync, rmSync } from 'node:fs';
+import { fstatSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { Controller } from '../electron/controller';
@@ -88,19 +88,48 @@ for (const publication of ['not-published', 'publication-unknown'] as const) tes
 
 test('single-account refresh publishes the usage update once', async t => {
   const { c, a } = fixture(t);
-  c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, claudeUsageEnabled: true } });
+  c.store.commit({ accounts: [a] });
   const writes = t.mock.method(c.store, 'commit');
   await c.invoke({ type: 'account.refresh', id: a.id });
   assert.equal(writes.mock.callCount(), 1);
   assert.ok(readStoredState(c.dataDirectory).accounts[0].usage.updatedAt);
 });
 
-test('with usage off, refreshing unchanged Claude identity needs no publication', async t => {
-  const { c, a, reads } = fixture(t);
-  c.store.commit({ accounts: [a], settings: { ...c.store.state.settings, claudeUsageEnabled: false } });
-  const writes = t.mock.method(c.store, 'commit');
-  await c.invoke({ type: 'account.refresh', id: a.id });
-  assert.equal(reads.mock.callCount(), 1);
-  assert.equal(writes.mock.callCount(), 0);
-  assert.equal(readStoredState(c.dataDirectory).accounts[0].usage.updatedAt, null);
+test('a lasting background failure is recorded once and again only after it recovers', async t => {
+  const { c } = fixture(t);
+  let failure: Error | undefined = new Error('account folder changed');
+  t.mock.method(c.sessions, 'poll', async () => { if (failure) throw failure; });
+  const records = () => readStoredState(c.dataDirectory).activities.map(item => [item.level, item.detail]);
+  await c.pollSessions(); await c.pollSessions(); await c.pollSessions();
+  assert.deepEqual(records(), [['error', 'account folder changed']]);
+  failure = undefined; await c.pollSessions();
+  failure = new Error('account folder changed'); await c.pollSessions(); await c.pollSessions();
+  assert.equal(records().length, 2);
+  failure = new Error('worker stopped', { cause: new Error('out of memory') }); await c.pollSessions();
+  assert.deepEqual(records()[0], ['error', 'worker stopped\nout of memory']);
+});
+
+// The app ticks every 15 seconds, while cleanup itself runs at most once a minute.
+test('automatic cleanup that cannot read its settings leaves one record instead of one every minute', async t => {
+  const { c } = fixture(t);
+  let clock = Date.now(); t.mock.method(Date, 'now', () => clock);
+  writeFileSync(join(c.dataDirectory, 'codex-storage.json'), '{', { mode: 0o600 });
+  for (let tick = 0; tick < 40; tick++) { await c.cleanupTick(); clock += 15_000; }
+  const records = readStoredState(c.dataDirectory).activities;
+  assert.equal(records.length, 1);
+  assert.match(records[0].detail!, /대화 정리 설정을 읽을 수 없어/);
+});
+
+test('a refresh that cannot save usage warns on screen until something is saved again', async t => {
+  const { c, a, updates } = fixture(t);
+  c.store.commit({ accounts: [a] });
+  const io = (c.store as unknown as { writer: { io: StateFileOperations } }).writer.io, { fsyncSync } = io;
+  io.fsyncSync = () => { throw Object.assign(new Error('ENOSPC: no space left on device, fsync'), { code: 'ENOSPC' }); };
+  try { await c.refreshAll('startup'); } finally { io.fsyncSync = fsyncSync; }
+  await nextTurn();
+  assert.match(updates.at(-1)!.storageError ?? '', /이전 사용량을 표시합니다.*\(디스크에 남은 공간이 없습니다\. 공간을 확보한 뒤 다시 시도하세요\.\)$/);
+  assert.equal(c.store.writable, true);
+  await c.refreshAll(); await nextTurn();
+  assert.equal(updates.at(-1)!.storageError, undefined);
+  assert.ok(readStoredState(c.dataDirectory).accounts[0].usage.updatedAt);
 });

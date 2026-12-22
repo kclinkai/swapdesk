@@ -7,11 +7,15 @@ export type UsageFacets = Pick<AnalyticsReport, 'accounts' | 'devices' | 'models
 export const localDay = (date: Date) =>
   `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
 
+const calendarZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+// A rolling range ends now. Its days still follow the local calendar.
+export const rollingRange = (from: number, now: Date) => ({ from, to: now.getTime() + 1, rolling: true, calendarZone: calendarZone() });
+
 export function usageRange(period: string, from: string, to: string, now = new Date()) {
   if (period !== 'custom') {
     const start = period === 'today' ? new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
       : now.getTime() - Number(period) * 86400000;
-    return { from: start, to: now.getTime() + 1, rolling: true };
+    return rollingRange(start, now);
   }
   const start = new Date(`${from}T00:00:00`), end = new Date(`${to}T00:00:00`);
   // A midnight transition can skip an entire date or move its start to 01:00.
@@ -19,7 +23,7 @@ export function usageRange(period: string, from: string, to: string, now = new D
   return {
     from: localDay(start) === from ? start.getTime() : NaN,
     to: localDay(end) === to ? end.setHours(24, 0, 0, 0) : NaN,
-    calendarZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    calendarZone: calendarZone(),
   };
 }
 

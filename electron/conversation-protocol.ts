@@ -6,7 +6,7 @@ const nativeArgumentsSchema = z.union([
   z.array(z.string().max(4096)).min(11).max(3595).refine(argv => argv[0] !== 'identity'),
 ]);
 export const nativeRequestSchema = z.object({ type: z.literal('native'), version: z.literal(1), id: z.string().uuid(), requestId: z.string().uuid(), argv: nativeArgumentsSchema, payload: z.object({ path: z.string().max(4096), root: rootSchema, dev: z.string().regex(/^\d+$/), ino: z.string().regex(/^\d+$/), size: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict().optional(), reply: z.instanceof(SharedArrayBuffer).refine(value => value.byteLength === 256 * 1024) }).strict().refine(request => request.argv[0] !== 'identity' || request.payload === undefined);
-export const checkpointSchema = z.object({ type: z.literal('checkpoint'), version: z.literal(1), id: z.string().uuid(), reply: z.instanceof(SharedArrayBuffer).refine(value => value.byteLength === 256 * 1024) }).strict();
+const checkpointSchema = z.object({ type: z.literal('checkpoint'), version: z.literal(1), id: z.string().uuid(), reply: z.instanceof(SharedArrayBuffer).refine(value => value.byteLength === 256 * 1024) }).strict();
 export const workerResponseSchema = z.union([
   z.object({ type: z.literal('ready'), version: z.literal(1), sqlite: z.literal(true) }).strict(),
   z.object({ type: z.literal('done'), version: z.literal(1), id: z.string().uuid(), ok: z.literal(true), result: jobResultSchema }).strict(),

@@ -2,17 +2,18 @@ import { displayPath } from './display-path';
 import { memo, useMemo, useState } from 'react';
 import type { Account, Command, Snapshot } from '../shared/types';
 import { accountLabels } from '../shared/account-label';
-import { displayUsageWindows, usageRetryAt, usageStatus } from '../shared/usage-status';
+import { usageStatus, visibleUsageWindows } from '../shared/usage-status';
 import { codexAccessBlockReason } from '../shared/codex-access';
 import { workStartReason } from '../shared/work-availability';
-import { accountQuotas, authLabel, Meter, startSummary, useNow } from './AccountUsage';
+import { accountEmail, accountQuotas, authLabel, Meter, startSummary, useNow } from './AccountUsage';
 import { FableHint } from './DashboardAccounts';
 import { useAccountPages } from './AccountPages';
 import { Button } from './Button';
 import { resetCredits } from '../shared/reset-credits';
 import { terminalAccountSelection } from './dashboard-model';
+import { defaultLoginCommand } from './default-login';
 import { Icon, ProviderMark } from './icons';
-import { cachedCollator, cachedDateFormat, t, displayMessage, useLocale } from './i18n';
+import { cachedCollator, cachedDateFormat, formatShortDateTime, t, displayMessage, useLocale } from './i18n';
 
 export type AccountCardSort = 'default' | 'name' | 'quota' | 'service';
 
@@ -44,7 +45,7 @@ type Props = {
   launch: (id: string) => void;
   switchTo: (id: string) => void;
   select?: (account: Account) => void;
-  fire: (command: Command) => void;
+  fire: (command: Command, success?: string) => void;
   refresh: (id: string) => Promise<Snapshot | undefined>;
 };
 
@@ -61,7 +62,7 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
     const after = result?.accounts.find(a => a.id === account.id);
     const checkedAt = after?.usage.updatedAt;
     const receipt = after && checkedAt && checkedAt > (account.usage.updatedAt ?? 0)
-      && usageStatus(after) === 'ready' && (after.provider !== 'claude' || result?.settings.claudeUsageEnabled)
+      && usageStatus(after) === 'ready'
       ? { id: account.id, checkedAt } : undefined;
     setRequest(current => current === pending ? receipt : current);
   }
@@ -74,15 +75,14 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
     if (sort === 'service') {
       return accounts.slice().sort((a, b) => a.provider.localeCompare(b.provider) || collator.compare(a.name, b.name));
     }
-    const context = { now, claudeUsageEnabled: state.settings.claudeUsageEnabled };
     const remaining = new Map<string, number>();
     for (const account of accounts) {
-      const { weekly, short } = accountQuotas(account, context);
+      const { weekly, short } = accountQuotas(account, now);
       const primary = weekly ?? short;
       remaining.set(account.id, primary ? Math.max(0, Math.min(100, 100 - primary.usedPercent)) : -1);
     }
     return accounts.slice().sort((a, b) => (remaining.get(b.id) ?? -1) - (remaining.get(a.id) ?? -1) || collator.compare(a.name, b.name));
-  }, [accounts, sort, now, state.settings.claudeUsageEnabled]);
+  }, [accounts, sort, now]);
   const labels = useMemo(() => accountLabels(state.accounts), [state.accounts]);
   const { groups, pager, scroll } = useAccountPages([{ key: "", accounts: sortedAccounts }], `${filters}:${sort}`, onboardingId);
   const refreshing = useMemo(() => new Set(state.refreshingAccountIds), [state.refreshingAccountIds]);
@@ -112,20 +112,22 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
         || (!account.subscription ? t("구독 확인이 필요합니다.") : undefined)
         || (accessReason ? displayMessage(accessReason) : undefined);
       const loginBusy = busy || !account.owned && refreshing.has(id);
-      const loginHint = !connected && (account.owned ? t("로그인 연결이 필요합니다.") : t("기본 계정의 로그인은 원래 CLI에서 갱신한 뒤 계정을 새로고침하세요."));
-      const retry = usageRetryAt(account.usage, now);
-      const paused = schedule.enabled && provider === 'claude' && !state.settings.claudeUsageEnabled;
-      const start = startSummary(schedule, paused, now);
+      const loginHint = !connected && (account.owned ? t("로그인 연결이 필요합니다.") : t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 아래 명령으로 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요."));
+      const loginCommand = !connected && !account.owned ? defaultLoginCommand(provider, state) : undefined;
+      const problem = account.authError ?? account.usage.error;
+      // The note above the actions already says that this account needs a sign-in.
+      const issue = loginHint && problem === '로그인이 필요합니다.' ? '' : displayMessage(problem);
+      const start = startSummary(account, now);
       const startLabel = start ? t("자동 개시 {0}", [start.text ?? start.label]) : t("자동 개시 꺼짐");
       const checking = request?.id === id && request.checkedAt === undefined;
       const refreshed = request?.id === id && request.checkedAt === account.usage.updatedAt && usageStatus(account, now) === 'ready';
-      const blocked = disabled || !!retry || refreshing.has(id) || checking;
-      const checked = refreshed && displayUsageWindows(account, { now, claudeUsageEnabled: state.settings.claudeUsageEnabled }).length > 0;
+      const blocked = disabled || refreshing.has(id) || checking;
+      const checked = refreshed && visibleUsageWindows(account, now).length > 0;
       const receipt = !refreshed ? undefined : checked ? t("사용량 확인 · {0}", [label]) : t("조회 완료 · 현재 사용량 미확인 · {0}", [label]);
       const { serverCount, manualCount } = resetCredits(account, now);
-      const { short, weekly, fable, absent, fableAbsent, status: quotaStatus } = accountQuotas(account, { now, claudeUsageEnabled: state.settings.claudeUsageEnabled });
+      const { short, weekly, fable, absent, fableOffered, status: quotaStatus } = accountQuotas(account, now);
       const path = displayPath(account.directory, state.home);
-      const subtitle = account.email ?? (provider === 'claude' ? 'Claude Code' : 'Codex');
+      const subtitle = accountEmail(account, state.accounts) ?? (provider === 'claude' ? 'Claude Code' : 'Codex');
       const renewal = renewalBadge(account.renewalAt, now);
       return <article key={id} aria-label={label} className={`account-card ${active ? 'is-active' : ''}`}>
         <div className="card-heading"><ProviderMark decorative={account.email == null || label !== name} provider={provider}/>
@@ -143,18 +145,19 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
           {renewal && <span className={`tag ${renewal.tone}`} title={`${t("구독 갱신일 · 수동 기록")} · ${renewal.title}`}><Icon name="clock"/>{renewal.label}</span>}
           {account.plan && <span className="plan-tag">{account.plan}</span>}
         </div>
-        {loginHint && <p className="card-connection-note" id={`card-login-${id}`}><Icon name="link"/>{loginHint}</p>}
+        {loginHint && <p className="card-connection-note" id={`card-login-${id}`}><Icon name="link"/><span>{loginHint}{loginCommand && <><br/><code>{loginCommand}</code></>}</span></p>}
         {connected && <div className="meters">
-          {(provider === 'claude' || short) && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} now={now} absent={absent} status={quotaStatus}/>}
-          <Meter window={weekly} label={displayMessage(weekly?.label) || t("주간")} now={now} absent={absent} status={quotaStatus}/>
-          {provider === 'claude' && <Meter window={fable} label="Fable" labelNode={<FableHint/>} labelTitle={t("Claude 일부 요금제에서 제공되는 추가 한도입니다.")} now={now} absent={fableAbsent} status={fableAbsent === absent ? quotaStatus : 'unknown'}/>}
+          {(provider === 'claude' || short) && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} now={now} absent={absent.short} status={quotaStatus}/>}
+          <Meter window={weekly} label={displayMessage(weekly?.label) || t("주간")} now={now} absent={absent.weekly} status={quotaStatus}/>
+          {provider === 'claude' && <Meter window={fable} label="Fable" labelNode={<FableHint/>} labelTitle={t("Claude 일부 요금제에서 제공되는 추가 한도입니다.")} now={now} absent={absent.fable} status={fableOffered ? quotaStatus : 'unknown'}/>}
         </div>}
-        {connected && reason && <p className="form-help" id={`card-start-reason-${id}`}>{reason}</p>}
-        {(account.authError || account.usage.error) && <p className="inline-error" role="status">{displayMessage(account.authError ?? account.usage.error)}</p>}
+        {connected && !short && !weekly && account.usage.updatedAt !== null && <p className="form-help">{t("마지막 사용량 조회: ")}{formatShortDateTime(account.usage.updatedAt)}</p>}
+        {connected && reason && reason !== issue && <p className="form-help" id={`card-start-reason-${id}`}>{reason}</p>}
+        {issue && <p className="inline-error" role="status" id={reason === issue ? `card-start-reason-${id}` : undefined}>{issue}</p>}
         <div className="card-meta">
           {start?.warning ? <button type="button" className="start-warning" aria-haspopup="dialog" onFocus={rememberSettings} onBlur={rememberSettings} onClick={() => details(id, 'schedule')}
-            aria-label={`${startLabel} · ${t("{0} 자동 개시 설정", [label])}`} title={displayMessage(schedule.error) || undefined}>
-            <Icon name="alert"/>{startLabel}{paused && ` · ${t("Claude 사용량 조회를 먼저 켜세요.")}`}<Icon name="chevron"/>
+            aria-label={`${startLabel} · ${t("{0} 자동 개시 설정", [label])}`} title={start.hint || displayMessage(schedule.error) || undefined}>
+            <Icon name="alert"/>{startLabel}<Icon name="chevron"/>
           </button> : <span><Icon name="clock"/>{startLabel}</span>}
           <span><Icon name="ticket"/>{provider === 'claude' ? `${t("수동 메모")} ${t("{0}개", [manualCount])}`
             : account.pendingRedemption ? t("리셋권 결과 확인 필요 · 수동 {0}개", [manualCount])
@@ -166,17 +169,17 @@ export const AccountCards = memo(function AccountCards({ accounts, filters, sort
         </div>
         <div className="card-actions">
           {connected ? <>
-            <Button small className="card-primary-action card-launch" icon="terminal" disabled={disabled || !!reason} title={reason || undefined} aria-describedby={reason ? `card-start-reason-${id}` : undefined} onClick={() => launch(id)}>{t("새 세션")}</Button>
-            <Button small icon="switch" onClick={() => switchTo(id)} disabled={disabled || !!switchReason} title={switchReason || undefined}>{t("앱 세션 전환")}</Button>
-          </> : <Button small primary={!loginBusy} icon={loginBusy ? 'refresh' : 'link'} disabled={!!managedReason}
+            <Button small className="card-primary-action card-launch" icon="terminal" disabled={disabled || !!reason} title={reason || undefined} aria-describedby={reason ? `card-start-reason-${id}` : undefined} onClick={() => launch(id)}>{t("새 작업")}</Button>
+            <Button small icon="switch" onClick={() => switchTo(id)} disabled={disabled || !!switchReason} title={switchReason || t("다른 계정에서 실행 중인 작업을 이 계정으로 옮깁니다.")}>{t("작업 가져오기")}</Button>
+          </> : <>{loginCommand && <Button small icon="copy" onClick={() => fire({ type: 'clipboard.copy', text: loginCommand }, t("로그인 명령을 복사했습니다. 터미널에 붙여넣으세요."))}>{t("로그인 명령 복사")}</Button>}<Button small primary={!loginBusy} icon={loginBusy ? 'refresh' : 'link'} disabled={!!managedReason}
             aria-disabled={loginBusy || undefined} aria-busy={loginBusy} aria-describedby={`card-login-${id}`} title={managedReason}
             onKeyDown={e => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); }}
             onClick={loginBusy ? undefined : () => fire({ type: account.owned ? 'account.login' : 'account.refresh', id })}>
             {account.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}
-          </Button>}
+          </Button></>}
           <button className={`icon-button refresh-button card-refresh-button${account.usage.error || account.authError ? ' attention' : ''}`} aria-label={t("{0} 사용량 새로고침", [label])} aria-description={receipt}
             aria-disabled={blocked} aria-busy={checking || refreshing.has(id)} data-checking={checking || undefined} data-checked={checked || undefined}
-            title={managedReason || (retry && displayMessage(account.usage.error)) || receipt || t("사용량 새로고침")}
+            title={managedReason || receipt || t("사용량 새로고침")}
             onBlur={() => setRequest(undefined)} onKeyDown={e => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); }}
             onClick={blocked ? undefined : () => void checkUsage(account)}><Icon name={checked ? 'check' : 'refresh'}/></button>
         </div>

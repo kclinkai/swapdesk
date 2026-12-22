@@ -5,7 +5,7 @@ import type { AppState, ManagedSession, SessionCache, Snapshot } from '../shared
 type Revision = { id: string; rows: ManagedSession[]; simple: boolean; privateRevision?: symbol; change?: SessionCache['change'] };
 export type PrivateRowEdit = { from: symbol; to: symbol; index: number };
 
-function identity({ name, state, archivedAt, hasInput, ...fields }: ManagedSession) {
+function identity({ name, autoName, state, archivedAt, hasInput, usedAt, ...fields }: ManagedSession) {
   return fields;
 }
 

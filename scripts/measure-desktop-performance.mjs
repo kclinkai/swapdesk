@@ -32,7 +32,7 @@ function measure(name, attributes, task) {
 function seed(home) {
   const env = ownedUIEnvironment(home), path = join(home, '.swapdesk/state.json');
   const state = JSON.parse(readFileSync(path));
-  Object.assign(state.settings, { codexPath: fixture, claudePath: fixture, sharedSkills: false, closeToTray: false, claudeUsageEnabled: false });
+  Object.assign(state.settings, { codexPath: fixture, claudePath: fixture, sharedSkills: false, closeToTray: false });
   writeFileSync(path, JSON.stringify(state));
   return { env, path, state };
 }

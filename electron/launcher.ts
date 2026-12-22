@@ -38,12 +38,15 @@ const DEFAULT_LAUNCHER_SETTINGS: AppState['settings'] = {
   claudePath: '',
   codexPath: '',
   launchAtLogin: false,
-  claudeUsageEnabled: false,
   closeToTray: true,
+  quotaAlerts: true,
+  trayQuota: false,
+  workAlerts: true,
+  hideEmails: false,
   terminalScreenReaderMode: 'auto',
 };
-const STATE_KEYS = new Set(['version', 'accounts', 'sessions', 'active', 'activities', 'settings', 'settingsApplication', 'cliDetachment', 'notifications', 'switchOperations', 'recentProjects']);
-const SETTINGS_KEYS = new Set(['automaticUpdateChecks', 'autoDownloadUpdates', 'language', 'unifiedStatusline', 'accountBanner', 'sharedSkills', 'claudePath', 'codexPath', 'launchAtLogin', 'claudeUsageEnabled', 'closeToTray', 'terminalScreenReaderMode']);
+const STATE_KEYS = new Set(['version', 'accounts', 'sessions', 'active', 'activities', 'settings', 'settingsApplication', 'cliDetachment', 'notifications', 'switchOperations', 'recentProjects', 'folderAccounts', 'scheduleUsed']);
+const SETTINGS_KEYS = new Set(['automaticUpdateChecks', 'autoDownloadUpdates', 'language', 'unifiedStatusline', 'accountBanner', 'sharedSkills', 'claudePath', 'codexPath', 'launchAtLogin', 'closeToTray', 'quotaAlerts', 'trayQuota', 'workAlerts', 'hideEmails', 'terminalScreenReaderMode']);
 const AUTH_STATES = new Set(['unknown', 'connected', 'signed-out', 'error']);
 const isPlainObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
 const isValidTime = (value: unknown) => typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 8_640_000_000_000_000;
@@ -127,6 +130,8 @@ function tryParseLightweightState(raw: unknown): AppState | undefined {
   if (raw.notifications !== undefined && !Array.isArray(raw.notifications)) return undefined;
   if (raw.switchOperations !== undefined && (version === 1 || !Array.isArray(raw.switchOperations))) return undefined;
   if (raw.recentProjects !== undefined && (version === 1 || !Array.isArray(raw.recentProjects))) return undefined;
+  if (raw.folderAccounts !== undefined && (version === 1 || !Array.isArray(raw.folderAccounts))) return undefined;
+  if (raw.scheduleUsed !== undefined && (version === 1 || raw.scheduleUsed !== true)) return undefined;
   if (raw.cliDetachment !== undefined) {
     if (!isPlainObject(raw.cliDetachment)) return undefined;
     for (const key of Object.keys(raw.cliDetachment)) if (key !== 'status' && key !== 'error') return undefined;
@@ -205,7 +210,9 @@ async function launch() {
   try {
   const assertManagedRouting = () => {
     routes.assertAdmission(provider as Provider, once);
-    if (!once && !routes.ownerAlive()) throw new Error(launcherText('실행 중 SwapDesk가 종료되었습니다. 명령을 다시 실행하거나 계정을 직접 선택하세요.', 'SwapDesk stopped during launch. Retry the command or explicitly select its account.', '启动期间 SwapDesk 已停止，请重试命令或显式选择账号。'));
+    const owner = once ? 'active' : routes.ownerStatus();
+    if (owner === 'gone') throw new Error(launcherText('실행 중 SwapDesk가 종료되었습니다. 명령을 다시 실행하거나 계정을 직접 선택하세요.', 'SwapDesk stopped during launch. Retry the command or explicitly select its account.', '启动期间 SwapDesk 已停止，请重试命令或显式选择账号。'));
+    if (owner === 'unknown') throw new Error(launcherText('SwapDesk 실행 상태를 확인하지 못해 시작하지 않았습니다. 명령을 다시 실행하거나 계정을 직접 선택하세요.', 'Could not confirm that SwapDesk is running, so nothing was started. Retry the command or explicitly select its account.', '无法确认 SwapDesk 是否正在运行，因此未启动。请重试命令或显式选择账号。'));
   };
   const config = parseLauncherConfig(readStateJson(configFile));
   const dataDirectory = dirname(config.stateFile);
@@ -317,9 +324,9 @@ async function launch() {
   const storedRollouts = (candidate: AppState['accounts'][number]) => {
     const paths = storedPaths.get(candidate.id);
     if (!paths) return [];
-    const profile = workspace.access(candidate).directory;
+    const profile = workspace.resumeSourceBatch()(candidate).directory;
     return [...paths].flatMap(stored => {
-      const path = workspace.transcript(candidate, stored);
+      const path = workspace.transcript(candidate, stored, profile);
       return path && lstatSync(path, { throwIfNoEntry: false }) ? [{ profile, path }] : [];
     });
   };
@@ -336,6 +343,11 @@ async function launch() {
   const ordinary = classification === 'interactive-work', working = classification !== 'administrative';
   const { SharedWorkspace } = await import('./shared-workspace');
   const workspace = new SharedWorkspace(config.home, dataDirectory, config.entry, verify);
+  const notice = async (message: string, detail: string) => {
+    const { localizeMessage } = await import('../shared/localization');
+    writeSync(2, `SwapDesk: ${localizeMessage(message, language)} (${localizeMessage(detail, language)})\n`);
+  };
+  workspace.reportPlugins = (_account, message, detail) => notice(message, detail);
   if (account.provider === 'codex' && (working || lookup)) {
     const { waitForCodexRemoval } = await import('./codex-storage-lock');
     await waitForCodexRemoval(dirname(configFile));
@@ -343,6 +355,7 @@ async function launch() {
   const preferredPath = config.providers[selectedProvider];
   const override = state.settings[`${selectedProvider}Path`];
   const selectionSettings = override && skip(override) ? { ...state.settings, [`${selectedProvider}Path`]: '' } : state.settings;
+  const failures: string[] = [];
   let binary: string, version: string | undefined;
   if (working) {
     const { resolveCliCapabilities } = await import('./cli-capabilities');
@@ -355,11 +368,11 @@ async function launch() {
       binary = status.path; version = status.version;
     } finally { await scope.shutdown(); }
   } else {
-    binary = findCli(selectedProvider, config.home, selectionSettings, skip, { includeCmux: true })
+    binary = findCli(selectedProvider, config.home, selectionSettings, skip, { includeCmux: true, failures })
       || (!selectionSettings[`${selectedProvider}Path`] && preferredPath && !skip(preferredPath)
-        ? findCli(selectedProvider, config.home, { ...selectionSettings, [`${selectedProvider}Path`]: preferredPath }, skip, { includeCmux: true }) : '');
+        ? findCli(selectedProvider, config.home, { ...selectionSettings, [`${selectedProvider}Path`]: preferredPath }, skip, { includeCmux: true, failures }) : '');
   }
-  if (!binary || !existsSync(binary) || isManagedLauncher(binary, config.home)) throw new Error('SwapDesk 설정에서 원본 CLI 실행 파일을 확인하세요.');
+  if (!binary || !existsSync(binary) || isManagedLauncher(binary, config.home)) throw new Error(failures[0] ?? 'SwapDesk 설정에서 원본 CLI 실행 파일을 확인하세요.');
   const providersModule = working ? await import('./providers') : undefined;
   const providers = providersModule ? new providersModule.Providers(config.home, () => ({ ...state.settings, [`${account.provider}Path`]: binary }), verify, { binaryResolver: () => binary }) : undefined;
   const cliSettingsModule = working ? await import('./cli-settings') : undefined;
@@ -395,14 +408,15 @@ async function launch() {
     }
   };
   if (working) {
-    await providers!.assertExecutionIdentity(account);
     credentialStampAtIdentity = providers!.credentialStamp(account);
+    await providers!.assertExecutionIdentity(account);
     stateRevisionAtIdentity = confirmed;
     try { beforeDirectory = workspace.access(account).directory; }
     catch { beforeDirectory = ''; }
     ledgerStampBeforeWork = pathStamp(cliSettingsFile);
     profileStampBeforeWork = pathStamp(profileSettingsFile);
-    const validatedDigest = workspace.settings.validate(account);
+    workspace.reclaimStorage(account);
+    const validatedDigest = workspace.settings.validate(account, () => commonSettings!.differing(account));
     if (account.provider === 'codex' && codexArgsModule!.codexConfigOverrides(args).some(override => override.key[0] === 'sqlite_home')) throw new Error('사용자 지정 sqlite_home에서는 Goal 자동 이전을 지원하지 않습니다. 원래 계정에서 재개하세요.');
     const shared = commonSettings!.prepareShared(state.accounts, account, verify, { version, selectedOnly: true, validatedDigest });
     firstSharing = shared.firstSharing;
@@ -412,24 +426,28 @@ async function launch() {
     await prepareWorkspace(account, reuseValidatedDigest ? validatedDigest : undefined);
     if (source && source.id !== account.id) await prepareWorkspace(source);
     if (lookup && requiredAccounts.length > 1) {
-      const access = workspace.currentAccessBatch(roots.accessBatch(state.accounts));
+      const access = workspace.currentAccessBatch(roots.accessBatch(state.accounts), true);
       for (const candidate of requiredAccounts) if (candidate.id !== account.id) access(candidate);
     }
     const work = workspace.access(account);
     afterDirectory = work.directory;
     if (work.directory !== account.directory) {
       const { directoryIdentity } = await import('./file-publication');
-      workspace.settings.sync([account], account, verify, directoryIdentity(work.directory));
+      const removed = workspace.settings.sync([account], account, verify, directoryIdentity(work.directory));
+      if (removed.length) {
+        const { removedCopies } = await import('./shared-profile-settings');
+        await notice(removedCopies, removed.join(', '));
+      }
     }
     ledgerStampAfterPrepare = pathStamp(cliSettingsFile);
     profileStampAfterPrepare = pathStamp(profileSettingsFile);
     preparedSettingsRevision = ledgerStampAfterPrepare === ledgerStampAfterShared
       ? shared.revision
       : commonSettings!.effective(account).revision;
-  }
+  } else await workspace.separatePlugins(() => [account], account.id);
   const workAccount = workspace.access(account);
   const workAccounts = requiredAccounts.length > 1
-    ? requiredAccounts.map(workspace.currentAccessBatch(roots.accessBatch(state.accounts)))
+    ? requiredAccounts.map(workspace.currentAccessBatch(roots.accessBatch(state.accounts), true))
     : [workAccount];
   const jobRecordsModule = resumeId ? await import('./conversation-job-records') : undefined;
   if (resumeId) for (const directory of new Set(workAccounts.map(candidate => candidate.directory))) jobRecordsModule!.reconcileConversationRecords(directory, resumeId, config.entry, { home: config.home, directory: dataDirectory });
@@ -496,6 +514,8 @@ async function launch() {
   const env = Object.fromEntries(Object.entries(accountEnv(account, binary, config.home)).filter((entry): entry is [string, string] => entry[1] !== undefined));
   workspace.environment(account, env);
   if (account.provider === 'claude' && process.env.CLAUDE_CODE_PROCESS_WRAPPER) env.CLAUDE_CODE_PROCESS_WRAPPER = process.env.CLAUDE_CODE_PROCESS_WRAPPER;
+  // Only a command copied from the app names its source account. A typed resume keeps Claude's account dialog.
+  if (source && claudeResume) env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = '1';
   // execve keeps the PID; a separately started CLI must remain allowed.
   env.SWAPDESK_LAUNCH_PID = String(process.pid);
   env.SWAPDESK_LANGUAGE = language;
@@ -531,6 +551,7 @@ async function launch() {
         || settingsReapplied
         || pathStamp(cliSettingsFile) !== ledgerStampBeforeWork
         || pathStamp(profileSettingsFile) !== profileStampBeforeWork
+        || credentialStampAtIdentity === null
         || providers!.credentialStamp(account) !== credentialStampAtIdentity
         || revision() !== stateRevisionAtIdentity;
       if (recheckIdentity) await providers!.assertExecutionIdentity(account, { bypassCache: true });
@@ -544,15 +565,8 @@ async function launch() {
         UsageLedger.startTerminal(dataDirectory,account,resumed?.id??destination??null,cwd,
           settingsRevision,lease.owner,resumed ? undefined : history?.protect);
       } catch (error) {
-        writeSync(2, launcherText(
-          'SwapDesk: 실행 이력을 저장하지 못했습니다. 사용량 귀속은 다음 앱 실행에서 확인하세요.\n',
-          'SwapDesk: Could not save execution history. Check usage attribution on the next app launch.\n',
-          'SwapDesk：无法保存运行历史，请在下次启动应用时检查用量归属。\n',
-        ));
-        const failure = error as { code?: unknown; errcode?: unknown };
-        const code = typeof failure?.code === 'string' && /^(?:ERR_SQLITE_[A-Z_]+|SQLITE_[A-Z_]+|EACCES|EPERM|EROFS|ENOSPC|EIO|ENOENT)$/.test(failure.code) ? failure.code : 'UNKNOWN';
-        const sqlite = typeof failure?.errcode === 'number' && Number.isSafeInteger(failure.errcode) ? `/${failure.errcode}` : '';
-        writeSync(2, `SwapDesk: ${launcherText(`실행 이력 오류 (execution history error ${code}${sqlite})`, `execution history error ${code}${sqlite}`, `运行历史错误 (execution history error ${code}${sqlite})`)}\n`);
+        const { launchRecordNotice } = await import('./cli-presentation');
+        writeSync(2, launchRecordNotice('history', error, language));
       }
     }
     if (interactive) {
@@ -561,7 +575,10 @@ async function launch() {
       try {
         const { recordExternalLaunch } = await import('./external-sessions');
         recordExternalLaunch(dataDirectory, account, args);
-      } catch {}
+      } catch (error) {
+        const { launchRecordNotice } = await import('./cli-presentation');
+        writeSync(2, launchRecordNotice('work', error, language));
+      }
     }
     verifyRequired();
     overlays?.assertReady();

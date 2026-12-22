@@ -1654,7 +1654,53 @@ static bool sl_is_truthy(const SlJson *v) {
     return false;
 }
 
-static int run_statusline(const char *encoded_label) {
+/* Leave the limits of this response for the app. Claude also redraws the line with the values it already
+ * showed, so the same values keep the file and its time. */
+static void sl_save_limits(const SlJson *rate_limits, const char *path) {
+    static const char *const names[] = {"five_hour", "seven_day"};
+    char text[256] = "{", saved[sizeof(text)], temporary[PATH_MAX];
+    size_t len = 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const SlJson *win = sl_json_get(rate_limits, names[i]);
+        double used = 0.0, reset_ms = 0.0;
+        if (!sl_percent(sl_json_get(win, "used_percentage"), &used) ||
+            !sl_reset_timestamp(sl_json_get(win, "resets_at"), &reset_ms)) {
+            continue;
+        }
+        len += (size_t)snprintf(text + len, sizeof(text) - len, "%s\"%s\":{\"used\":%.6g,\"resetsAt\":%.0f}",
+                                len > 1 ? "," : "", names[i], used, reset_ms);
+    }
+    if (len == 1) {
+        return;
+    }
+    text[len++] = '}';
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd >= 0) {
+        ssize_t n = read(fd, saved, sizeof(saved));
+        close(fd);
+        if (n == (ssize_t)len && memcmp(saved, text, len) == 0) {
+            return;
+        }
+    }
+    int size = snprintf(temporary, sizeof(temporary), "%s.%d", path, (int)getpid());
+    if (size < 0 || (size_t)size >= sizeof(temporary)) {
+        fprintf(stderr, "SwapDesk: limits file path is too long\n");
+        return;
+    }
+    fd = open(temporary, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW | O_CLOEXEC, 0600);
+    bool written = fd >= 0 && write(fd, text, len) == (ssize_t)len;
+    if (!written || rename(temporary, path) != 0) {
+        perror("SwapDesk: could not save limits");
+        if (fd >= 0) {
+            unlink(temporary);
+        }
+    }
+    if (fd >= 0) {
+        close(fd);
+    }
+}
+
+static int run_statusline(const char *encoded_label, const char *limits_path) {
     /* Read up to 2 MiB from stdin. */
     const size_t max_stdin = 2 * 1024 * 1024;
     SlBuf stdin_buf = {0};
@@ -1798,6 +1844,9 @@ static int run_statusline(const char *encoded_label) {
             }
             off += (size_t)w;
         }
+    }
+    if (limits_path) {
+        sl_save_limits(rate_limits, limits_path);
     }
 
     sl_buf_free(&out);

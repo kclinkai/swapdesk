@@ -10,7 +10,7 @@ import { deviceWorkSchema, type DeviceWork, type DeviceObservation } from '../sh
 import { codexArguments } from './codex-arguments';
 import { StateFileWriter } from './state-file';
 import { volumeAddon } from './native-volume';
-import { run, type ChildScope } from './runtime';
+import { run, safeError, type ChildScope } from './runtime';
 
 const recordSchema = deviceWorkSchema.extend({ id: z.string().uuid(), pid: z.number().int().positive(), birth: z.string().min(1).max(100) }).strict();
 const enabledSchema = z.object({ enabled: z.boolean() }).passthrough();
@@ -155,9 +155,12 @@ export function recordExternalLaunch(dataDirectory: string, account: Account, ar
     }
   }
 }
+const unreadable = (file: string, cause: unknown) => new Error(`${file}: ${safeError(cause)}`, { cause });
 export class ExternalSessions {
   work: DeviceWork[] = [];
   incomplete = false;
+  // The first record or check that kept this observation from completing.
+  problem?: unknown;
   observation: DeviceObservation = 'unavailable';
   private polling = false;
   private owner?: ObservationDirectory;
@@ -165,7 +168,7 @@ export class ExternalSessions {
   private readonly scope?: ChildScope;
   constructor(readonly directory: string, options: { scope?: ChildScope } = {}) {
     this.scope = options.scope;
-    try { this.owner = new ObservationDirectory(directory); } catch { this.incomplete = true; }
+    try { this.owner = new ObservationDirectory(directory); } catch (error) { this.incomplete = true; this.problem = error; }
   }
   private processes(pids: string) { return processTable(pids, this.scope); }
   async poll() {
@@ -174,7 +177,8 @@ export class ExternalSessions {
     const observed: RecordSnapshot[] = [];
     try {
       this.scope?.assertOpen();
-      if (!this.owner) throw changed();
+      if (!this.owner) throw this.problem;
+      this.problem = undefined;
       if (!this.owner.access()) { this.verified.clear(); this.work = []; this.incomplete = false; this.observation = 'complete'; return; }
       const files = (await readdir(this.directory)).filter(f => /^[a-f0-9-]{36}\.json$/.test(f)); this.owner.access();
       const previous = new Map(this.work.map(item => [item.id, item])), next = new Map<string, DeviceWork>();
@@ -188,7 +192,7 @@ export class ExternalSessions {
           // A cached snapshot only supplies the PID. We still verify the file bytes after ps.
           records.push(cached&&this.owner.unchanged(cached)?cached:this.owner.read(path));
         }
-        catch { incomplete = true; const prior = previous.get(file.slice(0, -5)); if (prior) next.set(prior.id, { ...prior, state: 'unknown' }); }
+        catch (error) { incomplete = true; this.problem ??= unreadable(file, error); const prior = previous.get(file.slice(0, -5)); if (prior) next.set(prior.id, { ...prior, state: 'unknown' }); }
       }
       if (incomplete) for (const file of files.slice(1000)) { const prior = previous.get(file.slice(0, -5)); if (prior) next.set(prior.id, { ...prior, state: 'unknown' }); }
       const live = new Map<number, string>(); let succeeded = true;
@@ -199,7 +203,7 @@ export class ExternalSessions {
           this.scope?.assertOpen(); this.owner.access();
           const births = processBirths(await this.processes(pids)); this.scope?.assertOpen(); this.owner.access();
           for (const [pid, birth] of births) live.set(pid, birth);
-        } catch { succeeded = false; incomplete = true; }
+        } catch (error) { succeeded = false; incomplete = true; this.problem ??= error; }
       }
       this.scope?.assertOpen(); this.owner.access();
       const verified=new Map<string,RecordSnapshot>();
@@ -223,11 +227,12 @@ export class ExternalSessions {
             cachedBytes+=current.bytes.length;
           }
           next.set(record.id,work(record,alive?'running':'unknown'));
-        } catch { incomplete=true; next.set(record.id,work(record,'unknown')); }
+        } catch (error) { incomplete=true; this.problem ??= unreadable(basename(snapshot.file),error); next.set(record.id,work(record,'unknown')); }
       }
       this.verified=verified;
       this.scope?.assertOpen(); this.owner.access(); this.work = [...next.values()]; this.incomplete = incomplete; this.observation = incomplete ? 'partial' : 'complete';
-    } catch {
+    } catch (error) {
+      this.problem ??= error;
       this.verified.clear();
       const retained = new Map<string, DeviceWork>(this.work.map(item => [item.id, { ...item, state: 'unknown' as const }]));
       for (const snapshot of observed) retained.set(snapshot.record.id, work(snapshot.record, 'unknown'));

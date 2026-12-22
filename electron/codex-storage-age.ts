@@ -9,18 +9,17 @@ import type { DirectoryIdentity } from './file-publication';
 export type AgeRequest = { task: 'age'; root: DirectoryIdentity; files: CodexDiskFile[]; cutoff: number };
 export type AgeResult = 'old' | 'recent' | 'incomplete' | 'changed';
 
-export async function scanStorageAges({ root, files, cutoff }: AgeRequest, signal: AbortSignal) {
+export async function scanStorageAges({ root, files, cutoff }: AgeRequest, signal: AbortSignal, report: (result: AgeResult) => void) {
   const scratch = Buffer.allocUnsafe(HEADER_CHUNK);
-  const result: AgeResult[] = [];
   let chunks = 0;
   for (const file of files) {
     signal.throwIfAborted();
-    if (!await sameCodexFile(root, file)) { result.push('changed'); continue; }
+    if (!await sameCodexFile(root, file)) { report('changed'); continue; }
     let reason: AgeResult = 'incomplete';
     try {
       const fd = openSync(join(root.path, file.relative), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
-        if (!matches(file, fstatSync(fd, { bigint: true }))) { result.push('changed'); continue; }
+        if (!matches(file, fstatSync(fd, { bigint: true }))) { report('changed'); continue; }
         const scanner = new CodexJsonlScanner('age');
         for (let offset = 0; offset < file.bytes;) {
           if (++chunks % 16 === 0) await setImmediate(undefined, { signal });
@@ -40,7 +39,7 @@ export async function scanStorageAges({ root, files, cutoff }: AgeRequest, signa
       signal.throwIfAborted();
       reason = 'incomplete';
     }
-    result.push(await sameCodexFile(root, file) ? reason : 'changed');
+    report(await sameCodexFile(root, file) ? reason : 'changed');
   }
-  return result;
+  return true;
 }

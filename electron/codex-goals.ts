@@ -32,8 +32,8 @@ export function codexGoalView(choice: GoalChoice): WorkspaceGoalView {
   };
 }
 export class CodexGoalConflict extends Error {
-  constructor(readonly id: string, readonly choices: GoalChoice[], readonly expected: Record<string, string>) {
-    super(`계정별 Goal이 서로 다르게 변경되었습니다. 일반 터미널에서 codex resume ${id}를 실행하고 이어갈 Goal을 선택하세요.`);
+  constructor(readonly id: string, readonly choices: GoalChoice[], readonly expected: Record<string, string>, message?: string) {
+    super(message ?? `계정별 Goal이 서로 다르게 변경되었습니다. 일반 터미널에서 codex resume ${id}를 실행하고 이어갈 Goal을 선택하세요.`);
   }
 }
 const encode = (value: unknown) => JSON.stringify(value, (_, item) => typeof item === 'bigint' ? item.toString() : item);
@@ -114,8 +114,11 @@ function write(db: DatabaseSync, changes: { id: string; selected: Snapshot }[]) 
 }
 
 export function assertCodexGoalStorage(profile: string, args: string[] = []) {
-  const config = join(profile, 'config.toml');
-  if ((existsSync(config) && parse(readFileSync(config, 'utf8')).sqlite_home !== undefined)
+  const config = join(profile, 'config.toml'), text = existsSync(config) ? readFileSync(config, 'utf8') : '';
+  let home: unknown;
+  // A TOML error quotes the line, which can be a credential.
+  try { home = parse(text).sqlite_home; } catch { throw new Error('프로필 설정을 읽을 수 없습니다. 기존 설정 파일을 확인하세요.'); }
+  if (home !== undefined
     || codexConfigOverrides(args).some(override => override.key[0] === 'sqlite_home')) throw new Error('사용자 지정 sqlite_home에서는 Goal 자동 이전을 지원하지 않습니다. 원래 계정에서 재개하세요.');
 }
 function databasePath(profile: string, args: string[]) {
@@ -149,7 +152,7 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
   review?: { retained?: boolean; divergent?: ReadonlySet<string>; validate?: (id: string, expected: Record<string, string>) => void; conflict?: (error: CodexGoalConflict) => GoalResolution | undefined }) {
   ids = [...new Set(ids)];
   const readonlyError = () => new Error('읽기 전용 Goal 준비에서는 상태를 저장할 수 없습니다.');
-  const noGoals = (verify?: () => void) => ({ stageBranch() {}, apply: () => { if (readOnly) throw readonlyError(); verify?.(); return false; }, close: (...causes: unknown[]) => closeFailures(causes) });
+  const noGoals = (verify?: () => void) => ({ stageBranch() {}, apply: (_approve?: () => void) => { if (readOnly) throw readonlyError(); verify?.(); return false; }, close: (...causes: unknown[]) => closeFailures(causes) });
   if (!ids.length) return noGoals();
   const targetDirectory = realpathSync(target), directories = [...new Set([targetDirectory, ...profiles.map(path => realpathSync(path))])];
   const paths = directories.map(profile => databasePath(profile, profile === targetDirectory ? args : []));
@@ -275,10 +278,18 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
     return {
       close,
       stageBranch() { preserve(true); },
-      apply() {
+      apply(approve?: () => void) {
         if (readOnly || !ledger) throw readonlyError();
-        preserve(false);
         const changes = plans.filter(plan => plan.changedTarget);
+        const states = plans.flatMap(plan => {
+          const state: Ledger = { current: plan.selectedDigest, profiles: { ...plan.previous?.profiles } };
+          paths.forEach((path, i) => { state.profiles[path] = i === 0 ? plan.selectedDigest : plan.digests[i]; });
+          const encoded = JSON.stringify(state);
+          return savedStates.get(plan.id) === encoded ? [] : [[plan.id, encoded]];
+        });
+        // SwapDesk's own comparison state is one transaction. Only provider files need a journal.
+        if (changes.length || pending.size) approve?.();
+        preserve(false);
         if (changes.length && regular(targetPath)) {
           const db = open(targetPath, false);
           try { db.exec('BEGIN IMMEDIATE'); verifySources(); write(db, changes); db.exec('COMMIT'); } finally { db.close(); }
@@ -297,12 +308,6 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
             verifySources(); linkSync(temp, targetPath); chmodSync(targetPath, 0o600);
           } finally { if (existsSync(temp)) unlinkSync(temp); }
         } else verifySources();
-        const states = plans.flatMap(plan => {
-          const state: Ledger = { current: plan.selectedDigest, profiles: { ...plan.previous?.profiles } };
-          paths.forEach((path, i) => { state.profiles[path] = i === 0 ? plan.selectedDigest : plan.digests[i]; });
-          const encoded = JSON.stringify(state);
-          return savedStates.get(plan.id) === encoded ? [] : [[plan.id, encoded]];
-        });
         for (const batch of batches(states)) ledger.prepare(`INSERT INTO goals (thread_id,state) VALUES ${batch.map(() => '(?,?)').join(',')} ON CONFLICT(thread_id) DO UPDATE SET state=excluded.state`).run(...batch.flat());
         for (const batch of batches([...pending])) ledger.prepare(`DELETE FROM goal_reviews WHERE target=? AND thread_id IN (${params(batch)})`).run(targetPath, ...batch);
         ledger.exec('COMMIT'); return changes.length > 0;

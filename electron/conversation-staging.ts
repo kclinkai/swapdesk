@@ -10,7 +10,7 @@ function pinConversationPayload(folder: DirectoryIdentity, name: string, descrip
   verifyDirectory(folder);
   linkSync(path, owner);
   const pin = lstatSync(owner, { bigint: true });
-  if (!pin.isFile() || pin.dev !== stat.dev || pin.ino !== stat.ino) throw new Error('대화 준비 파일이 변경되었습니다.');
+  if (!pin.isFile() || pin.dev !== stat.dev || pin.ino !== stat.ino) throw new Error('대화 준비 파일이 변경됐습니다.');
   syncStagingFolder(folder.path);
   return { path, root: folder, dev: String(stat.dev), ino: String(stat.ino) };
 }
@@ -20,7 +20,7 @@ export function cleanConversationStaging(root: DirectoryIdentity, id: string | u
   const path = kind === 'payload' ? join(root.path, '.swapdesk-conversation-payloads') : root.path;
   if (!lstatSync(path, { throwIfNoEntry: false })) return;
   const folder = directoryIdentity(path);
-  if (folder.path !== path) throw new Error('대화 준비 파일 폴더가 변경되었습니다.');
+  if (folder.path !== path) throw new Error('대화 준비 파일 폴더가 변경됐습니다.');
   cleanPinnedStagingFiles(path, id, kind, () => { verifyDirectory(root); verifyDirectory(folder); });
 }
 

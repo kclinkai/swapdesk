@@ -1,9 +1,17 @@
-import type { Account, Schedule } from './types';
+import type { Account, AppState, Schedule } from './types';
 
-export function scheduleEnableReason(account: Account, claudeUsageEnabled: boolean): string {
-  if (account.auth !== 'connected' || !account.subscription) return '구독 계정 연결이 필요합니다.';
-  return account.provider === 'claude' && !claudeUsageEnabled ? 'Claude 사용량 조회를 먼저 켜세요.' : '';
+export function scheduleEnableReason(account: Account): string {
+  return account.auth !== 'connected' || !account.subscription ? '구독 계정 연결이 필요합니다.' : '';
 }
+
+/** At its time, a start needs a confirmed login. Without one it stops and turns itself off. */
+export function startLoginBlock({ auth, subscription, schedule }: Pick<Account, 'auth' | 'subscription' | 'schedule'>) {
+  if (schedule.enabled) return auth !== 'connected' ? 'login' as const : subscription ? undefined : 'subscription' as const;
+}
+
+// Older states only show earlier use through an account that is still on.
+export const firstSchedule = (state: Pick<AppState, 'accounts' | 'scheduleUsed'>) =>
+  !state.scheduleUsed && !state.accounts.some(account => account.schedule.enabled);
 
 export type ScheduleExpectation = Pick<Schedule, 'enabled' | 'model' | 'state' | 'nextRunAt' | 'lastRunAt' | 'lastWindow'>;
 export type ScheduleChange = { expected: ScheduleExpectation; enabled?: boolean; model?: string; acknowledgeUncertain?: true };

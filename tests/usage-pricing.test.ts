@@ -69,7 +69,8 @@ test('shared/usage-pricing is the single source of truth re-exported by electron
 
   assert.ok(SUGGESTED_MODELS.claude.includes('haiku'));
   assert.ok(SUGGESTED_MODELS.claude.includes('claude-haiku-5-5'));
-  assert.ok(SUGGESTED_MODELS.claude.includes('claude-sonnet-5-5'));
+  assert.ok(SUGGESTED_MODELS.claude.includes('claude-sonnet-5-6'));
+  assert.ok(SUGGESTED_MODELS.claude.includes('claude-opus-5-6'));
   assert.ok(SUGGESTED_MODELS.codex.includes('gpt-6-luna'));
   assert.ok(SUGGESTED_MODELS.codex.includes('gpt-6.1-sol'));
 });
@@ -95,6 +96,11 @@ test('equivalentCost applies long-context tiers, context limits, writeUnknown, d
     equivalentCost({ ...haikuBase, model: 'claude-haiku-5-5-20261001' }),
     equivalentCost(haikuBase),
   );
+
+  // Opus 5.6 and Sonnet 5.6, with their own cache read rate and both cache write periods.
+  const usage = { input: 1000, output: 100, cacheRead: 200, cacheWrite5m: 30, cacheWrite1h: 40 };
+  assert.equal(equivalentCost(sampleEvent({ model: 'claude-opus-5-6', ...usage })), (1000 * 4 + 100 * 20 + 200 * 0.2 + 30 * 5 + 40 * 8) / 1_000_000);
+  assert.equal(equivalentCost(sampleEvent({ model: 'claude-sonnet-5-6', ...usage })), (1000 * 2 + 100 * 10 + 200 * 0.1 + 30 * 2.5 + 40 * 4) / 1_000_000);
 
   // Provider mismatch returns null.
   assert.equal(equivalentCost({ ...haikuBase, provider: 'codex' }), null);

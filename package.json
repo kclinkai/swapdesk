@@ -1,6 +1,6 @@
 {
   "name": "swapdesk",
-  "version": "0.3.31",
+  "version": "0.3.33",
   "homepage": "https://swapdesk.app",
   "private": true,
   "license": "MIT",
@@ -32,7 +32,6 @@
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
     "smol-toml": "^1.9.0",
-    "undici": "7.30.5",
     "zod": "4.6.6"
   },
   "devDependencies": {
@@ -48,6 +47,7 @@
     "esbuild": "0.28.2",
     "tsx": "^4.20.0",
     "typescript": "^5.9.0",
+    "undici": "7.30.5",
     "vite": "8.4.3"
   },
   "overrides": {
@@ -68,12 +68,21 @@
       "package.json",
       "LICENSE",
       "resources/trayTemplate*.png",
-      "!node_modules/{react,react-dom,scheduler,smol-toml,undici,zod}/**/*.{js,cjs,ts,cts}",
+      "!node_modules/{react,react-dom,scheduler,smol-toml,zod}/**/*.{js,cjs,ts,cts}",
       "!node_modules/@xterm/{xterm,addon-fit}/**/*.{js,css,map,ts}",
       "!node_modules/@fontsource-variable/{bricolage-grotesque,plus-jakarta-sans}/**/*.{woff2,css,scss,ts}",
-      "!node_modules/node-pty/prebuilds/{win32-*,darwin-x64}",
+      "!node_modules/**/*.map",
+      "!node_modules/js-yaml/dist",
+      "!node_modules/node-addon-api/!(LICENSE.md|package.json)",
+      "!node_modules/node-pty/{bin,prebuilds,typings,node-addon-api}",
       "!node_modules/node-pty/deps/winpty/!(LICENSE)",
       "!node_modules/node-pty/{src,lib}/{win,windows*,conpty*,shared/conout*,worker/conout*}"
+    ],
+    "electronLanguages": [
+      "en",
+      "ko",
+      "zh_CN",
+      "zh_TW"
     ],
     "asarUnpack": [
       "node_modules/node-pty/**/*",

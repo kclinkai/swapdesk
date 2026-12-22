@@ -1,17 +1,19 @@
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readlinkSync, realpathSync, renameSync, symlinkSync, unlinkSync, type Stats, type BigIntStats } from 'node:fs';
-import { join, resolve, dirname, relative, isAbsolute } from 'node:path';
-import { createHash } from 'node:crypto';
+import { basename, join, resolve, dirname, relative, isAbsolute } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import * as z from 'zod';
 import type { Account, Provider, SkillLink } from '../shared/types';
 import type { ProfileGuard, ProfileRoots } from './profile-roots';
-import { directoryIdentity, verifyDirectory, readFileReference, prepareFilePublication, retargetWorkspaceLink, type DirectoryIdentity, type FileReference } from './file-publication';
+import { directoryIdentity, isFinderMetadata, verifyDirectory, readFileReference, prepareFilePublication, retargetWorkspaceLink, type DirectoryIdentity, type FileReference } from './file-publication';
 import { StateFileWriter, StatePublicationError } from './state-file';
 import { ReadonlyStatus } from './readonly-status';
 import type { PortableProfile } from './shared-profile-settings';
+import { errorMessage } from './system-error';
 
 const stat = (path: string) => { try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; } };
 const pointsTo = (path: string, target: string) => stat(path)?.isSymbolicLink() && resolve(dirname(path), readlinkSync(path)) === resolve(target);
 const recordSchema = z.object({ version: z.literal(1), source: z.string(), destination: z.string(), backup: z.string(), hadOriginal: z.boolean() }).strict();
+const supersededSchema = z.record(z.string(), z.string());
 type Record = z.infer<typeof recordSchema>;
 type Manifest = { record: Record; bytes: Buffer; identity: Stats };
 const same = (a: Stats | null, b: Stats | null) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;
@@ -27,7 +29,7 @@ function portableSkillTree(source: string, movingRoot?: string) {
     if (current.isDirectory()) {
       if (ancestors.has(canonical)) throw new Error('스킬 폴더에 순환 연결이 있습니다. 현재 연결을 보존했습니다.');
       entries.push({ path: name, directory: true, identity }); ancestors.add(canonical);
-      for (const child of readdirSync(canonical).sort()) visit(join(canonical, child), join(name, child));
+      for (const child of readdirSync(canonical, { withFileTypes: true }).filter(child => !isFinderMetadata(child.name, child)).map(child => child.name).sort()) visit(join(canonical, child), join(name, child));
       ancestors.delete(canonical);
       const after = lstatSync(canonical, { bigint: true });
       if (current.dev !== after.dev || current.ino !== after.ino || current.mtimeNs !== after.mtimeNs || current.ctimeNs !== after.ctimeNs) throw changed();
@@ -42,14 +44,34 @@ function portableSkillTree(source: string, movingRoot?: string) {
   return { entries, revision };
 }
 
+// Codex installs its own system skills in each folder. They are never merged.
+const skillNames = (provider: Provider, directory: string) => readdirSync(directory).filter(name => !(provider === 'codex' && name === '.system'));
+function contentDigest(root: string, name: string): string {
+  const path = join(root, name), entry = lstatSync(path);
+  const content = entry.isSymbolicLink() ? ['link', readlinkSync(path)]
+    : entry.isDirectory() ? ['directory', ...readdirSync(path, { withFileTypes: true }).filter(child => !isFinderMetadata(child.name, child)).map(child => child.name).sort().map(child => [child, contentDigest(root, join(name, child))])]
+    : ['file', readFileReference(root, path)!.digest];
+  return createHash('sha256').update(JSON.stringify(content)).digest('hex');
+}
+/** Account skills that were merged into the shared folder and then changed or deleted there. */
+function superseded(origin: string, shared: string, name: string): [string, string][] {
+  const from = lstatSync(join(origin, name)), to = stat(join(shared, name));
+  if (isFinderMetadata(basename(name), from)) return [];
+  if (to && from.isDirectory() && to.isDirectory()) return readdirSync(join(origin, name)).flatMap(child => superseded(origin, shared, join(name, child)));
+  const digest = contentDigest(origin, name);
+  return to && contentDigest(shared, name) === digest ? [] : [[name, digest]];
+}
+
 type SkillCopy = { from: string; to: string; identity: Stats; link?: string };
-function additions(origin: string, shared: string, name: string): SkillCopy[] {
+function additions(origin: string, shared: string, name: string, old: Map<string, string>): SkillCopy[] {
   const source = join(origin, name), destination = join(shared, name);
   const from = stat(source), to = stat(destination);
   if (!from) throw changed();
+  if (isFinderMetadata(basename(name), from)) return [];
+  if (old.has(name) && old.get(name) === contentDigest(origin, name)) return [];
   const copy = { from: source, to: destination, identity: from };
   if (from.isDirectory() && (!to || to.isDirectory())) {
-    const nested = readdirSync(source).flatMap(child => additions(origin, shared, join(name, child)));
+    const nested = readdirSync(source).flatMap(child => additions(origin, shared, join(name, child), old));
     return to ? nested : [copy, ...nested];
   }
   if (from.isSymbolicLink()) {
@@ -84,13 +106,13 @@ export class SharedSkills {
   private statusAccounts: Account[] = [];
   constructor(readonly home: string, readonly directory: string, private readonly verify: ProfileGuard, private readonly currentAccess: ProfileGuard = verify, changed: () => void = () => {},
     private readonly batchAccess: (accounts: Account[]) => ProfileGuard = () => currentAccess, private readonly syncAccess?: () => ProfileGuard,
-    private readonly checkDisplay?: ProfileRoots['checkDisplay']) {
+    private readonly checkDisplay?: ProfileRoots['checkDisplay'], private readonly ownsWorkspace?: (provider: Provider, path: string) => boolean) {
     mkdirSync(directory, { recursive: true, mode: 0o700 }); this.root = new StateFileWriter(join(directory, 'state.json'));
-    try { this.guard(); } catch (error) { this.rootError = (error as Error).message; }
+    try { this.guard(); } catch (error) { this.rootError = errorMessage(error); }
     this.statusCache = new ReadonlyStatus(this.directory,
       () => [join(this.directory, 'profile-roots.json'), ...this.statusAccounts.flatMap(account => { const paths = this.paths(account); return [account.directory, paths.source, paths.destination, paths.backup]; })],
       [join(this.directory, 'skill-links')], () => this.inspectStatus(this.statusAccounts),
-      () => this.statusAccounts.map(account => pendingLink(account.id, this.errors.get(account.id))), changed, undefined, 'adaptive');
+      failure => this.statusAccounts.map(account => pendingLink(account.id, this.errors.get(account.id) ?? (failure === undefined ? undefined : `스킬 폴더를 확인하지 못했습니다. (${failure})`))), changed, undefined, 'adaptive');
   }
   private guard(create = false) {
     if (this.rootError) throw new Error(this.rootError);
@@ -133,6 +155,25 @@ export class SharedSkills {
     if (!same(manifest.identity, before) || !same(before, after) || !bytes?.equals(manifest.bytes)) throw changed();
     unlinkSync(file); this.guard();
   }
+  private supersededWriter(account: Account) {
+    const key = `${account.id}.superseded`;
+    let writer = this.writers.get(key);
+    if (!writer) { writer = new StateFileWriter(join(this.directory, 'skill-links', `${key}.json`)); this.writers.set(key, writer); }
+    writer.assertRoot(); return writer;
+  }
+  private superseded(account: Account) {
+    if (!this.guard()) return new Map<string, string>();
+    const bytes = this.supersededWriter(account).read();
+    return new Map(bytes ? Object.entries(supersededSchema.parse(JSON.parse(bytes.toString('utf8')))) : []);
+  }
+  // Restoring the originals also restores the old copies of skills the user edited or
+  // deleted while they were shared. Remember those, so the next connection keeps the shared state.
+  private rememberSuperseded(account: Account) {
+    const paths = this.paths(account), writer = this.supersededWriter(account);
+    const old = existsSync(paths.source) && stat(paths.backup)
+      ? skillNames(account.provider, paths.backup).flatMap(name => superseded(paths.backup, realpathSync(paths.source), name)) : [];
+    if (old.length || writer.read()) writer.write(JSON.stringify(Object.fromEntries(old)));
+  }
   private safeSource(account: Account) {
     const paths = this.paths(account), source = realpathSync(paths.source), destination = join(realpathSync(account.directory), 'skills');
     if (contains(source, destination) || contains(destination, source)) throw new Error('기본 폴더와 이 계정의 스킬 경로가 겹쳐 순환 연결을 만들 수 없습니다.');
@@ -150,7 +191,7 @@ export class SharedSkills {
         else this.disconnectAt(account, () => this.verify(account), initial);
         this.errors.delete(account.id);
       }
-      catch (error) { this.errors.set(account.id, (error as Error).message); }
+      catch (error) { this.errors.set(account.id, errorMessage(error)); }
     }
   }
   status(accounts: Account[]): SkillLink[] {
@@ -170,7 +211,7 @@ export class SharedSkills {
         if (typeof checked === 'object' && checked.account === account) return { accountId: account.id, status: 'conflict', error: checked.error };
         return links.get(account.id) ?? pendingLink(account.id);
       }
-      catch (error) { return { accountId: account.id, status: 'conflict', error: (error as Error).message }; }
+      catch (error) { return { accountId: account.id, status: 'conflict', error: errorMessage(error) }; }
     });
   }
   refreshStatus(accounts: Account[]): Promise<SkillLink[]> {
@@ -197,8 +238,21 @@ export class SharedSkills {
         if (connected && realpathSync(paths.destination) !== realpathSync(paths.source)) throw changed();
         const shared = native ? !!stat(paths.source) && !!directoryIdentity(realpathSync(paths.source)) : connected;
         return { accountId: account.id, status: error ? 'conflict' : shared ? 'shared' : 'local', ...(error ? { error } : {}), ...(existsSync(paths.backup) ? { backup: paths.backup } : {}) };
-      } catch (error) { return { accountId: account.id, status: 'conflict', error: (error as Error).message }; }
+      } catch (error) { return { accountId: account.id, status: 'conflict', error: errorMessage(error) }; }
     });
+  }
+  // Separation points account links at a copy of the skills beside the shared conversations.
+  private separatedSkills(account: Account) {
+    const { destination } = this.paths(account);
+    if (!stat(destination)?.isSymbolicLink()) return;
+    const target = resolve(dirname(destination), readlinkSync(destination));
+    if (basename(target) === 'skills' && stat(target)?.isDirectory() && this.ownsWorkspace?.(account.provider, dirname(target))) return target;
+  }
+  // The next separation copies the current skills to the same place, so the last link sets the old copy aside.
+  private retireSeparatedSkills(account: Account, copy: string) {
+    const names = readdirSync(this.home).filter(name => name === `.${account.provider}` || name.startsWith(`.${account.provider}-`));
+    if (names.some(name => { const path = join(this.home, name, 'skills'); return existsSync(path) && realpathSync(path) === copy; })) return;
+    renameSync(copy, `${copy}.swapdesk-backup-${randomUUID()}`);
   }
   private connect(account: Account, missing: Set<Provider>, initial?: ProfileGuard) {
     this.guard();
@@ -223,16 +277,17 @@ export class SharedSkills {
     const verify = () => { this.guard(); this.verify(account); verifyDirectory(root); verifyDirectory(source); if (!same(sourceEntry, stat(paths.source)) || realpathSync(paths.source) !== source.path) throw changed(); };
     if (pointsTo(paths.destination, paths.source)) return;
     if (initial) verify();
-    if (stat(paths.destination)?.isSymbolicLink()) throw new Error('별도로 연결한 스킬 폴더가 있습니다. 기존 연결을 보존했습니다.');
-    if (record && existsSync(paths.backup)) {
+    const separated = this.separatedSkills(account), origin = separated ?? paths.destination;
+    if (!separated && stat(paths.destination)?.isSymbolicLink()) throw new Error('별도로 연결한 스킬 폴더가 있습니다. 기존 연결을 보존했습니다.');
+    if (!separated && record && existsSync(paths.backup)) {
       if (!record.hadOriginal || !stat(paths.backup)?.isDirectory()) throw changed();
       if (stat(paths.destination)) throw new Error('백업 이후 스킬 폴더가 변경되었습니다. 두 폴더를 보존했습니다.');
       verify(); symlinkSync(paths.source, paths.destination, 'dir'); return;
     }
-    const existing = stat(paths.destination);
+    const existing = stat(origin);
     if (existing && !existing.isDirectory()) throw new Error('계정 스킬 경로가 폴더가 아닙니다.');
-    const copies = existing ? readdirSync(paths.destination).filter(name => !(account.provider === 'codex' && name === '.system'))
-      .flatMap(name => additions(paths.destination, source.path, name)) : [];
+    const old = existing ? this.superseded(account) : new Map<string, string>();
+    const copies = existing && origin !== source.path ? skillNames(account.provider, origin).flatMap(name => additions(origin, source.path, name, old)) : [];
     if (!record && stat(paths.backup)) throw new Error('같은 이름의 스킬 백업이 이미 있습니다. 기존 폴더를 보존했습니다.');
     for (const copy of copies) {
       verify();
@@ -241,10 +296,12 @@ export class SharedSkills {
       else if (copy.identity.isDirectory()) mkdirSync(copy.to, { mode: 0o700 });
       else cpSync(copy.from, copy.to, { errorOnExist: true, force: false });
       if (!same(stat(copy.from), copy.identity) || copy.link !== undefined && readlinkSync(copy.to) !== copy.link) throw changed();
-      if (copy.identity.isFile() && readFileReference(paths.destination, copy.from)!.digest !== readFileReference(source.path, copy.to)!.digest) throw changed();
+      if (copy.identity.isFile() && readFileReference(origin, copy.from)!.digest !== readFileReference(source.path, copy.to)!.digest) throw changed();
       verify();
     }
-    const next: Record = { version: 1, source: paths.source, destination: paths.destination, backup: paths.backup, hadOriginal: !!existing };
+    const relink = () => { unlinkSync(paths.destination); symlinkSync(paths.source, paths.destination, 'dir'); this.retireSeparatedSkills(account, separated!); };
+    if (separated && record) { verify(); relink(); return; }
+    const next: Record = { version: 1, source: paths.source, destination: paths.destination, backup: paths.backup, hadOriginal: !separated && !!existing };
     const writer = this.writer(account, true)!;
     try { writer.write(JSON.stringify(next)); }
     catch (error) {
@@ -256,6 +313,7 @@ export class SharedSkills {
       throw error;
     }
     verify();
+    if (separated) { relink(); return; }
     if (existing) renameSync(paths.destination, paths.backup);
     verify();
     symlinkSync(paths.source, paths.destination, 'dir');
@@ -400,6 +458,7 @@ export class SharedSkills {
     this.statusCache.invalidate(true);
     if (root.path !== realpathSync(account.directory)) throw new Error('등록한 폴더를 확인할 수 없습니다.');
     this.disconnectAt(account, () => verifyDirectory(root)); this.errors.delete(account.id);
+    if (this.guard() && this.supersededWriter(account).read()) unlinkSync(this.supersededWriter(account).file);
   }
   private disconnectAt(account: Account, verify: () => unknown, initial?: ProfileGuard) {
     if (initial) initial(account); else verify();
@@ -412,6 +471,7 @@ export class SharedSkills {
       this.removeManifest(account, manifest); return;
     }
     if (record.hadOriginal && !stat(paths.backup)?.isDirectory()) throw new Error('원본 스킬 백업이 없어 연결을 유지합니다.');
+    this.rememberSuperseded(account);
     this.guard(); verify();
     if (pointsTo(paths.destination, paths.source)) unlinkSync(paths.destination);
     if (record.hadOriginal) { this.guard(); verify(); renameSync(paths.backup, paths.destination); }

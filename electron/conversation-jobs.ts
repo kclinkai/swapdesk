@@ -5,10 +5,11 @@ import { randomUUID } from 'node:crypto';
 import { constants, existsSync, fstatSync, lstatSync, openSync, closeSync, readSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { spawn } from 'node:child_process';
-import { jobSchema, reconcilesConversation, prepareConversationRecord, releaseConversationOwner, conversationRevision, verifyConversationRecord, unconfirmedConversationRecord, readConversationRecord, checkpointConversationRecord, completeConversationRecord, addConversationTransaction, conversationRecords, conversationOwnerActive, relativeConversationPath, type ConversationJob, type ConversationResult, type ConversationRecord } from './conversation-job-records';
+import { jobSchema, reconcilesConversation, recordsBeforeReading, prepareConversationRecord, releaseConversationOwner, conversationRevision, verifyConversationRecord, unconfirmedConversationRecord, readConversationRecord, checkpointConversationRecord, completeConversationRecord, addConversationTransaction, conversationRecords, conversationOwnerActive, relativeConversationPath, type ConversationJob, type ConversationResult, type ConversationRecord } from './conversation-job-records';
 import { workerResponseSchema, settleNative, type NativeRequest, type NativeResponse } from './conversation-protocol';
 import { publicationBinary, verifyDirectory } from './file-publication';
 import { ChildScope } from './runtime';
+import { explained } from './operation-error';
 import { workspaceFolders } from './workspace-folders';
 import { StatePublicationError } from './state-file';
 import { processBirth } from './external-sessions';
@@ -20,7 +21,7 @@ export class ConversationExecutionChanged extends Error {
 }
 function refusal(cause: unknown, fallback: string): NativeResponse {
   if (cause instanceof StatePublicationError && cause.publication === 'not-published') cause = cause.cause;
-  return { status: null, stdout: '', stderr: '', error: cause instanceof ConversationExecutionChanged ? cause.message : fallback };
+  return { status: null, stdout: '', stderr: '', error: cause instanceof ConversationExecutionChanged ? cause.message : explained(fallback, cause).message };
 }
 type Pending = {
   job: ConversationJob;
@@ -36,6 +37,8 @@ type Pending = {
   release?: Promise<void>;
   posted?: boolean;
 };
+// Versions up to 0.3.31 shared plugins too, and one of their publications can still be unfinished.
+const recoverableFolder = (provider: keyof typeof workspaceFolders, folder: string) => workspaceFolders[provider].includes(folder) || provider === 'claude' && folder === 'plugins';
 type NativeOptions = { scope?: ChildScope; signal?: AbortSignal; timeout?: number };
 export type NativeRunner = (binary: string, request: NativeRequest, options?: NativeOptions) => Promise<NativeResponse>;
 export async function runConversationNative(binary: string, request: NativeRequest, options: number | NativeOptions = {}): Promise<NativeResponse> {
@@ -153,7 +156,7 @@ export class ConversationJobs {
         if (message.type === 'checkpoint') {
           try {
             active.guard(); if (Atomics.load(new Int32Array(active.cancel), 0) || !active.record || active.job.dryRun) throw new Error();
-            const write = checkpointConversationRecord(active.record, () => this.checkPending(active));
+            const write = active.job.ledger ? checkpointConversationRecord(active.record, () => this.checkPending(active)) : this.createRecord(active, 'publishing');
             if (write) {
               await this.track(active, write);
               this.checkPending(active);
@@ -167,7 +170,7 @@ export class ConversationJobs {
           try {
             active.guard();
             if (Atomics.load(new Int32Array(active.cancel), 0)) throw new Error('대화 준비가 취소됐습니다.');
-            if (active.record && active.job.action !== 'recover') {
+            if (active.record && active.job.ledger && active.job.action !== 'recover') {
               await this.track(active, completeConversationRecord(active.record, () => this.checkPending(active)));
               this.checkPending(active);
             }
@@ -182,12 +185,12 @@ export class ConversationJobs {
           if (this.active !== active) return;
           await this.releaseOwner(active);
           if (this.active !== active) return;
-          active.reject(message.goalId ? new CodexGoalConflict(message.goalId, [], {}) : new Error(message.error));
+          active.reject(message.goalId ? new CodexGoalConflict(message.goalId, [], {}, message.error) : new Error(message.error));
         }
         this.active = undefined; this.dispatch();
       } catch { if (this.worker === worker) this.fail(new Error('대화 준비 도구의 응답을 확인하지 못했습니다. 작업 기록과 원본을 보존했습니다.')); }
     });
-    worker.on('error', () => { if (this.worker === worker) this.fail(new Error('대화 준비 도구가 중단됐습니다. 보존 기록을 확인한 뒤 다시 시도하세요.')); });
+    worker.on('error', error => { if (this.worker === worker) this.fail(explained('대화 준비 도구가 중단됐습니다. 보존 기록을 확인한 뒤 다시 시도하세요.', error)); });
     worker.on('exit', () => { if (this.worker === worker) { this.worker = undefined; this.ready = false; if (this.active || this.queue.length) this.fail(new Error('대화 준비 도구가 종료됐습니다. 작업 기록과 원본을 보존했습니다.')); } });
   }
   private track(pending: Pending, step: Promise<void> | void) {
@@ -225,9 +228,11 @@ export class ConversationJobs {
         if (ownerBirth === undefined) { try { ownerBirth = processBirth(process.pid); } catch { ownerBirth = ''; } }
         const source = pending.job.account;
         pending.record = { version: 1, id: pending.job.id, provider: target.provider, nativeId: pending.job.session.nativeId, root: target.root, phase: 'prepared', transactions: [], owner: { pid: process.pid, birth: ownerBirth }, source: { id: source.id, name: source.name, directory: source.directory } };
-        await this.track(pending, prepareConversationRecord(pending.job, pending.record, () => this.checkPending(pending)));
-        this.checkPending(pending);
-        verifyConversationRecord(pending.record);
+        if (recordsBeforeReading(pending.job)) {
+          await this.track(pending, this.createRecord(pending, 'prepared'));
+          this.checkPending(pending);
+          verifyConversationRecord(pending.record);
+        }
       }
       pending.posted = true;
       worker.postMessage({ type: 'job', job: pending.job, cancel: pending.cancel });
@@ -239,6 +244,10 @@ export class ConversationJobs {
       this.active = undefined;
       void this.dispatch();
     }
+  }
+  private createRecord(pending: Pending, phase: 'prepared' | 'publishing') {
+    pending.record!.phase = phase;
+    return prepareConversationRecord(pending.job, pending.record!, () => this.checkPending(pending));
   }
   private async invokeNative(pending: Pending, request: NativeRequest) {
     let result: NativeResponse;
@@ -258,7 +267,7 @@ export class ConversationJobs {
             const path = relativeConversationPath(root.path, argv[1]);
             const parents = profile.provider === 'codex' ? /^(sessions|archived_sessions)(\/[^/]+)*$/ : /^projects(\/[^/]+)*$/;
             // Publication history validation pins its own records folder alongside transcript parents.
-            return join(root.path, path) === argv[1] && (parents.test(path) || path === '.swapdesk-publications' || pending.job.action === 'workspace' && workspaceFolders[profile.provider].includes(path.split('/')[0]));
+            return join(root.path, path) === argv[1] && (parents.test(path) || path === '.swapdesk-publications' || pending.job.action === 'workspace' && recoverableFolder(profile.provider, path.split('/')[0]));
           } catch { return false; }
         });
         if (!root) throw new Error('대화 검사 대상이 요청한 프로필과 다릅니다.');
@@ -284,7 +293,7 @@ export class ConversationJobs {
         const selectedWorkspaceFile = pending.job.action === 'workspace' && folder === pending.job.folder
           && (argv[4].endsWith('.jsonl') || pending.job.workspaceChoices?.some(choice => choice.path === argv[4] && choice.use === 'original'));
         // The record command below also verifies ownership of this exact transaction and destination.
-        const workspaceDestination = workspaceFolders[target.provider].includes(folder) && (selectedWorkspaceFile || action === 'record');
+        const workspaceDestination = workspaceFolders[target.provider].includes(folder) && selectedWorkspaceFile || action === 'record' && recoverableFolder(target.provider, folder);
         if (argv[1] !== target.root.path || argv[2] !== target.root.dev || argv[3] !== target.root.ino || !(destination.test(argv[4]) || workspaceDestination) || relativeConversationPath(target.root.path, join(target.root.path, argv[4])) !== argv[4]) throw new Error('대화 저장 대상이 요청한 프로필과 다릅니다.');
         const identity = (dev: string, ino: string, digest: string) => dev === '-' && ino === '-' && digest === '-' || /^\d+$/.test(dev) && /^\d+$/.test(ino) && /^[a-f0-9]{64}$/.test(digest);
         if (!identity(argv[5], argv[6], argv[7]) || !/^[a-f0-9]{64}$/.test(argv[8]) || !/^[a-f0-9-]{36}$/.test(argv[9])) throw new Error('대화 저장 식별자가 올바르지 않습니다.');
@@ -312,7 +321,15 @@ export class ConversationJobs {
             this.checkPending(pending);
           }
           if (!recoveringAbandoned && pending.record) verifyConversationRecord(pending.record);
-        } else if (request.payload) throw new Error('대화 검사 요청에는 파일을 보낼 수 없습니다.');
+        } else {
+          if (request.payload) throw new Error('대화 검사 요청에는 파일을 보낼 수 없습니다.');
+          // A publication starts with this probe, before its payload is written.
+          if (pending.record && !pending.job.ledger) {
+            await this.createRecord(pending, 'prepared');
+            this.checkPending(pending);
+            verifyConversationRecord(pending.record);
+          }
+        }
       }
       result = await this.nativeRunner(publicationBinary(this.entry), request, { scope: this.nativeScope, signal: this.nativeAbort.signal });
       verifyIdentity?.();
@@ -370,7 +387,8 @@ export class ConversationJobs {
     if (this.closing || record.owner?.pid !== process.pid || record.owner.birth !== ownerBirth) return;
     try {
       verifyDirectory(record.root);
-      try { verifyConversationRecord(record); } catch { return; } // The worker may already have recovered it.
+      try { verifyConversationRecord(record); }
+      catch (error) { if (!(error as NodeJS.ErrnoException).code || (error as NodeJS.ErrnoException).code === 'ENOENT') return; } // The worker may already have recovered it.
     } catch { /* A temporarily unavailable root must match again before use. */ }
     this.deferredCleanup.set(record.id, { root: record.root, nativeId: record.nativeId, revision: conversationRevision(record) });
     if (this.deferredCleanup.size > 128) this.deferredCleanup.delete(this.deferredCleanup.keys().next().value!);

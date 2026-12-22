@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
-import { basename, join, resolve } from 'node:path';
-import { mkdirSync, writeFileSync, appendFileSync, openSync, closeSync, readFileSync, readdirSync, realpathSync, statSync, createReadStream, fstatSync, fsync, renameSync, symlinkSync, unlinkSync, existsSync } from 'node:fs';
+import { basename, join, relative, resolve } from 'node:path';
+import { cpSync, mkdirSync, writeFileSync, appendFileSync, openSync, closeSync, readFileSync, readdirSync, realpathSync, statSync, createReadStream, fstatSync, fsync, renameSync, symlinkSync, unlinkSync, existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
@@ -14,7 +14,7 @@ import { StateFileWriter } from '../electron/state-file';
 import { promisify } from 'node:util';
 import { ConversationExecutionChanged, ConversationJobs, runConversationNative, type NativeRunner } from '../electron/conversation-jobs';
 import { assertPublicationHistory, directoryIdentity, prepareFilePublication, readFileSnapshot, invalidatePublication } from '../electron/file-publication';
-import { assertConversationJobs, writeConversationRecord, type ConversationJob } from '../electron/conversation-job-records';
+import { assertConversationJobs, conversationRecords, rebindConversationRecords, writeConversationRecord, type ConversationJob } from '../electron/conversation-job-records';
 import { account as fixtureAccount, temporary, removeAccount } from './helpers';
 import type { Account, ManagedSession, SwitchPreview, SwitchOperation } from '../shared/types';
 import { nativeRequestSchema } from '../electron/conversation-protocol';
@@ -149,14 +149,137 @@ function holdJournal(t: Parameters<typeof temporary>[0], phase: string, stage: '
   return { waiting, release, phases };
 }
 
-for (const stage of ['file', 'directory'] as const) test(`cancelling a prepared journal during ${stage} sync never starts the worker request`, async t => {
-  let invoked = 0;
+function journalWrites(t: Parameters<typeof temporary>[0]) {
+  const phases: string[] = [];
+  for (const method of ['write', 'writeAsync'] as const) {
+    const write = StateFileWriter.prototype[method] as (...args: any[]) => any;
+    t.mock.method(StateFileWriter.prototype, method, function(this: StateFileWriter, ...args: any[]) {
+      if (this.file.includes('/.swapdesk-conversation-jobs/')) phases.push(JSON.parse(args[0].toString()).phase);
+      return write.apply(this, args);
+    } as any);
+  }
+  return phases;
+}
+function addGoal(directory: string, id: string) {
+  const db = new DatabaseSync(join(directory, 'goals_1.sqlite'));
+  try {
+    db.exec(readFileSync(resolve('tests/fixtures/codex-goals.sql'), 'utf8'));
+    db.prepare('INSERT INTO thread_goals VALUES (?,?,?,?,?,?,?,?,?)').run(id, randomUUID(), 'Owned goal', 'active', 1000, 10, 1, 100, 200);
+  } finally { db.close(); }
+}
+function goalObjective(directory: string, id: string) {
+  const path = join(directory, 'goals_1.sqlite');
+  if (!existsSync(path)) return;
+  const db = new DatabaseSync(path, { readOnly: true });
+  try { return db.prepare('SELECT objective FROM thread_goals WHERE thread_id=?').get(id)?.objective; } finally { db.close(); }
+}
+
+for (const action of ['resume', 'transfer'] as const) {
+  test(`a Codex ${action} that changes nothing stores no journal, and one Goal change stores one`, async t => {
+    const { root, c, a, b, id, path, source, request } = savedConversation(t), phases = journalWrites(t);
+    writeFileSync(source, readFileSync(path));
+    const job = action === 'transfer' ? { ...request, action, target: request.account } : request;
+    const result = await c.sessions.jobs.run(job, () => {});
+    assert.equal(result.transcript, path);
+    assert.deepEqual(phases, []);
+    assert.equal(existsSync(join(a.directory, '.swapdesk-conversation-jobs')), false);
+    addGoal(b.directory, id);
+    await c.sessions.jobs.run(job, () => {});
+    assert.equal(goalObjective(a.directory, id), 'Owned goal');
+    assert.deepEqual(phases, ['publishing', 'complete']);
+    phases.length = 0;
+    await c.sessions.jobs.run(job, () => {});
+    assert.deepEqual(phases, []);
+    // Progress already stored in the selected profile only updates SwapDesk's comparison state.
+    const state = () => {
+      const db = new DatabaseSync(join(root, '.swapdesk', 'codex-goals.sqlite'), { readOnly: true });
+      try { return db.prepare('SELECT state FROM goals WHERE thread_id=?').get(id)!.state; } finally { db.close(); }
+    };
+    const db = new DatabaseSync(join(a.directory, 'goals_1.sqlite')), before = state();
+    try { db.prepare('UPDATE thread_goals SET tokens_used=11 WHERE thread_id=?').run(id); } finally { db.close(); }
+    await c.sessions.jobs.run(job, () => {});
+    assert.notEqual(state(), before);
+    assert.deepEqual(phases, []);
+  });
+  test(`a Claude ${action} of a shared conversation stores no journal`, async t => {
+    const { root, c, request } = savedConversation(t), a = account(root), nativeId = randomUUID(), phases = journalWrites(t);
+    c.store.state.accounts.push(a);
+    const transcript = join(a.directory, 'projects', 'owned', `${nativeId}.jsonl`);
+    mkdirSync(join(transcript, '..'), { recursive: true });
+    writeFileSync(transcript, JSON.stringify({ type: 'user', sessionId: nativeId, uuid: randomUUID(), message: { role: 'user', content: 'owned' } }) + '\n');
+    const profile = { id: a.id, provider: a.provider, directory: a.directory, root: c.providers.verify(a) };
+    const result = await c.sessions.jobs.run({ ...request, action, account: profile, ...(action === 'transfer' && { target: profile }), profiles: [profile], roots: [profile.root],
+      session: { ...request.session, provider: 'claude', accountId: a.id, nativeId, transcript, codexBinding: undefined } }, () => {});
+    assert.equal(result.transcript, realpathSync(transcript));
+    assert.deepEqual(phases, []);
+  });
+}
+
+test('switching a work without a conversation yet stores no journal', async t => {
+  const { root, c, request } = savedConversation(t), phases = journalWrites(t);
+  const profiles = [account(root), account(root)].map(a => { c.store.state.accounts.push(a); return { id: a.id, provider: a.provider, directory: a.directory, root: c.providers.verify(a) }; });
+  const result = await c.sessions.jobs.run({ ...request, action: 'transfer', account: profiles[0], target: profiles[1], profiles, roots: profiles.map(profile => profile.root),
+    session: { ...request.session, provider: 'claude', accountId: profiles[0].id, nativeId: randomUUID(), transcript: null, codexBinding: undefined } }, () => {});
+  assert.equal(result.transcript, null);
+  assert.deepEqual(phases, []);
+});
+
+for (const interruption of ['worker loss', 'cancellation'] as const) test(`${interruption} while a resume only reads history leaves nothing to recover`, async t => {
+  const controlled = gate('identity'), { c, a, session, id, path, source, request } = savedConversation(t, controlled.native);
+  const original = readFileSync(path), failed = assert.rejects(c.sessions.jobs.run(request, () => {}), /종료|중단|취소|변경/);
+  await within(controlled.waiting, 10000);
+  if (interruption === 'cancellation') c.sessions.jobs.cancel(session.id);
+  else await (c.sessions.jobs as any).worker.terminate();
+  controlled.release();
+  await failed;
+  await within((async () => { while (c.sessions.jobs.has(session.id)) await delay(10); })(), 10000);
+  assert.equal(existsSync(join(a.directory, '.swapdesk-conversation-jobs')), false);
+  assert.doesNotThrow(() => assertConversationJobs(a.directory, id));
+  assert.deepEqual(readFileSync(path), original);
+  await c.sessions.jobs.run(request, () => {});
+  assert.deepEqual(readFileSync(path), readFileSync(source));
+});
+
+for (const interruption of ['another journal', 'cancellation'] as const)
+test(`${interruption} while the first Goal change is being recorded stops the change until the next resume`, async t => {
+  const { c, a, b, session, id, path, source, request } = savedConversation(t);
+  writeFileSync(source, readFileSync(path)); addGoal(b.directory, id);
+  const hold = holdJournal(t, 'publishing', 'directory');
+  const failed = assert.rejects(c.sessions.jobs.run(request, () => {}), interruption === 'cancellation' ? /취소/ : /이전 준비 작업/);
+  const ledger = await within(hold.waiting, 10000);
+  let other: string | undefined;
+  if (interruption === 'cancellation') c.sessions.jobs.cancel(session.id);
+  else {
+    // Another app recorded its own change just before this folder was locked.
+    const record = JSON.parse(readFileSync(ledger, 'utf8')); record.id = randomUUID();
+    other = join(ledger, '..', `${record.id}.json`); writeFileSync(other, JSON.stringify(record), { mode: 0o600 });
+  }
+  hold.release();
+  await failed;
+  assert.equal(goalObjective(a.directory, id), undefined);
+  const kept = JSON.parse(readFileSync(ledger, 'utf8'));
+  assert.equal(kept.phase, 'conflict'); assert.equal(kept.owner, undefined); assert.deepEqual(kept.transactions, []);
+  if (other) unlinkSync(other);
+  await c.sessions.jobs.run(request, () => {});
+  assert.equal(goalObjective(a.directory, id), 'Owned goal');
+  assert.equal(existsSync(ledger), false);
+});
+
+// Copying to another folder records the job before its worker starts.
+function transferRequest(request: Omit<ConversationJob, 'id' | 'version'>, source: string): typeof request {
+  const [target, account] = request.profiles;
+  return { ...request, action: 'transfer', account, target, session: { ...request.session, accountId: account.id, transcript: source } };
+}
+
+for (const action of ['transfer', 'resume'] as const) for (const stage of ['file', 'directory'] as const)
+test(`cancelling a prepared ${action} journal during ${stage} sync never starts ${action === 'transfer' ? 'the worker request' : 'the publication'}`, async t => {
+  const invoked: string[] = [];
   const { c, session, path, source, request } = savedConversation(t, async (...args) => {
-    invoked++;
+    invoked.push(args[1].argv[0]);
     return runConversationNative(...args);
   });
   const jobs = c.sessions.jobs, original = readFileSync(path), pending = holdJournal(t, 'prepared', stage);
-  const failed = assert.rejects(jobs.run(request, () => {}), /취소/);
+  const failed = assert.rejects(jobs.run(action === 'transfer' ? transferRequest(request, source) : request, () => {}), /취소/);
   const ledger = await within(pending.waiting, 5000);
   try {
     assert.equal(jobs.has(session.id), true);
@@ -166,9 +289,9 @@ for (const stage of ['file', 'directory'] as const) test(`cancelling a prepared 
   } finally { pending.release(); }
   await failed;
   assert.equal(jobs.has(session.id), false);
-  assert.equal(invoked, 0);
+  assert.deepEqual(invoked.filter(name => action === 'transfer' || name !== 'identity'), []);
   assert.deepEqual(readFileSync(path), original);
-  if (stage === 'directory') assert.equal(JSON.parse(readFileSync(ledger, 'utf8')).owner, undefined);
+  if (action === 'transfer' && stage === 'directory') assert.equal(JSON.parse(readFileSync(ledger, 'utf8')).owner, undefined);
   else assert.equal(existsSync(ledger), false);
   await jobs.run(request, () => {});
   assert.deepEqual(readFileSync(path), readFileSync(source));
@@ -261,7 +384,7 @@ test(`a failed publication journal reports the ${failure} failure without starti
     return runConversationNative(binary, command, options);
   });
   const original = readFileSync(path), hold = holdJournal(t, 'publishing', 'file', failure === 'storage');
-  const failed = assert.rejects(explicitlyRepairAndRestart(c, request), failure === 'storage' ? /대화 저장 승인을 확인하지 못했습니다/ : /세션 실행이 변경됐습니다/);
+  const failed = assert.rejects(explicitlyRepairAndRestart(c, request), failure === 'storage' ? /대화 저장 승인을 확인하지 못했습니다.*\(.+\)/s : /세션 실행이 변경됐습니다/);
   await within(hold.waiting, 10000);
   if (failure === 'execution') (c.sessions as any).generations.set(request.session.id, 999);
   hold.release();
@@ -275,7 +398,7 @@ test(`a ${persistent ? 'persistent' : 'transient'} sync error during owner relea
   const { c, request, path, source } = savedConversation(t);
   const jobs = c.sessions.jobs, original = readFileSync(path);
   const hold = holdJournal(t, 'prepared:released', 'file', persistent ? 'persistent' : true);
-  const failed = assert.rejects(jobs.run(request, () => {
+  const failed = assert.rejects(jobs.run(transferRequest(request, source), () => {
     if ((jobs as any).active?.job.ledger) throw new Error('registration changed');
   }), /registration changed/);
   const ledger = await within(hold.waiting, 5000);
@@ -292,10 +415,10 @@ test(`a ${persistent ? 'persistent' : 'transient'} sync error during owner relea
 
 for (const variant of ['same', 'replacement', 'other queue'] as const)
 test(`retry after a persistent owner release failure requires the original journal and queue (${variant})`, async t => {
-  const { c, request, path } = savedConversation(t);
+  const { c, request, path, source } = savedConversation(t);
   const jobs = c.sessions.jobs, original = readFileSync(path);
   const hold = holdJournal(t, 'prepared:released', 'file', 'persistent');
-  const failed = assert.rejects(jobs.run(request, () => {
+  const failed = assert.rejects(jobs.run(transferRequest(request, source), () => {
     if ((jobs as any).active?.job.ledger) throw new Error('registration changed');
   }), /registration changed/);
   const ledger = await within(hold.waiting, 5000);
@@ -367,9 +490,9 @@ test(`a root replaced during ${phase} directory sync stays untouched until the s
 });
 
 test('a retired worker holds only its own job while a replacement reports failure', async t => {
-  const { c, session, request } = savedConversation(t), next = savedConversation(t);
+  const { c, session, source, request } = savedConversation(t), next = savedConversation(t);
   const jobs = c.sessions.jobs, hold = holdJournal(t, 'prepared', 'directory');
-  const first = assert.rejects(jobs.run(request, () => {}), /종료|중단/);
+  const first = assert.rejects(jobs.run(transferRequest(request, source), () => {}), /종료|중단/);
   const ledger = await within(hold.waiting, 5000);
   try {
     await (jobs as any).worker.terminate();
@@ -399,6 +522,23 @@ test('shutdown keeps the reservation until a prepared directory sync finishes af
   } finally { hold.release(); }
   await within((async () => { while (jobs.has(session.id)) await delay(10); })(), 5000);
   assert.equal(JSON.parse(readFileSync(ledger, 'utf8')).owner, undefined);
+});
+
+for (const content of ['none', 'new', 'refused'] as const)
+test(`merging a shared folder with ${content} content records only an actual change`, async t => {
+  const { a, b, c, request } = savedConversation(t), phases = journalWrites(t), [target, from] = request.profiles, folder = 'agents';
+  mkdirSync(join(b.directory, folder));
+  if (content !== 'none') writeFileSync(join(b.directory, folder, 'note.md'), 'from b');
+  mkdirSync(join(a.directory, folder));
+  if (content === 'refused') writeFileSync(join(a.directory, folder, 'note.md'), 'from a');
+  const merging = c.sessions.jobs.run({ ...request, action: 'workspace', account: from, target, folder,
+    session: { ...request.session, accountId: b.id, nativeId: null, transcript: null, codexBinding: undefined } }, () => {});
+  if (content === 'refused') await assert.rejects(merging, /공통 작업 파일의 내용이 다릅니다/);
+  else await merging;
+  assert.deepEqual(phases, content === 'new' ? ['publishing', 'complete'] : []);
+  assert.equal(existsSync(join(b.directory, folder, 'note.md')), content === 'refused');
+  if (content !== 'none') assert.equal(readFileSync(join(a.directory, folder, 'note.md'), 'utf8'), content === 'new' ? 'from b' : 'from a');
+  assert.doesNotThrow(() => assertConversationJobs(a.directory));
 });
 
 test('overlapping transcripts get independent worker approvals with a single durable publishing transition', async t => {
@@ -431,9 +571,22 @@ test('overlapping transcripts get independent worker approvals with a single dur
   assert.deepEqual(readdirSync(journal), []);
 });
 
+test('an approved recovery keeps only the interrupted conversation blocked after the folder is restored', t => {
+  const { a, path, source, id, request } = savedConversation(t);
+  const receipt = prepareFilePublication(a.directory, path, readFileSync(source), readFileSnapshot(a.directory, path)!, [], request.entry).publish()!;
+  invalidatePublication(a.directory, receipt, request.entry);
+  writeConversationRecord({ version: 1, id: randomUUID(), provider: 'codex', nativeId: id, root: request.account.root, phase: 'conflict', transactions: [{ id: basename(receipt, '.json'), destination: relative(a.directory, path) }] });
+  const saved = `${a.directory}-saved`; renameSync(a.directory, saved); cpSync(saved, a.directory, { recursive: true, verbatimSymlinks: true });
+  assert.throws(() => conversationRecords(a.directory, request.entry), /보존 기록을 읽을 수 없습니다/);
+  rebindConversationRecords(a.directory, request.entry);
+  assert.equal(conversationRecords(a.directory, request.entry).length, 1);
+  assertConversationJobs(a.directory, randomUUID());
+  assert.throws(() => assertConversationJobs(a.directory, id), /이전 준비 작업을 완료하지 못했습니다/);
+});
+
 test('cancelling the initial identity read releases its journal after native completion and permits retry in the same app', async t => {
   const controlled = gate('identity'), { c, request, session, a, path, source } = savedConversation(t, controlled.native);
-  const pending = c.sessions.jobs.run(request, () => {}); void pending.catch(() => {});
+  const pending = c.sessions.jobs.run(transferRequest(request, source), () => {}); void pending.catch(() => {});
   try {
     await within(controlled.waiting, 10000);
     c.sessions.jobs.cancel(session.id);
@@ -476,6 +629,26 @@ test('explicit resume uses other profiles as read-only sources and preserves the
   assert.deepEqual(readFileSync(source), original);
   assert.deepEqual(readFileSync(path), previous);
   assert.equal(existsSync(join(b.directory, '.swapdesk-conversation-payloads')), false);
+});
+
+test('resume stops while an account that may hold the newer Codex history cannot be read', async t => {
+  const { c, a, b, path, source, session } = savedConversation(t), away = b.directory + '-away';
+  b.name = 'Newer account'; const older = readFileSync(path), newer = readFileSync(source);
+  assert.notDeepEqual(newer, older); await c.invoke({ type: 'cli.refresh' });
+  renameSync(b.directory, away);
+  await assert.rejects(c.sessions.restart(session.id), /Newer account 계정의 대화 폴더/);
+  assert.equal(c.sessions.terminals.size, 0); assert.match(session.error!, /Newer account/);
+  assert.deepEqual(readFileSync(join(away, 'sessions', basename(source))), newer);
+  renameSync(away, b.directory);
+  await c.sessions.restart(session.id);
+  assert.ok(c.sessions.terminals.has(session.id));
+  assert.deepEqual(readFileSync(session.transcript!).subarray(0, newer.length), newer);
+  await c.sessions.stop(session.id);
+
+  // Once its folders are in the common workspace, a missing profile holds nothing else to compare.
+  await c.workspace.prepare(b); renameSync(b.directory, away);
+  await c.sessions.restart(session.id);
+  assert.ok(c.sessions.terminals.has(session.id)); assert.equal(session.accountId, a.id);
 });
 
 test('native handoff uses the pinned file as stdin and refuses success after a partial read', async t => {
@@ -525,8 +698,12 @@ test('a confirmed switch recovery repairs a failed preparation before preflight 
   await c.sessions.restart(session.id);
   await within((async () => { while (session.state !== 'idle' || !(c.sessions as any).activities.get(session.id)?.safe) { await c.sessions.poll(); await delay(25); } })(), 10000);
   await c.workspace.prepare(b);
+  // A switch within the common workspace records its preparation only for a change, such as a Goal from a third account.
+  const other = account(c.home, { provider: 'codex' });
+  c.store.state.accounts.push(other); c.providers.verify(other); addGoal(other.directory, id);
+  mkdirSync(join(other.directory, 'sessions')); writeFileSync(join(other.directory, 'sessions', basename(session.transcript!)), readFileSync(session.transcript!));
   const preview = await c.sessions.switchPreview(b, [session.id]);
-  const hold = holdJournal(t, 'prepared', 'directory', true);
+  const hold = holdJournal(t, 'publishing', 'directory', true);
   const pending = c.sessions.switchExecute(preview.id, preview.revision);
   const ledger = await within(hold.waiting, 10000);
   hold.release();
@@ -1076,7 +1253,7 @@ test('shutdown bounds a nonresponsive worker while preserving its prepared job',
     });
   `);
   const jobs = new ConversationJobs(join(bundle, 'launcher.cjs'));
-  const before = readFileSync(path), original = readFileSync(source), running = jobs.run({ ...request, entry: join(bundle, 'launcher.cjs') }, () => {}), failed = assert.rejects(running, /종료|취소/);
+  const before = readFileSync(path), original = readFileSync(source), running = jobs.run({ ...transferRequest(request, source), entry: join(bundle, 'launcher.cjs') }, () => {}), failed = assert.rejects(running, /종료|취소/);
   await within((async () => { while (!existsSync(join(bundle, 'received'))) await delay(10); })(), 2000);
   await assert.rejects(jobs.close(performance.now() + 150), /종료/); await failed;
   await within((async () => { while (jobs.has(request.session.id)) await delay(10); })(), 2000);

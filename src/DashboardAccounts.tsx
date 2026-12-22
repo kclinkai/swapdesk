@@ -1,9 +1,9 @@
-import { cachedCollator, formatCompactResetTime, formatFullDateTime, formatShortDateTime, t, displayMessage, useLocale } from './i18n';
+import { cachedCollator, formatCompactResetTime, formatFullDateTime, t, displayMessage, useLocale } from './i18n';
 import { memo, useDeferredValue, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import type { Account, AppState, Snapshot, TerminalIntegrationStatus, UsageWindow } from '../shared/types';
 import { Icon, ProviderMark } from './icons';
 import { dashboardGroups, defaultFilters, recentAccountWork, terminalAccountSelection } from './dashboard-model';
-import { accountQuotas, quotaLevel, quotaReading, startSummary, useNow, type QuotaDisplayStatus } from './AccountUsage';
+import { accountEmail, accountQuotas, pastUsage, quotaLevel, quotaReading, startSummary, useNow, type QuotaDisplayStatus } from './AccountUsage';
 import { useAccountChoiceFocus } from './LaunchAccounts';
 import { useAccountPages } from './AccountPages';
 import { accountLabels } from '../shared/account-label';
@@ -11,7 +11,7 @@ import { sessionLabel } from './session-label';
 import { resetCredits } from '../shared/reset-credits';
 import { scheduleEnableReason } from '../shared/schedule-change';
 import { workStartReason } from '../shared/work-availability';
-import { displayUsageWindows, usageRetryAt, type UsageDisplayContext } from '../shared/usage-status';
+import { visibleUsageWindows } from '../shared/usage-status';
 import { quotaWindow } from '../shared/usage-windows';
 import { ServiceFilter } from './ServiceFilter';
 
@@ -170,14 +170,14 @@ export function Quota({ window: w, now, absent = t("조회 필요"), absentTitle
 export function sortGroupsByShort(
   groups: { key: string; accounts: Account[] }[],
   sort: 'short' | 'short-most',
-  context: UsageDisplayContext,
+  now: number,
 ) {
   const shortNameOrder = cachedCollator({ numeric: true });
   const shortRanks = new Map<string, number>();
   const ranked = groups.map(group => {
     let groupRank = Infinity;
     for (const account of group.accounts) {
-      const short = quotaWindow(account.provider, displayUsageWindows(account, context), 'short');
+      const short = quotaWindow(account.provider, visibleUsageWindows(account, now), 'short');
       if (!short) continue;
       const remaining = Math.max(0, Math.min(100, 100 - short.usedPercent));
       const rank = sort === 'short' ? remaining : -remaining;
@@ -211,12 +211,12 @@ const fields: { key: 'auth' | 'automation' | 'usage' | 'sort'; label: string; na
   { key: 'sort', label: '정렬', name: '계정 정렬', options: sortLabels },
 ];
 
-export const DashboardAccounts = memo(function DashboardAccounts({ overview, readyOnly: readyOnlyProp, onReadyOnlyChange, pageActive, accounts, active, select, now: explicitNow, busy, claudeUsageEnabled, details, toggle, login, launch, resume, sessions, cli, busyAccount, managedReason, terminalIntegration }: {
+export const DashboardAccounts = memo(function DashboardAccounts({ overview, readyOnly: readyOnlyProp, onReadyOnlyChange, pageActive, accounts, active, select, now: explicitNow, busy, details, toggle, login, launch, resume, sessions, cli, busyAccount, managedReason, terminalIntegration }: {
   overview?: (readyOnly: boolean, toggleReady: () => void) => React.ReactNode;
   readyOnly?: boolean;
   onReadyOnlyChange?: (value: boolean) => void;
   pageActive?: boolean;
-  accounts: Account[]; managedReason?: string; cli?: Snapshot['cli']; busyAccount?: (id: string) => boolean; now?: number; busy: boolean; claudeUsageEnabled: boolean;
+  accounts: Account[]; managedReason?: string; cli?: Snapshot['cli']; busyAccount?: (id: string) => boolean; now?: number; busy: boolean;
   active: AppState['active']; select: (account: Account) => void; terminalIntegration?: TerminalIntegrationStatus;
   details: (id: string, focusSection?: 'usage' | 'schedule') => void; toggle: (a: Account) => void; login: (a: Account) => void; launch: (a: Account) => void; resume: (a: Account, sessionId: string) => void; sessions: import('../shared/types').ManagedSession[];
 }) {
@@ -244,14 +244,13 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
     () => deferredQuery === filters.query ? filters : { ...filters, query: deferredQuery },
     [filters, deferredQuery],
   );
-  const context = { now, claudeUsageEnabled };
   const sorted = useMemo(() => {
     const baseFilters = effectiveFilters.sort === 'short' || effectiveFilters.sort === 'short-most' ? { ...effectiveFilters, sort: 'name' } : effectiveFilters;
-    const base = dashboardGroups(accounts, baseFilters, { now, claudeUsageEnabled, cli, managedUnavailable: !!managedReason });
+    const base = dashboardGroups(accounts, baseFilters, { now, cli, managedUnavailable: !!managedReason });
     return effectiveFilters.sort === 'short' || effectiveFilters.sort === 'short-most'
-      ? sortGroupsByShort(base, effectiveFilters.sort, { now, claudeUsageEnabled })
+      ? sortGroupsByShort(base, effectiveFilters.sort, now)
       : base;
-  }, [accounts, effectiveFilters, now, claudeUsageEnabled, cli, managedReason]);
+  }, [accounts, effectiveFilters, now, cli, managedReason]);
   const { groups, count, pager, scroll } = useAccountPages(sorted, effectiveFilters);
   // Use the full filter result so the columns stay aligned across pages.
   const showFable = sorted.some(group => group.accounts.some(a => a.provider === 'claude'));
@@ -317,7 +316,7 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
   useLayoutEffect(() => {
     if (scroll.current?.contains(document.activeElement)) revealFocus.current?.();
   }, [sorted]);
-  const rememberSwitch = useScheduleSwitch(() => summary.current, [groups, busy, busyAccount, managedReason, claudeUsageEnabled]);
+  const rememberSwitch = useScheduleSwitch(() => summary.current, [groups, busy, busyAccount, managedReason]);
   const choiceRow = useRef<string | null>(null);
   const rememberChoice = useAccountChoiceFocus(() => document.getElementById(`table-account-${choiceRow.current}`) ?? summary.current);
   const applied = fields.filter(({ key }) => filters[key] !== defaultFilters[key]);
@@ -384,10 +383,9 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
       const reason = managedReason || displayMessage(workStartReason(a, cli));
       const connected = !reason, rowBusy = busy || !!busyAccount?.(a.id);
       const selection = terminalAccountSelection(a, active, terminalIntegration), selected = selection === 'selected';
-      const { short, weekly, fable, absent, fableAbsent, status: quotaStatus } = accountQuotas(a, context);
-      const paused = a.provider === 'claude' && a.schedule.enabled && !claudeUsageEnabled;
-      const start = startSummary(a.schedule, paused, now);
-      const disabledReason = managedReason || displayMessage(scheduleEnableReason(a, claudeUsageEnabled));
+      const { short, weekly, fable, absent, fableOffered, status: quotaStatus } = accountQuotas(a, now);
+      const start = startSummary(a, now);
+      const disabledReason = managedReason || displayMessage(scheduleEnableReason(a));
       const startDescription = [start && `auto-state-${a.id}`, !a.schedule.enabled && disabledReason && `auto-reason-${a.id}`].filter(Boolean).join(' ');
       const exhausted = !!weekly && weekly.usedPercent >= 100;
       const choiceFocus = {
@@ -400,12 +398,11 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
       const resumeControl = recent && <button key={recent.id} className="button small" disabled={!!managedReason} title={managedReason || `${recent.name} · ${sessionLabel(recent)} · ${recent.cwd} · #${recent.id}`} onClick={() => resume(a, recent.id)}>{t("이어가기")}</button>;
       const recentRunning = !!recent && recent.state !== 'stopped' && recent.state !== 'error';
       const autoAction = <button key={String(a.schedule.enabled)} onKeyDown={preventScheduleRepeat} className="toggle" role="switch" aria-label={t("{0} 자동 개시", [identity])} aria-checked={a.schedule.enabled} aria-describedby={startDescription || undefined} disabled={rowBusy || !!managedReason || (!a.schedule.enabled && !!disabledReason)} title={a.schedule.enabled ? t("자동 개시 끄기") : disabledReason || t("리셋 후 자동 개시 켜기")} onClick={event => { if (event.detail <= 1) toggle(a); }}><span/></button>;
-        const retry = usageRetryAt(a.usage, now);
-        const absentTitle = a.provider === 'claude' && !claudeUsageEnabled ? undefined
-          : displayMessage(a.usage.error ?? a.authError) || (retry ? t("{0} 이후 다시 조회하세요.", [formatShortDateTime(retry)]) : undefined);
+        const email = accountEmail(a, accounts);
+        const absentTitle = [displayMessage(a.usage.error ?? a.authError), pastUsage(a, now)].filter(Boolean).join(' ') || undefined;
         return <tr role="row" key={a.id} aria-label={identity} className={[exhausted && 'weekly-exhausted', selected && 'cli-selected'].filter(Boolean).join(' ')} aria-description={[exhausted && t("{0} 사용량 소진", [displayMessage(weekly.label)]), selected && t("새 CLI에 적용할 계정")].filter(Boolean).join(' ') || undefined}>
-        <th scope="row" role="rowheader" className="table-account-cell" {...choiceFocus}><button id={`table-account-${a.id}`} className="table-account" title={t("{0} 상세 정보", [label])} onClick={() => details(a.id)} aria-label={t("{0} 설정", [identity])}><ProviderMark decorative provider={a.provider}/><span className="table-identity"><strong title={a.name}>{a.name}</strong><span className="table-email" title={a.email ?? undefined}>{a.email ?? '—'}</span>{label !== a.name && <span className="profile-folder">{a.directory.split('/').filter(Boolean).at(-1)}</span>}{a.auth === 'signed-out' && <span className="table-login-needed">{t("로그인 필요")}</span>}</span></button></th>
-        <td role="cell" className="table-work" {...choiceFocus}>{a.auth === 'connected' ? <div className="login-actions">{recentRunning ? <>{resumeControl}{workControl}</> : <>{workControl}{resumeControl}</>}</div> : <button className="button small" disabled={rowBusy || !!managedReason} title={managedReason ?? (!a.owned ? t("기본 계정의 로그인은 원래 CLI에서 갱신한 뒤 계정을 새로고침하세요.") : undefined)} onClick={() => login(a)}>{a.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}</button>}</td>
+        <th scope="row" role="rowheader" className="table-account-cell" {...choiceFocus}><button id={`table-account-${a.id}`} className="table-account" title={t("{0} 상세 정보", [label])} onClick={() => details(a.id)} aria-label={t("{0} 설정", [identity])}><ProviderMark decorative provider={a.provider}/><span className="table-identity"><strong title={a.name}>{a.name}</strong><span className="table-email" title={email ?? undefined}>{email ?? '—'}</span>{label !== a.name && <span className="profile-folder">{a.directory.split('/').filter(Boolean).at(-1)}</span>}{a.auth === 'signed-out' && <span className="table-login-needed">{t("로그인 필요")}</span>}</span></button></th>
+        <td role="cell" className="table-work" {...choiceFocus}>{a.auth === 'connected' ? <div className="login-actions">{recentRunning ? <>{resumeControl}{workControl}</> : <>{workControl}{resumeControl}</>}</div> : <button className="button small" disabled={rowBusy || !!managedReason} title={managedReason ?? (!a.owned ? t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.") : undefined)} onClick={() => login(a)}>{a.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}</button>}</td>
         <td role="cell" className="table-cli" {...choiceFocus} data-label={t("새 CLI 기본 계정")}><button className={`cli-select ${selected ? 'is-selected' : ''}`} aria-label={t("{0} CLI 계정 선택", [identity])} aria-pressed={selected} disabled={!connected} aria-disabled={rowBusy || undefined} aria-busy={rowBusy} title={!connected ? reason : selection !== 'unselected' ? t("이 계정을 선택하면 설치된 터미널 연동이 다시 켜집니다. 실행 중인 CLI의 계정은 바뀌지 않습니다.") : t("터미널 연동에 사용할 계정 선택")} onKeyDown={e => { if (e.repeat && e.key === 'Enter') e.preventDefault(); }}
             onClick={rowBusy ? undefined : () => select(a)}>{rowBusy ? <Icon name="refresh"/> : selected && <Icon name="check"/>}{selected ? t("선택됨") : selection === 'inactive' ? t("미적용") : selection === 'saved' ? t("저장된 선택") : t("선택")}</button></td>
         <CreditCell provider={a.provider} balance={resetCredits(a, now)} pending={!!a.pendingRedemption}/>
@@ -413,15 +410,15 @@ export const DashboardAccounts = memo(function DashboardAccounts({ overview, rea
           {!a.schedule.enabled && disabledReason ? <BlockedActionHint id={`auto-reason-${a.id}`} label={t("자동 개시")} reason={disabledReason}>{autoAction}</BlockedActionHint> : autoAction}
           {start && (start.warning ? <button type="button" className="start-summary" aria-haspopup="dialog" id={`auto-state-${a.id}`}
             aria-label={`${start.label} · ${t("{0} 자동 개시 설정", [identity])}`}
-            title={paused ? t("Claude 사용량 조회를 먼저 켜세요.") : displayMessage(a.schedule.error) || start.text || start.label}
+            title={start.hint || displayMessage(a.schedule.error) || start.text || start.label}
             onClick={() => details(a.id, 'schedule')}>{start.label}<Icon name="chevron"/></button>
             : <span className="start-summary" id={`auto-state-${a.id}`}>{start.label}</span>)}
         </td>
-        <td role="cell" className="table-short" data-label={t("5시간")}><Quota window={short} now={now} absent={absent} absentTitle={absentTitle} status={quotaStatus} onInspect={() => details(a.id, 'usage')} expectedLabel={t("5시간")}/></td>
-        <td role="cell" className="table-weekly" data-label={t("주간")}><Quota window={weekly} now={now} absent={absent} absentTitle={absentTitle} status={quotaStatus} onInspect={() => details(a.id, 'usage')} expectedLabel={t("주간")}/></td>
-        {showFable && <td role="cell" className="table-fable" data-label="Fable"><Quota window={fable} now={now} absent={fableAbsent} absentTitle={fableAbsent === absent ? absentTitle : undefined} status={fableAbsent === absent ? quotaStatus : 'unknown'} onInspect={fableAbsent === absent ? () => details(a.id, 'usage') : undefined} expectedLabel="Fable"/></td>}
+        <td role="cell" className="table-short" data-label={t("5시간")}><Quota window={short} now={now} absent={absent.short} absentTitle={absentTitle} status={quotaStatus} onInspect={() => details(a.id, 'usage')} expectedLabel={t("5시간")}/></td>
+        <td role="cell" className="table-weekly" data-label={t("주간")}><Quota window={weekly} now={now} absent={absent.weekly} absentTitle={absentTitle} status={quotaStatus} onInspect={() => details(a.id, 'usage')} expectedLabel={t("주간")}/></td>
+        {showFable && <td role="cell" className="table-fable" data-label="Fable"><Quota window={fable} now={now} absent={absent.fable} absentTitle={fableOffered ? absentTitle : undefined} status={fableOffered ? quotaStatus : 'unknown'} onInspect={fableOffered ? () => details(a.id, 'usage') : undefined} expectedLabel="Fable"/></td>}
       </tr>;
     })}</tbody>)}</table></div></div> : <div className="quiet-empty"><Icon name="search"/><p>{t("조건에 맞는 계정이 없습니다.")}</p><button className="button small" onClick={() => { resetFilters(); search.current?.focus(); }}>{t("전체 계정 보기")}</button></div>}
-    <p className="table-caption">{t("계정을 선택하면 설치된 터미널 연동이 다시 켜지고 새 CLI에 적용됩니다. 실행 중인 CLI의 계정은 바뀌지 않습니다.")}</p>
+    {!managedReason && <p className="table-caption">{t("계정을 선택하면 설치된 터미널 연동이 다시 켜지고 새 CLI에 적용됩니다. 실행 중인 CLI의 계정은 바뀌지 않습니다.")}</p>}
   </section></>;
 });

@@ -6,7 +6,6 @@ import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { Controller } from '../electron/controller';
 import { ProviderReadUnavailableError } from '../electron/providers';
-import { UsageRateLimitedError } from '../electron/usage-rate-limit';
 import { StatePublicationError, type StateFileWriter } from '../electron/state-file';
 import { StateValidationError } from '../shared/operation-error';
 import { blankUsage } from '../electron/domain';
@@ -28,7 +27,7 @@ test('bulk refresh preserves account order and bounded reads without rewriting u
     return { id: randomUUID(), kind: 'work', accountId: a.id, provider: a.provider, name: 'Workspace ' + i,
       cwd: a.directory, nativeId: null, transcript: null, state: 'stopped', startedAt: Date.now() - i };
   });
-  c.store.commit({ accounts, sessions, settings: { ...c.store.state.settings, claudeUsageEnabled: true } });
+  c.store.commit({ accounts, sessions });
   accounts.forEach(c.profileRoots.accessBatch(accounts));
   const active = { total: 0, claude: 0, codex: 0 };
   let stamp = Date.now(), tick = false;
@@ -43,7 +42,7 @@ test('bulk refresh preserves account order and bounded reads without rewriting u
     active.total--; active[a.provider]--;
     return { connected: true, subscription: true, email: a.email, identity: a.identity, plan: a.plan };
   };
-  const usage = (a: Account): Usage => ({ ...blankUsage(), source: a.provider === 'claude' ? 'claude-oauth' : 'codex', updatedAt: stamp });
+  const usage = (a: Account): Usage => ({ ...blankUsage(), source: a.provider === 'claude' ? 'claude' : 'codex', updatedAt: stamp });
   c.providers.readAccount = async a => ({ identity: await identity(a), usage: usage(a) });
   c.providers.identity = identity;
   c.providers.usage = async a => usage(a);
@@ -81,10 +80,10 @@ function pendingBatch(t: TestContext) {
   t.after(() => c.shutdown());
   const home = temporary(t), c = new Controller(home, join(home, '.swapdesk'), host, () => {});
   const accounts = (['codex', 'codex', 'claude', 'codex'] as const).map((provider, i) => account(home, { provider, identity: 'id-' + i }));
-  c.store.commit({ accounts, settings: { ...c.store.state.settings, claudeUsageEnabled: true } });
+  c.store.commit({ accounts });
   const identity = (a: Account) => ({ connected: true, subscription: true, email: a.email, identity: a.identity, plan: a.plan });
   const stamp = Date.now();
-  const usage = (a: Account): Usage => ({ ...blankUsage(), updatedAt: stamp, source: a.provider === 'claude' ? 'claude-oauth' : 'codex' });
+  const usage = (a: Account): Usage => ({ ...blankUsage(), updatedAt: stamp, source: a.provider === 'claude' ? 'claude' : 'codex' });
   const reads: string[] = [];
   c.providers.readAccount = async a => { reads.push(a.id); return { identity: identity(a), usage: usage(a) }; };
   c.providers.identity = async a => { reads.push(a.id); return identity(a); };
@@ -112,12 +111,12 @@ test('a shared refresh round reports individual reads already running or started
   assert.deepEqual(c.snapshot().refreshingAccountIds, []);
 });
 
-test('before publication, recheck profiles, fresh settings and a queued login without losing concurrent edits', async t => {
+test('before publication, recheck profiles and a queued login without losing concurrent edits', async t => {
   const { c, accounts, stamp, reads, samples } = pendingBatch(t);
-  const [first, replaced, paused, queued] = accounts;
+  const [first, replaced, other, queued] = accounts;
   const running = c.refreshAll();
   await turn();
-  assert.deepEqual(reads, [first.id, replaced.id, paused.id]);
+  assert.deepEqual(reads, [first.id, replaced.id, other.id]);
   assert.ok(accounts.every(a => a.usage.updatedAt === null));
   assert.deepEqual(samples, []);
   const same = c.refresh(first, true);
@@ -125,19 +124,18 @@ test('before publication, recheck profiles, fresh settings and a queued login wi
   mkdirSync(replaced.directory);
   const login: ManagedSession = { id: randomUUID(), kind: 'login', accountId: queued.id, provider: queued.provider,
     name: 'Login', cwd: queued.directory, nativeId: null, transcript: null, state: 'stopped', startedAt: stamp, loginState: 'waiting' };
-  c.store.commit({ sessions: [login], settings: { ...c.store.state.settings, claudeUsageEnabled: false } });
+  c.store.commit({ sessions: [login] });
   c.store.commitAccount(queued, { ...queued, name: 'Edited' });
   const result = await running;
   await same;
   assert.deepEqual(result.results.map(r => r.status), ['success', 'error', 'success', 'skipped']);
   assert.deepEqual(result.results.map(r => r.reason), [undefined, undefined, undefined, 'login']);
-  assert.deepEqual(samples, [first.id]);
+  assert.deepEqual(samples, [first.id, other.id]);
   assert.equal(reads.length, 3);
   const saved = readStoredState(c.dataDirectory);
-  assert.deepEqual(saved.accounts.map(a => a.usage.updatedAt), [stamp, null, null, null]);
+  assert.deepEqual(saved.accounts.map(a => a.usage.updatedAt), [stamp, null, stamp, null]);
   assert.equal(saved.accounts[3].name, 'Edited');
   assert.equal(saved.sessions[0].id, login.id);
-  assert.equal(saved.settings.claudeUsageEnabled, false);
 });
 
 for (const failure of ['invalid', 'not-published', 'published-verified'] as const) test(`bulk refresh isolates invalid data and respects storage outcomes (${failure})`, async t => {
@@ -302,22 +300,21 @@ test('uncertain publication stops new reads after repeated outages complete', as
   assert.ok(readStoredState(c.dataDirectory).accounts.every(a => a.usage.updatedAt === null));
 });
 
-test('verified cooldowns persist immediately even when shutdown cancels a concurrent batch of transient failures', async t => {
-  const { c, accounts, stamp } = pendingBatch(t);
-  const [offline, stale, limited] = accounts;
+test('a definite failure persists immediately even when shutdown cancels a concurrent batch of transient failures', async t => {
+  const { c, accounts } = pendingBatch(t);
+  const [offline, stale, outdated] = accounts;
   const failure = new ProviderReadUnavailableError('Temporary outage', true);
   const read = c.providers.readAccount;
   c.providers.readAccount = async a => {
     if (a === offline) throw failure;
     return { identity: (await read(a)).identity, usageError: failure };
   };
-  c.providers.usage = async () => { throw new UsageRateLimitedError(stamp + 60_000, 2); };
+  c.providers.usage = async () => { throw new ProviderReadUnavailableError('Claude Code needs an update'); };
   const samples = t.mock.method(c.analytics, 'sample');
   const running = c.refreshAll();
   await turn();
   const saved = readStoredState(c.dataDirectory).accounts;
-  assert.equal(saved[2].usage.retryAt, stamp + 60_000);
-  assert.equal(saved[2].usage.rateLimitCount, 2);
+  assert.equal(saved[2].usage.error, 'Claude Code needs an update');
   assert.equal(saved[0].authError, undefined);
   assert.equal(saved[1].usage.error, undefined);
   const closing = c.shutdown();
@@ -325,19 +322,7 @@ test('verified cooldowns persist immediately even when shutdown cancels a concur
   await closing;
   assert.equal(stale.usage.error, undefined);
   assert.equal(offline.authError, undefined);
-  assert.deepEqual(samples.mock.calls.map(call => [call.arguments[0].id, call.arguments[1]]), [[limited.id, 'failed']]);
-});
-
-test('pausing usage while a transient failure waits for publication suppresses both the error and the failed sample', async t => {
-  const { c, accounts: [, , paused] } = pendingBatch(t);
-  c.providers.usage = async () => { throw new ProviderReadUnavailableError('Temporary outage', true); };
-  const samples = t.mock.method(c.analytics, 'sample');
-  const all = c.refreshAll();
-  await turn();
-  c.store.commit({ settings: { ...c.store.state.settings, claudeUsageEnabled: false } });
-  assert.ok((await all).results.every(r => r.status === 'success'));
-  assert.equal(paused.usage.error, undefined);
-  assert.ok(samples.mock.calls.every(call => call.arguments[0] !== paused));
+  assert.deepEqual(samples.mock.calls.map(call => [call.arguments[0].id, call.arguments[1]]), [[outdated.id, 'failed']]);
 });
 
 test('a slow bulk write allows nearby reads to join, flushing on a full group or the deadline', async t => {

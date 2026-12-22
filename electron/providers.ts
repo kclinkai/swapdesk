@@ -1,22 +1,18 @@
-import packageInfo from '../package.json' with { type: 'json' };
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import type { Account, Settings, Usage } from '../shared/types';
+import type { Account, Organization, Settings, Usage } from '../shared/types';
 import * as z from 'zod';
-import { accountEnv, cliCandidates, findCli, isManagedLauncher, run, ChildScope, CliRunError, usesDefaultClaudeProfile } from './runtime';
+import { accountEnv, claudeKeychainService, cliCandidates, findCli, isManagedLauncher, run, ChildScope, CliRunError, usesDefaultClaudeProfile } from './runtime';
 import { keychainMetadataStamp } from './native-volume';
-import { CodexRpc, CodexTransportError, CodexRequestError } from './rpc';
-import { identityCompatible, normalizeClaudeUsage, normalizeCodexUsage, sameResetEmail } from './domain';
-import { rateLimitedUsage, usageCooldown, type UsageRateLimitedError } from './usage-rate-limit';
-import { initializeClaudeAuth, readClaudeCredential, ClaudeCredentialReadError } from './claude-auth';
+import { CodexRpc, CodexTransportError, CodexUnreachableError, CodexRequestError } from './rpc';
+import { identityCompatible, normalizeClaudeUsage, normalizeCodexUsage, organizationChanged, sameResetEmail } from './domain';
 import { missingResetOwner, pendingResetFolderMismatch, unconfirmedResetMessage } from '../shared/reset-credits';
-import { OperationError } from '../shared/operation-error';
+import { OperationError, serverUnreachable } from '../shared/operation-error';
 import type { ProfileGuard } from './profile-roots';
 import type { CliCapability } from './cli-capabilities';
 
-declare const __SWAPDESK_VERSION__: string | undefined;
-const APP_VERSION = typeof __SWAPDESK_VERSION__ === 'string' ? __SWAPDESK_VERSION__ : packageInfo.version;
 const CREDENTIAL_STAMP_MAX_BYTES = 256 * 1024;
 const EXECUTION_IDENTITY_CACHE_TTL_MS = 30_000;
 const EXECUTION_IDENTITY_CACHE_MAX_ENTRIES = 64;
@@ -105,11 +101,12 @@ function stampCredentialFile(
   }
 }
 
-export function claudeKeychainService(account: Pick<Account, 'provider' | 'directory'>): string {
-  const suffix = usesDefaultClaudeProfile(account)
-    ? ''
-    : `-${createHash('sha256').update(resolve(account.directory).normalize('NFC')).digest('hex').slice(0, 8)}`;
-  return `Claude Code-credentials${suffix}`;
+/** Tells whether the stored Claude login changed. The login file stays closed: only file details and Keychain attributes are read. */
+function claudeLoginStamp(account: Pick<Account, 'provider' | 'directory'>, readKeychain: (service: string) => string | null) {
+  const file = lstatSync(join(account.directory, '.credentials.json'), { bigint: true, throwIfNoEntry: false });
+  if (file && (!file.isFile() || file.nlink !== 1n)) return null;
+  const keychain = process.platform === 'darwin' ? readKeychain(claudeKeychainService(account)) : 'missing';
+  return keychain && `${file ? `${file.dev}:${file.ino}:${file.size}:${file.mtimeNs}:${file.ctimeNs}` : 'missing'}|${keychain}`;
 }
 
 export function accountCredentialStamp(
@@ -118,22 +115,11 @@ export function accountCredentialStamp(
 ): string | null {
   const dirStat = lstatSync(account.directory, { bigint: true, throwIfNoEntry: false });
   if (!dirStat || !dirStat.isDirectory() || dirStat.isSymbolicLink()) return null;
-  const fixtureResponseFile = account.provider === 'claude' ? '.fixture-identity-response.json' : '.fixture-account-response.json';
-  for (const controlFile of ['.fixture-identity-sequence.json', '.fixture-identity-wait', fixtureResponseFile]) {
-    if (lstatSync(join(account.directory, controlFile), { throwIfNoEntry: false })) return null;
-  }
-  const fixtureAuth = stampCredentialFile(join(account.directory, '.fixture-auth.json'));
-  if (!fixtureAuth) return null;
   if (account.provider === 'claude') {
-    const creds = stampCredentialFile(join(account.directory, '.credentials.json'));
     const configDir = usesDefaultClaudeProfile(account) ? dirname(resolve(account.directory)) : account.directory;
-    const config = stampCredentialFile(join(configDir, '.claude.json'), { allowStatOnlyOverLimit: true });
-    if (!creds || !config) return null;
-    const keychain = process.platform === 'darwin' ? readKeychain(claudeKeychainService(account)) : 'missing';
-    if (keychain === null) return null;
-    const keychainPresent = keychain !== 'missing';
-    if (!creds.present && !fixtureAuth.present && !keychainPresent) return null;
-    return `claude|${dirStat.dev}:${dirStat.ino}|${creds.stamp}|${keychain}|${config.stamp}|${fixtureAuth.stamp}`;
+    const config = stampCredentialFile(join(configDir, '.claude.json'), { allowStatOnlyOverLimit: true }), login = config && claudeLoginStamp(account, readKeychain);
+    if (!login || login === 'missing|missing') return null;
+    return `claude|${dirStat.dev}:${dirStat.ino}|${login}|${config.stamp}`;
   }
   const auth = stampCredentialFile(join(account.directory, 'auth.json'));
   const configToml = stampCredentialFile(join(account.directory, 'config.toml'), {
@@ -141,13 +127,28 @@ export function accountCredentialStamp(
     rejectCodexKeyring: true,
   });
   if (!auth || !configToml) return null;
-  if (!auth.present && !fixtureAuth.present) return null;
-  return `codex|${dirStat.dev}:${dirStat.ino}|${auth.stamp}|${configToml.stamp}|${fixtureAuth.stamp}`;
+  if (!auth.present) return null;
+  return `codex|${dirStat.dev}:${dirStat.ino}|${auth.stamp}|${configToml.stamp}`;
 }
 
 const identityText = z.string().nullable().optional();
-const CLAUDE_USAGE_BYTES = 2 * 1024 * 1024;
-const claudeIdentity = z.object({ loggedIn: z.boolean(), authMethod: identityText, email: identityText, accountUuid: identityText, subscriptionType: identityText, configDirectory: identityText }).passthrough();
+const CLAUDE_OUTPUT_BYTES = 2 * 1024 * 1024;
+const claudeIsolation = ['--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '', '--safe-mode', '--settings', '{"disableAllHooks":true}'];
+const claudeMessage = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('assistant'), usage_report: z.object({ rate_limits: z.object({ limits: z.array(z.unknown()).nullable() }).passthrough().nullable() }).passthrough() }).passthrough(),
+  z.object({ type: z.literal('result'), subtype: z.string(), is_error: z.boolean() }).passthrough(),
+]);
+function claudeMessages(stdout: string) {
+  return stdout.split('\n').flatMap(line => {
+    try { const message = claudeMessage.safeParse(JSON.parse(line)); return message.success ? [message.data] : []; } catch { return []; }
+  });
+}
+/** Only the documented report counts. The text beside it can repeat older numbers when Claude could not get new ones. */
+function claudeReportedUsage(stdout: string) {
+  const limits = claudeMessages(stdout).flatMap(message => message.type === 'assistant' ? [message.usage_report.rate_limits?.limits] : []).at(-1);
+  return limits ? normalizeClaudeUsage(limits) : undefined;
+}
+const claudeIdentity = z.object({ loggedIn: z.boolean(), authMethod: identityText, email: identityText, accountUuid: identityText, orgId: identityText, orgName: identityText, subscriptionType: identityText, configDirectory: identityText }).passthrough();
 const codexIdentity = z.object({
   account: z.object({ type: z.string(), email: identityText, accountId: identityText, chatgptAccountId: identityText, planType: identityText }).passthrough().nullable().optional(),
   requiresOpenaiAuth: z.boolean().optional(), workspaceRouting: z.object({ chatgptAccountId: z.string() }).passthrough().nullable().optional(),
@@ -164,7 +165,7 @@ function readCodexIdentity(raw: unknown) {
     throw new OperationError('auth', '로그인 신원을 확인하지 못했습니다. 계정 정보를 다시 조회한 뒤 실행하세요.');
   return { identity: { connected: true, subscription, email: account.email ?? null, identity, plan: account.planType ?? account.type }, accountId };
 }
-export type ProviderIdentity = { connected: boolean; subscription: boolean; email: string | null; identity: string | null; plan: string | null };
+export type ProviderIdentity = { connected: boolean; subscription: boolean; email: string | null; identity: string | null; organization?: Organization; plan: string | null };
 export type ProviderAccountRead = { identity: ProviderIdentity; usage?: Usage; usageError?: unknown };
 
 export function loginMismatch(account: Account, current?: ProviderIdentity) {
@@ -173,11 +174,23 @@ export function loginMismatch(account: Account, current?: ProviderIdentity) {
   if (account.pendingRedemption && current?.email && current.identity === current.email &&
       account.email?.trim().toLowerCase() === current.email.trim().toLowerCase() && !identityCompatible(account, current))
     return new OperationError('auth', '로그인 응답에 기존 계정 ID가 없습니다. 이메일만으로는 확인할 수 없습니다. 기존 ID를 제공하는 CLI에서 원래 계정과 작업 공간으로 로그인한 뒤 ‘계정만 조회’를 누르세요.');
-  return new OperationError('auth', account.pendingRedemption
-    ? '로그인 계정이나 작업 공간이 이전 리셋 요청과 일치하지 않아 기존 연결을 유지했습니다. 원래 계정과 작업 공간으로 다시 로그인한 뒤 같은 요청 번호로 확인하세요.'
+  if (current && organizationChanged(account, current) && account.email?.trim().toLowerCase() === current.email?.trim().toLowerCase()) {
+    const [saved, other] = [account, current].map(({ organization }) => organization!.name ?? organization!.id);
+    return new OperationError('auth', `이메일은 같지만 등록한 조직(${saved})이 아니라 다른 조직(${other})으로 로그인했습니다. 등록한 조직으로 다시 로그인하세요. 다른 조직을 쓰려면 새 계정으로 등록하세요.`);
+  }
+  if (account.pendingRedemption) return new OperationError('auth', '로그인 계정이나 작업 공간이 이전 리셋 요청과 일치하지 않아 기존 연결을 유지했습니다. 원래 계정과 작업 공간으로 다시 로그인한 뒤 같은 요청 번호로 확인하세요.');
+  const saved = account.email?.trim(), other = current?.email?.trim();
+  if (saved && saved.toLowerCase() === other?.toLowerCase())
+    return new OperationError('auth', `이메일(${saved})은 같지만 계정 ID나 작업 공간이 등록한 계정과 다릅니다. 원래 작업 공간으로 다시 로그인하거나 새 계정으로 등록하세요.`);
+  if (saved && other) return new OperationError('auth', `등록한 계정(${saved})과 현재 로그인 계정(${other})이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.`);
+  if (saved) return new OperationError('auth', `등록한 계정(${saved})과 현재 로그인 계정이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.`);
+  return new OperationError('auth', other
+    ? `등록한 계정과 현재 로그인 계정(${other})이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.`
     : '등록한 계정과 현재 로그인 계정이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.');
 }
 export class CodexUsageConflict extends OperationError {}
+/** The provider confirmed that nobody is signed in. A failed check never raises this. */
+export class SignedOutError extends OperationError {}
 function assertResetBinding(account: Account, current: ProviderIdentity, workspace: string | null, reconnect = false) {
   if ((!account.identity?.trim() || (account.pendingRedemption && account.identity !== current.identity)) &&
       !sameResetEmail(account.email, current.email))
@@ -191,7 +204,7 @@ function assertResetBinding(account: Account, current: ProviderIdentity, workspa
 function assertExpectedIdentity(account: Account, current: ProviderIdentity, accountId?: string | null) {
   const missing = missingResetOwner(account);
   if (missing) throw new OperationError('auth', missing);
-  if (!current.connected) throw new OperationError('auth', '로그인이 필요합니다. 계정에서 다시 로그인한 뒤 실행하세요.');
+  if (!current.connected) throw new SignedOutError('auth', '로그인이 필요합니다. 계정에서 다시 로그인한 뒤 실행하세요.');
   if (!account.identity?.trim() || !current.identity?.trim()) throw new OperationError('auth', '로그인 신원을 확인하지 못했습니다. 계정 정보를 다시 조회한 뒤 실행하세요.');
   if (!current.subscription) throw new OperationError('auth', '구독 계정으로 로그인해야 작업을 실행할 수 있습니다.');
   if (account.pendingRedemption && accountId !== undefined) assertResetBinding(account, current, accountId);
@@ -202,13 +215,7 @@ function expectedAccount(account: Account): Account {
   return { ...account, usage: { ...account.usage, ...(account.usage.codexAccess ? { codexAccess: { ...account.usage.codexAccess } } : {}) } };
 }
 
-export type ClaudeUsageFetch = (url: string, options: { headers: Record<string, string>; signal: AbortSignal; redirect: 'error' }) => Promise<{ status: number; ok: boolean; headers: Pick<Headers, 'get'>; body: { cancel(): Promise<unknown>; getReader(): { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<unknown>; releaseLock(): void } } | null }>;
-let defaultUsageFetch: ClaudeUsageFetch | undefined;
-const lazyUsageFetch: ClaudeUsageFetch = async (url, options) => {
-  defaultUsageFetch ??= (await import('undici')).fetch;
-  return defaultUsageFetch(url, options);
-};
-export type ProviderOptions = { scope?: ChildScope; claudeAuthRenewal?: 'enabled' | 'disabled'; claudeCredentialReader?: typeof readClaudeCredential; usageFetch?: ClaudeUsageFetch; capabilityGuard?: (account: Account, capability?: CliCapability) => Promise<string | void>; binaryResolver?: (account: Account, capability: CliCapability) => string; binaryGuard?: (account: Account, binary: string, capability?: CliCapability) => void; keychainStamp?: (service: string) => string | null };
+export type ProviderOptions = { scope?: ChildScope; capabilityGuard?: (account: Account, capability?: CliCapability) => Promise<string | void>; binaryResolver?: (account: Account, capability: CliCapability) => string; binaryGuard?: (account: Account, binary: string, capability?: CliCapability) => void; keychainStamp?: (service: string) => string | null; loginRejected?: (account: Account, error: OperationError) => void };
 export class ProviderReadUnavailableError extends OperationError {
   constructor(message: string, retryable = false, cause?: unknown, code: OperationError['code'] = 'failed') { super(code, message, retryable); this.cause = cause; }
 }
@@ -218,11 +225,8 @@ export class ProviderSendNotStartedError extends ProviderReadUnavailableError {
     super(cause instanceof Error ? cause.message : '자동 개시 전송 준비를 완료하지 못했습니다.', cause instanceof ProviderReadUnavailableError && cause.retryable, cause, cause instanceof OperationError ? cause.code : 'failed');
   }
 }
-export const CLAUDE_USAGE_DISABLED = '설정에서 Claude 사용량 연결을 켜거나 공식 Usage 화면에서 확인하세요.';
-export class ClaudeUsageCredentialError extends Error {
-  constructor(message: string, cause?: unknown) { super(message, { cause }); }
-}
 function providerReadError(error: unknown, context?: 'pending-reconnect') {
+  if (error instanceof CodexUnreachableError && !context) return new ProviderReadUnavailableError(serverUnreachable, true, error);
   if (error instanceof CodexRequestError && error.code === 429) return new ProviderReadUnavailableError(context === 'pending-reconnect'
     ? 'Codex 조회 제한(429)으로 폴더 연결을 보류했습니다. 리셋 요청 번호는 유지됩니다. 잠시 후 ‘연결 폴더 검사’를 다시 누르세요.'
     : 'Codex 조회 제한(429)에 도달했습니다. 잠시 후 다시 조회하세요.', true, error);
@@ -234,18 +238,17 @@ function providerReadError(error: unknown, context?: 'pending-reconnect') {
 }
 
 export class Providers {
-  private unverifiedLimits = new WeakMap<Account, UsageRateLimitedError>();
+  private startUsage = new WeakMap<Account, { at: number; usage: Usage }>();
+  private connectedLogins = new WeakMap<Account, string | null>();
   private usageRequests = new Map<string, Promise<Usage>>();
   private executionIdentityCache = new Map<string, CachedExecutionIdentity>();
   readonly scope: ChildScope;
-  readonly usageFetch: ClaudeUsageFetch;
-  private readonly authRenewal: boolean;
-  private readonly claudeCredentialReader: typeof readClaudeCredential;
   private readonly capabilityGuard?: ProviderOptions['capabilityGuard'];
   private readonly binaryResolver?: ProviderOptions['binaryResolver'];
   private readonly binaryGuard?: ProviderOptions['binaryGuard'];
   private readonly keychainStamp: (service: string) => string | null;
-  constructor(readonly home: string, readonly settings: () => Settings, readonly verify: ProfileGuard, options: ProviderOptions = {}) { this.scope = options.scope ?? new ChildScope(); this.usageFetch = options.usageFetch ?? lazyUsageFetch; this.authRenewal = options.claudeAuthRenewal !== 'disabled'; this.claudeCredentialReader = options.claudeCredentialReader ?? readClaudeCredential; this.capabilityGuard = options.capabilityGuard; this.binaryResolver = options.binaryResolver; this.binaryGuard = options.binaryGuard; this.keychainStamp = options.keychainStamp ?? keychainMetadataStamp; }
+  private readonly loginRejected?: ProviderOptions['loginRejected'];
+  constructor(readonly home: string, readonly settings: () => Settings, readonly verify: ProfileGuard, options: ProviderOptions = {}) { this.scope = options.scope ?? new ChildScope(); this.capabilityGuard = options.capabilityGuard; this.binaryResolver = options.binaryResolver; this.binaryGuard = options.binaryGuard; this.keychainStamp = options.keychainStamp ?? keychainMetadataStamp; this.loginRejected = options.loginRejected; }
   private resolveRequestBinary(account: Account, options?: ProviderCallOptions): string | undefined {
     if (!options?.binary) return undefined;
     this.scope.assertOpen(); this.verify(account);
@@ -261,9 +264,10 @@ export class Providers {
     this.scope.assertOpen(); this.verify(account);
     const selected = checkedBinary ?? this.binaryResolver?.(account, capability);
     const settings = selected === undefined ? this.settings() : { ...this.settings(), [`${account.provider}Path`]: selected };
-    const binary = selected === undefined ? findCli(account.provider, this.home, settings)
+    const failures: string[] = [];
+    const binary = selected === undefined ? findCli(account.provider, this.home, settings, undefined, { failures })
       : selected && cliCandidates(account.provider, this.home, settings).next().value;
-    if (!binary) throw new OperationError('cli-unavailable', `정상 동작하는 ${account.provider === 'claude' ? 'Claude Code' : 'Codex'} CLI를 찾지 못했습니다. 설정에서 터미널에서 사용하는 원본 실행 경로를 지정하세요.`);
+    if (!binary) throw new OperationError('cli-unavailable', failures[0] ?? `정상 동작하는 ${account.provider === 'claude' ? 'Claude Code' : 'Codex'} CLI를 찾지 못했습니다. 설정에서 터미널에서 사용하는 원본 실행 경로를 지정하세요.`);
     this.binaryGuard?.(account, binary, capability); return binary;
   }
   async codex<T>(account: Account, task: (rpc: CodexRpc) => Promise<T>, options?: ProviderCallOptions & { onBinary?: (binary: string) => void }): Promise<T> {
@@ -289,8 +293,9 @@ export class Providers {
       await rpc.close();
     }
   }
-  async identity(account: Account, options?: ProviderCallOptions & { onBinary?: (binary: string) => void }): Promise<ProviderIdentity> {
-    const preStamp = account.pendingRedemption ? null : this.credentialStamp(account);
+  // `reportedOnly` takes the official CLI's answer as it is and looks at no saved login.
+  async identity(account: Account, options?: ProviderCallOptions & { onBinary?: (binary: string) => void; reportedOnly?: boolean }): Promise<ProviderIdentity> {
+    const preStamp = account.pendingRedemption || options?.reportedOnly ? null : this.credentialStamp(account);
     if (account.provider === 'codex') {
       let resolvedBinary: string | undefined;
       const callOptions = options
@@ -334,31 +339,24 @@ export class Providers {
       if (identity.configDirectory != null && (!isAbsolute(identity.configDirectory) || resolve(identity.configDirectory).normalize('NFC') !== resolve(account.directory).normalize('NFC'))) throw new ClaudeIdentityUnavailableError('Claude 로그인 응답의 계정 폴더가 일치하지 않습니다. 기존 연결을 보존했습니다.');
       const methods = ['claude.ai', 'oauth_token', 'api_key'];
       if ((identity.loggedIn && (result.code !== 0 || !identity.authMethod || !methods.includes(identity.authMethod))) || (!identity.loggedIn && ((result.code !== 0 && result.code !== 1) || (identity.authMethod != null && identity.authMethod !== 'none')))) throw new ClaudeIdentityUnavailableError('Claude 로그인 응답과 종료 상태가 일치하지 않습니다. 기존 계정 정보를 보존했습니다. 다시 조회하세요.');
-      return { connected: identity.loggedIn, subscription: identity.loggedIn && ['claude.ai', 'oauth_token'].includes(identity.authMethod ?? ''), email: identity.email ?? null, identity: identity.accountUuid ?? identity.email ?? null, plan: identity.subscriptionType ?? identity.authMethod ?? null };
+      return { connected: identity.loggedIn, subscription: identity.loggedIn && ['claude.ai', 'oauth_token'].includes(identity.authMethod ?? ''), email: identity.email ?? null, identity: identity.accountUuid ?? identity.email ?? null, ...(identity.orgId?.trim() ? { organization: { id: identity.orgId, name: identity.orgName?.trim() || null } } : {}), plan: identity.subscriptionType ?? identity.authMethod ?? null };
     };
     try {
       let identity = await read();
+      if (!identity.connected) identity = await read();
       if (identity.connected) {
+        this.connectedLogins.set(account, preStamp && preStamp.split('|').slice(2, 4).join('|'));
         this.recordExecutionIdentity(account, preStamp, this.binaryPathStamp(binary), identity);
         return identity;
       }
-      identity = await read();
-      if (identity.connected) {
-        this.recordExecutionIdentity(account, preStamp, this.binaryPathStamp(binary), identity);
-        return identity;
-      }
-      // Claude also reports loggedIn:false when its Keychain read fails.
-      // Confirm absence separately before persisting a signed-out account.
-      try { await this.claudeToken(account); }
-      catch (error) {
-        this.scope.assertOpen(); this.verify(account);
-        if (error instanceof ClaudeCredentialReadError && error.kind === 'absent') {
-          this.executionIdentityCache.delete(account.id);
-          return identity;
-        }
+      if (options?.reportedOnly) return identity;
+      // Claude also reports loggedIn:false when it cannot read its login. If the login that
+      // last worked is still stored unchanged, keep the connection instead of a sign-out.
+      const login = claudeLoginStamp(account, this.keychainStamp);
+      if (!login || login === this.connectedLogins.get(account))
         throw new ClaudeIdentityUnavailableError('Claude 인증 저장소를 확인하지 못했습니다. 기존 연결을 보존했습니다. 키체인 접근 상태를 확인한 뒤 다시 조회하세요.', true);
-      }
-      throw new ClaudeIdentityUnavailableError('Claude 로그인 조회와 저장된 인증 정보가 일치하지 않습니다. 기존 연결을 보존했습니다. 잠시 후 다시 조회하세요.', true);
+      this.executionIdentityCache.delete(account.id);
+      return identity;
     } catch (error) {
       this.executionIdentityCache.delete(account.id);
       throw error;
@@ -515,6 +513,8 @@ export class Providers {
       }
     } catch (error) {
       this.executionIdentityCache.delete(account.id);
+      // An external terminal supplies its own environment, so its answer does not describe the saved login.
+      if (expectedLogin === account && !opts?.env && error instanceof OperationError && error.code === 'auth') this.loginRejected?.(account, error);
       throw error;
     }
 
@@ -582,133 +582,35 @@ export class Providers {
   async usage(account: Account): Promise<Usage> {
     const expected = expectedAccount(account);
     if (account.provider === 'codex') return this.codex(account, async rpc => (await this.codexUsage(expected, rpc)).usage).catch(error => { throw providerReadError(error); });
-    await this.capabilityGuard?.(account, 'claude-identity');
-    this.scope.assertOpen(); this.verify(account);
     const pending = this.usageRequests.get(account.id); if (pending) return pending;
     const request = this.claudeUsage(account, expected);
     this.usageRequests.set(account.id, request);
     try { return await request; } finally { this.usageRequests.delete(account.id); }
   }
-  private assertClaudeUsageEnabled() {
-    if (!this.settings().claudeUsageEnabled) throw new Error(CLAUDE_USAGE_DISABLED);
-  }
+  /** Asks the official CLI. It uses its own login and answers `/usage` without a message to the model. */
   private async claudeUsage(account: Account, expected: Account): Promise<Usage> {
-    this.assertClaudeUsageEnabled();
-    const previousUsage = structuredClone(expected.usage);
-    const readCredential = () => this.claudeToken(account).catch(error => {
-      if (error instanceof ClaudeCredentialReadError && error.kind === 'unavailable')
-        throw new ProviderReadUnavailableError('Claude 인증 저장소를 확인하지 못했습니다. 기존 연결을 보존했습니다. 키체인 접근 상태를 확인한 뒤 다시 조회하세요.', true);
-      throw error;
-    });
-    let credential = await readCredential();
-    this.scope.assertOpen(); this.assertClaudeUsageEnabled();
-    const expired = credential.expiresAt !== null && credential.expiresAt <= Date.now(), limitedExpiry = previousUsage.rateLimitTokenExpiresAt;
-    const held = this.unverifiedLimits.get(account);
-    if (held) {
-      if (!expired && held.retryAt > Date.now() && held.tokenExpiresAt === (credential.expiresAt ?? undefined)) throw held;
-      this.unverifiedLimits.delete(account);
-    }
-    if (this.authRenewal && (expired || (typeof limitedExpiry === 'number' && limitedExpiry <= Date.now() && credential.expiresAt !== null && credential.expiresAt > limitedExpiry))) {
-      delete previousUsage.retryAt; delete previousUsage.rateLimitCount; delete previousUsage.rateLimitTokenExpiresAt;
-    }
-    if (expired) {
-      if (!this.authRenewal) throw new Error('Claude 인증이 만료되었습니다. 읽기 전용 검사에서는 인증을 갱신하지 않습니다.');
-      if (!account.owned || usesDefaultClaudeProfile(account)) throw new ClaudeUsageCredentialError('기본 Claude 인증이 만료되었습니다. 원래 Claude Code에서 로그인을 갱신한 뒤 다시 확인하세요.');
-      if (!credential.refreshable) throw new ClaudeUsageCredentialError('Claude 인증이 만료되었고 자동 갱신 정보가 없습니다. 다시 로그인하세요.');
+    const start = this.startUsage.get(account), age = start && Date.now() - start.at;
+    let usage: Usage | undefined;
+    // A new Claude process can answer from a copy up to a minute old, which misses the window that a start just opened.
+    if (start && age! >= 0 && age! < 60_000) usage = start.usage;
+    else {
+      this.startUsage.delete(account);
+      const checked = await this.capabilityGuard?.(account, 'claude-usage');
+      const binary = this.binary(account, 'claude-usage', checked || undefined);
+      const env = { ...accountEnv(account, binary, this.home), DISABLE_TELEMETRY: '1', DISABLE_AUTOUPDATER: '1' };
+      const cwd = mkdtempSync(join(tmpdir(), 'swapdesk-claude-usage-'));
       try {
-        await this.renewClaudeToken(account, expected);
-        credential = await readCredential();
-      } catch (error) { if (error instanceof ProviderReadUnavailableError) throw error; throw new ClaudeUsageCredentialError(error instanceof Error ? error.message : 'Claude 인증을 자동 갱신하지 못했습니다. 다시 로그인하세요.', error); }
-      if (credential.expiresAt === null || credential.expiresAt <= Date.now()) throw new ClaudeUsageCredentialError('Claude 인증을 자동 갱신하지 못했습니다. 네트워크 상태를 확인하고 다시 시도하세요. 계속 실패하면 다시 로그인하세요.');
+        usage = claudeReportedUsage((await run(binary, ['-p', '/usage', ...claudeIsolation, '--setting-sources', ''], env, { cwd, scope: this.scope, completeStdoutBytes: CLAUDE_OUTPUT_BYTES })).stdout);
+      } catch (error) {
+        if (!(error instanceof CliRunError)) throw error;
+        await error.cleanup; this.scope.assertOpen();
+        throw new ProviderReadUnavailableError('Claude Code로 사용 한도를 확인하지 못했습니다. 잠시 후 다시 조회하세요.', true, error);
+      } finally { rmSync(cwd, { recursive: true, force: true }); }
     }
-    const cooldown = usageCooldown(previousUsage); if (cooldown) throw cooldown;
     this.scope.assertOpen(); this.verify(account);
-    const requestUsage = () => {
-      this.assertClaudeUsageEnabled();
-      return this.usageFetch('https://api.anthropic.com/api/oauth/usage', { headers: { Authorization: `Bearer ${credential.accessToken}`, 'anthropic-beta': 'oauth-2025-04-20', 'User-Agent': `SwapDesk/${APP_VERSION}` }, signal: AbortSignal.any([AbortSignal.timeout(15000), this.scope.signal]), redirect: 'error' }).catch(error => {
-        this.scope.assertOpen();
-        throw new ProviderReadUnavailableError('Claude 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.', true, error);
-      });
-    };
-    let response = await requestUsage();
-    // A revoked token may still have a future expiresAt. Let the provider CLI
-    // renew its own credentials once; never send a model prompt to refresh auth.
-    if (response.status === 401 && this.authRenewal && credential.refreshable && account.owned && !usesDefaultClaudeProfile(account)) {
-      await response.body?.cancel();
-      const previousToken = credential.accessToken;
-      try {
-        await this.renewClaudeToken(account, expected);
-        credential = await readCredential();
-      } catch (error) { if (error instanceof ProviderReadUnavailableError) throw error; throw new ClaudeUsageCredentialError('Claude 인증을 자동 갱신하지 못했습니다. 네트워크와 로그인 상태를 확인하세요.', error); }
-      if (credential.accessToken === previousToken || (credential.expiresAt !== null && credential.expiresAt <= Date.now())) throw new ClaudeUsageCredentialError('Claude 로그인이 만료되었고 인증 갱신을 확인하지 못했습니다. 다시 로그인하세요.');
-      this.scope.assertOpen(); this.verify(account);
-      response = await requestUsage();
-    }
-    this.scope.assertOpen();
-    const verifyBinding = async () => {
-      this.assertClaudeUsageEnabled();
-      const [identityResult, credentialResult] = await Promise.allSettled([this.identity(account), readCredential()]);
-      if (identityResult.status === 'rejected') throw identityResult.reason;
-      assertExpectedIdentity(expected, identityResult.value);
-      this.assertClaudeUsageEnabled();
-      if (credentialResult.status === 'rejected') throw credentialResult.reason;
-      if (credentialResult.value.accessToken !== credential.accessToken)
-        throw new ProviderReadUnavailableError('Claude 사용량을 읽는 동안 인증 정보가 변경되었습니다. 기존 사용량을 보존했습니다. 다시 조회하세요.', true);
-      this.scope.assertOpen(); this.verify(account);
-    };
-    if (response.status === 429) {
-      const limit = rateLimitedUsage(previousUsage, response.headers);
-      limit.tokenExpiresAt = credential.expiresAt ?? undefined;
-      // Respect Retry-After in memory even if the response cannot be attributed to this login.
-      limit.verified = false;
-      this.unverifiedLimits.set(account, limit);
-      await response.body?.cancel();
-      await verifyBinding();
-      this.unverifiedLimits.delete(account);
-      limit.verified = true;
-      throw limit;
-    }
-    if (!response.ok) { await response.body?.cancel(); if (response.status === 401) throw new ClaudeUsageCredentialError('Claude 로그인이 만료되었습니다. 다시 로그인하세요.'); if (response.status >= 500) throw new ProviderReadUnavailableError(`Claude 사용량 조회가 거절되었습니다 (${response.status}). 공식 Usage 화면에서 확인할 수 있습니다.`, true); throw new Error(`Claude 사용량 조회가 거절되었습니다 (${response.status}). 공식 Usage 화면에서 확인할 수 있습니다.`); }
-    let raw: unknown;
-    let reader: ReturnType<NonNullable<Awaited<ReturnType<ClaudeUsageFetch>>['body']>['getReader']> | undefined;
-    try {
-      if (!response.body) throw new Error('Empty usage body');
-      reader = response.body.getReader();
-      const chunks: Uint8Array[] = []; let size = 0;
-      for (;;) {
-        this.scope.assertOpen();
-        const chunk = await reader.read().catch(() => {
-          throw new ProviderReadUnavailableError('Claude 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.', true);
-        });
-        if (chunk.done) break;
-        if (!chunk.value) throw new Error('Invalid usage body');
-        size += chunk.value.byteLength;
-        if (size > CLAUDE_USAGE_BYTES) throw new Error('Oversized usage body');
-        chunks.push(chunk.value);
-      }
-      raw = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, size)));
-    }
-    catch (error) {
-      await reader?.cancel().catch(() => {});
-      this.scope.assertOpen(); this.verify(account);
-      if (error instanceof ProviderReadUnavailableError) throw error;
-      throw new ProviderReadUnavailableError('Claude 사용량 응답을 읽지 못했습니다. 공식 Usage 화면을 확인하거나 다시 조회하세요.');
-    } finally { reader?.releaseLock(); }
-    const usage = normalizeClaudeUsage(raw);
-    await verifyBinding();
+    assertExpectedIdentity(expected, await this.identity(account));
+    if (!usage) throw new ProviderReadUnavailableError('Claude Code가 지금 사용 한도를 알려 주지 않았습니다. 인터넷 연결을 확인하고 잠시 후 다시 조회하세요. 계속되면 이 계정으로 다시 로그인하세요.', true);
     return usage;
-  }
-  private async renewClaudeToken(account: Account, expected: Account) {
-    this.assertClaudeUsageEnabled();
-    const checked = await this.capabilityGuard?.(account, 'claude-renewal');
-    await this.assertExecutionIdentity(account, expected, undefined, { bypassCache: true });
-    this.assertClaudeUsageEnabled();
-    this.executionIdentityCache.delete(account.id);
-    await initializeClaudeAuth(account, this.binary(account, 'claude-renewal', checked || undefined), this.home, this.verify, this.scope);
-    this.executionIdentityCache.delete(account.id);
-  }
-  private async claudeToken(account: Account) {
-    return this.claudeCredentialReader(account, this.verify, this.scope);
   }
   async consume(account: Account, idempotencyKey: string, creditId?: string, beforeSend?: (promotedId?: string) => void) {
     const expected = expectedAccount(account);
@@ -737,7 +639,7 @@ export class Providers {
       let raw: unknown;
       try { raw = await rpc.call('account/rateLimitResetCredit/consume', { idempotencyKey, ...(creditId ? { creditId } : {}) }); }
       catch (error) {
-        if (!(error instanceof CodexTransportError)) throw error;
+        if (error instanceof CodexRequestError && error.refused) throw error;
         const failure = unconfirmed();
         failure.cause = error;
         throw failure;
@@ -772,8 +674,8 @@ export class Providers {
     let binary: string, env: NodeJS.ProcessEnv;
     const cwd = join(this.home, '.swapdesk', 'kickoff', account.id);
     try {
-      const checked = await this.capabilityGuard?.(account);
-      binary = this.binary(account, 'full', checked || undefined); env = accountEnv(account, binary, this.home);
+      const capability = account.provider === 'claude' ? 'claude-usage' : 'full', checked = await this.capabilityGuard?.(account, capability);
+      binary = this.binary(account, capability, checked || undefined); env = accountEnv(account, binary, this.home);
       mkdirSync(cwd, { recursive: true, mode: 0o700 });
       if (account.provider === 'codex') {
         if (this.hasCodexModel === Providers.prototype.hasCodexModel) {
@@ -792,7 +694,6 @@ export class Providers {
         await this.assertExecutionIdentity(account, expected);
       }
       this.verify(account);
-      if (account.provider === 'claude') this.assertClaudeUsageEnabled();
       beforeSend?.();
     } catch (error) { throw new ProviderSendNotStartedError(providerReadError(error)); }
     if (account.provider === 'codex') {
@@ -800,9 +701,15 @@ export class Providers {
       const result = await run(binary, ['exec', '--ephemeral', '--json', '--skip-git-repo-check', '--ignore-user-config', ...disabled.flatMap(flag => ['--disable', flag]), '--model', model, '--sandbox', 'read-only', '-c', 'model_reasoning_effort="low"', '-c', 'web_search="disabled"', 'Do not use any tools. Reply with exactly OK.'], env, { cwd, timeout: 90000, scope: this.scope });
       if (result.code !== 0 || !result.stdout.split('\n').some(line => { try { return JSON.parse(line).type === 'turn.completed'; } catch { return false; } })) throw new Error('자동 개시 응답을 확인하지 못했습니다. 사용량을 확인한 뒤 다시 시도하세요.');
     } else {
-      const result = await run(binary, ['-p', '--model', model, '--tools', '', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--no-session-persistence', '--output-format', 'json', '--settings', '{"disableAllHooks":true}', 'Reply with exactly OK.'], env, { cwd, timeout: 90000, scope: this.scope });
-      let output: any; try { output = JSON.parse(result.stdout); } catch { throw new Error('Claude 자동 개시 결과를 확인하지 못했습니다.'); }
-      if (result.code !== 0 || output.is_error || output.subtype !== 'success') throw new Error('Claude 자동 개시가 완료되지 않았습니다. 로그인과 사용량을 확인하세요.');
+      // The process that sent the message is the one that knows the new window, so it also reports the limits.
+      const input = [{ content: 'Reply with exactly OK.' }, { content: '/usage', priority: 'later' }].map(({ content, ...options }) =>
+        JSON.stringify({ type: 'user', message: { role: 'user', content }, ...options }) + '\n').join('');
+      const { stdout } = await run(binary, ['-p', '--input-format', 'stream-json', '--model', model, ...claudeIsolation], env, { cwd, timeout: 90000, scope: this.scope, input });
+      const reply = claudeMessages(stdout).find(message => message.type === 'result');
+      if (!reply) throw new Error('Claude 자동 개시 결과를 확인하지 못했습니다.');
+      if (reply.is_error || reply.subtype !== 'success') throw new Error('Claude 자동 개시가 완료되지 않았습니다. 로그인과 사용량을 확인하세요.');
+      const usage = claudeReportedUsage(stdout);
+      if (usage) this.startUsage.set(account, { at: Date.now(), usage });
     }
   }
 }

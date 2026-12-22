@@ -14,11 +14,14 @@ const env = ownedUIEnvironment(root), stateFile = join(root, '.swapdesk/state.js
 state.settings = { ...state.settings, claudePath: resolve('tests/fixtures/fake-cli.mjs'), codexPath: resolve('tests/fixtures/fake-cli.mjs'), closeToTray: false };
 writeFileSync(stateFile, JSON.stringify(state), { mode: 0o600 });
 if (process.env.SWAPDESK_APP) env.SWAPDESK_DEV_URL = 'http://127.0.0.1:5178';
+const shaderCaches = ['GPUCache', 'GraphiteDawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache'].map(name => join(root, 'electron-data', name));
+for (const path of shaderCaches) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'data_0'), 'left by an earlier version'); }
 let app, page, failure; const errors = [], samples = [];
 try {
   app = await electron.launch({ executablePath: process.env.SWAPDESK_APP, args: process.env.SWAPDESK_APP ? [] : [resolve('.')], env });
   await installOwnedNetwork(app); page = await app.firstWindow(); page.setDefaultTimeout(15000); page.on('pageerror', error => errors.push(error.message));
   await expect(page.getByRole('heading', { name: '대시보드.' })).toBeVisible();
+  await expect.poll(() => shaderCaches.filter(path => existsSync(path)), { message: 'Shader caches must not stay on disk' }).toEqual([]);
   const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
   const directives = Object.fromEntries(policy.split(';').map(item => item.trim().split(/\s+/)).map(([name, ...sources]) => [name, sources]));
   for (const name of ['frame-src', 'form-action']) assert.deepEqual(directives[name], ["'none'"]);
@@ -100,6 +103,21 @@ try {
 
   assert.equal(new URL(appDocument).protocol, 'file:');
   assert.equal((await invoke({ type: 'snapshot' })).sessions.find(work => work.id === session.id)?.accountId, account.id);
+  await invoke({ type: 'settings.update', settings: { closeToTray: true } });
+  // Only the timers started by closing the window run early.
+  const closeWindow = async (reopen = false) => {
+    await app.evaluate(({ app, BrowserWindow }, reopen) => {
+      const original = globalThis.setTimeout;
+      globalThis.setTimeout = (callback, ms, ...args) => original(callback, Math.min(ms, 200), ...args);
+      try { BrowserWindow.getAllWindows()[0].close(); } finally { globalThis.setTimeout = original; }
+      if (reopen) app.emit('activate', {}, true);
+    }, reopen);
+    await delay(1500);
+    return app.evaluate(({ app, BrowserWindow }) => ({ loaded: !BrowserWindow.getAllWindows()[0].webContents.isCrashed(), renderers: app.getAppMetrics().filter(item => item.type === 'Tab').length }));
+  };
+  assert.deepEqual(await closeWindow(), { loaded: true, renderers: 1 }, 'Closing the window must keep a page the user has used');
+  assert.equal(await page.evaluate(() => document.querySelector('.analytics')?.checkVisibility()), true);
+
   await app.evaluate(({ BrowserWindow }) => new Promise(resolve => {
     const contents = BrowserWindow.getAllWindows()[0].webContents;
     contents.once('render-process-gone', () => resolve(true));
@@ -118,10 +136,29 @@ try {
   assert.ok(['starting', 'idle', 'busy'].includes(recovered.state));
   assert.equal(readFileSync(starts, 'utf8'), originalStarts);
   process.kill(pid, 0);
+  assert.deepEqual(await closeWindow(), { loaded: false, renderers: 0 }, 'Closing the window must release a page that received no input');
+  process.kill(pid, 0);
+  await app.evaluate(({ app }) => { app.emit('activate', {}, true); });
+  const heading = () => app.evaluate(({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    return contents.isCrashed() || contents.isLoading() ? '' : contents.executeJavaScript("document.querySelector('.page-heading h1')?.textContent ?? ''").catch(() => '');
+  });
+  await expect.poll(heading, { timeout: 15000 }).toBe('대시보드.');
+  await app.evaluate(({ BrowserWindow }) => {
+    const contents = BrowserWindow.getAllWindows()[0].webContents;
+    contents.sendInputEvent({ type: 'mouseMove', x: 600, y: 400 });
+    contents.sendInputEvent({ type: 'keyDown', keyCode: 'W', modifiers: ['meta'] });
+  });
+  assert.deepEqual(await closeWindow(), { loaded: false, renderers: 0 }, 'Moving the pointer or closing with the keyboard must not count as using the page');
+  await app.evaluate(({ app }) => { app.emit('activate', {}, true); });
+  await expect.poll(heading, { timeout: 15000 }).toBe('대시보드.');
+  assert.deepEqual(await closeWindow(true), { loaded: true, renderers: 1 }, 'A window opened again in time must keep its page');
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' }));
+  assert.deepEqual(await closeWindow(), { loaded: true, renderers: 1 }, 'One key press must keep the page');
   assert.deepEqual(errors, []);
   const visibility = hiddenUI ? 'simulated renderer visibility (window always hidden)' : 'native window hide/show';
   writeFileSync(join(output, 'result.json'), JSON.stringify({ status: 'pass', visibility, probe: await probe(), idleSeconds: 60, samples, activePtySurvivedRendererRecovery: true, providerTurns: 0 }, null, 2));
-  console.log(`PASS: slow analytics requests do not overlap; ${visibility} stops and refreshes polling; 60-second owned idle resource samples saved; provider requests 0.`);
+  console.log(`PASS: slow analytics requests do not overlap; ${visibility} stops and refreshes polling; 60-second owned idle resource samples saved; closing the window releases an unused page and keeps a used one; provider requests 0.`);
 } catch (error) {
   failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); throw error;
 } finally { await cleanupOwnedResources([() => app?.close()], () => rmSync(root, { recursive: true, force: true }), failure); }

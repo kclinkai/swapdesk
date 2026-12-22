@@ -1,6 +1,6 @@
-import { realpathSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { stringify, type TomlTable } from 'smol-toml';
 import { StateFileWriter } from './state-file';
 import { editCodex, parseCodex, portableCodex, settingsTable as object } from './codex-config';
@@ -45,6 +45,10 @@ export function readProfileSettings<A extends { directory: string; provider: Pro
   return { path: join(directory, filename), snapshot };
 }
 
+export const differentSettings = (items: string[], files: string[]) =>
+  new Error(`이 계정의 설정(${items.join(', ')})이 공통 설정과 다릅니다. 설정 → 공통 CLI 설정에서 사용할 값을 고르세요. 기존 설정은 ${files.join(', ')}에 그대로 있습니다.`);
+export const editedApart = (items: Iterable<string>) => new Error(`여러 계정에서 같은 공통 설정(${[...items].join(', ')})을 다르게 편집했습니다. 설정 → 공통 CLI 설정에서 사용할 값을 고르세요. 기존 설정은 그대로입니다.`);
+
 export function checkSettingsSize<T extends Buffer | string>(contents: T, maximum = PROFILE_SETTINGS_BYTES): T {
   if (Buffer.byteLength(contents) > maximum) throw new Error('설정 파일이 너무 큽니다. 기존 파일을 보존했습니다. 설정을 줄인 뒤 다시 시도하세요.');
   return contents;
@@ -56,14 +60,23 @@ export function decodeProfileSettings(bytes: Uint8Array) {
   catch { throw new Error('설정 파일의 UTF-8 문자 형식이 올바르지 않습니다. 원본을 보존했습니다.'); }
 }
 
-export function initialProfileSettings(provider: Provider, source: string, home: string, permissionsOnly = false) {
+/** Null means the source folder has no settings to copy. */
+export function initialProfileSettings(provider: Provider, source: string, permissionsOnly = false) {
   const filename = provider === 'codex' ? 'config.toml' : 'settings.json';
   const path = join(source, filename);
-  const canonicalSource = realpathSync(source);
-  const snapshot = readFileSnapshot(canonicalSource, join(canonicalSource, filename));
+  let snapshot: ReturnType<typeof readFileSnapshot>;
+  try {
+    if (!lstatSync(source, { throwIfNoEntry: false })) return null;
+    const canonicalSource = realpathSync(source);
+    snapshot = readFileSnapshot(canonicalSource, join(canonicalSource, filename), true);
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code !== 'EACCES') throw cause;
+    throw new Error(`설정 파일을 읽을 권한이 없습니다. ${path} 파일과 폴더의 권한을 확인한 뒤 다시 시도하세요.`, { cause });
+  }
+  if (!snapshot) return null;
   let config: Record<string, unknown>;
   try {
-    const text = decodeProfileSettings(snapshot!.bytes);
+    const text = decodeProfileSettings(snapshot.bytes);
     config = provider === 'codex' ? parseCodex(text) : JSON.parse(text);
     if (!object(config)) throw new Error();
   } catch {
@@ -90,22 +103,24 @@ export function initialProfileSettings(provider: Provider, source: string, home:
     }
     if (Object.keys(features).length) selected.features = features;
   }
-  if (!Object.keys(selected).length) throw new Error(permissionsOnly ? '이 프로필에는 가져올 실행 권한 설정이 없습니다.' : '가져올 모델·에이전트 제한·실행 권한·화면 설정이 없습니다. 새 설정으로 시작하세요.');
+  if (!Object.keys(selected).length) return null;
   const workspace = selected.sandbox_workspace_write;
   if (object(workspace) && Array.isArray(workspace.writable_roots)) {
-    workspace.writable_roots = workspace.writable_roots.map(path => typeof path === 'string' ? resolve(source, path.startsWith('~/') ? join(home, path.slice(2)) : path) : path);
+    // Only a path relative to the source folder means another place in the copy.
+    workspace.writable_roots = workspace.writable_roots.map(path => typeof path !== 'string' || isAbsolute(path) || path === '~' || path.startsWith('~/') ? path : resolve(source, path));
   }
   const portable = provider === 'codex' ? portableCodex(selected) : selected;
-  return { filename, contents: checkSettingsSize(provider === 'codex' ? stringify(portable as TomlTable) : JSON.stringify(portable, null, 2) + '\n'), selected: portable, snapshot: snapshot! };
+  return { filename, contents: checkSettingsSize(provider === 'codex' ? stringify(portable as TomlTable) : JSON.stringify(portable, null, 2) + '\n'), selected: portable, snapshot };
 }
-export function profilePermissionChange(provider: Provider, source: string, destination: string, home: string, root: DirectoryIdentity = directoryIdentity(destination), entry?: string, common?: Record<string, unknown>) {
+export function profilePermissionChange(provider: Provider, source: string, destination: string, root: DirectoryIdentity = directoryIdentity(destination), entry?: string, common?: Record<string, unknown>) {
   if (resolve(source) === resolve(destination)) throw new Error('다른 프로필을 선택하세요.');
   verifyDirectory(root);
   const shared = common && selectedKeys(common, permissionKeys[provider]);
   if (shared && provider === 'codex' && object(common?.features) && Object.hasOwn(common.features, 'network_proxy')) shared.features = { network_proxy: common.features.network_proxy };
   const imported = shared ? {
     filename: provider === 'codex' ? 'config.toml' : 'settings.json', contents: JSON.stringify(shared), selected: shared, snapshot: null,
-  } : initialProfileSettings(provider, source, home, true);
+  } : initialProfileSettings(provider, source, true);
+  if (!imported) throw new Error('이 프로필에는 가져올 실행 권한 설정이 없습니다.');
   const path = join(destination, imported.filename);
   let previous;
   try { previous = readFileSnapshot(destination, path, true); }

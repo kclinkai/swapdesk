@@ -1,7 +1,7 @@
 import { test, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { existsSync, lstatSync, renameSync, symlinkSync } from 'node:fs';
 import { Controller } from '../electron/controller';
 import { account, readStoredState, temporary, removeAccount } from './helpers';
@@ -92,7 +92,7 @@ function interruptedSwitch(t: TestContext) {
   const accounts = Array.from({ length: 4 }, () => account(home, { provider: 'codex' }));
   const [source, target] = accounts, other = account(home);
   const session: ManagedSession = { id: randomUUID(), kind: 'work', accountId: source.id, provider: source.provider,
-    name: 'Interrupted', cwd: home, state: 'stopped', startedAt: Date.now(), nativeId: randomUUID(), transcript: join(source.directory, 'work.jsonl') };
+    name: 'Keep this request out of activity', autoName: true, cwd: home, state: 'stopped', startedAt: Date.now(), nativeId: randomUUID(), transcript: join(source.directory, 'work.jsonl') };
   const operation: SwitchOperation = { id: randomUUID(), previewId: randomUUID(), provider: source.provider, targetId: target.id,
     revision: 3, status: 'recovery-required', createdAt: Date.now(), updatedAt: Date.now(),
     entries: [{ sessionId: session.id, name: session.name, phase: 'recovery-required',
@@ -117,7 +117,8 @@ function interruptedSwitch(t: TestContext) {
 
 for (const direction of ['source', 'target'] as const) test(`switch recovery to ${direction} takes priority after only the active same-service bulk reads`, { timeout: 5000 }, async t => {
   const { c, accounts, operation, gates, recover, reads } = interruptedSwitch(t);
-  const run = t.mock.method(c.sessions, 'recoverSwitch', async () => structuredClone(operation));
+  const recovered = { ...structuredClone(operation), revision: 4 };
+  const run = t.mock.method(c.sessions, 'recoverSwitch', async () => recovered);
   const all = c.refreshAll('startup'); await turn();
   assert.deepEqual(reads, accounts.slice(0, 2).map(a => a.id));
   const pending = recover(direction).catch(error => error);
@@ -126,8 +127,12 @@ for (const direction of ['source', 'target'] as const) test(`switch recovery to 
   gates[0].release(); await turn();
   assert.equal(run.mock.callCount(), 0);
   gates[1].release();
-  assert.deepEqual(await pending, operation);
+  assert.deepEqual(await pending, recovered);
   assert.equal(run.mock.callCount(), 1);
+  const recorded = c.store.state.activities.filter(event => event.title === '중단된 계정 전환을 복구했습니다.');
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].detail, `${basename(c.home)}: ${c.home}`);
+  assert.doesNotMatch(JSON.stringify(c.store.state.activities), /Keep this request/);
   const [id, sessionId, action, revision, prepare] = run.mock.calls[0].arguments;
   assert.deepEqual([id, sessionId, action, revision], [operation.id, operation.entries[0].sessionId, direction, 3]);
   assert.equal(typeof prepare, direction === 'target' ? 'function' : 'undefined');

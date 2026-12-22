@@ -19,7 +19,7 @@ try {
   const statePath = join(root, '.swapdesk/state.json');
   const state = JSON.parse(readFileSync(statePath, 'utf8'));
   Object.assign(state.settings, { claudePath: resolve('tests/fixtures/fake-cli.mjs'), codexPath: conversations.binary,
-    launchAtLogin: false, claudeUsageEnabled: false, sharedSkills: false });
+    launchAtLogin: false, sharedSkills: false });
   writeFileSync(statePath, JSON.stringify(state));
   const executablePath = process.env.SWAPDESK_APP;
   app = await electron.launch({ executablePath, args: executablePath ? [] : [resolve('.')], env, timeout: 30000 });

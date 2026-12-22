@@ -251,6 +251,8 @@ const removalReasons = new Set([
   '원본 스킬 백업이 없어 연결을 유지합니다.',
 ]);
 
+// A name or filename can equal a short label, so only text with a sentence end counts as a message.
+const sentence = /[.!?。]/;
 function computeLocalizedMessage(message: string, language: Locale): string {
   if (hasSource(message) && !slot.test(message)) return translateWithCatalog(message, language);
   const end = message.indexOf('\n');
@@ -279,13 +281,46 @@ function computeLocalizedMessage(message: string, language: Locale): string {
       }
       return lines.join('\n');
     }
+    // Activity details list one failure or cause per line, after an app message or the name of the work.
+    const lines = message.split('\n');
+    const shown = lines.map(line => sentence.test(line) ? computeLocalizedMessage(line, language) : line);
+    if ((shown[0] !== first || first.includes(': ')) && shown.some((line, i) => line !== lines[i])) return shown.join('\n');
   }
   ensureIndexed();
   const source = canonical.get(message);
   if (source) return translateWithCatalog(source, language);
+  // A limit for one model is labeled with that model's own name.
+  const [, model, window] = /^(.+ · )(주간|기본 한도|추가 한도|\d+(?:분|시간))$/.exec(message) ?? [];
+  if (window) return model + computeLocalizedMessage(window, language);
+  // An app message can be followed by another one that says what to do next.
+  for (const { index, 0: end } of message.matchAll(/[.!?。] ?/g)) {
+    const parts = [message.slice(0, index + 1), message.slice(index + end.length)]
+      .map(part => hasSource(part) && !slot.test(part) ? part : canonical.get(part));
+    if (parts[0] && parts[1]) return parts.map(part => translateWithCatalog(part!, language)).join(language === 'zh-CN' ? '' : ' ');
+  }
   let match = search(message, byStart.get(message[0]));
   match = search(message, byEnd.get(message.slice(-1)), match);
   match = search(message, unanchored, match);
+  // A work can be named like an app label such as '샌드박스: {0}'. Then a message follows instead of a value.
+  const label = match && /^[^{}]+: \{0\}[^.!?]*$/.test(match.source);
+  if (match && !label) {
+    // After a complete sentence, a value is the reason: another app message, not a name.
+    const reason = /[.!?] \(?\{(\d+)\}\)?$/.exec(match.source);
+    if (reason) match.values[Number(reason[1])] = computeLocalizedMessage(match.values[Number(reason[1])], language);
+    return translateWithCatalog(match.source, language, match.values);
+  }
+  // A known failure can carry its original reason in parentheses.
+  const [, known, reason] = /^([\s\S]+?[.!?。]) \(([\s\S]+)\)$/.exec(message) ?? [];
+  if (known) {
+    const shown = computeLocalizedMessage(known, language);
+    if (shown !== known || hasSource(known)) return `${shown} (${computeLocalizedMessage(reason, language)})`;
+  }
+  // A detail can start with the name of its work, which stays as the user wrote it.
+  const [, name, rest] = /^(.+?: )([\s\S]+)$/.exec(message) ?? [];
+  if (name && sentence.test(rest)) {
+    const shown = computeLocalizedMessage(rest, language);
+    if (shown !== rest) return name + shown;
+  }
   return match ? translateWithCatalog(match.source, language, match.values) : message;
 }
 

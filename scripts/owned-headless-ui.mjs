@@ -16,10 +16,10 @@ import { storageFixture } from '../tests/fixtures/storage-home.ts';
 const origin = 'https://swapdesk.test/';
 const fixture = resolve('tests/fixtures/fake-cli.mjs');
 const allowed = new Set([
-  'snapshot', 'settings.update', 'cliSettings.get', 'account.add', 'account.update', 'account.remove',
-  'account.login', 'account.refresh', 'terminal.copyCommand', 'directory.pick', 'reset.add', 'reset.mark',
-  'session.start', 'session.buffer', 'session.input', 'session.resize', 'session.stop', 'project.recent.remove',
-  'analytics.get', 'analytics.collect', 'analytics.export', 'analytics.prices.get',
+  'snapshot', 'settings.update', 'cliSettings.get', 'account.folders', 'account.folders.inspect', 'account.add', 'account.update', 'account.remove',
+  'account.login', 'account.refresh', 'account.webProfile', 'terminal.copyCommand', 'directory.pick', 'reset.add', 'reset.mark',
+  'session.start', 'session.buffer', 'session.input', 'session.resize', 'session.stop', 'project.recent.remove', 'folder.resolve', 'folder.account.set',
+  'analytics.forecast', 'analytics.get', 'analytics.collect', 'analytics.export', 'analytics.prices.get',
   'codexStorage.locations', 'codexStorage.progress',
 ]);
 
@@ -35,7 +35,8 @@ function checkFixtureCommand(command, root, storage) {
   if (command.type === 'settings.update') {
     for (const key of Object.keys(command.settings)) assert.ok(['language', 'launchAtLogin'].includes(key));
   }
-  if (command.type === 'session.start' || command.type === 'project.recent.remove') assert.equal(command.cwd, root);
+  if (['session.start', 'project.recent.remove', 'folder.account.set'].includes(command.type)) assert.equal(command.cwd, root);
+  if (command.type === 'folder.resolve') assert.ok(!command.cwd.startsWith('/') || [root + '/', '/mock/'].some(own => (command.cwd + '/').startsWith(own)));
   assert.ok(!command.query?.allDevices);
 }
 
@@ -73,7 +74,7 @@ export async function withHeadlessUI(run, { storage = false } = {}) {
     const codexPath = conversations?.binary ?? fixture;
     const store = new Store(data);
     store.commit({ settings: { ...store.state.settings, codexPath, claudePath: fixture,
-      launchAtLogin: false, claudeUsageEnabled: false, sharedSkills: false, automaticUpdateChecks: false, autoDownloadUpdates: false } });
+      launchAtLogin: false, sharedSkills: false, automaticUpdateChecks: false, autoDownloadUpdates: false } });
     browser = await chromium.launch({ headless: true });
     const page = await browser.newPage({ viewport: { width: 1280, height: 860 }, offline: true, serviceWorkers: 'block' });
     page.setDefaultTimeout(15000);
@@ -117,7 +118,8 @@ export async function withHeadlessUI(run, { storage = false } = {}) {
         }
         assert.equal(channel, 'relay:command');
         checkFixtureCommand(command, root, conversations);
-        commands.push(command.type);
+        // The terminal reports focus by itself. Everything else sent as input was typed.
+        commands.push(command.type === 'session.input' && /^\x1b\[[IO]$/.test(command.data) ? 'session.focus-report' : command.type);
         if (command.type === 'analytics.export') system.exportWorkId = command.query.workId;
         if (command.type === 'snapshot' && stream === 'waiting') stream = 'connected';
         const value = await controller.invoke(command, knownSessions);

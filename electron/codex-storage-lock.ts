@@ -28,11 +28,18 @@ function openGate(directory: string, deleting: boolean) {
   } catch (error) { closeSync(fd); throw error; }
 }
 
+const busy = (error: unknown) => ['EAGAIN', 'EWOULDBLOCK'].includes((error as NodeJS.ErrnoException).code ?? '');
+const refused = (error: unknown) => ['EACCES', 'EPERM'].includes((error as NodeJS.ErrnoException).code ?? '')
+  ? new Error('대화 정리 잠금에 접근할 수 없습니다. 상태 폴더와 codex-cleanup.lock의 접근 권한을 확인한 뒤 다시 시도하세요.') : error;
+
 export function beginCodexRemoval(directory: string) {
   try {
     const fd = openGate(directory, true);
     if (fd !== undefined) return () => closeSync(fd);
-  } catch { /* An unavailable gate cannot authorize cleanup. */ }
+  } catch (error) {
+    // A launch holding the gate only postpones cleanup.
+    if (!busy(error)) throw refused(error);
+  }
 }
 
 export async function waitForCodexRemoval(directory: string) {
@@ -43,10 +50,7 @@ export async function waitForCodexRemoval(directory: string) {
       if (fd !== undefined) closeSync(fd);
       return;
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'EACCES' || code === 'EPERM')
-        throw new Error('대화 정리 잠금에 접근할 수 없습니다. 상태 폴더와 codex-cleanup.lock의 접근 권한을 확인한 뒤 다시 시도하세요.');
-      if (code !== 'EAGAIN' && code !== 'EWOULDBLOCK') throw error;
+      if (!busy(error)) throw refused(error);
       const left = deadline - performance.now();
       if (left <= 0) throw new Error('대화 파일을 정리하고 있습니다. 완료 후 다시 시도하세요.');
       await delay(Math.min(ms, left));

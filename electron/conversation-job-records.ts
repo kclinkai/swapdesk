@@ -1,12 +1,14 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { workspaceCopySidesSchema } from '../shared/workspace-copy';
 import { workspaceGoalSidesSchema } from '../shared/workspace-goal';
 import { cleanConversationStaging } from './conversation-staging';
 import { existsSync, mkdirSync, readdirSync, lstatSync, unlinkSync, type BigIntStats } from 'node:fs';
 import { join, relative, isAbsolute, dirname } from 'node:path';
 import * as z from 'zod';
-import { directoryIdentity, verifyDirectory, fileStamp, matchesFileStat, readFileSnapshot, invalidatePublication, reconcilePublication, publicationVolume, publicationBinary, type DirectoryIdentity } from './file-publication';
+import { directoryIdentity, isFinderMetadata, verifyDirectory, fileStamp, matchesFileStat, readFileSnapshot, invalidatePublication, reconcilePublication, publicationVolume, publicationBinary, type DirectoryIdentity } from './file-publication';
 import { StateFileWriter, StatePublicationError } from './state-file';
 import { processBirth } from './external-sessions';
+import { safeError } from './runtime';
 import { inspectLegacyProfileVolumeRecovery, terminalFilesBinary } from './integration-files';
 
 export const rootSchema = z.object({ requested: z.string().max(4096), path: z.string().max(4096), dev: z.string().regex(/^\d+$/), ino: z.string().regex(/^\d+$/) }).strict();
@@ -15,14 +17,20 @@ export const profileSchema = z.object({ id: z.string().uuid(), provider: z.enum(
 export const sessionSchema = z.object({ originalRoot: rootSchema.optional(), id: z.string().uuid(), accountId: z.string().uuid(), provider: z.enum(['claude', 'codex']), kind: z.enum(['work', 'login']), cwd: z.string().max(4096), nativeId: z.string().uuid().nullable(), transcript: z.string().max(4096).nullable(), hasInput: z.boolean().optional(), codexBinding: bindingSchema.optional() }).strict();
 const workspaceCheck = z.object({ path: z.string().min(1).max(4096), target: z.string().min(1).max(4096), revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const workspaceChoice = z.object({ path: z.string().min(1).max(4096), use: z.enum(['original','shared']).optional(), revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
-const workspaceConflict = workspaceChoice.omit({ use: true }).extend({ kind: z.enum(['file','transcript','goal']).optional(), goal: workspaceGoalSidesSchema.optional(), original: z.string().max(4096), shared: z.string().max(4096), missingShared: z.boolean().optional() }).strict();
-export const jobSchema = z.object({ version: z.literal(1), id: z.string().uuid(), action: z.enum(['discover', 'resume', 'transfer', 'recover', 'workspace']), home: z.string().max(4096), storageDirectory: z.string().max(4096).optional(), entry: z.string().max(4096), account: profileSchema, profiles: z.array(profileSchema), roots: z.array(rootSchema), session: sessionSchema, target: profileSchema.optional(), dryRun: z.boolean(), repairTransfer: z.literal(true).optional(), ledger: z.string().max(4096).optional(), folder: z.string().max(40).optional(), workspaceChoices: z.array(workspaceChoice).optional(), workspaceRetained: z.boolean().optional(), workspaceChecks: z.array(workspaceCheck).optional() }).strict();
+const workspaceConflict = workspaceChoice.omit({ use: true }).extend({ kind: z.enum(['file','transcript','goal']).optional(), goal: workspaceGoalSidesSchema.optional(), original: z.string().max(4096), shared: z.string().max(4096), missingShared: z.boolean().optional(), copies: workspaceCopySidesSchema.optional() }).strict();
+export const jobSchema = z.object({ version: z.literal(1), id: z.string().uuid(), action: z.enum(['discover', 'resume', 'transfer', 'recover', 'workspace']), home: z.string().max(4096), storageDirectory: z.string().max(4096).optional(), entry: z.string().max(4096), account: profileSchema, profiles: z.array(profileSchema), roots: z.array(rootSchema), session: sessionSchema, thread: z.string().regex(/^[0-9a-f-]{8,36}$/).optional(), target: profileSchema.optional(), dryRun: z.boolean(), repairTransfer: z.literal(true).optional(), ledger: z.string().max(4096).optional(), folder: z.string().max(40).optional(), workspaceChoices: z.array(workspaceChoice).optional(), workspaceRetained: z.boolean().optional(), workspaceChecks: z.array(workspaceCheck).optional() }).strict();
 export type ConversationJob = z.infer<typeof jobSchema>;
 // Only a confirmed retry can repair the destination before a transfer
 // preflight. Ordinary previews must leave unfinished work untouched.
 export function reconcilesConversation(job: ConversationJob) {
   if (job.action === 'transfer') return !job.dryRun || !!(job.repairTransfer && job.session.nativeId && job.target?.provider === job.account.provider);
   return job.action === 'resume' || job.action === 'workspace' && !job.dryRun;
+}
+// Other jobs must find a copy by its conversation before its destination is
+// checked. A resume in place creates its record with the first change and then
+// repeats its checks. A folder merge names no conversation for others to find.
+export function recordsBeforeReading(job: ConversationJob) {
+  return job.action === 'transfer' && !!job.session.transcript && job.target?.directory !== job.account.directory;
 }
 const resumeFileSchema = z.object({ root: rootSchema, relative: z.string().max(4096), dev: rootSchema.shape.dev, ino: rootSchema.shape.ino, size: z.number().int().nonnegative().safe(), digest: z.string().regex(/^[a-f0-9]{64}$/), stamp: z.string().max(100) }).strict();
 export const jobResultSchema = z.object({ resumeFiles: z.array(resumeFileSchema).optional(), nativeId: z.string().uuid().nullable(), transcript: z.string().max(4096).nullable(), codexBinding: bindingSchema.optional(), error: z.string().max(4096).optional(), workspaceChecks: z.array(workspaceCheck).optional(), workspaceLeftovers: z.array(z.string().max(4096)).optional(), workspaceConflicts: z.array(workspaceConflict).optional() }).strict();
@@ -64,7 +72,7 @@ export function conversationRevision(record: ConversationRecord) {
 }
 type RecoveryContext = { home: string; directory: string };
 const volumes = new Map<string, { dev: string; ino: string; volume: string }>();
-function rootVolume(root: DirectoryIdentity, entry?: string) {
+export function rootVolume(root: DirectoryIdentity, entry?: string) {
   verifyDirectory(root);
   const saved = volumes.get(root.path);
   if (saved?.dev === root.dev && saved.ino === root.ino) return saved.volume;
@@ -112,6 +120,23 @@ export function readConversationRecord(root: DirectoryIdentity, path: string, en
     return record;
   }
   catch { throw new Error('대화 작업 보존 기록을 읽을 수 없습니다. 원본을 확인하세요.'); }
+}
+// An approved recovery moves an unfinished job to its restored folder. The files keep
+// their recorded identities, so reconciliation still blocks a conversation it cannot prove.
+export function rebindConversationRecords(rootPath: string, entry?: string) {
+  const root = directoryIdentity(rootPath), directory = folder(root);
+  if (!directory) return;
+  const volume = rootVolume(root, entry);
+  for (const name of recordNames(directory)) {
+    const path = join(directory, name), snapshot = readFileSnapshot(root.path, path, false, 512 * 1024)!;
+    let record: ConversationRecord;
+    // readConversationRecord reports a damaged record to every caller that needs it.
+    try { record = recordSchema.parse(JSON.parse(snapshot.bytes.toString('utf8'))); } catch { continue; }
+    if (name !== `${record.id}.json` || record.root.path !== root.path || conversationOwnerActive(record)
+      || record.root.ino === root.ino && (record.version === 2 ? record.root.volume === volume : record.root.dev === root.dev)) continue;
+    const next = { ...record, version: 2 as const, root: { ...root, volume } };
+    new StateFileWriter(path).write(JSON.stringify(next), snapshot.bytes, { beforeReplace: () => verifyDirectory(root) });
+  }
 }
 function writableRecord(record: ConversationRecord) {
   recordSchema.parse(record);
@@ -275,7 +300,7 @@ const jobIdPattern = '[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}';
 const stateDraft = new RegExp(`^${jobIdPattern}\\.json\\.${jobIdPattern}\\.tmp$`);
 function recordNames(directory: string) {
   return readdirSync(directory, { withFileTypes: true })
-    .filter(item => !(item.isFile() && stateDraft.test(item.name)))
+    .filter(item => !(item.isFile() && stateDraft.test(item.name)) && !isFinderMetadata(item.name, item))
     .map(item => item.name);
 }
 export function conversationRecords(rootPath: string, entry?: string, context?: RecoveryContext) {
@@ -309,6 +334,8 @@ export function ancestorRecovery(rootPath: string, entry: string | undefined, co
     if (ids.size) reconcileConversationRecords(rootPath, key, entry, context, ids);
   };
 }
+// assertConversationJobs reports these with the exact account, journal and preserved files.
+const recoveryFailures = new Map<string, unknown>();
 export function reconcileConversationRecords(rootPath: string, key?: string, entry?: string, context?: RecoveryContext, eligible?: Set<string>) {
   cleanConversationStaging(directoryIdentity(rootPath), undefined, 'payload');
   for (const record of conversationRecords(rootPath, entry, context)) {
@@ -326,7 +353,8 @@ export function reconcileConversationRecords(rootPath: string, key?: string, ent
         reconcilePublication(rootPath, transaction.id, transaction.destination, transaction.incomingSize, entry);
       }
       completeConversationRecord(record);
-    } catch { /* The caller reports the exact account, journal and preserved files. */ }
+      recoveryFailures.delete(record.id);
+    } catch (error) { recoveryFailures.set(record.id, error); }
   }
 }
 // Without a key, any unfinished job in the root blocks the caller.
@@ -338,8 +366,9 @@ export function assertConversationJobs(rootPath: string, key?: string | string[]
     if (record.id === ownJob || record.phase === 'complete') continue;
     if (matchesKey(record, key)) {
       const source = record.source?.name ?? record.source?.directory ?? root.path;
+      const failure = recoveryFailures.get(record.id);
       const files = record.transactions.map(transaction => join(root.path, transaction.destination));
-      throw new Error(`이 대화의 이전 준비 작업을 완료하지 못했습니다. 계정: ${source} · 대화: ${record.nativeId ?? '공유 연결'} · 준비 기록: ${join(directory, name)}${files.length ? ` · 대화 파일: ${files[0]} · 보존 원본: 같은 폴더의 .swapdesk-preserved-*` : ''}. 다른 준비 작업이 끝난 뒤 다시 시도하세요. 저장 결과를 확인하고 갈라진 두 원본은 보존합니다.`);
+      throw new Error(`이 대화의 이전 준비 작업을 완료하지 못했습니다. 계정: ${source} · 대화: ${record.nativeId ?? '공유 연결'} · 준비 기록: ${join(directory, name)}${files.length ? ` · 대화 파일: ${files[0]} · 보존 원본: 같은 폴더의 .swapdesk-preserved-*` : ''}. 다른 준비 작업이 끝난 뒤 다시 시도하세요. 저장 결과를 확인하고 갈라진 두 원본은 보존합니다.${failure === undefined ? '' : ` (${safeError(failure)})`}`, { cause: failure });
     }
   }
   verifyDirectory(root);

@@ -1,6 +1,7 @@
 import { Worker, type MessagePort } from 'node:worker_threads';
 import * as z from 'zod';
 import { UsageLedger, ledgerBusy as usageLedgerBusy } from './usage-ledger';
+import { errorMessage } from './system-error';
 import type { AnalyticsPage } from '../shared/analytics';
 
 const remoteSchema = z.object({
@@ -217,10 +218,13 @@ export function runRemoteLedger(port: MessagePort, directory: string) {
             const { page, from, to, requestCursor, partial } = batch;
             const revision = page.version === 1 ? 0 : page.revision;
             if (!ledger.importRemote(page.events, page.origin, revision, page.version, remote.id, current)) throw new Error('이전 기기 분석 보정 응답입니다.');
-            if (page.version === 3 && !page.unchanged && !ledger.recordPeerPage(remote.id, page.origin, from, to, revision, requestCursor, page.events, page.next, !partial)) {
-              remote.cursor = null;
-              remote.completed = undefined;
-              remote.status = 'partial';
+            if (page.version === 3 && !page.unchanged) {
+              const started = ledger.recordPeerPage(remote.id, page.origin, from, to, revision, requestCursor, page.events, page.next);
+              if (started === null) {
+                remote.cursor = null;
+                remote.completed = undefined;
+                remote.status = 'partial';
+              } else if (page.next === null && !partial && remote.completed) remote.completed.revision = started;
             }
           }
           ledger.setMetadata('remote-devices', JSON.stringify([...current.filter(r => r.id !== remote.id), remote].slice(-128)));
@@ -228,7 +232,7 @@ export function runRemoteLedger(port: MessagePort, directory: string) {
       }
       port.postMessage({ id, ok: true, initial } satisfies Reply);
     } catch (error) {
-      port.postMessage({ id, ok: false, message: error instanceof Error ? error.message.slice(0, 600) : '기기 분석 원장에 저장하지 못했습니다.' } satisfies Reply);
+      port.postMessage({ id, ok: false, message: error instanceof Error ? errorMessage(error).slice(0, 600) : '기기 분석 원장에 저장하지 못했습니다.' } satisfies Reply);
     }
   });
 }

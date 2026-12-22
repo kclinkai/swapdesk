@@ -57,13 +57,15 @@ function metadata(file: CodexDiskFile, row: unknown) {
     // A physical base can have the same UUID as this file's logical thread.
     if (object(base)) reference(base.thread_id, true); else uncertain();
   }
+  // These describe a fork whose source is in forked_from_id. They are not IDs.
+  const forked = Number.isSafeInteger(payload.forked_from_ordinal_exclusive), attached = payload.attached_thread === true;
   // Only descend into relationship descriptors, never tool or instruction fields.
   function relationships(record: Record<string, unknown>, depth: number) {
     if (depth > 6) { uncertain(); return; }
     for (const [key, value] of Object.entries(record)) {
       if (value == null || !depth && key === 'history_base') continue;
       const name = codexRelationName(key);
-      if (!name || !depth && name === 'id') continue;
+      if (!name || !depth && (name === 'id' || forked && key === 'forked_from_ordinal_exclusive' || attached && key === 'attached_thread')) continue;
       if (name === 'source' || name === 'subagent') {
         if (object(value)) relationships(value, depth + 1);
         else if (typeof value !== 'string') uncertain();
@@ -76,7 +78,7 @@ function metadata(file: CodexDiskFile, row: unknown) {
     }
   }
   relationships(payload, 0);
-  if (payload.subagent_history_start_ordinal != null && !parents.size) uncertain();
+  if ((payload.subagent_history_start_ordinal != null || forked || attached) && !parents.size) uncertain();
   if (known) file.referencesKnown = true;
   file.parents = [...parents];
 }

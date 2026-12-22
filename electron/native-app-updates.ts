@@ -1,34 +1,9 @@
-import { app } from 'electron';
 import electronUpdater, { CancellationToken, type AppUpdater } from 'electron-updater';
-import { execFile } from 'node:child_process';
-import { readFile, lstat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
-import { promisify } from 'node:util';
-import { load } from 'js-yaml';
-import { DEVELOPER_ID_REQUIREMENT, developerSignatureVerified, githubUpdateConfigSchema } from './app-update-policy';
-import type { AppUpdateView, UpdateUnavailableReason } from '../shared/app-updates';
-import { AppUpdates, type UpdateTransport } from './app-updates';
+import type { AppUpdateView } from '../shared/app-updates';
+import type { UpdateTransport } from './app-updates';
 
-const execute = promisify(execFile);
-async function unavailableReason(): Promise<UpdateUnavailableReason | null> {
-  if (process.platform !== 'darwin') return 'unsupported';
-  if (!app.isPackaged) return 'development';
-  const file = join(process.resourcesPath, 'app-update.yml');
-  try {
-    const stat = await lstat(file);
-    if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 16_384) return 'invalid-config';
-    if (!githubUpdateConfigSchema.safeParse(load(await readFile(file, 'utf8'))).success) return 'invalid-config';
-  } catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'unconfigured' : 'invalid-config'; }
-  const bundle = dirname(dirname(dirname(process.execPath)));
-  if (!bundle.endsWith('.app')) return 'verification-failed';
-  try {
-    const metadata = await execute('/usr/bin/codesign', ['--display', '--verbose=4', bundle], { timeout: 15_000, maxBuffer: 128 * 1024 });
-    if (!developerSignatureVerified(metadata.stderr + metadata.stdout)) return 'unsigned';
-    await execute('/usr/bin/codesign', ['--verify', '--deep', '--strict', '-R', DEVELOPER_ID_REQUIREMENT, bundle], { timeout: 30_000, maxBuffer: 128 * 1024 });
-  } catch { return 'verification-failed'; }
-  return null;
-}
-export function nativeUpdateTransport(updater: AppUpdater, reason: UpdateUnavailableReason | null): UpdateTransport {
+export const nativeUpdater = () => electronUpdater.autoUpdater;
+export function nativeUpdateTransport(updater: AppUpdater): UpdateTransport {
   updater.autoDownload = false;
   updater.autoInstallOnAppQuit = false;
   updater.autoRunAppAfterInstall = true;
@@ -38,7 +13,7 @@ export function nativeUpdateTransport(updater: AppUpdater, reason: UpdateUnavail
   let selectedVersion: string | undefined, selectedArtifact: string | undefined, readyArtifact: string | undefined;
   updater.on('error', () => {});
   return {
-    unavailableReason: reason,
+    unavailableReason: null,
     async check() {
       selectedVersion = selectedArtifact = undefined;
       const result = await updater.checkForUpdates();
@@ -71,8 +46,4 @@ export function nativeUpdateTransport(updater: AppUpdater, reason: UpdateUnavail
     },
     onError(callback) { updater.on('error', callback); return () => { updater.removeListener('error', callback); }; },
   };
-}
-export async function createNativeAppUpdates() {
-  const reason = await unavailableReason();
-  return new AppUpdates(app.getVersion(), nativeUpdateTransport(electronUpdater.autoUpdater, reason));
 }

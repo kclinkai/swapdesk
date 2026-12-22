@@ -16,7 +16,7 @@ import { Store } from '../electron/store';
 import { simulateLegacyProfileDeviceChange, simulateTerminalDeviceChange } from './fixtures/terminal-volume-fixture';
 import { account, temporary } from './helpers';
 import { cliMetadataFixture } from './fixtures/identity-cli';
-import { claudeKeychainQuery, readClaudeCredential } from '../electron/claude-auth';
+import { claudeKeychainService } from '../electron/runtime';
 import type { TestContext } from 'node:test';
 import { reconcileConversationRecords, writeConversationRecord, assertConversationJobs } from '../electron/conversation-job-records';
 
@@ -143,10 +143,10 @@ test('legacy profile device drift requires provider identity readback and explic
     { connected: false, identity: a.identity, email: a.email },
     { connected: true, identity: 'different-provider-account', email: a.email }
   ]) {
-    assert.throws(() => roots.rebind(a, [a], preview.revision, identity), /일치하지/);
+    assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity }], [a]), /일치하지/);
     assert.deepEqual(readFileSync(path), legacy);
   }
-  roots.rebind(a, [a], preview.revision, { connected: true, identity: a.identity, email: a.email });
+  roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], [a]);
   const saved = readRegistry(path).roots[a.id];
   assert.equal(saved.volume, directoryVolumeIdentity(runtime)); assert.equal(saved.ino, runtime.ino); assert.equal('dev' in saved, false);
   assert.deepEqual(new ProfileRoots(home, data, entry).verify(a, [a]), runtime);
@@ -280,10 +280,10 @@ test('verified profile reconnect migrates rebooted legacy publication receipts b
   assert.throws(() => roots.verify(a, accounts), /폴더가 변경/);
   assert.throws(() => assertPublicationHistory(data, path), /보존된 원본/);
   const preview = roots.inspectRebind(a, accounts);
-  assert.throws(() => roots.rebind(a, accounts, preview.revision, { connected: true, identity: 'different-provider-account', email: a.email }), /일치하지/);
+  assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: 'different-provider-account', email: a.email } }], accounts), /일치하지/);
   assert.deepEqual(readFileSync(path), registry);
   receipts.forEach((receipt, index) => assert.deepEqual(readFileSync(receipt), history[index]));
-  roots.rebind(a, accounts, preview.revision, { connected: true, identity: a.identity, email: a.email });
+  roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], accounts);
   assertPublicationHistory(data, path);
   const restarted = new ProfileRoots(home, data, entry);
   assert.deepEqual(restarted.verify(a, accounts), directoryIdentity(a.directory));
@@ -298,7 +298,7 @@ test('verified profile reconnect preserves legacy receipts and registry when a r
   appendFileSync(join(data, retained), 'divergent-history');
   const registry = readFileSync(path), history = receipts.map(receipt => readFileSync(receipt));
   const preview = roots.inspectRebind(a, accounts);
-  assert.throws(() => roots.rebind(a, accounts, preview.revision, { connected: true, identity: a.identity, email: a.email }), /보존|변경/);
+  assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], accounts), /보존|변경/);
   assert.deepEqual(readFileSync(path), registry);
   receipts.forEach((receipt, index) => assert.deepEqual(readFileSync(receipt), history[index]));
 });
@@ -328,7 +328,7 @@ test('stable profile verification and pending reconnect reject a replaced direct
   const unknown = { ...a, identity: null, email: null };
   assert.throws(() => roots.verify(unknown, [unknown]), /새 프로필/);
   assert.throws(() => roots.inspectRebind(unknown, [unknown]), /저장된 로그인 식별자/);
-  assert.throws(() => roots.rebind(a, [a], preview.revision, { connected: true, identity: a.identity, email: a.email }), /변경/);
+  assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], [a]), /변경/);
   assert.deepEqual(readFileSync(path), bytes);
 });
 
@@ -366,7 +366,13 @@ test('profile roots retain the live registry guard and reject foreign paths and 
   assert.deepEqual(readFileSync(join(data + '-preserved', 'profile-roots.json')), bytes);
 });
 
-test('colliding Claude Keychain services stop existing profile access before any credential read even when the other directory is absent', async t => {
+test('a Claude Keychain service name does not depend on how the folder name is composed', () => {
+  const service = (name: string) => claudeKeychainService({ provider: 'claude', directory: `/tmp/.claude-${name}` });
+  assert.equal(service('회사'.normalize('NFD')), service('회사'.normalize('NFC')));
+  assert.match(service('work'), /^Claude Code-credentials-[0-9a-f]{8}$/);
+});
+
+test('colliding Claude Keychain services stop existing profile access even when the other directory is absent', async t => {
   const home = realpathSync(temporary(t)), data = join(home, '.swapdesk'); mkdirSync(data);
   const names = new Map<string, string>(); let pair: [string, string] | undefined;
   for (let index = 0; index < 1_000_000; index++) {
@@ -382,13 +388,8 @@ test('colliding Claude Keychain services stop existing profile access before any
   const preview = roots.inspectRebind(a, [a]), registry = readFileSync(join(data, 'profile-roots.json'));
   writeFileSync(join(a.directory, '.credentials.json'), 'fixture-owned-A', { mode: 0o600 });
   writeFileSync(join(b.directory, '.credentials.json'), 'fixture-owned-B', { mode: 0o600 });
-  assert.equal(claudeKeychainQuery(a)[4], claudeKeychainQuery(b)[4]);
-  let reads = 0;
-  await assert.rejects(readClaudeCredential(b, candidate => roots.access(candidate, profiles), undefined, async () => {
-    reads++; return { code: 0, stderr: '', stdout: JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-keychain-account-A' } }) };
-  }), /키체인/);
-  assert.equal(reads, 0);
-  for (const check of [() => roots.access(a, profiles), () => roots.currentAccess(a, profiles), () => roots.verify(a, profiles), () => roots.inspectRebind(a, profiles), () => roots.rebind(a, profiles, preview.revision, { connected: true, identity: a.identity, email: null })]) assert.throws(check, /키체인/);
+  assert.equal(claudeKeychainService(a), claudeKeychainService(b));
+  for (const check of [() => roots.access(a, profiles), () => roots.currentAccess(a, profiles), () => roots.verify(a, profiles), () => roots.inspectRebind(a, profiles), () => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: null } }], profiles)]) assert.throws(check, /키체인/);
   assert.equal(readFileSync(join(a.directory, '.credentials.json'), 'utf8'), 'fixture-owned-A');
   assert.equal(readFileSync(join(b.directory, '.credentials.json'), 'utf8'), 'fixture-owned-B');
   rmSync(b.directory, { recursive: true }); assert.throws(() => roots.access(a, profiles), /키체인/);

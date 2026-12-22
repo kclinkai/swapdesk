@@ -1,0 +1,5 @@
+{"type":"user","uuid":"r1","parentUuid":null,"isSidechain":false,"turnOrigin":"human","promptSource":"typed","message":{"role":"user","content":"MODE:perm please"}}
+{"type":"assistant","uuid":"r13","parentUuid":"r1","isSidechain":false,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_cdf2cbb1","name":"Bash","input":{"command":"touch made-by-fixture","description":"wait"}}]}}
+{"type":"user","uuid":"r14","parentUuid":"r13","isSidechain":false,"message":{"role":"user","content":[{"tool_use_id":"toolu_cdf2cbb1","type":"tool_result","content":"(Bash completed with no output)","is_error":false}]}}
+{"type":"assistant","uuid":"r17","parentUuid":"r14","isSidechain":false,"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Offline fixture reply."}]}}
+{"type":"system","subtype":"turn_duration","uuid":"r18","parentUuid":"r17","isMeta":false,"isSidechain":false}

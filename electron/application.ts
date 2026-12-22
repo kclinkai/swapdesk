@@ -1,4 +1,5 @@
 import { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, nativeImage, nativeTheme, Notification, powerMonitor, clipboard } from 'electron';
+import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -7,18 +8,25 @@ import { Controller } from './controller';
 import { isValidatedAnalyticsReport } from './analytics-service';
 import { TerminalRouting, nativeCliExecutor } from './terminal-routing';
 import { safeError, shutdownChildren } from './runtime';
+import { noticeAccountName } from '../shared/account-label';
 import { CreditReminders } from './credit-reminders';
+import { QuotaAlerts, quotaAlertText } from './quota-alerts';
+import { ShownNotices } from './shown-notices';
+import { trayAccountName, trayQuota, trayTitle } from './tray-quota';
+import { backgroundWorkMenu } from './background-menu';
+import { WorkAlerts, workAlertText } from './work-alerts';
+import { publicWorkName } from './work-name';
 import * as z from 'zod';
 import { operationError } from './operation-error';
 import { terminalStreams, unwrapCommandResult } from '../shared/response-schema';
 import { translate, localizeMessage } from '../shared/localization';
-import { createNativeAppUpdates } from './native-app-updates';
+import { displayEmails } from '../shared/email-display';
+import { createNativeAppUpdates } from './app-update-availability';
 import type { AppUpdatesPort } from './app-updates';
-import type { Locale } from '../shared/locale';
+import { systemLocale, type Locale } from '../shared/locale-info';
 import type { Account, AppEvent, AppearanceOptions, Provider, Snapshot } from '../shared/types';
 import { codexAccessBlockReason } from '../shared/codex-access';
-import { displayUsageWindows } from '../shared/usage-status';
-import { quotaWindow } from '../shared/usage-windows';
+import { stopBackgroundCommand } from '../shared/background-work';
 import terminalPalette from '../shared/terminal-palette.json';
 
 const appMenuMessages = {
@@ -47,7 +55,7 @@ const appMenuMessages = {
   zoom: ['확대/축소', 'Zoom', '缩放'],
   front: ['모두 앞으로 가져오기', 'Bring All to Front', '前置全部窗口'],
   file: ['파일', 'File', '文件'],
-  newSession: ['새 작업 세션', 'New Work Session', '新建工作会话'],
+  newSession: ['새 작업', 'New Work', '新建工作'],
   quickJump: ['빠른 이동', 'Quick Jump', '快速跳转'],
   refreshAll: ['전체 새로고침', 'Refresh All', '全部刷新'],
   refreshAllUsage: ['전체 사용량 새로고침', 'Refresh All Usage', '刷新全部用量'],
@@ -70,8 +78,6 @@ const appMenuMessages = {
   accessBlocked: ['사용 제한', 'Usage Restricted', '使用受限'],
   activeSessions: ['실행 중인 작업', 'Running Work', '运行中的工作'],
   noActiveSessions: ['실행 중인 작업 없음', 'No Running Work', '无运行中的工作'],
-  shortShort: ['5시간', '5h', '5 小时'],
-  weeklyShort: ['주간', '7d', '周'],
   singleCodexCreditExpiring: [
     'Codex 리셋권 1개의 유효기간이 하루 이내로 남았습니다.',
     'A Codex reset credit expires within one day.',
@@ -94,6 +100,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     app.quit();
     return;
   }
+  // Compiling the few shaders again costs no measurable CPU at startup, while Chromium keeps over 7 MB of them on disk.
+  app.commandLine.appendSwitch('disable-gpu-shader-disk-cache');
   const relaunchOptions = app.isPackaged && !testRoot ? userRelaunchOptions(process.argv) : {};
   const hidden = !!testRoot && process.env.SWAPDESK_TEST_HIDDEN === '1';
   const blockUpdates = hidden && !options.updatesFactory;
@@ -105,12 +113,14 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
   let tray: Tray | null = null;
   let quitting = false;
   let nativeQuitRequested = false;
+  let nativeQuitFailure: unknown;
   let drained = false;
   let drain: Promise<void> | undefined;
   let controller: Controller | undefined;
   let updates: AppUpdatesPort | undefined;
   let readiness: ReturnType<typeof installationReadback>;
   let resumeTick: (() => void) | undefined;
+  let checkWork: (() => void) | undefined;
   let menuRefreshImmediate: ReturnType<typeof setImmediate> | undefined;
   let lastAppMenuSignature: string | undefined;
   let lastTraySignature: string | undefined;
@@ -118,6 +128,11 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
   let rendererReady = false;
   let pendingAppEvent: AppEvent | undefined;
   let pendingEventTimer: ReturnType<typeof setTimeout> | undefined;
+  // Nothing in a page is the user's until it receives input, so loading it again shows the same screen.
+  let pageUntouched = false;
+  // Only showWindow() opens a closed window. isVisible() is also false for a window that others cover.
+  let windowClosed = false;
+  let unloadTimer: ReturnType<typeof setTimeout> | undefined;
   let fatalHandling = false;
   let lastUnhandledRejection: { detail: string; at: number } | undefined;
   const timers = new Set<ReturnType<typeof setInterval>>();
@@ -138,6 +153,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     timers.clear();
     if (menuRefreshImmediate) { clearImmediate(menuRefreshImmediate); menuRefreshImmediate = undefined; }
     if (pendingEventTimer) { clearTimeout(pendingEventTimer); pendingEventTimer = undefined; }
+    clearTimeout(unloadTimer);
     pendingAppEvent = undefined;
     if (resumeTick) { powerMonitor.removeListener('resume', resumeTick); resumeTick = undefined; }
     nativeTheme.removeListener('updated', onThemeUpdated);
@@ -147,6 +163,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     if (fatalHandling) return;
     fatalHandling = true;
     quitting = true;
+    controller?.recordFailure('앱이 예기치 않게 종료되었습니다.', error);
     readiness?.('failed');
     clearRuntimeHooks();
     try { nativeRouting.suspend(); }
@@ -180,7 +197,9 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     const blocked = (): never => { throw new Error('Native desktop access is disabled during a hidden test'); };
     clipboard.writeText = clipboard.readText = blocked;
     dialog.showOpenDialog = dialog.showSaveDialog = blocked;
-    app.setLoginItemSettings = () => {};
+    let openAtLogin = false;
+    app.setLoginItemSettings = settings => { openAtLogin = !!settings.openAtLogin; };
+    app.getLoginItemSettings = () => ({ openAtLogin, status: openAtLogin ? 'enabled' : 'not-registered', wasOpenedAtLogin: false, executableWillLaunchAtLogin: openAtLogin, launchItems: [] });
   } else {
     process.on('uncaughtException', error => handleFatal('uncaughtException', error));
     process.on('unhandledRejection', reason => {
@@ -190,15 +209,11 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       const now = Date.now();
       if (lastUnhandledRejection && lastUnhandledRejection.detail === detail && now - lastUnhandledRejection.at < 5000) return;
       lastUnhandledRejection = { detail, at: now };
-      try {
-        if (controller.store.writable) {
-          controller.store.log('작업을 완료하지 못했습니다.', 'error', undefined, detail);
-          controller.changed();
-        }
-      } catch { /* Never escalate an unhandledRejection logging failure into a crash. */ }
+      controller.recordFailure('작업을 완료하지 못했습니다.', reason);
     });
   }
-  const language = (): Locale => controller?.store.state.settings.language ?? 'en';
+  const firstLanguage = systemLocale(app.getPreferredSystemLanguages()[0]);
+  const language = (): Locale => controller?.store.state.settings.language ?? firstLanguage;
   const t = (source: string, values?: readonly unknown[]) => translate(source, language(), values);
   const m = (key: keyof typeof appMenuMessages) => {
     const entry = appMenuMessages[key];
@@ -267,7 +282,19 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       await showRecoveryDialog();
     }
   }
+  // Release the renderer's memory while the window is closed. showWindow() loads the page again.
+  function unloadWhileClosed() {
+    clearTimeout(unloadTimer);
+    unloadTimer = setTimeout(() => {
+      // VoiceOver can operate the page without input events.
+      if (quitting || !windowClosed || !window || window.isDestroyed() || !pageUntouched || !rendererReady || recoveryLoad || app.isAccessibilitySupportEnabled()) return;
+      intentionalCrashReset = true;
+      window.webContents.forcefullyCrashRenderer();
+    }, 60_000);
+    unloadTimer.unref();
+  }
   async function showWindow() {
+    windowClosed = false;
     if (quitting || !window || window.isDestroyed()) return;
     try {
       if (!hidden) {
@@ -291,6 +318,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     }
     try {
       contents.send('relay:event', event);
+      if (queueable) pageUntouched = false;
       return true;
     } catch {
       if (queueable) pendingAppEvent = event;
@@ -313,15 +341,23 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     }
     runTrayCommand(() => controller ? controller.invoke({ type: 'accounts.refresh' }) : Promise.resolve());
   }
+  async function openFolder(path: string) {
+    if (hidden) throw new Error('Hidden test cannot open a folder');
+    const error = await shell.openPath(path);
+    if (error) throw new Error(error);
+  }
+  const shownNotices = new ShownNotices();
   function runTrayCommand(task: () => Promise<unknown>) {
     void Promise.resolve().then(task).catch(error => {
       if (quitting) return;
-      const message = localizeMessage(safeError(error), language());
+      controller?.recordFailure('작업을 완료하지 못했습니다.', error);
+      const message = displayEmails(localizeMessage(safeError(error), language()), controller?.store.state.settings.hideEmails);
       if (!hidden && Notification.isSupported()) {
         try {
           const notification = new Notification({ title: m('trayActionFailed'), body: message });
           notification.once('click', () => { void showWindow().catch(() => {}); });
-          notification.show();
+          notification.once('failed', () => { void showWindow().catch(() => {}); });
+          shownNotices.hold(notification); notification.show();
           return;
         } catch { /* Fall back to focusing the window below. */ }
       }
@@ -337,6 +373,12 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       app.exit(1);
     });
   }
+  function runningAfterQuit() {
+    if (!controller) return [];
+    const { backgroundWork, home, store: { state }, terminalIntegration } = controller;
+    return backgroundWorkMenu(backgroundWork, state.accounts, state.sessions, language(), (account, job) =>
+      clipboard.writeText(stopBackgroundCommand(account, job, { home, terminalIntegration: terminalIntegration.status() })));
+  }
   function refreshApplicationMenu(force = false) {
     if (hidden || quitting) return;
     const currentController = controller;
@@ -344,7 +386,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     const accounts = snapshot?.accounts ?? currentController?.store.state.accounts ?? [];
     const separationStatus = snapshot?.cliSeparation.status ?? currentController?.separationState ?? 'connected';
     const managed = separationStatus === 'connected';
-    const appMenuSignature = JSON.stringify([language(), managed, accounts.length > 0]);
+    const running = runningAfterQuit();
+    const appMenuSignature = JSON.stringify([language(), managed, accounts.length > 0, running]);
     if (!force && appMenuSignature === lastAppMenuSignature) return;
     lastAppMenuSignature = appMenuSignature;
     const template: Electron.MenuItemConstructorOptions[] = [
@@ -361,6 +404,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           { role: 'hideOthers' as const, label: m('hideOthers') },
           { role: 'unhide' as const, label: m('unhide') },
           { type: 'separator' as const },
+          ...running,
           { role: 'quit' as const, label: t('종료') },
         ],
       }] : []),
@@ -424,7 +468,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         submenu: [
           { label: m('help'), click: () => { void activateAndSendEvent({ type: 'open-help' }).catch(() => {}); } },
           { type: 'separator' },
-          { label: m('openStateFolder'), click: () => { void shell.openPath(join(home, '.swapdesk')).catch(() => {}); } },
+          { label: m('openStateFolder'), click: () => { runTrayCommand(() => openFolder(join(home, '.swapdesk'))); } },
         ],
       },
     ];
@@ -445,29 +489,27 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       const separationStatus = snapshot?.cliSeparation.status ?? currentController.separationState;
       const managed = separationStatus === 'connected';
       const canReturnNative = separationStatus !== 'detached';
-      const claudeUsageEnabled = snapshot?.settings.claudeUsageEnabled ?? currentController.store.state.settings.claudeUsageEnabled;
+      const settings = snapshot?.settings ?? currentController.store.state.settings;
       const updateView = snapshot?.updates ?? updates?.snapshot([]);
       const now = Date.now();
       const currentLanguage = language();
       const accountsById = new Map(accounts.map(account => [account.id, account]));
-      const remainPercent = (usedPercent: number) => `${Math.max(0, Math.min(100, Math.round(100 - usedPercent)))}%`;
-      const quotaSummary = (row: Account) => {
-        if (row.auth !== 'connected') return '';
-        const windows = displayUsageWindows(row, { now, claudeUsageEnabled });
-        if (!windows.length) return '';
-        const short = quotaWindow(row.provider, windows, 'short');
-        const weekly = quotaWindow(row.provider, windows, 'weekly');
-        const parts: string[] = [];
-        if (short) parts.push(`${m('shortShort')} ${remainPercent(short.usedPercent)}`);
-        if (weekly) parts.push(`${m('weeklyShort')} ${remainPercent(weekly.usedPercent)}`);
-        return parts.length ? ` · ${parts.join(' / ')}` : '';
+      const quotaSummary = (row: Account) => row.auth === 'connected' ? ` · ${trayQuota(row, now, currentLanguage)}` : '';
+      const managedAccount = (provider: Provider) => {
+        const account = active[provider] ? accountsById.get(active[provider]) : undefined;
+        return account?.provider === provider && integration.installed && !integration.recoveryRequired
+          && (integration.routingByProvider?.[provider] ?? integration.routing) === 'managed' ? account : undefined;
       };
+      const title = settings.trayQuota ? trayTitle((['claude', 'codex'] as const).flatMap(provider => managedAccount(provider) ?? []), now) : '';
       const activeSessions = sessions.filter(s => s.kind === 'work' && s.archivedAt == null && !['stopped', 'error'].includes(s.state));
+      const waiting = new Set(currentController.sessions.waitingSessions());
       const quotaSummaries = new Map(accounts.map(row => [row.id, quotaSummary(row)]));
+      const running = runningAfterQuit();
       const signature = JSON.stringify([
         currentLanguage,
         separationStatus,
-        claudeUsageEnabled,
+        settings.hideEmails,
+        title,
         cli.claude.available,
         cli.codex.available,
         active.claude ?? null,
@@ -481,7 +523,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         updateView?.status ?? null,
         updateView?.version ?? null,
         accounts.map(a => [a.id, a.provider, a.name, a.email, a.slug, a.auth, a.subscription, Boolean(codexAccessBlockReason(a)), quotaSummaries.get(a.id) ?? '']),
-        activeSessions.map(s => [s.id, s.name, s.accountId, s.state]),
+        activeSessions.map(s => [s.id, publicWorkName(s), s.accountId, s.state, waiting.has(s.id)]),
+        running,
       ]);
       if (!force && signature === lastTraySignature) return;
       lastTraySignature = signature;
@@ -497,7 +540,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         const isRecovery = !integration.checking && !!integration.recoveryRequired;
         const isUninstalled = !integration.checking && !integration.installed && !isRecovery;
         const isNative = !integration.checking && integration.installed && !isRecovery && routing === 'native';
-        const isManagedActive = !integration.checking && integration.installed && !isRecovery && routing === 'managed';
+        const isManagedActive = !integration.checking && !!managedAccount(provider);
         const providerCliAvailable = cli[provider].available;
         const statusLabel = isRecovery ? m('recoveryNeeded')
           : isUninstalled ? m('notInstalled')
@@ -505,7 +548,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           : activeAccount ? activeAccount.name : m('unselected');
         const items: Electron.MenuItemConstructorOptions[] = rows.length
           ? rows.map(row => {
-              const baseLabel = (nameCounts.get(row.name) ?? 0) > 1 ? `${row.name} (${row.email ?? row.slug})` : row.name;
+              const baseLabel = trayAccountName(row, (nameCounts.get(row.name) ?? 0) > 1, settings.hideEmails);
               const summary = quotaSummaries.get(row.id) ?? '';
               const disabledReason = !managed ? m('cliSeparated')
                 : isRecovery ? m('recoveryNeeded')
@@ -548,13 +591,14 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           ? activeSessions.slice(0, 15).map(session => {
               const owner = accountsById.get(session.accountId);
               return {
-                label: owner ? `${session.name} · ${owner.name}` : session.name,
+                label: [publicWorkName(session), owner?.name, waiting.has(session.id) && t('응답 필요')].filter(Boolean).join(' · '),
                 click: () => { void activateAndSendEvent({ type: 'open-session', id: session.id }).catch(() => {}); },
               };
             })
           : [{ label: m('noActiveSessions'), enabled: false }],
       };
       if (!tray || tray.isDestroyed() || quitting) return;
+      tray.setTitle(title, { fontType: 'monospacedDigit' });
       tray.setContextMenu(Menu.buildFromTemplate([
         { label: t('SwapDesk 열기'), click: () => { void showWindow().catch(() => {}); } },
         { label: m('newSession'), enabled: managed && accounts.length > 0, click: () => { void activateAndSendEvent({ type: 'new-session' }).catch(() => {}); } },
@@ -566,10 +610,17 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         { label: m('returnToDefaultCli'), enabled: canReturnNative && integration.installed && integration.routing !== 'native', click: () => { runTrayCommand(() => currentController.invoke({ type: 'terminal.native' })); } },
         { label: m('refreshAllUsage'), enabled: managed && accounts.length > 0, click: () => { refreshAllFromMenu(); } },
         { type: 'separator' },
+        ...running,
         { label: m('returnToDefaultCliAndQuit'), enabled: canReturnNative && integration.installed, click: () => { runTrayCommand(() => currentController.invoke({ type: 'terminal.nativeQuit' })); } },
         { label: t('종료'), click: () => app.quit() },
       ]));
-    } catch { /* Tray may have been destroyed during shutdown or display change. */ }
+      controller.recordOutcome('tray', '메뉴 막대의 메뉴를 갱신하지 못했습니다.');
+    } catch (error) {
+      // The tray can disappear during shutdown or a display change.
+      if (quitting || !tray || tray.isDestroyed()) return;
+      lastTraySignature = undefined;
+      controller.recordOutcome('tray', '메뉴 막대의 메뉴를 갱신하지 못했습니다.', error);
+    }
   }
   function scheduleMenuAndTrayRefresh() {
     if (quitting || menuRefreshImmediate) return;
@@ -590,6 +641,10 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
   });
   app.whenReady().then(async () => {
       if (quitting) return;
+      // Earlier versions left these folders, and Chromium does not remove them.
+      for (const name of ['GPUCache', 'GraphiteDawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache'])
+        void rm(join(app.getPath('userData'), name), { recursive: true, force: true })
+          .catch(error => console.error('SwapDesk could not remove an old shader cache:', safeError(error)));
       updates = await (options.updatesFactory ?? createNativeAppUpdates)();
       updates.subscribe(() => {
         if (updateInstallation && updates?.snapshot([]).status === 'error') {
@@ -598,7 +653,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       });
       if (quitting) { updates.close(); return; }
       controller = new Controller(home, dataDirectory, {
-        appVersion: app.getVersion(), updates,
+        appVersion: app.getVersion(), updates, firstLanguage,
         quit: () => { setImmediate(() => app.quit()); },
         launcherEntry: join(__dirname, 'launcher.cjs'),
         deviceTestLoopback: !!testRoot,
@@ -615,7 +670,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           const result = await (parent ? dialog.showSaveDialog(parent, dialogOptions) : dialog.showSaveDialog(dialogOptions));
           return result.canceled || !result.filePath ? null : result.filePath;
         },
-        openFolder: async path => { if (hidden) throw new Error('Hidden test cannot open a folder'); const error = await shell.openPath(path); if (error) throw new Error(error); },
+        openFolder,
         showItemInFolder: path => { if (hidden) throw new Error('Hidden test cannot open a folder'); shell.showItemInFolder(path); },
         pickDirectory: async () => {
           const parent = window && !window.isDestroyed() ? window : undefined;
@@ -629,11 +684,17 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           const result = await (parent ? dialog.showOpenDialog(parent, dialogOptions) : dialog.showOpenDialog(dialogOptions));
           return result.canceled ? null : result.filePaths[0];
         },
+        launchAtLoginStatus: () => {
+          const { openAtLogin, status } = app.getLoginItemSettings();
+          // Registrations made through the older macOS API have no status.
+          return openAtLogin ? 'enabled' : status || 'not-registered';
+        },
         setLaunchAtLogin: enabled => app.setLoginItemSettings({ openAtLogin: enabled, path: process.execPath, args: app.isPackaged ? [] : [app.getAppPath()] }),
       }, event => {
         if (event.type === 'state') {
           latestTraySnapshot = event.snapshot;
           scheduleMenuAndTrayRefresh();
+          checkWork?.();
         }
         sendAppEvent(event);
       }, app.isPackaged ? join(process.resourcesPath, 'design') : join(__dirname, '../resources/design'));
@@ -642,6 +703,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       nativeTheme.themeSource = initialMode;
       nativeTheme.on('updated', onThemeUpdated);
       refreshApplicationMenu();
+      windowClosed = !!readiness;
       window = new BrowserWindow({
         // Background installation still accepts a later Dock or tray activation.
         show: !hidden && !readiness,
@@ -674,7 +736,14 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         rendererReady = false;
         if (pendingEventTimer) { clearTimeout(pendingEventTimer); pendingEventTimer = undefined; }
       };
-      window.webContents.on('did-navigate', () => { resetRendererReady(); currentController.sessions.watchTerminals([]); });
+      window.webContents.on('did-navigate', () => { resetRendererReady(); pageUntouched = true; currentController.sessions.watchTerminals([]); });
+      window.webContents.on('input-event', (_event, { type }) => {
+        if (!/^(?:mouse(?:Move|Enter|Leave)|rawKeyDown|keyDown|keyUp|char)$/.test(type)) pageUntouched = false;
+      });
+      window.webContents.on('before-input-event', (_event, { type, key, code, meta }) => {
+        // Switching apps or closing the window from the keyboard does not change the page.
+        if (type === 'keyDown' && key !== 'Meta' && !(meta && code === 'KeyW')) pageUntouched = false;
+      });
       window.webContents.on('destroyed', () => { resetRendererReady(); currentController.sessions.watchTerminals([]); });
       let unresponsive = false;
       let unresponsiveDialog: Promise<void> | undefined;
@@ -753,7 +822,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           if (command.type === 'appearance.update') syncTheme();
           if (command.type === 'settings.update') scheduleMenuAndTrayRefresh();
           if (command.type === 'updates.install') setImmediate(() => { updateInstallation = true; app.quit(); });
-          if (command.type === 'app.restart') setImmediate(() => { app.relaunch(relaunchOptions); app.quit(); });
+          if (!hidden && (command.type === 'app.restart' || command.type === 'separation.reconnect.apply')) setImmediate(() => { app.relaunch(relaunchOptions); app.quit(); });
           return { ok: true, value };
         } catch (error) {
           if (command?.type === 'appearance.update') syncTheme();
@@ -761,7 +830,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           return { ok: false, error: { ...failure, message: localizeMessage(failure.message, currentController.store.state.settings.language) } };
         }
       });
-      window.on('close', event => { if (!quitting) { event.preventDefault(); if (currentController.store.state.settings.closeToTray) window?.hide(); else app.quit(); } });
+      window.on('close', event => { if (!quitting) { event.preventDefault(); if (currentController.store.state.settings.closeToTray) { windowClosed = true; window?.hide(); unloadWhileClosed(); } else app.quit(); } });
       app.on('activate', () => { void showWindow().catch(() => {}); });
       app.on('accessibility-support-changed', () => { if (!quitting) currentController.changed(); });
       // Local CLI and recovery initialization run beside renderer loading; remote observations start independently.
@@ -785,22 +854,35 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         }
       }
       if (!blockUpdates) updates.start();
-      repeat(() => { if (currentController.managedWorkEnabled) void currentController.sessions.poll('automatic').catch(error => { if (!quitting) console.error('Session discovery failed:', safeError(error)); }); }, 2000);
+      repeat(() => { if (currentController.managedWorkEnabled) void currentController.pollSessions(); }, 2000);
+      repeat(() => { if (currentController.sessions.terminals.size) void currentController.pollBackgroundWork(); }, 5000);
       repeat(() => { void currentController.pollDevices().catch(() => {}); }, 10000);
       repeat(() => { void currentController.refreshAll().catch(() => {}); }, 300000);
       void currentController.refreshAll('startup').catch(() => {});
       const tick = () => {
         if (quitting) return;
-        void currentController.scheduler.tick().catch(error => { if (quitting) return; try { currentController.store.log('자동 개시 확인 중 오류가 발생했습니다.', 'error', undefined, safeError(error)); } catch { /* Logging must not create an unhandled timer rejection. */ } });
-        void currentController.storageTick().catch(() => {});
+        void currentController.scheduleTick();
+        void currentController.cleanupTick();
+        void currentController.pollBackgroundWork();
       };
-      repeat(tick, 15000); resumeTick = tick; powerMonitor.on('resume', tick);
+      void currentController.pollBackgroundWork(); repeat(tick, 15000); resumeTick = tick; powerMonitor.on('resume', tick);
       if (hidden) return;
-      const reminders = new CreditReminders();
-      repeat(() => {
-        if (!Notification.isSupported()) return;
+      const reminders = new CreditReminders(), quotaAlerts = new QuotaAlerts(), workAlerts = new WorkAlerts();
+      const showNotice = (key: string, failure: string, text: { title: string; body: string }, open: () => Promise<unknown>, undelivered?: () => void) => {
+        const notification = new Notification(text);
+        notification.once('click', () => { void open().catch(() => {}); });
+        notification.once('show', () => { currentController.recordOutcome(key, failure); });
+        notification.once('failed', (_event, error) => {
+          undelivered?.();
+          currentController.recordOutcome(key, failure, new Error(error));
+        });
+        shownNotices.hold(notification); notification.show();
+        return () => notification.close();
+      };
+      const checkCredits = () => {
+        const failure = '리셋권 만료 알림을 표시하지 못했습니다.';
         try {
-          reminders.check(currentController.store.state.accounts, Date.now(), ({ single, manual, server }) => {
+          reminders.check(currentController.store.state.accounts, Date.now(), ({ single, manual, server }, undelivered) => {
             const title = single
               ? t(manual ? '{0} · 수동 메모 만료 예정' : '{0} · 리셋권 만료 예정', [single.accountName])
               : t('24시간 이내 만료 예정');
@@ -809,15 +891,41 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
                 ? m('singleCodexCreditExpiring')
                 : t('{0}의 유효기간이 하루 이내로 남았습니다.', [single.title]))
               : t('서버 리셋권 {0}개 · 수동 메모 {1}개', [server, manual]);
-            const notification = new Notification({ title, body });
-            notification.once('click', () => {
-              void activateAndSendEvent({ type: 'show-expiring-credits' }).catch(() => {});
-            });
-            notification.show();
+            showNotice('reminder', failure, { title, body }, () => activateAndSendEvent({ type: 'show-expiring-credits' }), undelivered);
           });
-        } catch { /* Retry native delivery at the next check without logging account details. */ }
+        } catch (error) { currentController.recordOutcome('reminder', failure, error); }
+      };
+      const checkQuotas = () => {
+        const failure = '한도 알림을 표시하지 못했습니다.', { accounts, settings } = currentController.store.state;
+        try {
+          quotaAlerts.check(accounts, Date.now(), settings.quotaAlerts ? (alert, undelivered) => {
+            const affected = new Set([...alert.low, ...alert.reset].map(limit => limit.accountId)), [id] = affected;
+            showNotice('quota-alert', failure, quotaAlertText(alert, language()),
+              () => affected.size === 1 ? activateAndSendEvent({ type: 'open-account', id }) : showWindow(), undelivered);
+          } : undefined);
+        } catch (error) { currentController.recordOutcome('quota-alert', failure, error); }
+      };
+      checkWork = () => {
+        if (quitting) return;
+        const failure = '작업 알림을 표시하지 못했습니다.', { sessions, store } = currentController, { accounts, settings } = store.state;
+        try {
+          workAlerts.check(store.state.sessions, new Set(sessions.waitingSessions()), id => sessions.unfinishedRequest(id), performance.now(), settings.workAlerts && Notification.isSupported() ? ({ kind, sessionId }) => {
+            if (window?.isFocused() && sessions.shown(sessionId)) return;
+            const session = store.state.sessions.find(row => row.id === sessionId)!;
+            const account = accounts.find(row => row.id === session.accountId);
+            return showNotice('work-alert', failure, workAlertText(kind, publicWorkName(session), account ? noticeAccountName(account, accounts) : t('제거된 계정'), language()),
+              () => activateAndSendEvent({ type: 'open-session', id: sessionId }));
+          } : undefined);
+        } catch (error) { currentController.recordOutcome('work-alert', failure, error); }
+      };
+      repeat(() => {
+        // A shown limit can expire or reset without any state change.
+        scheduleMenuAndTrayRefresh();
+        if (!Notification.isSupported()) return;
+        checkCredits(); checkQuotas();
       }, 60000);
       readiness?.(currentController.store.writable && !window.webContents.isCrashed() ? 'initialized' : 'failed');
+      if (windowClosed) unloadWhileClosed();
     }).catch(async error => {
       if (hidden) return stopHiddenTest();
       try {
@@ -826,7 +934,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           console.error('SwapDesk could not complete background installation startup.');
         } else if (!quitting) {
           const result = await dialog.showMessageBox({ type: 'error', title: t('SwapDesk를 시작하지 못했습니다.'), message: localizeMessage(safeError(error), language()), detail: t('저장 파일과 제공자 로그인 폴더는 보존됩니다. 저장 폴더에서 원본을 확인하거나 앱을 다시 시작하세요.'), buttons: [t('저장 폴더 열기'), t('다시 시작'), t('기본 CLI로 돌리고 종료')], defaultId: 2, cancelId: 2 });
-          if (result.response === 0) await shell.openPath(join(home, '.swapdesk')).catch(() => {});
+          if (result.response === 0) await openFolder(dataDirectory).catch(folderError =>
+            dialog.showMessageBox({ type: 'error', title: t('저장 폴더를 열지 못했습니다.'), message: dataDirectory, detail: localizeMessage(safeError(folderError), language()), buttons: [t('종료')] }));
           if (result.response === 1) app.relaunch(relaunchOptions);
           if (result.response === 2) nativeQuitRequested = true;
         }
@@ -858,7 +967,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     watchdog.unref();
     drain = (async () => {
       const failures: unknown[] = [];
-      try { if (nativeQuitRequested) nativeRouting.setMode('native'); else nativeRouting.suspend(); } catch (error) { failures.push(error); }
+      try { await nativeRouting.settled(); if (nativeQuitRequested) nativeRouting.setMode('native'); else nativeRouting.suspend(); }
+      catch (error) { if (nativeQuitRequested) nativeQuitFailure = error; failures.push(error); }
       const shutdownStandalone = () => {
         let cap: ReturnType<typeof setTimeout> | undefined;
         return Promise.race([
@@ -901,7 +1011,15 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           return;
         } catch { /* Fall through to exit below. */ }
       }
-      else console.error('SwapDesk 종료를 확인하지 못했습니다:', safeError(error));
+      else {
+        console.error('SwapDesk 종료를 확인하지 못했습니다:', safeError(error));
+        controller?.recordFailure('앱 종료를 마치지 못했습니다.', error);
+        forceCleanupOwnedProcesses();
+        if (nativeQuitFailure && !hidden) await dialog.showMessageBox({
+          type: 'error', title: t('기본 CLI로 돌리지 못했습니다.'), message: localizeMessage(safeError(nativeQuitFailure), language()),
+          detail: t('앱을 다시 열면 새 터미널이 관리 계정으로 실행될 수 있습니다. 앱을 열어 터미널 연동에서 기본 CLI로 돌아가기를 다시 선택하세요.'), buttons: [t('종료')],
+        }).catch(() => {});
+      }
       forceCleanupOwnedProcesses();
       app.exit(1);
     });

@@ -1,6 +1,6 @@
 import { after, before, test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { appendFileSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import fs, { appendFileSync, existsSync, linkSync, lstatSync, copyFileSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir, userInfo } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFile, spawn } from 'node:child_process';
@@ -46,6 +46,31 @@ test('unchanged terminal sync preserves files and recovery history across repeat
   await terminal.shutdown();
 });
 
+test('a first installation stopped between its two recovery folders can be installed again', async t => {
+  const home = temporary(t), rc = join(home, '.zshrc'), folder = join(home, '.swapdesk/terminal-recovery');
+  writeFileSync(rc, '# ORIGINAL\n'); mkdirSync(join(home, '.swapdesk'), { mode: 0o700 }); mkdirSync(folder, { mode: 0o700 });
+  const terminal = integration(home);
+  const before = await terminal.refreshStatus();
+  assert.ok(!before.recoveryRequired); assert.ok(!before.error);
+  assert.deepEqual((await terminal.recoveryInspect()).transactions, []);
+  await terminal.install('zsh', {});
+  const installed = await terminal.refreshStatus();
+  assert.equal(installed.installed, true); assert.ok(!installed.error);
+  await terminal.uninstall(); assert.equal(readFileSync(rc, 'utf8'), '# ORIGINAL\n');
+  await terminal.shutdown();
+});
+
+test('recovery records without their transaction folder still require a check', async t => {
+  const home = temporary(t), folder = join(home, '.swapdesk/terminal-recovery');
+  mkdirSync(join(home, '.swapdesk'), { mode: 0o700 }); mkdirSync(folder, { mode: 0o700 });
+  writeFileSync(join(folder, `${randomUUID()}.volumes.json`), '{}', { mode: 0o600 });
+  const terminal = integration(home);
+  assert.equal((await terminal.refreshStatus()).recoveryRequired, true);
+  await assert.rejects(terminal.install('zsh', {}), /터미널 연동 파일이 변경되었거나/);
+  assert.equal(readdirSync(folder).length, 1);
+  await terminal.shutdown();
+});
+
 test('startup sync reports checking while its own terminal journal is prepared', async t => {
   const home = temporary(t), installed = integration(home);
   await installed.install('zsh', {}); await installed.shutdown();
@@ -63,6 +88,17 @@ test('startup sync reports checking while its own terminal journal is prepared',
     assert.equal(status.installed, false);
   }
   assert.equal((await restarted.refreshStatus()).installed, true);
+});
+
+test('turning the integration on or off reports checking while its own journal is prepared', async t => {
+  const home = temporary(t), observations: ReturnType<TerminalIntegration['status']>[] = [];
+  const terminal = integration(home, async point => { if (point === 'prepared') observations.push(await terminal.refreshStatus(), terminal.status()); });
+  try {
+    await terminal.install('zsh', {}); assert.equal(terminal.status().installed, true);
+    await terminal.uninstall(); assert.equal(terminal.status().installed, false);
+  } finally { await terminal.shutdown(); }
+  assert.equal(observations.length, 4);
+  for (const status of observations) { assert.equal(status.recoveryRequired, undefined); assert.equal(status.checking, true); }
 });
 
 test('volume UUID keeps terminal generations and created profile ownership usable after device renumbering', async t => {
@@ -197,6 +233,17 @@ test('rc owner/group ACL xattrs and benign flags survive publication and uninsta
   const native = new TerminalFileNative(binary), parent = directoryIdentity(realpathSync(home)), before = (await native.inspect(parent, rc))!;
   const terminal = integration(home); await terminal.install('zsh', {}); const installed = (await native.inspect(parent, rc))!; assert.equal(installed.metadata, before.metadata); assert.equal(installed.mode, before.mode);
   await terminal.uninstall(); const after = (await native.inspect(parent, rc))!; assert.equal(after.metadata, before.metadata); assert.equal(after.mode, before.mode); assert.equal(readFileSync(rc, 'utf8'), '# METADATA\n');
+});
+
+function copiedTools(t: TestContext) { const root = temporary(t); copyFileSync(terminalFilesBinary(), join(root, 'terminal-files')); return root; }
+test('the app reads a terminal file without starting a process and agrees with the standalone helper', async t => {
+  const home = realpathSync(temporary(t)), rc = join(home, '.zshrc'); writeFileSync(rc, '# SAME STATE\n', { mode: 0o640 });
+  await compile('/bin/chmod', ['+a', `${userInfo().username} allow read,write,append`, rc]); await compile('/usr/bin/xattr', ['-w', 'com.swapdesk.owned-test', 'value', rc]);
+  let started = 0; const app = new TerminalFileNative(undefined, () => { started++; }), helper = new TerminalFileNative(join(copiedTools(t), 'terminal-files')), parent = directoryIdentity(home);
+  assert.deepEqual(await app.inspect(parent, rc), await helper.inspect(parent, rc)); assert.equal(await app.inspect(parent, join(home, 'absent')), null);
+  symlinkSync(rc, join(home, 'link')); mkdirSync(join(home, 'folder'));
+  for (const refused of ['link', 'folder']) for (const native of [app, helper]) await assert.rejects(native.inspect(parent, join(home, refused)), /터미널 연동 파일이 변경되었거나/);
+  assert.equal(started, 0); await app.close(); await assert.rejects(app.inspect(parent, rc), /앱 종료 중/);
 });
 
 for (const assigned of ['provenance', 'user-metadata'] as const) test(`native staging distinguishes OS-assigned ${assigned} from copied file metadata`, async t => {

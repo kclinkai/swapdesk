@@ -1,10 +1,11 @@
 import { DEVICE_MAX_AGE, deviceIsCurrent, deviceUsageStatus, groupDeviceAccounts, type DeviceAccountGroup, type DeviceAccountMember } from '../shared/device-usage';
 import type { DeviceView } from '../shared/devices';
+import { emailsHidden } from '../shared/email-display';
 import { USAGE_MAX_AGE } from '../shared/usage-status';
 import type { Account, AppState } from '../shared/types';
 import { cachedCollator } from './i18n';
 
-export type DeviceProfileRow = { group: DeviceAccountGroup; member: DeviceAccountMember };
+type DeviceProfileRow = { group: DeviceAccountGroup; member: DeviceAccountMember };
 export type DeviceProfileGroup = { device: DeviceView; active: DeviceProfileRow[]; unselected: DeviceProfileRow[] };
 
 type LocalAccounts=Account[]|ReadonlyMap<string,Account>;
@@ -12,6 +13,17 @@ export function localDeviceAccount(member:DeviceAccountMember,accounts:LocalAcco
   if(!member.device.local||member.account.id.startsWith('launch:'))return undefined;
   const match=Array.isArray(accounts)?accounts.find(item=>item.id===member.account.id):accounts.get(member.account.id);
   return match&&match.provider===member.account.provider&&match.identity===member.account.identity&&match.email===member.account.email?match:undefined;
+}
+
+/**
+ * While emails are hidden, different logins can look the same. The folder tells them apart. Another device does not
+ * send its folders, so its logins show the end of their profile ID.
+ */
+export function deviceLoginHints(rows:readonly {key:string;text:string;member:DeviceAccountMember}[],accounts:LocalAccounts):ReadonlyMap<string,string> {
+  const seen=new Map<string,number>();
+  if(emailsHidden())for(const {text} of rows)seen.set(text,(seen.get(text)??0)+1);
+  return new Map(rows.filter(({text})=>(seen.get(text)??0)>1).map(({key,member})=>
+    [key,localDeviceAccount(member,accounts)?.directory.split('/').filter(Boolean).at(-1)??'#'+member.account.id.slice(-8)]));
 }
 
 export function deviceDashboardGroups(devices: DeviceView[], now: number, accounts: LocalAccounts, active: AppState['active'],orderByLogin=true): DeviceAccountGroup[] {

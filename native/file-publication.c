@@ -1,5 +1,6 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/attr.h>
+#include <sys/clonefile.h>
 #include <sys/stat.h>
 #include <sys/stdio.h>
 #include <fcntl.h>
@@ -134,22 +135,27 @@ static int write_all(int fd, const void *bytes, size_t size) {
   while (size) { ssize_t n = write(fd, p, size); if (n < 0 && errno == EINTR) continue; if (n <= 0) return -1; p += n; size -= (size_t)n; }
   return 0;
 }
-static int json_string(int fd, const char *s) {
-  if (dprintf(fd, "\"") < 0) return -1;
+static void json_string(FILE *out, const char *s) {
+  fputc('"', out);
   for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-    if (*p == '"' || *p == '\\') { if (dprintf(fd, "\\%c", *p) < 0) return -1; }
-    else if (*p < 32) { if (dprintf(fd, "\\u%04x", *p) < 0) return -1; }
-    else if (write_all(fd, p, 1)) return -1;
+    if (*p == '"' || *p == '\\') fprintf(out, "\\%c", *p);
+    else if (*p < 32) fprintf(out, "\\u%04x", *p);
+    else fputc(*p, out);
   }
-  return dprintf(fd, "\"") < 0 ? -1 : 0;
+  fputc('"', out);
 }
 static int receipt_bytes(int fd, const char *phase, const char *destination, const char *retained, const char *old_dev, const char *old_ino, const char *old_hash, const struct stat *fresh, const char *new_hash, const char *volume) {
-  if (dprintf(fd, "{\"version\":2,\"phase\":\"%s\",\"destination\":", phase) < 0 || json_string(fd, destination)) return -1;
-  if (dprintf(fd, ",\"retained\":") < 0 || json_string(fd, retained)) return -1;
-  if (!strcmp(old_dev, "-")) { if (dprintf(fd, ",\"previous\":null") < 0) return -1; }
-  else if (dprintf(fd, ",\"previous\":{\"dev\":\"%s\",\"ino\":\"%s\",\"digest\":\"%s\",\"volume\":\"%s\"}", old_dev, old_ino, old_hash, volume) < 0) return -1;
-  if (dprintf(fd, ",\"incoming\":{\"dev\":\"%llu\",\"ino\":\"%llu\",\"digest\":\"%s\",\"volume\":\"%s\"}}\n", (unsigned long long)fresh->st_dev, (unsigned long long)fresh->st_ino, new_hash, volume) < 0) return -1;
-  return fsync(fd);
+  // Every write call can wait for other disk users, so the receipt goes out in one.
+  char *bytes = NULL; size_t size = 0; FILE *out = open_memstream(&bytes, &size);
+  if (!out) return -1;
+  fprintf(out, "{\"version\":2,\"phase\":\"%s\",\"destination\":", phase); json_string(out, destination);
+  fprintf(out, ",\"retained\":"); json_string(out, retained);
+  if (!strcmp(old_dev, "-")) fprintf(out, ",\"previous\":null");
+  else fprintf(out, ",\"previous\":{\"dev\":\"%s\",\"ino\":\"%s\",\"digest\":\"%s\",\"volume\":\"%s\"}", old_dev, old_ino, old_hash, volume);
+  fprintf(out, ",\"incoming\":{\"dev\":\"%llu\",\"ino\":\"%llu\",\"digest\":\"%s\",\"volume\":\"%s\"}}\n", (unsigned long long)fresh->st_dev, (unsigned long long)fresh->st_ino, new_hash, volume);
+  int bad = ferror(out); bad |= fclose(out) != 0;
+  bad = bad || write_all(fd, bytes, size) || fsync(fd); free(bytes);
+  return bad ? -1 : 0;
 }
 static int stage_record(int root, char stage[80]) {
   uuid_t id; char value[37]; uuid_generate_random(id); uuid_unparse_lower(id, value);
@@ -303,7 +309,43 @@ done:
   if (bad) { errno = ESTALE; return error("changed"); }
   puts("{\"ok\":true}"); return 0;
 }
+// Clones share their blocks with the originals until either side changes.
+static int workspace_clone(int argc, char **argv) {
+  if (argc < 9) { errno = EINVAL; return error("invalid"); }
+  int source = root_fd(argv[2], argv[3], argv[4]), target = root_fd(argv[5], argv[6], argv[7]), failed = 0;
+  if (source < 0 || target < 0) { if (source >= 0) close(source); if (target >= 0) close(target); return error("changed"); }
+  for (int i = 8; i < argc && !failed; i++) {
+    char name[NAME_MAX + 1];
+    int from = parent_fd(source, argv[i], name, 0, 0), to = parent_fd(target, argv[i], name, 1, 0);
+    if (from < 0 || to < 0 || clonefileat(from, name, to, name, CLONE_NOFOLLOW) || fsync(to)) failed = errno;
+    if (from >= 0) close(from);
+    if (to >= 0) close(to);
+  }
+  close(source); close(target);
+  if (failed) { errno = failed; return error("storage"); }
+  puts("{\"ok\":true}"); return 0;
+}
+// Puts a prepared folder in place of a link, or of nothing. The name never disappears in between.
+static int workspace_adopt(int argc, char **argv) {
+  if (argc != 10 || !valid_relative(argv[5]) || strchr(argv[5], '/') || !valid_relative(argv[9]) || strchr(argv[9], '/')) { errno = EINVAL; return error("invalid"); }
+  int root = root_fd(argv[2], argv[3], argv[4]), bad = 1, absent = !strcmp(argv[6], "-");
+  struct stat previous, incoming, current;
+  if (root < 0) goto done;
+  if (fstatat(root, argv[9], &incoming, AT_SYMLINK_NOFOLLOW) || !S_ISDIR(incoming.st_mode)) goto done;
+  if (!absent && (fstatat(root, argv[5], &previous, AT_SYMLINK_NOFOLLOW) || !identity(&previous, argv[6], argv[7]) || !link_target(root, argv[5], argv[8], &previous))) goto done;
+  if (!directory_current(root, argv[2], argv[3], argv[4]) || renameatx_np(root, argv[9], root, argv[5], absent ? RENAME_EXCL : RENAME_SWAP)) goto done;
+  if (!absent && !link_target(root, argv[9], argv[8], &previous)) { renameatx_np(root, argv[9], root, argv[5], RENAME_SWAP); goto done; }
+  if (fsync(root) || fstatat(root, argv[5], &current, AT_SYMLINK_NOFOLLOW) || !same(&incoming, &current) || !directory_current(root, argv[2], argv[3], argv[4])) goto done;
+  if (!absent && (unlinkat(root, argv[9], 0) || fsync(root))) goto done;
+  bad = 0;
+done:
+  if (root >= 0) close(root);
+  if (bad) { errno = ESTALE; return error("changed"); }
+  puts("{\"ok\":true}"); return 0;
+}
 int main(int argc, char **argv) {
+  if (argc > 1 && !strcmp(argv[1], "workspace-clone")) return workspace_clone(argc, argv);
+  if (argc > 1 && !strcmp(argv[1], "workspace-adopt")) return workspace_adopt(argc, argv);
   if (argc > 1 && !strcmp(argv[1], "workspace-relink")) return workspace_relink(argc, argv);
   if (argc > 1 && (!strcmp(argv[1], "workspace-move") || !strcmp(argv[1], "workspace-detach"))) return workspace_move(argc, argv);
   if (argc == 5 && !strcmp(argv[1], "identity")) {

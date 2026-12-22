@@ -1,13 +1,15 @@
 import { shellQuote as quote } from '../shared/shell-quote';
-import { mkdirSync, lstatSync, realpathSync, opendirSync, unlinkSync, accessSync, constants, openSync, fstatSync, fchmodSync, fsyncSync, closeSync, writeSync, renameSync, type Stats } from 'node:fs';
+import { mkdirSync, lstatSync, realpathSync, opendirSync, unlinkSync, accessSync, constants, openSync, fstatSync, fchmodSync, fsync, fsyncSync, closeSync, writeSync, renameSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
+import { promisify } from 'node:util';
 import * as z from 'zod';
 import type { Provider } from '../shared/types';
-import { StateFileWriter } from './state-file';
+import { StateFileWriter, type PublicationHooks } from './state-file';
 import { processBirth } from './external-sessions';
 import { exclusiveStagingLock } from './staging-files';
+import { errorMessage } from './system-error';
 
 export type TerminalRoutingMode = 'managed' | 'native';
 export type RouteRevisions = Partial<Record<Provider, string>>;
@@ -24,6 +26,33 @@ const sameRunFile = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino &
 export const terminalRoutingFile = (directory: string, provider: Provider) => join(directory, `terminal-routing-${provider}`);
 export const launcherEntryFile = (entry: string) => entry.replace(/(\/app\.asar)\/.*$/, '$1');
 export const nativeCliExecutor = (entry = join(process.cwd(), 'dist-electron/launcher.cjs')) => join(dirname(entry.replace(/\/app\.asar\//, '/app.asar.unpacked/')), 'native/cli-exec');
+const synced = promisify(fsync);
+// Quitting, choosing an account or the default CLI, and the first setup finish within one turn.
+// Turning the integration on or off, refreshing and recovering it let the app respond while the
+// disk answers. Both follow the same steps, and a failed save returns to the step that asked.
+type Save = { now(): void; later(): Promise<void> };
+const save = (writer: StateFileWriter, bytes: Buffer, expected: Buffer | null, hooks?: PublicationHooks): Save =>
+  ({ now: () => writer.write(bytes, expected, hooks), later: () => writer.writeAsync(bytes, expected, hooks) });
+function finish<T>(job: Generator<Save, T, void>): T {
+  let step = job.next();
+  while (!step.done) {
+    let failure: { error: unknown } | undefined;
+    try { step.value.now(); } catch (error) { failure = { error }; }
+    step = failure ? job.throw(failure.error) : job.next();
+  }
+  return step.value;
+}
+async function finishLater<T>(job: Generator<Save, T, void>): Promise<T> {
+  let step = job.next();
+  while (!step.done) {
+    let failure: { error: unknown } | undefined;
+    try { await step.value.later(); } catch (error) { failure = { error }; }
+    step = failure ? job.throw(failure.error) : job.next();
+  }
+  return step.value;
+}
+// Changes still waiting for the disk, by folder. The app holds more than one TerminalRouting.
+const waiting = new Map<string, Promise<void>>();
 class InvalidRouteError extends Error {}
 export class RoutePublicationError extends Error {}
 function parseRoute(bytes: Buffer | null): { mode: TerminalRoutingMode | 'automatic'; binary: string; automatic: boolean; suspended: boolean } {
@@ -49,11 +78,8 @@ function processStatus(pid: number, birth?: string, recordedAt?: number): 'activ
     return actual ? actual === birth ? 'active' : 'gone' : 'unknown';
   } catch (error) { return (error as NodeJS.ErrnoException).code === 'ESRCH' ? 'gone' : 'unknown'; }
 }
-export function terminalRoutingMode(directory: string, provider: Provider): TerminalRoutingMode {
-  return terminalRoutingSelection(directory, provider) === 'managed' ? 'managed' : 'native';
-}
 export function terminalRoutingSelection(directory: string, provider: Provider) {
-  try { return readRoute(directory, provider).mode; } catch { return 'automatic' as const; }
+  try { return readRoute(directory, provider).mode; } catch { return 'unreadable' as const; }
 }
 
 export function nativeLauncher(directory: string, executorDigest?: string, version: 1 | 2 = 2) {
@@ -149,12 +175,21 @@ export class TerminalRouting {
     this.command = join(directory, 'bin/swapdesk-native');
     this.receipt = join(directory, 'terminal-executor.json');
   }
-  private executable(file: string, writer: StateFileWriter, bytes: Buffer) {
+  private later<T>(job: Generator<Save, T, void>): Promise<T> {
+    const result = finishLater(job);
+    const done = result.then(() => {}, () => {}).then(() => { if (waiting.get(this.directory) === done) waiting.delete(this.directory); });
+    waiting.set(this.directory, done);
+    return result;
+  }
+  // A saved route stays locked until the disk confirms it, also against this process. Wait here
+  // before changing a route within one turn. Nothing is returned when no change is waiting.
+  settled(): Promise<void> | undefined { return waiting.get(this.directory)?.then(() => this.settled()); }
+  private *executable(file: string, writer: StateFileWriter, bytes: Buffer): Generator<Save, void, void> {
     writer.assertTarget(); const descriptor = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const before = fstatSync(descriptor), current = lstatSync(file);
       if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.() || before.dev !== current.dev || before.ino !== current.ino || !writer.read()?.equals(bytes)) throw helperChanged();
-      if ((before.mode & 0o7777) !== 0o700) { fchmodSync(descriptor, 0o700); fsyncSync(descriptor); }
+      if ((before.mode & 0o7777) !== 0o700) { fchmodSync(descriptor, 0o700); yield { now: () => fsyncSync(descriptor), later: () => synced(descriptor) }; }
       const after = fstatSync(descriptor), target = lstatSync(file);
       if (after.nlink !== 1 || (after.mode & 0o7777) !== 0o700 || after.dev !== target.dev || after.ino !== target.ino || !writer.read()?.equals(bytes)) throw helperChanged();
     } finally { closeSync(descriptor); }
@@ -184,22 +219,26 @@ export class TerminalRouting {
     this.owner = { pid: process.pid, birth };
     return { ...this.owner };
   }
-  claimOwner() {
+  claimOwner() { finish(this.ownerClaim()); }
+  claimOwnerAsync() { return this.later(this.ownerClaim()); }
+  private *ownerClaim(): Generator<Save, void, void> {
     const { pid, birth } = this.ownerIdentity(), writer = new StateFileWriter(join(this.directory, 'terminal-owner'));
     const bytes = Buffer.from(`${pid}\n${birth}\n`), previous = writer.read(1024);
-    if (!previous?.equals(bytes)) writer.write(bytes, previous);
+    if (!previous?.equals(bytes)) yield save(writer, bytes, previous);
   }
-  ownerAlive() {
+  ownerStatus(): 'active' | 'unknown' | 'gone' {
     try {
       const bytes = new StateFileWriter(join(this.directory, 'terminal-owner')).read(1024);
-      const match = bytes?.toString().match(/^(\d+)\n([^\n]+)\n$/);
-      return !!match && processStatus(Number(match[1]), match[2]) === 'active';
-    } catch { return false; }
+      if (!bytes) return 'gone';
+      const match = bytes.toString().match(/^(\d+)\n([^\n]+)\n$/);
+      return match ? processStatus(Number(match[1]), match[2]) : 'unknown';
+    } catch { return 'unknown'; }
   }
+  // For 'automatic', swapdesk-native repeats these checks and reports a selection it cannot confirm.
   invocationMode(provider: Provider) {
     try {
       const route = readRoute(this.directory, provider);
-      return route.suspended || (route.mode === 'managed' && !this.ownerAlive()) ? 'automatic' : route.mode;
+      return route.suspended || (route.mode === 'managed' && this.ownerStatus() !== 'active') ? 'automatic' : route.mode;
     } catch { return 'automatic'; }
   }
   private fenceActive(bytes: Buffer | null) {
@@ -216,7 +255,7 @@ export class TerminalRouting {
   }
   assertAdmission(provider: Provider, explicitAccount = false) {
     if (this.fenceActive(new StateFileWriter(join(this.directory, 'terminal-separation')).read(1024))) throw new Error('CLI 연결 분리가 진행 중입니다. 완료된 뒤 다시 시도하세요.');
-    if (!explicitAccount && terminalRoutingSelection(this.directory, provider) !== 'managed') throw new Error('기본 CLI 실행 모드가 켜져 있습니다. 새 기본 CLI 명령을 실행하거나 SwapDesk 터미널 연동을 다시 켜세요.');
+    if (!explicitAccount && readRoute(this.directory, provider).mode !== 'managed') throw new Error('기본 CLI 실행 모드가 켜져 있습니다. 새 기본 CLI 명령을 실행하거나 SwapDesk 터미널 연동을 다시 켜세요.');
   }
   private writeEphemeralRun(file: string, writer: StateFileWriter, bytes: Buffer): Stats {
     writer.assertRoot();
@@ -378,14 +417,16 @@ export class TerminalRouting {
     const entry = lstatSync(terminalRoutingFile(this.directory, provider), { bigint: true, throwIfNoEntry: false });
     return entry ? `${entry.dev}:${entry.ino}:${entry.ctimeNs}` : '';
   }
-  setMode(mode: TerminalRoutingMode, selected: readonly Provider[] = providers, revisions?: RouteRevisions) {
+  setMode(mode: TerminalRoutingMode, selected?: readonly Provider[], revisions?: RouteRevisions) { finish(this.modeChange(mode, selected, revisions)); }
+  setModeAsync(mode: TerminalRoutingMode, selected?: readonly Provider[], revisions?: RouteRevisions) { return this.later(this.modeChange(mode, selected, revisions)); }
+  private *modeChange(mode: TerminalRoutingMode, selected?: readonly Provider[], revisions?: RouteRevisions) {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
-    this.publishRoutes({}, mode, selected, undefined, revisions);
+    yield* this.publishRoutes({}, mode, selected, undefined, revisions);
   }
-  suspend() { this.publishRoutes({}, 'suspend'); }
+  suspend() { finish(this.publishRoutes({}, 'suspend')); }
   suspendedProviders() { return providers.filter(provider => { try { return readRoute(this.directory, provider).suspended; } catch { return false; } }); }
-  restore(selected: readonly Provider[]) { this.publishRoutes({}, 'restore', selected); }
-  private publishRoutes(paths: Partial<Record<Provider, string>>, mode?: TerminalRoutingMode | 'suspend' | 'restore', selected: readonly Provider[] = providers, automatic?: readonly Provider[], revisions?: RouteRevisions) {
+  restore(selected: readonly Provider[]) { return this.later(this.publishRoutes({}, 'restore', selected)); }
+  private *publishRoutes(paths: Partial<Record<Provider, string>>, mode?: TerminalRoutingMode | 'suspend' | 'restore', selected: readonly Provider[] = providers, automatic?: readonly Provider[], revisions?: RouteRevisions): Generator<Save, void, void> {
     const failures: string[] = [];
     for (const provider of selected) {
       try {
@@ -405,7 +446,7 @@ export class TerminalRouting {
         else if (mode === 'native' || mode === 'managed') { selection = mode; suspended = false; }
         const content = Buffer.from(`${selection}\n${binary}\n${discover ? 'automatic\n' : ''}${suspended ? 'managed-on-restart\n' : ''}`);
         if (!previous?.equals(content)) {
-          routeWriter.write(content, previous, guard && {
+          yield save(routeWriter, content, previous, guard && {
             beforeReplace: guard,
             // Capture our path refresh before releasing the replacement lock.
             // A standalone --disable after that point owns a newer revision.
@@ -418,7 +459,7 @@ export class TerminalRouting {
             if (!lstatSync(join(this.directory, 'bin', provider), { throwIfNoEntry: false })) continue;
           } catch { /* An inaccessible launcher still requires a confirmed shutdown outcome. */ }
         }
-        failures.push(`${provider}: ${error instanceof Error ? error.message : String(error)}`);
+        failures.push(`${provider}: ${errorMessage(error)}`);
       }
     }
     if (failures.length) throw new RoutePublicationError(failures.join('\n'));
@@ -454,8 +495,8 @@ export class TerminalRouting {
     const nextReceipt = Buffer.from(JSON.stringify({ version: 1, digest: sourceDigest, ...(previousDigest ? { previousDigest } : {}) }));
     return { sourceWriter, source, receiptWriter, previousReceipt, nextReceipt, writer, expected };
   }
-  private activateHelper({ source, writer, receiptWriter, nextReceipt }: ReturnType<TerminalRouting['inspectHelper']>) {
-    this.executable(this.command, writer, source);
+  private *activateHelper({ source, writer, receiptWriter, nextReceipt }: ReturnType<TerminalRouting['inspectHelper']>): Generator<Save, string, void> {
+    yield* this.executable(this.command, writer, source);
     const stamp = this.helperStamp();
     if (!stamp || !writer.read()?.equals(source) || !receiptWriter.read()?.equals(nextReceipt)) throw helperChanged();
     return stamp;
@@ -485,17 +526,19 @@ export class TerminalRouting {
         throw helperChanged();
     }, failure => {
       if (failure) throw failure.error;
-      stamp = this.activateHelper(plan);
+      stamp = finish(this.activateHelper(plan));
     }, signal);
     if (!stamp || this.helperStamp() !== stamp) throw helperChanged();
     return stamp;
   }
-  prepare(paths: Partial<Record<Provider, string>> = {}, mode?: TerminalRoutingMode, automatic?: readonly Provider[], selected: readonly Provider[] = providers, revisions?: RouteRevisions) {
+  prepare(...change: Parameters<TerminalRouting['preparation']>) { return finish(this.preparation(...change)); }
+  prepareAsync(...change: Parameters<TerminalRouting['preparation']>) { return this.later(this.preparation(...change)); }
+  private *preparation(paths: Partial<Record<Provider, string>> = {}, mode?: TerminalRoutingMode, automatic?: readonly Provider[], selected: readonly Provider[] = providers, revisions?: RouteRevisions): Generator<Save, string, void> {
     const plan = this.inspectHelper();
-    if (!plan.previousReceipt?.equals(plan.nextReceipt)) plan.receiptWriter.write(plan.nextReceipt, plan.previousReceipt);
-    if (!plan.expected?.equals(plan.source)) plan.writer.write(plan.source, plan.expected);
-    const stamp = this.activateHelper(plan);
-    this.publishRoutes(paths, mode, selected, automatic, revisions);
+    if (!plan.previousReceipt?.equals(plan.nextReceipt)) yield save(plan.receiptWriter, plan.nextReceipt, plan.previousReceipt);
+    if (!plan.expected?.equals(plan.source)) yield save(plan.writer, plan.source, plan.expected);
+    const stamp = yield* this.activateHelper(plan);
+    yield* this.publishRoutes(paths, mode, selected, automatic, revisions);
     if (this.helperStamp() !== stamp) throw helperChanged();
     return stamp;
   }

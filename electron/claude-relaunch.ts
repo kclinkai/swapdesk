@@ -32,7 +32,7 @@ export function claudeRelaunchArgs(args: string[], resume: Resume, directory: st
   verifyClaudeSessionSnapshot(current);
   assertConversationJobs(source.root.requested, resume.id);
   const context: Context = { version: 2, id: resume.id, path: resume.path, configDirectory: env.CLAUDE_CONFIG_DIR ?? null, root, source, binary: binary ? realpathSync(binary) : null };
-  const prefix = ['/usr/bin/env', 'ELECTRON_RUN_AS_NODE=1', runtime, join(bundleDirectory, 'claude-relaunch.cjs'), Buffer.from(JSON.stringify(context)).toString('base64url')];
+  const prefix = [join(bundleDirectory.replace('/app.asar/', '/app.asar.unpacked/'), 'native/cli-exec'), '--swapdesk-node', runtime, join(bundleDirectory, 'claude-relaunch.cjs'), Buffer.from(JSON.stringify(context)).toString('base64url')];
   return augmentClaudeSettings(args, { processWrapper: JSON.stringify(prefix) }, overlays, true);
 }
 

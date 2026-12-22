@@ -77,6 +77,10 @@ export function validateClaudeSessionReference(snapshot: FileReference, nativeId
   assertPublicationHistory(snapshot.root.requested, path);
 }
 
+export class DivergedTransfer extends Error {
+  constructor(message: string, readonly choices: { profile: string; path: string }[]) { super(message); }
+}
+
 export function validateClaudeTransfer(source: FileReference, target: Pick<Account, 'directory'>, nativeId: string | null, destination: string, previous: FileReference | null = null) {
   validateClaudeSessionReference(source, nativeId);
   const id = nativeId!.toLowerCase(), root = realpathSync(target.directory);
@@ -89,7 +93,8 @@ export function validateClaudeTransfer(source: FileReference, target: Pick<Accou
   });
   const candidates = [source, ...records].sort((a, b) => b.size - a.size), selected = candidates[0];
   const compatible = matchingFilePrefixes(selected, candidates);
-  if (candidates.some(record => !compatible.has(record))) throw new Error('같은 Claude 세션의 기록이 갈라졌습니다. 계정 상세에서 원본을 확인하세요.');
+  if (candidates.some(record => !compatible.has(record))) throw new DivergedTransfer('같은 Claude 세션의 기록이 갈라졌습니다. 계정 상세에서 원본을 확인하세요.',
+    [source, ...records].map(record => ({ profile: record.root.path, path: join(record.root.path, record.relative) })));
   for (const record of candidates) verifyClaudeSessionSnapshot({ path: join(record.root.path, record.relative), snapshot: record, root: record.root, relative: record.relative });
   assertConversationJobs(source.root.requested, id); assertConversationJobs(target.directory, id);
   if (candidates.length > 1) assertResumeFiles(candidates);
@@ -113,7 +118,7 @@ export function managedClaudeResume(account: Pick<Account, 'directory'>, nativeI
     }
   }
   const records = [...new Set(paths)].map(path => ({ ...readClaudeSession(path, id), path: realpathSync(path) }));
-  if (!records.length) throw new Error('Claude 원본 대화 기록을 찾지 못했습니다. 계정 상세에서 대화를 선택하거나 새 세션을 시작하세요.');
+  if (!records.length) throw new Error('Claude 원본 대화 기록을 찾지 못했습니다. 계정 상세에서 대화를 선택하거나 새 작업을 시작하세요.');
   records.sort((a, b) => b.snapshot.size - a.snapshot.size);
   const selected = records[0], compatible = matchingFilePrefixes(selected.snapshot, records.map(record => record.snapshot));
   for (const record of records) {

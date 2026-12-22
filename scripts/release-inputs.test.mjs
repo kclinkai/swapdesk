@@ -57,14 +57,15 @@ test('macOS packaging trims bundled library copies and foreign PTY files but pre
     });
   }
   for (const file of ['react/index.js', 'react-dom/cjs/react-dom-client.development.js', 'scheduler/index.js',
-    'zod/v4/core/core.cjs', 'smol-toml/dist/index.js', 'undici/index.js', '@xterm/xterm/lib/xterm.js',
+    'zod/v4/core/core.cjs', 'smol-toml/dist/index.js', '@xterm/xterm/lib/xterm.js',
     '@xterm/addon-fit/lib/addon-fit.js.map', '@fontsource-variable/plus-jakarta-sans/files/font.woff2',
-    'node-pty/prebuilds/win32-arm64/pty.node', 'node-pty/prebuilds/darwin-x64/spawn-helper',
+    'node-pty/prebuilds/win32-arm64/pty.node', 'node-pty/prebuilds/darwin-arm64/pty.node', 'node-pty/bin/darwin-arm64-150/node-pty.node',
+    'node-addon-api/napi-inl.h', 'js-yaml/dist/js-yaml.js', 'electron-updater/out/main.js.map',
     'node-pty/deps/winpty/src/winpty.gyp', 'node-pty/lib/windowsTerminal.js']) assert.equal(included(file), false, file);
-  for (const file of ['react/package.json', 'react-dom/LICENSE', 'undici/lib/web/fetch/LICENSE',
+  for (const file of ['react/package.json', 'react-dom/LICENSE',
     '@fontsource-variable/plus-jakarta-sans/LICENSE', 'node-pty/deps/winpty/LICENSE', 'node-pty/lib/unixTerminal.js',
-    'node-pty/build/Release/pty.node', 'node-pty/build/Release/spawn-helper', 'node-pty/prebuilds/darwin-arm64/pty.node',
-    'electron-updater/out/main.js', 'js-yaml/index.js', 'builder-util-runtime/out/index.js']) assert.equal(included(file), true, file);
+    'node-pty/build/Release/pty.node', 'node-pty/build/Release/spawn-helper', 'node-addon-api/LICENSE.md', 'node-addon-api/package.json',
+    'electron-updater/out/main.js', 'js-yaml/index.js', 'js-yaml/lib/loader.js', 'builder-util-runtime/out/index.js']) assert.equal(included(file), true, file);
 });
 
 test('Vite cannot implicitly ship files outside the renderer inputs', async t => {

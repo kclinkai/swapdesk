@@ -5,7 +5,7 @@ import { t, displayMessage, useLocale } from './i18n';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Command, Provider, Snapshot } from '../shared/types';
 import type { CliValues } from '../shared/cli-values';
-import type { CliSettingsView } from '../shared/cli-settings';
+import type { CliSettingsView, SettingsChoices, SettingsConflict } from '../shared/cli-settings';
 import { Button } from './Button';
 import { Icon } from './icons';
 import { useAccountPages } from './AccountPages';
@@ -107,8 +107,40 @@ function OverridePreview({ view, provider, values, accountNames, summary }: {
   </div>;
 }
 
-function ApplicationStatus({ view, provider, scope, accountNames, saving }: {
-  view: CliSettingsView; provider: Provider; scope: string; accountNames: ReadonlyMap<string, string>; saving: boolean;
+function SettingValues({ name, values }: { name: string; values: SettingsConflict['shared'] }) {
+  return values.map(item => <small key={item.name}>{item.name !== name && <><code>{item.name}</code>: </>}
+    {item.value === undefined ? t('설정 없음') : item.value === null ? t('값을 화면에 표시하지 않습니다. 파일에서 확인하세요.') : <code>{item.value}</code>}</small>);
+}
+
+function SettingsConflicts({ conflicts, accountNames, locked, pending, settle }: {
+  conflicts: SettingsConflict[]; accountNames: ReadonlyMap<string, string>; locked: boolean; pending: boolean; settle: (choices: SettingsChoices) => void;
+}) {
+  const heading = useId(), [choices, setChoices] = useState<SettingsChoices>({});
+  const missing = conflicts.some(({ id }) => !choices[id]);
+  return <section className="detail-section" aria-labelledby={heading}>
+    <h3 id={heading}>{conflicts[0].provider === 'claude' ? 'Claude Code' : 'Codex'} · {t('공통 설정과 다른 항목')}</h3>
+    <p className="form-help">{t('항목마다 사용할 값을 고를 때까지 해당 계정의 작업을 시작하지 않습니다. 고르지 않은 값이 든 설정 파일은 바꿀 때 같은 폴더에 .swapdesk-backup-*로 보관합니다.')}</p>
+    {conflicts.map(({ id, file, separable, shared, accounts }) => {
+      const name = id.split(':').slice(2).join(':'), title = shared.length === 1 ? shared[0].name : name;
+      const option = (choice: string, label: string, values?: SettingsConflict['shared']) => <label className="checkbox-field" key={choice}>
+        <input type="radio" name={id} checked={choices[id] === choice} onChange={() => setChoices(previous => ({ ...previous, [id]: choice }))}/>
+        <span>{label}{values ? <SettingValues name={title} values={values}/> : <small>{t('{0}에서만 따로 관리하고 공통값은 그대로 둡니다.', [accounts.map(item => accountNames.get(item.id)).join(', ')])}</small>}</span>
+      </label>;
+      return <fieldset disabled={locked} key={id} style={{ marginBottom: 'var(--dos-space-5)' }}>
+        <legend><code>{title} · {file}</code></legend>
+        {option('shared', t('공통값'), shared)}
+        {accounts.map(item => option(item.id, t('{0} 계정의 값', [accountNames.get(item.id) ?? '']), item.values))}
+        {separable && option('each', t('계정마다 지금 값 유지'))}
+      </fieldset>;
+    })}
+    <div className="modal-actions">
+      <Button type="button" primary busy={pending} disabled={locked || missing} title={missing ? t('계속 사용할 내용을 항목마다 선택하세요.') : undefined} onClick={() => settle(choices)}>{t('선택한 내용으로 계속')}</Button>
+    </div>
+  </section>;
+}
+
+function ApplicationStatus({ view, provider, scope, accountNames, saving, locked, follow }: {
+  view: CliSettingsView; provider: Provider; scope: string; accountNames: ReadonlyMap<string, string>; saving: boolean; locked: boolean; follow: (id: string) => void;
 }) {
   const heading = useId();
   const lists = useMemo(() => {
@@ -146,16 +178,19 @@ function ApplicationStatus({ view, provider, scope, accountNames, saving }: {
     </div>}
     {count ? <div ref={scroll} role="list" aria-labelledby={heading} tabIndex={count > 4 ? 0 : undefined}>
       {groups[0].accounts.map(a => {
-        const waiting = waitingForLink(a), issue = notApplied(a);
-        const tone = issue || a.workspaceError ? 'danger' : waiting ? 'warning' : 'success';
+        const waiting = waitingForLink(a), issue = notApplied(a), stopped = view.conflicts?.some(({ accounts }) => accounts.some(({ id }) => id === a.id));
+        const tone = issue || stopped || a.workspaceError ? 'danger' : waiting ? 'warning' : 'success';
         return <div className="list-row" role="listitem" key={a.id}>
-          <Icon name={issue || a.workspaceError ? 'alert' : waiting ? 'clock' : 'check'} className={tone}/>
+          <Icon name={issue || stopped || a.workspaceError ? 'alert' : waiting ? 'clock' : 'check'} className={tone}/>
           <div>
             <strong><bdi>{accountNames.get(a.id) ?? a.name}</bdi>{scope === a.id && <> · {t("선택됨")}</>}</strong>
             {waiting || issue ? <p className={issue ? 'inline-error' : undefined}>
               {waiting ? labels.waiting : labels.unapplied}{a.error && <> · {displayMessage(a.error)}</>}
             </p> : <p>{Object.keys(a.overrides).length ? t("계정별 예외 적용") : t("공통 설정 적용")}</p>}
+            {stopped && !issue && <p className="inline-error">{t('위의 다른 항목에서 값을 고를 때까지 작업을 시작하지 않습니다.')}</p>}
+            {a.settingsLocal && <><p>{t('이 계정에서만 유지하는 항목: {0}', [a.settingsLocal.join(', ')])}</p><Button type="button" small disabled={locked} onClick={() => follow(a.id)}>{t('공통 설정 다시 따르기')}</Button></>}
             {a.permissionsLocal && <p>{t("실행 권한은 이 계정에서만 관리합니다.")}</p>}
+            {a.hooksLocal && <p>{t("공유하던 훅이 SwapDesk가 읽을 수 없는 형식으로 바뀌어 이 계정의 훅은 따로 유지합니다. 다른 계정은 이전 훅을 계속 사용합니다.")}</p>}
             {a.workspaceError && <p role="alert" className="inline-error">{labels.workspace} · {displayMessage(a.workspaceError)}</p>}
             {!a.workspaceError && a.shared && !a.workspaceShared && <p>{t("다음 작업 실행 때 공통 대화 저장소를 연결합니다.")}</p>}
           </div>
@@ -187,8 +222,8 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
   const [saved, setSaved] = useState<{ partial: boolean; reviewed?: boolean; changed?: boolean }>();
   const request = useRef(0), alive = useRef(true), pending = useRef(false), saving = useRef(false);
   const checkedAccounts = useRef<string | undefined>(undefined), readAgain = useRef(false);
-  const [phase, setPhase] = useState<'load' | 'refresh' | 'save' | 'adopt'>();
-  const loading = !!phase, locked = busy || loading && phase !== 'refresh', writing = phase === 'save' || phase === 'adopt';
+  const [phase, setPhase] = useState<'load' | 'refresh' | 'save' | 'adopt' | 'settle'>();
+  const loading = !!phase, locked = busy || loading && phase !== 'refresh', writing = phase === 'save' || phase === 'adopt' || phase === 'settle';
   const summary = useId(), dirtyNotice = useId(), modelListId = useId(), feedback = useRef<HTMLParagraphElement>(null);
   useEffect(() => {
     onDirtyChange?.(dirty && !suspended);
@@ -338,14 +373,24 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
       values = parsed.data;
     }
     if (event?.currentTarget.contains(document.activeElement)) saveControl.current = document.activeElement;
-    const owner = ++request.current; pending.current = true; saving.current = true; setPhase(adoptCurrent ? 'adopt' : 'save');
+    const settings = { provider, values, expected: baseline.revision, observations: review?.observations ?? baseline.observations };
+    await commit(scope ? { type: 'cliSettings.account', ...settings, id: scope, adoptCurrent } : { type: 'cliSettings.update', ...settings, applyAll }, adoptCurrent ? 'adopt' : 'save');
+  }
+  async function settle(command: Extract<Command, { type: 'cliSettings.resolve' | 'cliSettings.follow' }>) {
+    if (pending.current || dirty) return;
+    clearFeedback(); saveControl.current = document.activeElement;
+    setProvider(command.provider); setScope('');
+    await commit(command, 'settle');
+  }
+  async function commit(command: Extract<Command, { type: `cliSettings.${string}`; provider: Provider }>, writing: 'save' | 'adopt' | 'settle') {
+    const target = command.type === 'cliSettings.account' ? command.id : '';
+    const owner = ++request.current; pending.current = true; saving.current = true; setPhase(writing);
     try {
-      const settings = { provider, values, expected: baseline.revision, observations: review?.observations ?? baseline.observations };
-      const result = await act(scope ? { type: 'cliSettings.account', ...settings, id: scope, adoptCurrent } : { type: 'cliSettings.update', ...settings, applyAll }, undefined, true) as CliSettingsView;
+      const result = await act(command, undefined, true) as CliSettingsView;
       if (!alive.current || owner !== request.current) return;
       if (checkedAccounts.current !== undefined) setInterrupted(false);
-      setInspection(result); setReadError(''); select(result, provider, scope); setApplyAll(false);
-      setSaved({ partial: result.accounts.some(unapplied) });
+      setInspection(result); setReadError(''); select(result, command.provider, target); setApplyAll(false);
+      setSaved({ partial: result.accounts.some(a => a.provider === command.provider && (!target || a.id === target) && notApplied(a)) });
     } catch (failure) { if (alive.current && owner === request.current) setError((failure as Error).message); } finally { saving.current = false; if (owner === request.current) { pending.current = false; if (alive.current) setPhase(undefined); } }
   }
   if (suspended) return null;
@@ -370,6 +415,11 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
   };
   const modelSuggestions = [...new Set(SUGGESTED_MODELS[provider])];
   return <section className="settings-panel panel cli-settings" aria-label={t("공통 CLI 설정")}><h2 data-focus="common" tabIndex={-1}>{t("공통 CLI 설정")}</h2><p>{t("로그인은 계정별로 유지하고 모델·에이전트·캐시 설정은 함께 사용합니다.")}</p>
+    {view && (['claude', 'codex'] as const).map(service => {
+      const conflicts = view.conflicts?.filter(item => item.provider === service);
+      return !!conflicts?.length && <SettingsConflicts key={`${service}:${view.conflictRevision}`} conflicts={conflicts} accountNames={accountNames} locked={locked || dirty} pending={phase === 'settle'}
+        settle={choices => void settle({ type: 'cliSettings.resolve', provider: service, revision: view.conflictRevision!, choices })}/>;
+    })}
     <div className="field">
       <div className="row-controls"><div className="segmented" role="group" aria-label={t("공통 설정 서비스")} aria-describedby={dirty && !writing ? dirtyNotice : undefined}>{(['claude', 'codex'] as const).map(service => <button type="button" key={service} disabled={dirty || loading || busy} aria-pressed={provider === service} onClick={() => { setProvider(service); setScope(''); if (view) select(view, service); }}>{service === 'claude' ? 'Claude Code' : 'Codex'}</button>)}</div></div>
       {dirty && !writing && <small id={dirtyNotice}>{t("저장하거나 편집 취소한 뒤 서비스와 범위를 바꿀 수 있습니다.")}</small>}
@@ -391,7 +441,7 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
       {!scope && <label className="checkbox-field"><input type="checkbox" checked={applyAll} aria-describedby={preview ? summary : undefined} disabled={locked} onChange={e => { setApplyAll(e.target.checked); edit(); }}/><span>{t("입력한 항목을 모든 관리 계정에 적용")}<small>{t("해당 항목의 계정별 예외를 해제합니다. 선택하지 않으면 직접 지정한 계정별 예외를 유지합니다.")}</small></span></label>}
       {preview && (parsed.success && !hasBadNumeric ? <OverridePreview view={preview} provider={provider} values={parsed.data} accountNames={accountNames} summary={summary}/>
         : <p role="status" id={summary} className="form-help">{t("모델 이름·추론 수준과 에이전트 수의 입력 범위를 확인하세요.")}</p>)}
-      {account && <p className="form-help">{t("현재 적용 값: ")}{Object.entries(account.effective).map(([key, value]) => `${t(labels[key as keyof CliValues])} ${displayValue(key as keyof CliValues, value)}`).join(' · ') || t("CLI 기본값")}</p>}
+      {account && <p className="form-help">{t("현재 적용 값: ")}{Object.entries(account.current ?? account.effective).map(([key, value]) => `${t(labels[key as keyof CliValues])} ${displayValue(key as keyof CliValues, value)}`).join(' · ') || t("CLI 기본값")}</p>}
       <div className="modal-actions">
         <Button type="button" disabled={busy || loading && phase !== 'load'} aria-disabled={phase === 'load' || undefined}
           onClick={() => { if (!pending.current) void reload(); }}>{needsCheck ? t("최신 적용 상태 확인") : t("편집 취소·최신 값 불러오기")}</Button>
@@ -412,6 +462,6 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
       {writing ? <span>{scope ? t("{0} 계정 예외를 저장하고 있습니다.", [service]) : t("{0} 공통 설정을 저장하고 있습니다.", [service])} {t("다른 화면으로 이동해도 저장은 계속됩니다.")}</span>
         : loading ? (phase === 'refresh' ? t("설정을 다시 확인하고 있습니다.") : t("설정을 확인하고 있습니다.")) : failure ? displayMessage(failure) : notice}
     </p>}
-    {view && (view.accounts.some(a => a.provider === provider) || !state.accounts.some(a => a.provider === provider)) && <ApplicationStatus view={view} provider={provider} scope={scope} accountNames={accountNames} saving={writing}/>}
+    {view && (view.accounts.some(a => a.provider === provider) || !state.accounts.some(a => a.provider === provider)) && <ApplicationStatus view={view} provider={provider} scope={scope} accountNames={accountNames} saving={writing} locked={locked || dirty} follow={id => void settle({ type: 'cliSettings.follow', provider, id })}/>}
   </section>;
 }

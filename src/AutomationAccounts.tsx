@@ -2,6 +2,7 @@ import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type Focus
 import type { Account, Command } from '../shared/types';
 import { accountLabels } from '../shared/account-label';
 import { scheduleEnableReason, scheduleExpectation } from '../shared/schedule-change';
+import { startSummary } from './AccountUsage';
 import { Button } from './Button';
 import { useAccountChoiceFocus } from './LaunchAccounts';
 import { useAccountPages } from './AccountPages';
@@ -26,7 +27,6 @@ function prunePersistedPausedIds(accounts: Account[]): boolean {
 
 type Props = {
   accounts: Account[];
-  claudeUsageEnabled: boolean;
   managedReason?: string;
   busyAccount: (id: string) => boolean;
   details: (id: string, focusSection?: 'usage' | 'schedule') => void;
@@ -59,7 +59,7 @@ export function useScheduleSwitch(fallback: () => HTMLElement | null, deps?: rea
   };
 }
 
-export const AutomationAccounts = memo(function AutomationAccounts({ accounts, claudeUsageEnabled, managedReason, busyAccount, details, toggle, act }: Props) {
+export const AutomationAccounts = memo(function AutomationAccounts({ accounts, managedReason, busyAccount, details, toggle, act }: Props) {
   useLocale();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<'all' | 'scheduled' | 'attention'>('all');
@@ -76,22 +76,22 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, c
     if (prunePersistedPausedIds(accounts)) setPausedIds([...persistedPausedIds]);
   }, [accounts, bulkBusy]);
   const labels = useMemo(() => accountLabels(accounts), [accounts]);
-  const scheduled = useMemo(() => managedReason ? [] : upcomingStarts(accounts, claudeUsageEnabled), [accounts, claudeUsageEnabled, managedReason]);
-  const attention = useMemo(() => accounts.filter(a => scheduleNeedsReview(a, claudeUsageEnabled)), [accounts, claudeUsageEnabled]);
+  const scheduled = useMemo(() => managedReason ? [] : upcomingStarts(accounts), [accounts, managedReason]);
+  const attention = useMemo(() => accounts.filter(a => scheduleNeedsReview(a)), [accounts]);
   const source = filter === 'scheduled' ? scheduled : filter === 'attention' ? attention : accounts;
   const filtered = useMemo(() => query ? source.filter(accountSearch(query)) : source, [source, query]);
   const { groups, count, pager, scroll } = useAccountPages([{ key: '', accounts: filtered }], `${filter}:${query}`);
   const activeFilter = () => scroll.current?.querySelector<HTMLElement>('.segmented [aria-pressed="true"]') ?? null;
   const rememberNext = useAccountChoiceFocus(() => scroll.current?.querySelector<HTMLElement>('.schedule-next') ?? activeFilter());
-  const rememberSwitch = useScheduleSwitch(activeFilter, [accounts, claudeUsageEnabled, managedReason, busyAccount, groups]);
+  const rememberSwitch = useScheduleSwitch(activeFilter, [accounts, managedReason, busyAccount, groups]);
   const next = scheduled[0], at = next && next.schedule.nextRunAt;
   const status = { off: t("꺼짐"), scheduled: t("예약됨"), running: t("메시지 전송 중"), waiting: t("리셋 시각 대기"), error: t("실행 중단"), uncertain: t("결과 확인 필요") };
   const enabledAccounts = useMemo(() => accounts.filter(a => a.schedule.enabled), [accounts]);
   const resumableAccounts = useMemo(() => {
     if (!pausedIds.length) return [];
     const set = new Set(pausedIds);
-    return accounts.filter(a => set.has(a.id) && !a.schedule.enabled && a.schedule.state !== 'uncertain' && !scheduleEnableReason(a, claudeUsageEnabled));
-  }, [accounts, pausedIds, claudeUsageEnabled]);
+    return accounts.filter(a => set.has(a.id) && !a.schedule.enabled && a.schedule.state !== 'uncertain' && !scheduleEnableReason(a));
+  }, [accounts, pausedIds]);
   const runBulk = async (targets: Account[], enable: boolean) => {
     if (!act || bulkLockRef.current || bulkBusy || managedReason || !targets.length) return;
     bulkLockRef.current = true;
@@ -156,7 +156,7 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, c
       <div className="schedule-guide">
         <span className="feature-icon"><Icon name="bolt"/></span>
         <div><h2>{t("앱이 열려 있고 Mac이 깨어 있을 때 실행")}</h2>
-          <p>{t("Claude는 5시간, Codex는 주간 리셋 후 가벼운 메시지를 보냅니다.")}<br/>{t("작업 계정을 바꾸지 않고, 각 계정의 실행 환경에서 개시합니다.")}</p>
+          <p>{t("Claude는 5시간, Codex는 주간 리셋 후 짧은 메시지를 보내며, 보낼 때마다 구독 사용량을 씁니다.")}<br/>{t("작업 계정을 바꾸지 않고, 각 계정의 실행 환경에서 개시합니다.")}</p>
         </div>
       </div>
       {next && at != null ? <button key={next.id} className="schedule-next" onKeyDown={preventScheduleRepeat} onFocus={rememberNext} onBlur={rememberNext} onClick={() => details(next.id, 'schedule')}
@@ -188,17 +188,18 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, c
         const label = labels.get(a.id) ?? a.name;
         const identity = label === a.name ? `${a.name} ${a.provider === 'claude' ? 'Claude' : 'Codex'}` : label;
         const { enabled, model, state, nextRunAt, lastRunAt, error } = a.schedule;
-        const paused = enabled && a.provider === 'claude' && !claudeUsageEnabled;
-        const reason = managedReason || (!enabled || paused ? displayMessage(scheduleEnableReason(a, claudeUsageEnabled)) : '');
+        const reason = managedReason || (!enabled ? displayMessage(scheduleEnableReason(a)) : '');
+        const start = managedReason ? undefined : startSummary(a, 0);
         const blocked = !!managedReason || !enabled && !!reason;
         return <div className="automation-row" key={a.id} onFocus={rememberSwitch} tabIndex={-1} role="group" aria-label={label}>
-          <button type="button" className="table-account identity-cell" aria-haspopup="dialog" aria-label={t("{0} 계정 상세 보기", [identity])} title={t("{0} 상세 정보", [label])} onClick={() => details(a.id)}><ProviderMark decorative provider={a.provider}/><div><strong>{label}</strong><small>{a.provider === 'claude' ? t("5시간 구간") : t("주간 구간")} · {paused ? t("일시 정지") : status[state]}</small></div></button>
+          <button type="button" className="table-account identity-cell" aria-haspopup="dialog" aria-label={t("{0} 계정 상세 보기", [identity])} title={t("{0} 상세 정보", [label])} onClick={() => details(a.id)}><ProviderMark decorative provider={a.provider}/><div><strong>{label}</strong><small>{a.provider === 'claude' ? t("5시간 구간") : t("주간 구간")} · {status[state]}</small></div></button>
           <button type="button" className="model-chip" title={t("{0} 자동 개시 설정", [label])} onClick={() => details(a.id, 'schedule')}><span>{model}</span><Icon name="chevron"/></button>
           <div>
-            <strong className={!enabled ? 'schedule-off' : undefined}>{(managedReason && enabled) || paused ? t("일시 정지") : !enabled ? t("예약 없음")
-              : state === 'running' ? status.running : nextRunAt !== null ? formatCompactResetTime(nextRunAt) : t("시각 확인 필요")}</strong>
+            <strong className={!enabled ? 'schedule-off' : undefined}>{managedReason && enabled ? t("일시 정지") : !enabled ? t("예약 없음")
+              : state === 'running' ? status.running : start?.hint ? start.label : nextRunAt !== null ? formatCompactResetTime(nextRunAt) : t("시각 확인 필요")}</strong>
             {lastRunAt !== null && <small className="schedule-reason">{t("최근 개시")} · <time dateTime={new Date(lastRunAt).toISOString()}>{formatShortDateTime(lastRunAt)}</time></small>}
             {reason && <small id={`schedule-reason-${a.id}`} className="schedule-reason">{reason}</small>}
+            {start?.hint && <small className="schedule-reason">{start.hint}</small>}
             {error && <small className="inline-error">{displayMessage(error)}</small>}
           </div>
           <div className="row-controls">

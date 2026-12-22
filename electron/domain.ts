@@ -1,10 +1,12 @@
 import { canStartCodexRedemption } from '../shared/reset-credits';
 import { isDeepStrictEqual } from 'node:util';
-import { claudeModelLimit, codexMainWindow, quotaWindow } from '../shared/usage-windows';
+import { claudeModelLimit, codexMainWindow, quotaWindow, RESET_DRIFT } from '../shared/usage-windows';
 import { codexAccessBlockReason } from '../shared/codex-access';
+import { usageStatus } from '../shared/usage-status';
 import * as z from 'zod';
 import type { Account, Usage, UsageWindow } from '../shared/types';
 import { OperationError } from '../shared/operation-error';
+import type { LimitSample } from './limit-samples';
 export { slugify } from '../shared/profile-name';
 export { codexAccessBlockReason } from '../shared/codex-access';
 const loginEmail = z.email();
@@ -15,8 +17,13 @@ export function sameResetEmail(saved: string | null, current: string | null) {
   const [local, domain] = saved.split('@'), [user, host] = current.split('@');
   return local === user && domain.toLowerCase() === host.toLowerCase();
 }
-export function identityCompatible(previous: Pick<Account, 'identity' | 'email'>, current: { identity: string | null; email: string | null }) {
-  if (!current.identity?.trim()) return false;
+type Login = Pick<Account, 'identity' | 'email' | 'organization'>;
+// Older CLIs and some sign-ins report no organization. Only two confirmed values can differ.
+export function organizationChanged(previous: Pick<Login, 'organization'>, current: Pick<Login, 'organization'>) {
+  return !!previous.organization && !!current.organization && previous.organization.id !== current.organization.id;
+}
+export function identityCompatible(previous: Login, current: Login) {
+  if (!current.identity?.trim() || organizationChanged(previous, current)) return false;
   if (!previous.identity?.trim() || previous.identity === current.identity) return true;
   const oldEmail = previous.email?.trim().toLowerCase(), newEmail = current.email?.trim().toLowerCase();
   return !!oldEmail && oldEmail === newEmail && previous.identity.trim().toLowerCase() === oldEmail;
@@ -55,7 +62,6 @@ function validResetDate(value: string) {
     && (!offsetHour || Number(offsetHour) <= 23 && Number(offsetMinute) <= 59) && Number.isFinite(date) && date >= 0;
 }
 const resetDate = z.string().refine(validResetDate).nullable().optional();
-const claudeWindow = z.object({ utilization: z.number().finite().nullable(), resets_at: resetDate }).passthrough();
 const claudeLimit = z.object({
   kind: z.string(), percent: z.number().finite(), resets_at: resetDate,
   scope: z.object({ model: z.object({ id: optionalText, display_name: optionalText }).passthrough().nullable().optional(), surface: z.union([z.string(), z.object({ display_name: z.string() }).passthrough()]).nullable().optional() }).passthrough().nullable().optional(),
@@ -100,22 +106,10 @@ export function assertNewCodexRedemption(account: Account, creditId?: string, no
   if (!canStartCodexRedemption(account, creditId, now))
     throw new OperationError('invalid', '사용할 수 있는 Codex 리셋권을 확인하지 못했습니다. 최신 수량과 리셋권을 확인하세요.');
 }
+/** The rows of the `/usage` report of Claude Code. */
 export function normalizeClaudeUsage(input: unknown): Usage {
-  const value = rawUsage(z.record(z.string(), z.unknown()), input);
-  const labels: Record<string, string> = { five_hour: '5시간', seven_day: '주간', seven_day_fable: 'Fable', seven_day_opus: 'Opus', seven_day_sonnet: 'Sonnet' };
-  const quota = (key: string, raw: unknown) => key !== 'extra_usage' && (Object.hasOwn(labels, key) || (typeof raw === 'object' && !Array.isArray(raw) && raw !== null && 'utilization' in raw));
-  if (!Object.hasOwn(value, 'limits') && !Object.entries(value).some(([key, raw]) => quota(key, raw))) throw new Error('제공자 사용량 응답에서 지원하는 한도를 확인하지 못했습니다. 기존 사용량을 보존했습니다. 다시 조회하세요.');
-  const legacy = Object.entries(value).flatMap(([key, raw]) => {
-    if (key === 'limits' || raw === null) return [];
-    if (!quota(key, raw)) return [];
-    const w = rawUsage(claudeWindow, raw);
-    if (w.utilization === null) return [];
-    const date = typeof w.resets_at === 'string' ? Date.parse(w.resets_at) : NaN;
-    return [{ key, label: labels[key] ?? key.replace(/_/g, ' '), usedPercent: w.utilization, resetsAt: Number.isFinite(date) ? date : null }];
-  });
-  const windows = new Map(legacy.map(window => [window.key, window]));
-  const limits = value.limits == null ? [] : rawUsage(z.array(z.object({ kind: z.string() }).passthrough()), value.limits);
-  for (const raw of limits) {
+  const windows = new Map<string, UsageWindow>();
+  for (const raw of rawUsage(z.array(z.object({ kind: z.string() }).passthrough()), input)) {
     if (!['session', 'weekly_all', 'weekly_scoped'].includes(raw.kind)) continue;
     const w = rawUsage(claudeLimit, raw);
     const id = w.scope?.model?.id?.trim(), model = w.scope?.model?.display_name?.trim() || id;
@@ -127,10 +121,31 @@ export function normalizeClaudeUsage(input: unknown): Usage {
       key = family && !id ? `seven_day_${family}` : `weekly_scoped:${id || model}`;
       label = model;
     } else continue;
-    const date = typeof w.resets_at === 'string' ? Date.parse(w.resets_at) : NaN, window = { key, label, usedPercent: w.percent, resetsAt: Number.isFinite(date) ? date : null };
-    windows.set(key, window);
+    windows.set(key, { key, label, usedPercent: w.percent, resetsAt: w.resets_at ? Date.parse(w.resets_at) : null });
   }
-  return { windows: [...windows.values()], updatedAt: Date.now(), source: 'claude-oauth', resetCount: null, credits: [] };
+  return { windows: [...windows.values()], updatedAt: Date.now(), source: 'claude', resetCount: null, credits: [] };
+}
+/** Applies limits that a work received with a response after the last read. */
+export function sampledUsage(account: Pick<Account, 'auth' | 'authError' | 'usage'>, { at, limits }: LimitSample): Usage {
+  const { usage } = account, current = usageStatus(account, at) === 'ready';
+  if (usage.updatedAt !== null && at <= usage.updatedAt || !current && !limits.five_hour) return usage;
+  // Without a current report, only the limits in the response are known.
+  const windows = current ? [...usage.windows] : [];
+  for (const [key, label] of [['seven_day', '주간'], ['five_hour', '5시간']] as const) {
+    const limit = limits[key], index = windows.findIndex(window => window.key === key), saved = windows[index];
+    if (!limit) continue;
+    const later = saved?.resetsAt == null ? Infinity : limit.resetsAt - saved.resetsAt;
+    // Works on one account answer in any order. Use only grows until the reset, so a lower value is an older one.
+    if (later < -RESET_DRIFT || later <= RESET_DRIFT && limit.used <= saved.usedPercent) continue;
+    const next = { key, label, usedPercent: limit.used, resetsAt: later <= RESET_DRIFT ? saved.resetsAt : limit.resetsAt };
+    if (saved) windows[index] = { ...saved, ...next }; else windows.unshift(next);
+  }
+  if (!current) return { windows, updatedAt: at, source: 'claude-work', resetCount: null, credits: [] };
+  const report = usage.source === 'claude';
+  if (report && isDeepStrictEqual(windows, usage.windows)) return usage;
+  const { unreportedExhausted, ...rest } = usage, missing = unreportedExhausted?.filter(window => !windows.some(item => item.key === window.key));
+  // The time of a report stays, because the response says nothing about its other limits, such as Fable.
+  return { ...rest, windows, ...(report ? {} : { updatedAt: at }), ...(missing?.length ? { unreportedExhausted: missing } : {}) };
 }
 export function schedulingWindow(account: Account): UsageWindow | undefined {
   const window = quotaWindow(account.provider, account.usage.windows, account.provider === 'claude' ? 'short' : 'weekly');
@@ -163,7 +178,7 @@ export function blockingWindows(account: Account, now = Date.now(), models: 'sel
 }
 export function mergeUsageReadback(previous: Account, next: Usage, now = Date.now()): Usage {
   const usage = mergeCodexAccess(previous.usage, next);
-  if (previous.usage.source !== usage.source || !['codex', 'claude-oauth'].includes(usage.source)) return usage;
+  if (previous.usage.source === 'none' || usage.source === 'none') return usage;
   // Changing the selected model affects applicability, not evidence for that model.
   const blockers = blockingWindows(previous, now, 'all');
   if (!blockers.length) return usage;

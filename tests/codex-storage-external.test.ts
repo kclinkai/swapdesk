@@ -343,7 +343,7 @@ test('an unreadable queue, old or replaced ledger withholds deletion without mig
   const guard = await watch(), check = () => guard.held(randomUUID(), '/project');
   assert.equal(check(), 'terminal-check');
   assert.equal(ledger.db.prepare('PRAGMA user_version').get()!.user_version, 5);
-  ledger.db.exec('PRAGMA user_version=6');
+  ledger.db.exec('PRAGMA user_version=7');
   writeFileWithMode(queue, '{', 0o600);
   await guard.refresh();
   assert.equal(check(), 'terminal-check');

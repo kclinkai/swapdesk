@@ -1,20 +1,17 @@
 #define _DARWIN_C_SOURCE
 #define NAPI_VERSION 8
-#include <CommonCrypto/CommonDigest.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <Security/Security.h>
 #include <libproc.h>
 #include <node_api.h>
-#include <stdio.h>
 #include <sys/clonefile.h>
 #include <sys/event.h>
 #include <sys/ioccom.h>
 #include <sys/mount.h>
-#include <sys/xattr.h>
 #include <termios.h>
 #include <time.h>
 #include <xlocale.h>
-#include "directory-identity.h"
+#include "file-stamp.h"
 
 static int string_argument(napi_env env, napi_value value, char *out, size_t capacity) {
   size_t bytes, written;
@@ -36,6 +33,23 @@ static napi_value directory_volume_identity(napi_env env, napi_callback_info inf
   }
   if (read_directory_volume(path, dev, ino, volume) || napi_create_string_utf8(env, volume, NAPI_AUTO_LENGTH, &result) != napi_ok) {
     napi_throw_error(env, NULL, "Directory volume identity could not be verified");
+    return NULL;
+  }
+  return result;
+}
+
+static napi_value file_stamp(napi_env env, napi_callback_info info) {
+  napi_value args[5], result;
+  size_t count = 5;
+  char path[PATH_MAX], dev[32], ino[32], name[NAME_MAX + 1], current[640];
+  if (napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok || count != 4 ||
+      !string_argument(env, args[0], path, sizeof path) || !string_argument(env, args[1], dev, sizeof dev) ||
+      !string_argument(env, args[2], ino, sizeof ino) || !string_argument(env, args[3], name, sizeof name) || !name_ok(name)) {
+    napi_throw_type_error(env, NULL, "Expected a directory path, decimal device and inode strings and a file name");
+    return NULL;
+  }
+  if (!inspect_file(path, dev, ino, name, current, sizeof current) || napi_create_string_utf8(env, current, NAPI_AUTO_LENGTH, &result) != napi_ok) {
+    napi_throw_error(env, NULL, "File state could not be verified");
     return NULL;
   }
   return result;
@@ -790,6 +804,8 @@ NAPI_MODULE_INIT() {
   napi_value fn;
   if (napi_create_function(env, "directoryVolumeIdentity", NAPI_AUTO_LENGTH, directory_volume_identity, NULL, &fn) != napi_ok ||
       napi_set_named_property(env, exports, "directoryVolumeIdentity", fn) != napi_ok ||
+      napi_create_function(env, "fileStamp", NAPI_AUTO_LENGTH, file_stamp, NULL, &fn) != napi_ok ||
+      napi_set_named_property(env, exports, "fileStamp", fn) != napi_ok ||
       napi_create_function(env, "rolloutUse", NAPI_AUTO_LENGTH, file_in_use, NULL, &fn) != napi_ok ||
       napi_set_named_property(env, exports, "rolloutUse", fn) != napi_ok ||
       napi_create_function(env, "sameRollouts", NAPI_AUTO_LENGTH, same_rollouts, NULL, &fn) != napi_ok ||

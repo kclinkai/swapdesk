@@ -3,6 +3,7 @@ import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { nativeDirectory } from './native-volume';
+import { safeError } from './runtime';
 
 const missing = (error: unknown) => ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '');
 const stamp = (value: { dev: number; ino: number; size: number; mtimeMs: number; ctimeMs: number; mode: number; nlink: number }) => `${value.dev}:${value.ino}:${value.size}:${value.mtimeMs}:${value.ctimeMs}:${value.mode}:${value.nlink}`;
@@ -112,6 +113,7 @@ export class ReadonlyStatus<T> {
   private inspectionRequired = true;
   private checkedAt = 0;
   private flight?: Promise<T>;
+  private failure?: string;
   private watch?: DirectoryWatch;
   private readonly watchPrefix: string;
   private watchedPaths: string[] = [];
@@ -124,7 +126,7 @@ export class ReadonlyStatus<T> {
   private closed = false;
   private closing?: Promise<void>;
   private subscribed = false;
-  constructor(private readonly directory: string, private readonly paths: () => string[], private readonly trees: string[], private readonly inspect: () => T, private readonly unavailable: () => T, private readonly changed: () => void = () => {}, private readonly additionalPaths: () => string[] = () => [], private readonly tracking: 'events' | 'adaptive' = 'events') {
+  constructor(private readonly directory: string, private readonly paths: () => string[], private readonly trees: string[], private readonly inspect: () => T, private readonly unavailable: (failure?: string) => T, private readonly changed: () => void = () => {}, private readonly additionalPaths: () => string[] = () => [], private readonly tracking: 'events' | 'adaptive' = 'events') {
     this.watchPrefix = `${resolve(directory)}/`;
   }
   private ensureWatch() {
@@ -170,13 +172,14 @@ export class ReadonlyStatus<T> {
     return !this.closed && !this.invalid && this.value !== undefined && matches(this.value);
   }
   checking(): T { this.pendingDisplayed = true; return this.unavailable(); }
+  private failed(): T { this.pendingDisplayed = true; return this.unavailable(this.failure); }
   get(): T {
     if (this.closed) return this.value ?? this.unavailable();
     this.subscribe();
     try { if (this.quick(this.fingerprint?.treePaths) !== this.fingerprint?.selected) this.invalid = true; }
     catch { this.invalid = true; }
     if (this.invalid || performance.now() - this.checkedAt >= 1000) void this.refresh().catch(() => {});
-    if (this.invalid) return this.checking();
+    if (this.invalid) return this.failure === undefined ? this.checking() : this.failed();
     return this.value ?? this.unavailable();
   }
   refresh(force = false, { subscribe = true } = {}): Promise<T> {
@@ -289,7 +292,16 @@ export class ReadonlyStatus<T> {
       this.invalid = false;
       this.inspectionRequired = false;
       this.checkedAt = performance.now();
-    } catch { this.invalid = true; return this.unavailable(); }
+    } catch (error) {
+      this.invalid = true;
+      if (this.closed) return this.unavailable();
+      if (retry) return this.validate(false, discover);
+      const failure = safeError(error), repeated = this.failure === failure;
+      this.failure = failure;
+      if (!repeated) this.changed();
+      return this.failed();
+    }
+    this.failure = undefined;
     const changed = this.pendingDisplayed || (next !== this.value && JSON.stringify(this.value) !== JSON.stringify(next));
     this.pendingDisplayed = false;
     this.value = next;

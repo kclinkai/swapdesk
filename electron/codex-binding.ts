@@ -9,7 +9,7 @@ export const HEADER_CHUNK = 64 * 1024;
 const HEADER_CACHE_LIMIT = 6000;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (value: unknown): value is string => typeof value === 'string' && uuid.test(value);
-export const recoveryHint = '계정 상세에서 ‘대화 이어가기 명령 복사’로 원본 대화를 선택하세요. 새 작업은 ‘새 세션’으로 시작하세요.';
+export const recoveryHint = '계정 상세에서 ‘대화 이어가기 명령 복사’로 원본 대화를 선택하세요. 이어가지 않으려면 ‘새 작업’을 시작하세요.';
 export function newCodexBinding(): CodexBinding {
   const executionId = randomUUID();
   return { version: 1, executionId, originator: `Codex SwapDesk ${executionId}`, status: 'pending' };
@@ -22,6 +22,9 @@ export function validBinding(value: unknown): value is CodexBinding {
 type Meta = { id?: unknown; cwd?: unknown; source?: unknown; originator?: unknown };
 export type Header = { kind: 'complete'; meta: Meta } | { kind: 'pending' | 'malformed' | 'unsafe' };
 const fingerprint = (s: BigIntStats) => `${s.dev}:${s.ino}:${s.size}:${s.mtimeNs}:${s.ctimeNs}`;
+// Codex adds lines to a conversation at any moment. Its first line, the only one read here, stays the same.
+const sameHistory = (now: BigIntStats, before: BigIntStats) =>
+  fingerprint(now) === fingerprint(before) || now.dev === before.dev && now.ino === before.ino && now.size > before.size;
 function inside(root: string, path: string) { const r = relative(root, path); return r !== '..' && !r.startsWith('../') && !isAbsolute(r); }
 async function safePath(profile: string, path: string) {
   const [root, canonical, metadata] = await Promise.all([realpath(profile), realpath(path), lstat(path, { bigint: true })]);
@@ -53,7 +56,7 @@ async function readHeader(profile: string, path: string, before: BigIntStats): P
   try {
     if (!before.isFile()) return { kind: 'unsafe' };
     handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
-    if (fingerprint(await handle.stat({ bigint: true })) !== fingerprint(before)) return { kind: 'unsafe' };
+    if (!sameHistory(await handle.stat({ bigint: true }), before)) return { kind: 'unsafe' };
     const scanner = new CodexJsonlScanner(); let position = 0, result: Header = { kind: 'pending' };
     const chunk = Buffer.allocUnsafe(Math.min(Number(before.size), HEADER_CHUNK));
     while (true) {
@@ -74,7 +77,7 @@ async function readHeader(profile: string, path: string, before: BigIntStats): P
       try { scanner.push(bytes); } catch { result = { kind: 'malformed' }; break; }
       position += bytesRead;
     }
-    if (fingerprint(await handle.stat({ bigint: true })) !== fingerprint(before) || fingerprint(await safePath(profile, path)) !== fingerprint(before)) return { kind: 'pending' };
+    if (!sameHistory(await handle.stat({ bigint: true }), before) || !sameHistory(await safePath(profile, path), before)) return { kind: 'pending' };
     return result;
   } catch { return { kind: 'unsafe' }; }
   finally { await handle?.close(); }
@@ -107,7 +110,7 @@ export class CodexTranscripts {
           const stat = await safePath(profile, path), key = fingerprint(stat);
           const cached = this.cache.get(path);
           const hit = stat.isFile() && cached?.fingerprint === key;
-          const header: Header = hit ? fingerprint(await safePath(profile, path)) === key ? cached.header : { kind: 'pending' } : await readHeader(profile, path, stat);
+          const header: Header = hit ? sameHistory(await safePath(profile, path), stat) ? cached.header : { kind: 'pending' } : await readHeader(profile, path, stat);
           if (header.kind === 'pending' || header.kind === 'unsafe') this.cache.delete(path);
           else if (!hit) {
             // Admit misses without evicting hits later in the same ordered scan.

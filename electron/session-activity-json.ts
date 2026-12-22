@@ -3,9 +3,12 @@ import type { Provider } from '../shared/types';
 type Selection = true | { [key: string]: Selection } | [Selection];
 const textContent: Selection = [{ type: true, text: true }];
 const selection: Selection = {
-  type: true, uuid: true, parentUuid: true, isMeta: true, subtype: true,
+  type: true, uuid: true, parentUuid: true, timestamp: true, isMeta: true, subtype: true,
+  isApiErrorMessage: true, isCompactSummary: true, rowSource: true, turnOrigin: true, promptSource: true, operation: true, content: true,
+  attachment: { type: true, prompt: textContent },
   message: { content: textContent, stop_reason: true },
-  payload: { type: true, turn_id: true, client_id: true, message: true, item: { type: true, client_id: true, content: textContent } },
+  // An empty selection keeps only that the error is present, not its text.
+  payload: { type: true, turn_id: true, client_id: true, message: true, error: {}, item: { type: true, client_id: true, content: textContent } },
 };
 type Frame = { kind: 'object' | 'array'; state: 'key' | 'colon' | 'value' | 'comma'; empty: boolean; selection?: Selection; key?: string; value?: any; };
 type Token = { kind: 'string'; key: boolean; capture: boolean; raw?: string; escape: boolean; unicode: number } |
@@ -13,7 +16,7 @@ type Token = { kind: 'string'; key: boolean; capture: boolean; raw?: string; esc
   { kind: 'literal'; value: string; offset: number };
 export type ActivityEvent = { value: any; end: number };
 export type ActivityLongText = { activityLongText: true };
-type ActivityContent = { activityContent: true; allText: boolean; nonempty: boolean; toolResult: boolean; text?: string };
+type ActivityContent = { activityContent: true; allText: boolean; nonempty: boolean; toolCalls: number; toolResults: number; text?: string };
 export function isActivityLongText(value: unknown): value is ActivityLongText { return !!value && typeof value === 'object' && (value as ActivityLongText).activityLongText === true; }
 export function isActivityContent(value: unknown): value is ActivityContent { return !!value && typeof value === 'object' && (value as ActivityContent).activityContent === true; }
 
@@ -50,7 +53,8 @@ export class ActivityJSONL {
     if (frame.kind === 'array') {
       if (isActivityContent(frame.value)) {
         const summary = frame.value, text = value?.type === 'text' ? value.text : undefined;
-        summary.toolResult ||= value?.type === 'tool_result';
+        if (value?.type === 'tool_use') summary.toolCalls++;
+        else if (value?.type === 'tool_result') summary.toolResults++;
         summary.allText &&= typeof text === 'string' || isActivityLongText(text);
         summary.nonempty ||= typeof text === 'string' && text.length > 0 || isActivityLongText(text);
         summary.text = summary.allText && typeof text === 'string' && summary.text !== undefined && summary.text.length + text.length <= 50000 ? summary.text + text : undefined;
@@ -149,7 +153,7 @@ export class ActivityJSONL {
       else if (char === '{' || char === '[') {
         if (this.frames.length >= 256) throw new Error('Activity nesting is too deep');
         const selected = this.selected(), object = char === '{';
-        const value = selected ? object ? {} : Array.isArray(selected) ? { activityContent: true, allText: true, nonempty: false, toolResult: false, text: '' } : [] : undefined;
+        const value = selected ? object ? {} : Array.isArray(selected) ? { activityContent: true, allText: true, nonempty: false, toolCalls: 0, toolResults: 0, text: '' } : [] : undefined;
         this.frames.push({ kind: object ? 'object' : 'array', state: object ? 'key' : 'value', empty: true, selection: selected, value });
       } else if ('tfn'.includes(char)) this.token = { kind: 'literal', value: char === 't' ? 'true' : char === 'f' ? 'false' : 'null', offset: 1 };
       else if (char === '-' || char >= '0' && char <= '9') this.token = { kind: 'number', raw: char, state: char === '-' ? 'minus' : char === '0' ? 'zero' : 'integer' };

@@ -2,12 +2,13 @@ import { lstatSync, readdirSync, mkdirSync, type Stats, type BigIntStats } from 
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { Provider, WorkspaceInspection, WorkspaceGoalView } from '../shared/types';
-import { directoryIdentity, verifyDirectory, matchesFileStat, readFileReference, unchangedSnapshot, fileReferenceExtends, prepareFilePublication, assertPublicationHistory, assertNoPendingPublications, moveWorkspaceEntry, type FileReference } from './file-publication';
+import { directoryIdentity, isFinderMetadata, verifyDirectory, matchesFileStat, readFileReference, unchangedSnapshot, fileReferenceExtends, prepareFilePublication, assertPublicationHistory, assertNoPendingPublications, moveWorkspaceEntry, type FileReference } from './file-publication';
 import { readCodexRolloutReference } from './codex-rollout';
 import { validateClaudeSessionReference } from './claude-resume';
 import { assertConversationJobs, beforeConversationMutation } from './conversation-job-records';
 import { codexGoalView, prepareCodexGoals, retainedCodexGoalIds, type CodexGoalConflict } from './codex-goals';
 import { workspaceFolders } from './workspace-folders';
+import { describeCopy } from './workspace-copy';
 
 export { workspaceFolders };
 
@@ -34,7 +35,7 @@ function walk(root: string, folder: string, visit: (relative: string, stat: Stat
 /** Files still under the account folder; the caller compares them with the merge's intentional leftovers. */
 export function workspaceFiles(root: string, folder: string) {
   const files: string[] = [];
-  walk(root, folder, (relative, stat) => { if (stat.isFile()) files.push(relative); });
+  walk(root, folder, (relative, stat) => { if (stat.isFile() && !isFinderMetadata(basename(relative), stat)) files.push(relative); });
   return files;
 }
 
@@ -44,6 +45,7 @@ export type WorkspaceChoice = Pick<WorkspaceConflict, 'path' | 'revision'> & { u
 export type WorkspaceCheck = { path: string; target: string; revision: string };
 
 const reserved = (path: string) => basename(path).startsWith('.swapdesk-preserved-');
+export const divergedHistory = (relative: string) => new Error(`같은 대화의 기록이 갈라졌습니다: ${relative}. 계정 상세에서 공통 파일 충돌을 확인하고 이어갈 기록을 선택하세요. 두 원본을 보존했습니다.`);
 const changedOverlap = (relative: string) => new Error(`확인하는 동안 공통 작업 파일이 변경되었습니다: ${relative}. 두 원본을 보존했습니다. 기존 CLI의 쓰기가 끝난 뒤 다시 확인하세요.`);
 function revision(from: FileReference, to: FileReference | null) {
   // The account directory moves to its pinned backup; guard each actual file across that rename.
@@ -56,7 +58,8 @@ function pair(source: string, destination: string, relative: string, sharedRelat
   return { incoming: readFileReference(source, original)!, previous: readFileReference(destination, shared)! };
 }
 function asConflict(from: FileReference, to: FileReference, kind: 'file' | 'transcript'): WorkspaceConflict {
-  return { path: from.relative, original: join(from.root.path, from.relative), shared: join(to.root.path, to.relative), revision: revision(from, to), kind };
+  return { path: from.relative, original: join(from.root.path, from.relative), shared: join(to.root.path, to.relative), revision: revision(from, to), kind,
+    copies: { original: describeCopy(from, kind === 'transcript'), shared: describeCopy(to, kind === 'transcript') } };
 }
 function sharedTranscripts(destination: string, folder: string) {
   const shared = new Map<string, string[]>();
@@ -72,7 +75,7 @@ export function inspectWorkspaceFolder(source: string, destination: string, fold
   const from = directoryIdentity(source), to = directoryIdentity(destination), conflicts: WorkspaceConflict[] = [];
   const targets = sharedTranscripts(to.path, folder);
   walk(from.path, folder, (relative, stat) => {
-    if (!stat.isFile() || reserved(relative)) return;
+    if (!stat.isFile() || reserved(relative) || isFinderMetadata(basename(relative), stat)) return;
     const id = transcriptId(relative);
     const matches = id && targets.get(id);
     if (matches && matches.length > 1) throw changedOverlap(relative);
@@ -80,7 +83,7 @@ export function inspectWorkspaceFolder(source: string, destination: string, fold
     if (!refs) {
       if (retained) {
         const original = join(from.path, relative), incoming = readFileReference(from.path, original)!;
-        conflicts.push({ path: relative, original, shared: join(to.path, relative), missingShared: true, kind: id ? 'transcript' : 'file', revision: revision(incoming, null) });
+        conflicts.push({ path: relative, original, shared: join(to.path, relative), missingShared: true, kind: id ? 'transcript' : 'file', revision: revision(incoming, null), copies: { original: describeCopy(incoming, !!id) } });
       }
       return;
     }
@@ -191,9 +194,8 @@ function applyWorkspaceGoals(home: string, target: string, source: string, ids: 
     return { profile: choice.use === 'original' ? source : target, expected: error.expected };
   } });
   try {
-    beforeConversationMutation();
-    if (publish) { goal.stageBranch(); publish(); }
-    goal.apply();
+    if (publish) { beforeConversationMutation(); goal.stageBranch(); publish(); }
+    goal.apply(beforeConversationMutation);
   } finally { goal.close(); }
 }
 
@@ -230,7 +232,7 @@ export function mergeWorkspaceFolder(source: string, destination: string, provid
     const retained = basename(relative).startsWith('.swapdesk-preserved-');
     if (!target && !existing.length && !retained) return;
     for (let parent = dirname(relative); parent !== '.'; parent = dirname(parent)) descend.add(parent);
-    if (retained) { decisions.set(relative, { kind: 'keep' }); return; }
+    if (retained || isFinderMetadata(basename(relative), stat)) { decisions.set(relative, { kind: 'keep' }); return; }
     // An interrupted move leaves the same inode at both paths; finishing it only removes the account link.
     if (target && target.dev === stat.dev && target.ino === stat.ino) { decisions.set(relative, { kind: 'unlink' }); return; }
     if (!existing.length) {
@@ -261,7 +263,7 @@ export function mergeWorkspaceFolder(source: string, destination: string, provid
     else if (fileReferenceExtends(incoming, previous)) decisions.set(relative, { kind: 'publish', incoming, previous });
     else {
       const choice = choices.find(item => item.path === relative && item.revision === revision(incoming, previous));
-      if (!choice?.use) throw new Error(`같은 대화의 기록이 갈라졌습니다: ${relative}. 두 원본을 보존했습니다.`);
+      if (!choice?.use) throw divergedHistory(relative);
       decisions.set(relative, { kind: choice.use === 'original' ? 'publish' : 'compare', incoming, previous });
     }
   }
@@ -313,7 +315,7 @@ export function mergeWorkspaceFolder(source: string, destination: string, provid
     if (!observed || String(stat.dev) !== String(observed.dev) || String(stat.ino) !== String(observed.ino)) throw new Error('공유할 원본 파일이 변경되었습니다. 원본을 보존했습니다.');
     if (stat.isDirectory()) {
       if (!descend.has(relative)) { beforeConversationMutation(); guard(); moveWorkspaceEntry(sourceRoot, targetRoot, relative, observed, entry); continue; }
-      if (!entryAt(to)) mkdirSync(to, { mode: 0o700 });
+      if (!entryAt(to)) { beforeConversationMutation(); guard(); mkdirSync(to, { mode: 0o700 }); }
       if (directoryIdentity(to).path !== to) throw new Error('공통 작업 폴더가 변경되었습니다. 원본을 보존했습니다.');
       for (const name of readdirSync(from)) pending.push(join(relative, name));
       continue;

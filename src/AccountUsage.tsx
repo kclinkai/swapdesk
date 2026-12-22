@@ -1,10 +1,13 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from 'react';
 import type { Account, UsageWindow } from '../shared/types';
-import { displayUsageWindows, usageStatus, usageStatusLabel, type UsageDisplayContext } from '../shared/usage-status';
-import { quotaWindow } from '../shared/usage-windows';
+import { usageStatus, usageStatusLabel, visibleUsageWindows } from '../shared/usage-status';
+import { quotaWindow, type QuotaKind } from '../shared/usage-windows';
+import { startLoginBlock } from '../shared/schedule-change';
+import { accountLabel, sameLogins } from '../shared/account-label';
+import { displayEmail, displayEmails } from '../shared/email-display';
 import { nextAccountUpdate } from './dashboard-model';
 import { Icon } from './icons';
-import { t, displayMessage } from './i18n';
+import { t, displayMessage, formatCompactResetTime, formatShortDateTime } from './i18n';
 
 const ClockContext = createContext<number | null>(null);
 
@@ -38,6 +41,19 @@ export function useNow(explicitNow?: number): number {
 
 export const authLabel = (a: Account) => ({ connected: t("연결됨"), 'signed-out': t("로그인 필요"), error: t("연결 확인 필요"), unknown: t("연결 대기") })[a.auth];
 
+/** Puts the organization first where another account has the same email, because long lines are cut at the end. */
+/** Two accounts with one login share its limits, so switching between them gives no more usage. */
+export function sameLoginNote(account: Account, accounts: readonly Account[]) {
+  const same = sameLogins(account, accounts);
+  if (same.length) return t("같은 로그인을 쓰는 계정이 있습니다: {0}. 한도를 함께 쓰므로 바꿔도 남은 양은 같습니다.", [same.map(other => accountLabel(other, accounts)).join(', ')]);
+}
+
+export function accountEmail({ provider, email, organization }: Account, accounts: readonly Account[]) {
+  return email && organization?.name && accounts.some(other => other.provider === provider &&
+    other.email?.toLowerCase() === email.toLowerCase() && other.organization?.id !== organization.id)
+    ? `${displayEmails(organization.name)} · ${displayEmail(email)}` : displayEmail(email);
+}
+
 export function relative(timestamp: number | null | undefined, now: number, kind: 'reset' | 'schedule' = 'reset') {
   if (timestamp == null) return t("시각 확인 필요");
   const mins = Math.ceil((timestamp - now) / 60000);
@@ -49,35 +65,48 @@ export function relative(timestamp: number | null | undefined, now: number, kind
   return hours % 24 ? t("{0}일 {1}시간 후", [days, hours % 24]) : t("{0}일 후", [days]);
 }
 
-export function startSummary(schedule: Account['schedule'], paused: boolean, now: number) {
+export function startSummary(account: Pick<Account, 'auth' | 'subscription' | 'schedule'>, now: number): { label: string; text?: string; hint?: string; warning: boolean } | undefined {
+  const { schedule } = account, block = startLoginBlock(account);
   if (schedule.state === 'uncertain') return { label: t("결과 점검"), text: t("결과 확인 필요"), warning: true };
   if (schedule.state === 'error') return { label: t("실행 오류"), text: t("실행 중단"), warning: true };
   if (schedule.state === 'running') return { label: t("전송 중"), text: t("메시지 전송 중"), warning: false };
-  if (paused) return { label: t("일시 정지"), warning: true };
+  if (block === 'subscription') return { label: t("구독 확인"), hint: t("구독 계정 연결이 필요합니다."), warning: true };
+  if (block) return { label: t("로그인 필요"), warning: true, hint: schedule.nextRunAt === null ? t("로그인 연결이 필요합니다.")
+    : t("{0} 전에 로그인하면 예약대로 실행합니다. 로그인하지 않으면 자동 개시가 꺼집니다.", [formatCompactResetTime(schedule.nextRunAt)]) };
   if (schedule.state === 'waiting') return { label: t("리셋 대기"), text: t("리셋 시각 대기"), warning: true };
   if (schedule.enabled) return { label: relative(schedule.nextRunAt, now, 'schedule'), warning: !!schedule.error || schedule.nextRunAt === null };
 }
 
-export type QuotaDisplayStatus = 'ready' | 'error' | 'cooldown' | 'stale' | 'unknown' | 'disabled';
+export type QuotaDisplayStatus = 'ready' | 'error' | 'cooldown' | 'stale' | 'unknown';
 
-export function accountQuotas(account: Account, context: UsageDisplayContext) {
-  const { provider } = account;
-  const windows = displayUsageWindows(account, context);
-  const disabled = provider === 'claude' && !context.claudeUsageEnabled;
-  const rawStatus = disabled ? 'unknown' : usageStatus(account, context.now);
-  const status: QuotaDisplayStatus = disabled ? 'disabled'
-    : rawStatus === 'failed' ? 'error'
+export function accountQuotas(account: Account, now: number) {
+  const { provider, usage } = account, windows = visibleUsageWindows(account, now), rawStatus = usageStatus(account, now);
+  const status: QuotaDisplayStatus = rawStatus === 'failed' ? 'error'
     : rawStatus === 'rate-limited' ? 'cooldown'
+    : rawStatus === 'signed-out' ? 'unknown'
     : rawStatus;
-  const absent = disabled ? t("사용량 조회 꺼짐") : displayMessage(usageStatusLabel[rawStatus === 'ready' ? 'unknown' : rawStatus]);
+  const unread = displayMessage(usageStatusLabel[rawStatus === 'ready' ? 'unknown' : rawStatus]);
+  // A report names every limit of the plan. A response of running work names only two.
+  const reported = (kind: QuotaKind) => rawStatus !== 'ready' || usage.source !== 'claude' || !!quotaWindow(provider, usage.windows, kind);
+  const absent = (kind: QuotaKind) => !reported(kind) ? t("미제공")
+    : rawStatus === 'ready' && quotaWindow(provider, usage.windows, kind) ? t("리셋 시각 지남") : unread;
+  const fableOffered = provider === 'claude' && reported('fable');
   return {
     short: quotaWindow(provider, windows, 'short'),
     weekly: quotaWindow(provider, windows, 'weekly'),
     fable: quotaWindow(provider, windows, 'fable'),
-    absent,
-    fableAbsent: provider === 'codex' ? t("해당 없음") : rawStatus === 'ready' && !quotaWindow(provider, account.usage.windows, 'fable') ? t("미제공") : absent,
+    absent: { short: absent('short'), weekly: absent('weekly'), fable: provider === 'codex' ? t("해당 없음") : absent('fable') },
+    fableOffered,
     status,
   };
+}
+
+/** The last reported limits that are no longer current, and when they were reported. */
+export function pastUsage(account: Account, now: number) {
+  const { usage } = account, current = visibleUsageWindows(account, now), past = usage.windows.filter(window => !current.includes(window));
+  if (usage.updatedAt === null || !past.length) return;
+  return t("{0}에 확인한 값: {1}", [formatShortDateTime(usage.updatedAt), past.map(({ label, usedPercent, resetsAt }) =>
+    t("{0} {1} 남음", [displayMessage(label), quotaReading(usedPercent).percent]) + (resetsAt !== null && resetsAt <= now ? ` (${t("리셋 시각 지남")})` : '')).join(' · ')]);
 }
 
 export function quotaReading(usedPercent: number) {
@@ -94,8 +123,8 @@ export function quotaLevel(remaining: number): 'empty' | 'low' | 'half' | 'good'
   return remaining <= 20 ? 'empty' : remaining <= 40 ? 'low' : remaining <= 60 ? 'half' : remaining <= 80 ? 'good' : 'full';
 }
 
-export function Meter({ window: w, label, labelNode, labelTitle, now, absent = t("확인 필요"), status }: {
-  window?: UsageWindow; label: string; labelNode?: ReactNode; labelTitle?: string; now: number; absent?: string; status?: QuotaDisplayStatus;
+export function Meter({ window: w, label, labelNode, labelTitle, now, absent = t("확인 필요"), status, note }: {
+  window?: UsageWindow; label: string; labelNode?: ReactNode; labelTitle?: string; now: number; absent?: string; status?: QuotaDisplayStatus; note?: string;
 }) {
   const reading = w && quotaReading(w.usedPercent);
   const level = reading ? quotaLevel(reading.remaining) : undefined;
@@ -108,6 +137,7 @@ export function Meter({ window: w, label, labelNode, labelTitle, now, absent = t
     {reading && <><div className="meter-track" role="progressbar" aria-label={t("{0} 남은 사용량", [label])} aria-valuenow={reading.remaining} aria-valuetext={reading.percent} aria-valuemin={0} aria-valuemax={100}>
       <span className={trackClass} style={{ width: `${reading.remaining}%` }}/>
     </div>
-    <div className="meter-time"><Icon name="clock"/>{w?.resetsAt ? t("{0} 리셋", [relative(w.resetsAt, now)]) : t("리셋 시각 확인 필요")}</div></>}
+    <div className="meter-time"><Icon name="clock"/>{w?.resetsAt ? t("{0} 리셋", [relative(w.resetsAt, now)]) : t("리셋 시각 확인 필요")}</div>
+    {note && <div className="meter-time"><Icon name="activity"/>{note}</div>}</>}
   </div>;
 }

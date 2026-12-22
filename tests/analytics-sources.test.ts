@@ -16,11 +16,11 @@ test('default CLI history and every registered profile contribute without changi
   const defaultClaude = join(home, '.claude'), defaultCodex = join(home, '.codex');
   const paths = [join(defaultClaude, 'projects', 'p'), join(a.directory, 'projects', 'p'), join(b.directory, 'projects', 'p'), join(defaultCodex, 'sessions')];
   paths.forEach(path => mkdirSync(path, { recursive: true }));
-  const row = (native: string) => ({ type: 'assistant', sessionId: native, cwd: '/owned/project', timestamp: new Date(1500).toISOString(), message: { id: 'request', usage: { input_tokens: 100, output_tokens: 10 }, content: [{ type: 'text', text: 'private transcript' }] } });
+  const row = (native: string, id = 'request') => ({ type: 'assistant', sessionId: native, cwd: '/owned/project', timestamp: new Date(1500).toISOString(), message: { id, usage: { input_tokens: 100, output_tokens: 10 }, content: [{ type: 'text', text: 'private transcript' }] } });
   const native = randomUUID(), history = JSON.stringify(row(native)) + '\n';
   writeFileSync(join(paths[0], 'past.jsonl'), history);
   writeFileSync(join(paths[1], 'copied.jsonl'), history);
-  writeFileSync(join(paths[2], 'other.jsonl'), JSON.stringify(row(randomUUID())) + '\n');
+  writeFileSync(join(paths[2], 'other.jsonl'), JSON.stringify(row(randomUUID(), 'other-request')) + '\n');
   writeFileSync(join(defaultClaude, '.credentials.json'), 'fixture credentials owned by the provider');
   writeFileSync(join(defaultCodex, 'auth.json'), 'fixture credentials owned by the provider');
   const totals = { input_tokens: 60, output_tokens: 6, cached_input_tokens: 20 };

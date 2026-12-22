@@ -63,7 +63,7 @@ try {
     await check.focus(); await page.keyboard.press('Enter');
     await expect(panel.getByText('최신 버전입니다.', { exact: false })).toBeVisible();
     plan({ mode: 'failure' }); await check.click();
-    await expect(panel.getByRole('alert')).toContainText('인터넷 연결');
+    await expect(panel.getByRole('alert')).toContainText(/인터넷 연결.*net::ERR_INTERNET_DISCONNECTED/);
     plan({ mode: 'available' }); await check.click();
     await expect(panel.getByRole('button', { name: '업데이트 다운로드', exact: true })).toBeVisible();
     await panel.getByText('이번 버전의 변경 사항', { exact: true }).click();
@@ -88,6 +88,9 @@ try {
     await page.getByRole('button', { name: /^설정 v/ }).click();
     await expect(panel.getByRole('button', { name: '재시작하여 업데이트', exact: true })).toBeDisabled();
     await expect(panel.getByText('열린 앱 세션을 종료한 뒤 업데이트하세요.', { exact: false })).toBeVisible();
+    await panel.getByRole('button', { name: 'Owned update work 작업 열기', exact: true }).click();
+    await expect(page.locator('main')).toContainText('작업 세션');
+    await page.getByRole('button', { name: /^설정 v/ }).click();
     await invoke({ type: 'session.stop', id: session.id });
     await expect(panel.getByRole('button', { name: '재시작하여 업데이트', exact: true })).toBeEnabled();
     await panel.getByLabel('새 버전 자동 확인', { exact: false }).check();

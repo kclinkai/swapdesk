@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useSyncExternalStore, type ComponentProps, type MouseEvent } from 'react';
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ComponentProps, type MouseEvent } from 'react';
 import { boundedTerminalSize, type TerminalSize } from '../shared/terminal-size';
 import { t } from './i18n';
 import { Icon } from './icons';
@@ -60,6 +60,18 @@ async function load() {
   previousFailure = undefined;
   publish(loaded);
 }
+let opening: { id: string; waiting: AbortController } | undefined;
+function endOpening() { opening?.waiting.abort(); opening = undefined; }
+/** Moves the keyboard to this work's terminal once it accepts input. A key or click before that leaves the user where they are. */
+export function focusTerminal(id: string) {
+  endOpening();
+  const waiting = new AbortController(), { signal } = waiting;
+  const stop = (event: Event) => { if (!(event instanceof KeyboardEvent && event.repeat)) endOpening(); };
+  for (const name of ['keydown', 'pointerdown', 'visibilitychange']) document.addEventListener(name, stop, { capture: true, signal });
+  // Without capture this is only the window's own blur, not one from an element in it.
+  window.addEventListener('blur', stop, { signal });
+  opening = { id, waiting };
+}
 export function loadTerminal() {
   return load();
 }
@@ -106,7 +118,7 @@ export function TerminalShortcut() {
   </button>;
 }
 
-export function TerminalLoader({ describedBy, ...props }: Omit<ComponentProps<View>, 'resumeFocus'> & { describedBy?: string }) {
+export function TerminalLoader({ describedBy, ...props }: Omit<ComponentProps<View>, 'resumeFocus' | 'takeInput'> & { describedBy?: string }) {
   const Terminal = useSyncExternalStore(subscribe, snapshot, snapshot);
   const panel = useRef<HTMLDivElement>(null);
   const pending = useRef<AbortController | null>(null);
@@ -127,13 +139,27 @@ export function TerminalLoader({ describedBy, ...props }: Omit<ComponentProps<Vi
     }
     void load();
   }
+  const takeInput = useRef<(() => boolean) | null>(null);
+  function openInput() {
+    if (opening?.id !== props.id || !panel.current?.getClientRects().length || !document.hasFocus() || document.hidden ||
+        document.querySelector('dialog[open], :popover-open') || document.activeElement?.matches('input, select, textarea') || !takeInput.current?.()) return;
+    endOpening();
+  }
+  useLayoutEffect(() => {
+    // A closing dialog and a revealed list row move focus after the terminal may already be ready.
+    const settle = () => { if (opening?.id === props.id) requestAnimationFrame(openInput); };
+    document.addEventListener('focusin', settle);
+    return () => document.removeEventListener('focusin', settle);
+  }, []);
+  useEffect(openInput, [props.writable, props.generation]);
   function resumeFocus() {
+    openInput();
     if (!pending.current) return false;
     cancel();
     return !!panel.current?.getClientRects().length && panel.current === document.activeElement && document.hasFocus() && !document.hidden;
   }
   return <div ref={panel} tabIndex={-1} role="group" aria-label={t("CLI 터미널")} aria-describedby={describedBy}>
-    {typeof Terminal !== 'string' ? <Terminal {...props} resumeFocus={resumeFocus}/> :
+    {typeof Terminal !== 'string' ? <Terminal {...props} takeInput={takeInput} resumeFocus={resumeFocus}/> :
       Terminal === 'unavailable' ? <div className="terminal-error" role="alert">{t("터미널 화면을 다시 불러오지 못했습니다. 앱을 다시 열면 실행 중인 세션이 끊길 수 있습니다. 작업을 저장하고 세션을 마친 뒤 앱을 다시 열어 주세요.")}</div> :
       Terminal === 'failed' ? <div className="terminal-error" role="alert"><p>{t("터미널 화면을 불러오지 못했습니다.")}</p>
         <button type="button" className="button small" onClick={retry}>{t("다시 불러오기")}</button></div> :

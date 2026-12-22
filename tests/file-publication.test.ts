@@ -1,12 +1,13 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync, execFileSync } from 'node:child_process';
-import { appendFileSync, chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { buildSync } from 'esbuild';
+import { TerminalFileNative } from '../electron/integration-files';
 import { temporary } from './helpers';
-import { assertPublicationHistory, authenticateProfileRegistryPublicationHistory, directoryIdentity, prepareFilePublication, readFileSnapshot, readFileReference, streamFileReference, fileReferenceExtends, matchingFilePrefixes, unchangedSnapshot, setFileReferenceGuard, setPublicationTransport, publicationBinary, rebindProfileRegistryPublicationHistory, reconcilePublication, invalidatePublication, moveWorkspaceEntry } from '../electron/file-publication';
+import { assertPublicationHistory, authenticateProfileRegistryPublicationHistory, directoryIdentity, prepareFilePublication, readFileSnapshot, readFileReference, streamFileReference, fileReferenceExtends, matchingFilePrefixes, unchangedSnapshot, setFileReferenceGuard, setPublicationTransport, publicationBinary, rebindProfileRegistryPublicationHistory, rebindRestoredPublications, reconcilePublication, invalidatePublication, moveWorkspaceEntry, adoptWorkspaceFolder } from '../electron/file-publication';
 
 let harness: string;
 test('transcript snapshots enforce their owner byte bound and refuse nonregular leaves', t => {
@@ -147,6 +148,55 @@ test('durable publication history tolerates persisted device drift and rejects f
   assert.throws(() => assertPublicationHistory(f.root, f.path), /보존된 원본/);
   assert.equal(readFileSync(f.path, 'utf8'), f.bytes.toString());
   assert.equal(readFileSync(join(f.root, record.retained), 'utf8'), 'common\nlate\n');
+});
+function restored(root: string) {
+  const saved = `${root}-saved`; renameSync(root, saved);
+  try { execFileSync('/usr/bin/ditto', [saved, root]); } finally { rmSync(saved, { recursive: true, force: true }); }
+}
+test('an approved recovery adopts restored originals and accepts the next save, but keeps refusing a changed one', async t => {
+  const f = fixture(t), other = join(f.root, 'sessions/other.jsonl');
+  prepareFilePublication(f.root, f.path, f.bytes, f.previous).publish();
+  const latest = Buffer.from('common\ncontinued\nmore\n');
+  prepareFilePublication(f.root, f.path, latest, readFileSnapshot(f.root, f.path)).publish();
+  writeFileSync(other, 'initial\n');
+  const receipt = prepareFilePublication(f.root, other, Buffer.from('initial\nsecond\n'), readFileReference(f.root, other)).publish()!;
+  for (let restore = 0; restore < 2; restore++) {
+    restored(f.root);
+    assert.throws(() => assertPublicationHistory(f.root, f.path), /내용은 같지만 파일이 바뀌었습니다/);
+    await rebindRestoredPublications(f.root);
+    assertPublicationHistory(f.root, [f.path, other]);
+  }
+  const records = () => readdirSync(join(f.root, '.swapdesk-publications')).sort().map(name => [name, readFileSync(join(f.root, '.swapdesk-publications', name), 'utf8')]);
+  const adopted = records();
+  await rebindRestoredPublications(f.root);
+  assert.deepEqual(records(), adopted);
+  prepareFilePublication(f.root, f.path, Buffer.concat([latest, Buffer.from('next\n')]), readFileSnapshot(f.root, f.path)).publish();
+  assertPublicationHistory(f.root, f.path);
+  restored(f.root);
+  appendFileSync(join(f.root, JSON.parse(readFileSync(receipt, 'utf8')).retained), 'late\n');
+  const unchanged = readFileSync(receipt, 'utf8');
+  await rebindRestoredPublications(f.root);
+  assertPublicationHistory(f.root, f.path);
+  assert.throws(() => assertPublicationHistory(f.root, other), /다른 CLI가 내용을 추가/);
+  assert.equal(readFileSync(receipt, 'utf8'), unchanged);
+});
+test('an approved recovery leaves an unfinished save blocked', async t => {
+  const f = fixture(t), receipt = prepareFilePublication(f.root, f.path, f.bytes, f.previous).publish()!;
+  invalidatePublication(f.root, receipt);
+  restored(f.root);
+  const before = readFileSync(receipt, 'utf8');
+  await rebindRestoredPublications(f.root);
+  assert.equal(readFileSync(receipt, 'utf8'), before);
+  assert.throws(() => assertPublicationHistory(f.root, f.path), /중단됐거나 충돌/);
+});
+test('an approved recovery adopts legacy records after the folder is restored', async t => {
+  const f = legacyRegistry(t);
+  restored(f.root);
+  assert.throws(() => assertPublicationHistory(f.root, f.path), /보존된 원본/);
+  await rebindRestoredPublications(f.root);
+  assertPublicationHistory(f.root, f.path);
+  prepareFilePublication(f.root, f.path, Buffer.from('third\n'), readFileSnapshot(f.root, f.path), [], undefined, 'config').publish();
+  assertPublicationHistory(f.root, f.path);
 });
 function legacyRegistry(t: import('node:test').TestContext) {
   const root = temporary(t), path = join(root, 'profile-roots.json');
@@ -399,6 +449,18 @@ for (const action of ['workspace-replace-before', 'workspace-appear-before', 'wo
   if (action === 'workspace-parent-before') assert.equal(readFileSync(join(target, 'agents-external/command.md'), 'utf8'), 'owned\n');
   if (action === 'workspace-exit-after') assert.equal(readFileSync(join(target, 'agents/command.md'), 'utf8'), 'owned\n');
 });
+for (const action of ['replace-before', 'appear-before', 'exit-after']) test(`${action} while an account receives its own folder never replaces another file`, t => {
+  const root = realpathSync(temporary(t)), shared = realpathSync(temporary(t)), path = join(root, 'plugins');
+  mkdirSync(join(root, 'prepared')); writeFileSync(join(root, 'prepared/mine'), 'mine');
+  if (action !== 'appear-before') symlinkSync(shared, path);
+  const previous = action === 'appear-before' ? null : { target: shared, identity: lstatSync(path, { bigint: true }) };
+  setPublicationTransport(args => spawnSync(harness, args, { encoding: 'utf8', env: { ...process.env, RELAY_PUBLICATION_TEST_ACTION: action } }));
+  try { assert.throws(() => adoptWorkspaceFolder(directoryIdentity(root), 'plugins', 'prepared', previous, '')); }
+  finally { setPublicationTransport(); }
+  if (action === 'exit-after') { assert.equal(readFileSync(join(path, 'mine'), 'utf8'), 'mine'); assert.equal(readlinkSync(join(root, 'prepared')), shared); return; }
+  assert.equal(readFileSync(path, 'utf8'), action === 'replace-before' ? 'replacement\n' : 'appeared\n');
+  assert.equal(readFileSync(join(root, 'prepared/mine'), 'utf8'), 'mine');
+});
 test('unsupported filesystem stops before creating staging or receipt files', t => {
   const f = raced(t, 'unsupported'); assert.equal(readFileSync(f.path, 'utf8'), 'common\n'); assert.equal(existsSync(join(f.root, '.swapdesk-publications')), false);
 });
@@ -458,4 +520,23 @@ test('a hot settings history reuses old bytes, but validates modified receipts, 
     assert.throws(() => assertPublicationHistory(root, path), /보존 기록/);
     assert.deepEqual(readFileSync(receipt), originalReceipt);
   } finally { observe.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('a file tool that crashes or cannot save is not reported as a changed file', async t => {
+  const root = realpathSync(temporary(t)), native = join(root, 'native'), parent = directoryIdentity(root);
+  mkdirSync(native); mkdirSync(join(root, 'agents')); writeFileSync(join(root, 'agents/command.md'), 'owned\n');
+  const observed = lstatSync(join(root, 'agents/command.md'), { bigint: true });
+  const attempt = async (script: string) => {
+    for (const name of ['file-publication', 'terminal-files']) writeFileSync(join(native, name), `#!/bin/sh\n${script}\n`, { mode: 0o700 });
+    const errors = [await new TerminalFileNative(join(native, 'terminal-files')).inspect(parent, join(root, 'file')).then(() => null, error => error)];
+    try { moveWorkspaceEntry(parent, parent, 'agents/command.md', observed, join(root, 'launcher.cjs')); } catch (error) { errors.push(error); }
+    assert.equal(errors.length, 2);
+    return errors as Error[];
+  };
+  for (const error of await attempt('kill -9 $$')) assert.match(error.message, /비정상 종료했습니다.*\(SIGKILL\)$/);
+  for (const error of await attempt(`echo '{"error":"storage","errno":28}' >&2; exit 1`)) {
+    assert.match(error.message, /저장하지 못했습니다|저장을 완료하지 못했습니다/);
+    assert.equal((error.cause as Error).message, 'storage ENOSPC');
+  }
+  for (const error of await attempt(`echo '{"error":"changed","errno":0}' >&2; exit 1`)) assert.match(error.message, /변경/);
 });

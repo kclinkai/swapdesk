@@ -3,8 +3,6 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync, writeFileSync, fsyncSync } from 'node:fs';
 import { join } from 'node:path';
 import ts from 'typescript';
-import { createElement } from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
 import { translate, localizeMessage } from '../shared/localization';
 import { localizeMessageWithCatalog, registerLocaleCatalog } from '../shared/localization-runtime';
 import { messages } from '../shared/messages';
@@ -12,8 +10,10 @@ import { enMessages } from '../shared/messages-en';
 import { zhMessages } from '../shared/messages-zh';
 import { removalIssues, removalNotice } from '../shared/account-removal';
 import { localeSchema } from '../shared/locale';
+import { systemLocale } from '../shared/locale-info';
 import { formatStatusline } from '../electron/cli-presentation';
 import { stripVTControlCharacters } from 'node:util';
+import { explained, failureDetail } from '../electron/operation-error';
 import { Store } from '../electron/store';
 import { Controller, commandSchema } from '../electron/controller';
 import type { StateFileOperations } from '../electron/state-file';
@@ -21,24 +21,28 @@ import { readStoredState, temporary } from './helpers';
 import { helpActionLabels, helpEntries, helpTopics } from '../src/help-content';
 import { searchHelp } from '../src/help-search';
 import {
-  I18nProvider,
   cachedCollator,
   cachedDateFormat,
   ensureLocaleLoaded,
   formatChartDate,
   formatCompactResetTime,
   formatFullDateTime,
-  formatPlural,
   formatShortDateTime,
   isLocaleLoaded,
   setLocale,
   t as rendererT,
-  useI18n,
 } from '../src/i18n';
 
-test('fresh installations default to English while legacy Korean state retains its language', t => {
+test('a first installation uses the language of the Mac, or English without a translation', t => {
+  for (const [tag, expected] of [['ko-KR', 'ko'], ['zh-Hans-CN', 'zh-CN'], ['zh-Hant-TW', 'zh-CN'], ['en-US', 'en'], ['ja-JP', 'en'], [undefined, 'en']] as const) assert.equal(systemLocale(tag), expected, tag);
+  const root = temporary(t);
+  new Store(root, {}, 'ko');
+  assert.equal(readStoredState(root).settings.language, 'ko');
+  assert.equal(new Store(root, {}, 'zh-CN').state.settings.language, 'ko', 'a saved language is kept');
+});
+
+test('legacy Korean state retains its language', t => {
   const root = temporary(t), store = new Store(root);
-  assert.equal(store.state.settings.language, 'en');
   const legacy = JSON.parse(readFileSync(store.file, 'utf8')); delete legacy.settings.language;
   writeFileSync(store.file, JSON.stringify(legacy));
   const migrated = new Store(root); assert.equal(migrated.state.settings.language, 'ko');
@@ -110,18 +114,43 @@ test('account removal notices translate known steps while keeping provider outpu
   ]) assert.equal(localizeMessage(parts.join('\n'), 'en'), parts.join('\n'));
 });
 
+test('activity details translate each cause and leave work names, provider output and paths as they are', () => {
+  const changed = '대화 또는 설정 파일의 경로·내용·보존 기록을 확인하지 못했습니다. 변경 여부를 계정 폴더에서 확인하세요.', tooMany = '대화 파일이 너무 많습니다.';
+  const denied = "EACCES: permission denied, open '/tmp/설정'";
+  const nested = new Error(changed, { cause: explained(tooMany, new Error(denied)) });
+  for (const to of ['en', 'zh-CN'] as const) {
+    const [first, second] = [changed, tooMany].map(text => localizeMessage(text, to));
+    assert.doesNotMatch(first + second, /[가-힣]/);
+    assert.equal(localizeMessage(failureDetail(nested), to), `${first}\n${second} (${denied})`);
+    // Names can equal an app label, contain the separator or fail for a reason that the app did not write.
+    for (const name of ['work', '설정', '샌드박스', 'fix: 권한 모드', '정리했나?']) {
+      assert.equal(localizeMessage(`${name}: ${changed}`, to), `${name}: ${first}`);
+      const lines = (a: string, b: string) => [`${name}: ${denied}`, `other: ${a}`, `${name}: ${b} (${denied})`, '설정'].join('\n');
+      assert.equal(localizeMessage(lines(changed, tooMany), to), lines(first, second));
+      assert.equal(localizeMessage(lines(first, second), 'ko'), lines(changed, tooMany));
+    }
+    assert.equal(localizeMessage('work: 설정', to), 'work: 설정');
+  }
+});
+
 test('offline help supports each page, global multilingual search, term scopes, aliases and empty results', () => {
   assert.equal(new Set(helpTopics.map(topic=>topic.page)).size,8);
   assert.equal(new Set(helpEntries.map(entry=>entry.id)).size,helpEntries.length);
   for(const topic of helpTopics){const page=searchHelp(helpEntries,'','page',topic.page);assert.equal(page[0].id,topic.id);}
   for(const entry of helpEntries) for(const language of ['en','zh-CN','ko'] as const){assert.ok(entry.title[language]);assert.ok(entry.summary[language]);}
   for(const query of ['cache','캐시','缓存'])assert.ok(searchHelp(helpEntries,query,'terms','overview').some(entry=>entry.id.startsWith('cache')));
-  for (const [action, page] of [['계정', 'accounts'], ['사용량 조회 켜기', 'accounts'], ['CLI 다시 찾기', 'settings'], ['재접속', 'sessions']]) {
+  for (const [action, page] of [['계정', 'accounts'], ['리셋 시각 지남', 'overview'], ['CLI 다시 찾기', 'settings'], ['재접속', 'sessions']]) {
     for (const locale of ['ko', 'en', 'zh-CN'] as const) {
       const query = translate(action, locale);
       assert.equal(searchHelp(helpEntries, query, 'all', 'overview')[0]?.page, page, query);
     }
   }
+  for (const [topic, ...queries] of [
+    ['accounts', '로그인이 필요합니다', '로그인 필요', 'sign-in required', 'signed out', '需要登录', '已退出登录'],
+    ['overview', '인터넷', '네트워크', 'internet', 'network', 'offline', '网络', '断网'],
+    ['sessions', '앱이 꺼짐', '대화가 갈라', '외장 디스크', 'app quit', 'crash', 'external disk', 'diverged', '意外退出', '崩溃', '外置磁盘', '分叉'],
+    ['settings', '가득', '디스크 가득', 'disk full', '磁盘已满'],
+  ]) for (const query of queries) assert.ok(searchHelp(helpEntries, query, 'all', 'overview').some(entry => entry.id === topic), query);
   for (const locale of ['ko', 'en', 'zh-CN'] as const) {
     assert.equal(searchHelp(helpEntries, translate('파일 복원됨', locale), 'all', 'sessions')[0]?.id, 'codex-deletion');
     assert.ok(searchHelp(helpEntries, translate('결과 미확인', locale), 'all', 'sessions').some(entry => entry.id === 'codex-deletion'));
@@ -252,85 +281,114 @@ test('renderer i18n, runtime, and help content do not statically import full mes
   }
 });
 
-test('main-process Korean error strings in controller, application, launcher, and terminal-routing are translated in all locales', () => {
-  const hangul = /[가-힣]/;
-  const checkErrorExpression = (
-    expr: ts.Expression,
-    path: string,
-    file: ts.SourceFile,
-    missing: string[],
-    stringConsts: Map<string, string>,
-  ) => {
-    if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
-      if (hangul.test(expr.text) && !Object.hasOwn(messages, expr.text) && localizeMessage(expr.text, 'en') === expr.text) {
-        const line = file.getLineAndCharacterOfPosition(expr.getStart()).line + 1;
-        missing.push(`${path}:${line}: ${expr.text}`);
-      }
-    } else if (ts.isIdentifier(expr) && stringConsts.has(expr.text)) {
-      const value = stringConsts.get(expr.text)!;
-      if (hangul.test(value) && !Object.hasOwn(messages, value) && localizeMessage(value, 'en') === value) {
-        const line = file.getLineAndCharacterOfPosition(expr.getStart()).line + 1;
-        missing.push(`${path}:${line}: ${value}`);
-      }
-    } else if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'launcherText' && expr.arguments[0]) {
-      checkErrorExpression(expr.arguments[0], path, file, missing, stringConsts);
-    } else if (ts.isTemplateExpression(expr)) {
-      let template = expr.head.text;
-      expr.templateSpans.forEach((span, index) => { template += `{${index}}${span.literal.text}`; });
-      if (hangul.test(template) && !Object.hasOwn(messages, template)) {
-        const line = file.getLineAndCharacterOfPosition(expr.getStart()).line + 1;
-        missing.push(`${path}:${line}: ${template}`);
-      }
-    } else if (ts.isConditionalExpression(expr)) {
-      checkErrorExpression(expr.whenTrue, path, file, missing, stringConsts);
-      checkErrorExpression(expr.whenFalse, path, file, missing, stringConsts);
+test('every Korean message in the app is translated in all locales', () => {
+  const hangul = /[가-힣]/, han = /\p{Script=Han}/u;
+  // Korean text that is never shown as is.
+  const internal = new Set([
+    'SwapDesk 종료 대기 시간이 초과되어 강제 종료합니다.', // developer log
+    '7 로그인', // sessionDisplayName translates the suffix
+    '$1[숨김]$3', // replacement pattern of a redaction
+    '계정은 등록됐지만', '계정 상세에서 공통 파일 충돌을 확인', '공통 CLI 설정에서 사용할 값을 고르세요', // searched for, not displayed
+    '한국어', 'Language / 语言 / 언어',
+  ]);
+  // ProfilePermissions translates the name and the value separately.
+  const translatedInParts = /^(?:샌드박스|네트워크 프록시): /;
+  const files = ['electron', 'shared', 'src'].flatMap(folder => readdirSync(folder)
+    .filter(name => /\.tsx?$/.test(name) && !/^(?:messages|localization|help-content)/.test(name)).map(name => join(folder, name)))
+    .map(path => ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true));
+  const isText = (node: ts.Node): node is ts.Expression => ts.isStringLiteralLike(node) || ts.isTemplateExpression(node);
+  // Values assigned to a name in its file, or exported under it from another one.
+  const assigned = new Map<string, ts.Expression[]>();
+  const assign = (key: string, value: ts.Expression) => assigned.set(key, [...assigned.get(key) ?? [], value]);
+  const { AmpersandAmpersandToken: and, BarBarToken: or, QuestionQuestionToken: nullish, PlusToken: plus, EqualsToken, BarBarEqualsToken } = ts.SyntaxKind;
+  const collect = (node: ts.Node) => {
+    const file = node.getSourceFile().fileName;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer) {
+      assign(`${file} ${node.name.text}`, node.initializer);
+      if (isText(node.initializer) && ts.getCombinedModifierFlags(node) & ts.ModifierFlags.Export) assign(node.name.text, node.initializer);
+    } else if (ts.isBinaryExpression(node) && ts.isIdentifier(node.left) && [EqualsToken, BarBarEqualsToken].includes(node.operatorToken.kind)) {
+      assign(`${file} ${node.left.text}`, node.right);
+    }
+    ts.forEachChild(node, collect);
+  };
+  files.forEach(collect);
+  // Every text an expression can produce. An unknown value reads as 7.
+  const texts = (node: ts.Expression, seen: readonly string[] = []): string[] => {
+    if (ts.isParenthesizedExpression(node)) return texts(node.expression, seen);
+    if (ts.isStringLiteralLike(node)) return [node.text];
+    if (ts.isTemplateExpression(node)) return node.templateSpans.reduce((heads, span) =>
+      heads.flatMap(head => texts(span.expression, seen).map(value => head + value + span.literal.text)), [node.head.text]);
+    if (ts.isConditionalExpression(node)) return [...texts(node.whenTrue, seen), ...texts(node.whenFalse, seen)];
+    if (ts.isBinaryExpression(node)) {
+      const kind = node.operatorToken.kind, right = () => texts(node.right, seen);
+      if (kind === and) return ['', ...right()];
+      if (kind === or || kind === nullish) return [...texts(node.left, seen), ...right()];
+      if (kind === plus) return texts(node.left, seen).flatMap(left => right().map(value => left + value));
+    }
+    if (ts.isIdentifier(node) && !seen.includes(node.text)) {
+      const values = assigned.get(`${node.getSourceFile().fileName} ${node.text}`) ?? assigned.get(node.text) ?? [];
+      const known = values.flatMap(value => texts(value, [...seen, node.text])).filter(value => hangul.test(value));
+      if (known.length) return [...new Set(known)];
+    }
+    return ['7'];
+  };
+  const missing = new Set<string>();
+  const check = (node: ts.Node, values: string[]) => {
+    for (const value of values) if (hangul.test(value) && !internal.has(value) && !translatedInParts.test(value) &&
+        (['en', 'zh-CN'] as const).some(locale => hangul.test(localizeMessage(value, locale)))) {
+      const file = node.getSourceFile();
+      missing.add(`${file.fileName}:${file.getLineAndCharacterOfPosition(node.getStart()).line + 1}: ${value}`);
     }
   };
-
-  const missing: string[] = [];
-  for (const path of ['electron/controller.ts', 'electron/application.ts', 'electron/launcher.ts', 'electron/terminal-routing.ts']) {
-    const file = ts.createSourceFile(path, readFileSync(path, 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
-    const stringConsts = new Map<string, string>();
-    const collectConsts = (node: ts.Node) => {
-      if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer
-        && (ts.isStringLiteral(node.initializer) || ts.isNoSubstitutionTemplateLiteral(node.initializer))) {
-        stringConsts.set(node.name.text, node.initializer.text);
-      }
-      ts.forEachChild(node, collectConsts);
-    };
-    collectConsts(file);
-    const visit = (node: ts.Node) => {
-      if ((ts.isNewExpression(node) || ts.isCallExpression(node)) && ts.isIdentifier(node.expression)) {
-        if ((node.expression.text === 'Error' || node.expression.text === 'InvalidRouteError') && node.arguments?.[0]) {
-          checkErrorExpression(node.arguments[0], path, file, missing, stringConsts);
-        } else if (node.expression.text === 'AggregateError' && node.arguments?.[1]) {
-          checkErrorExpression(node.arguments[1], path, file, missing, stringConsts);
-        }
-      }
-      ts.forEachChild(node, visit);
-    };
-    visit(file);
-  }
-  assert.deepEqual(missing, []);
+  const visit = (node: ts.Node) => {
+    if (ts.isJsxText(node)) check(node, [node.text.trim()]);
+    else if (isText(node) || ts.isBinaryExpression(node) && node.operatorToken.kind === plus) {
+      const { parent } = node;
+      const siblings: readonly ts.Node[] = ts.isCallExpression(parent) ? parent.arguments : ts.isArrayLiteralExpression(parent) ? parent.elements
+        : ts.isPropertyAssignment(parent) ? parent.parent.properties.map(item => ts.isPropertyAssignment(item) ? item.initializer : item) : [];
+      const next = siblings.slice(siblings.indexOf(node) + 1).map(item => item.getText());
+      // Written with its own English and Chinese text beside it.
+      if (next.length > 1 && !hangul.test(next[0]) && han.test(next[1]) && !hangul.test(next[1])) return;
+      if (!(ts.isCallExpression(parent) && parent.expression.getText() === 't')) check(node, texts(node as ts.Expression));
+      if (isText(node) && !ts.isTemplateExpression(node)) return;
+      // A nested text is part of this one unless a function produces it.
+      const inside = (child: ts.Node) => { if (ts.isCallExpression(child)) visit(child); else ts.forEachChild(child, inside); };
+      ts.forEachChild(node, inside);
+      return;
+    }
+    ts.forEachChild(node, visit);
+  };
+  files.forEach(visit);
+  assert.deepEqual([...missing], []);
 
   // Spot-check newly registered main-process and Chromium error strings across locales.
   const samples = [
     'CLI 연결 분리가 시작되었습니다. 독립 CLI 명령을 사용하거나 분리를 완료하세요.',
     '계정별 웹 창을 열려면 Chrome·Brave·Arc·Edge 등 Chromium 기반 브라우저를 설치하세요.',
     'CLI 전환 또는 진행 중인 작업의 종료를 확인하지 못했습니다.',
-    '스킬 연결 적용 결과를 확인하지 못했습니다.',
+    '스킬 공유 설정을 적용하지 못했습니다. ‘CLI 표시와 스킬’에서 이유를 확인하세요. 계정: Work',
   ];
   for (const sample of samples) {
     assert.equal(hangul.test(localizeMessage(sample, 'en')), false, sample);
     assert.equal(hangul.test(localizeMessage(sample, 'zh-CN')), false, sample);
     assert.equal(localizeMessage(localizeMessage(sample, 'en'), 'ko'), sample);
   }
+  // Two messages in one: a next step, or a reason after a complete sentence.
+  for (const joined of [
+    '대화의 프로젝트 폴더가 일치하지 않습니다. 계정 상세에서 ‘대화 이어가기 명령 복사’로 원본 대화를 선택하세요. 이어가지 않으려면 ‘새 작업’을 시작하세요.',
+    '설정은 저장됐지만 적용을 완료하지 못했습니다. 설정을 다시 저장해 재시도하세요. 등록한 계정 폴더를 확인할 수 없습니다.',
+  ]) {
+    const chinese = localizeMessage(localizeMessage(joined, 'en'), 'zh-CN');
+    assert.doesNotMatch(chinese, /[가-힣A-Za-z]{12}/);
+    assert.equal(localizeMessage(chinese, 'ko'), joined);
+  }
+  assert.equal(localizeMessage('GPT-6 주간 · 주간', 'en'), 'GPT-6 주간 · Weekly');
   const formatted = translate('{0} 실행을 확인하지 못했습니다 ({1}).', 'en', ['Chrome', 'ENOENT']);
   assert.equal(formatted, 'Could not verify launching Chrome (ENOENT).');
   assert.equal(localizeMessage(formatted, 'ko'), 'Chrome 실행을 확인하지 못했습니다 (ENOENT).');
 });
 
-test('dynamic locale loading, I18nProvider, date formatters, plurals, and 5-hour help work across locales', async () => {
+test('dynamic locale loading, date formatters, plurals, and 5-hour help work across locales', async () => {
   try {
     assert.equal(isLocaleLoaded('ko'), true);
     await ensureLocaleLoaded('ko');
@@ -365,18 +423,6 @@ test('dynamic locale loading, I18nProvider, date formatters, plurals, and 5-hour
     assert.equal(rendererT('빠른 이동'), 'Quick jump');
     assert.equal(rendererT('주간 잔여 적은 순'), 'Least weekly quota left');
     assert.equal(formatChartDate('2026-12-14'), 'Dec 14');
-    assert.equal(formatPlural(1, '계정 {0}개', '{0} account', '{0} accounts', '{0} 个账号'), '1 account');
-    assert.equal(formatPlural(2, '계정 {0}개', '{0} account', '{0} accounts', '{0} 个账号'), '2 accounts');
-    assert.equal(formatPlural(0, '계정 {0}개', '{0} account', '{0} accounts', '{0} 个账号'), '0 accounts');
-
-    const Probe = () => {
-      const i18n = useI18n();
-      return createElement('span', null, `${i18n.locale}:${i18n.t('오류 닫기')}`);
-    };
-    assert.equal(
-      renderToStaticMarkup(createElement(I18nProvider, { locale: 'en', children: createElement(Probe) })),
-      '<span>en:Dismiss error</span>',
-    );
 
     setLocale('zh-CN');
     assert.equal(rendererT('{0} 남음', ['20%']), '剩余 20%');
@@ -385,7 +431,6 @@ test('dynamic locale loading, I18nProvider, date formatters, plurals, and 5-hour
     assert.equal(rendererT('주간 잔여 적은 순'), '周剩余额度从低到高');
     assert.equal(rendererT('Codex 리셋권 1개의 유효기간이 하루 이내로 남았습니다.'), '1 张 Codex 重置券将在一天内过期。');
     assert.equal(formatChartDate('2026-12-14'), '12/14');
-    assert.equal(formatPlural(3, '계정 {0}개', '{0} account', '{0} accounts', '{0} 个账号'), '3 个账号');
 
     setLocale('ko');
     assert.equal(rendererT('D-{0}', [5]), 'D-5');

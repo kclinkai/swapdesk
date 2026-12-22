@@ -562,6 +562,28 @@ test('readback and on-demand checks agree on the spelling of a selected link des
   assert.equal(cache.get(), fs.realpathSync.native(next));
 });
 
+test('a lasting read failure is shown once instead of a pending state, and clears after recovery', async t => {
+  const { directory } = watchFixture(t);
+  const path = join(directory, 'loop'); let changes = 0;
+  fs.symlinkSync(path, path);
+  const status = new ReadonlyStatus(directory, () => [path], [], () => 'ready', failure => failure ?? 'pending', () => { changes++; });
+  t.after(() => status.close());
+  assert.equal(status.get(), 'pending');
+  assert.match(await status.refresh(), /ELOOP.*loop/);
+  assert.match(status.get(), /ELOOP/); await status.refresh(true);
+  assert.equal(changes, 1);
+  fs.unlinkSync(path);
+  assert.equal(await status.refresh(true), 'ready');
+  assert.equal(status.get(), 'ready'); assert.equal(changes, 2);
+});
+
+test('one interrupted read is repeated before it is reported', async t => {
+  const { directory } = watchFixture(t); let reads = 0;
+  const status = new ReadonlyStatus(directory, () => [], [], () => { if (++reads === 1) throw new Error('interrupted'); return 'ready'; }, failure => failure ?? 'pending');
+  t.after(() => status.close());
+  assert.equal(await status.refresh(), 'ready');
+});
+
 test('a broken selected link is stable until its destination appears', async t => {
   const { directory } = watchFixture(t);
   const path = join(directory, 'link'), target = join(directory, '..', 'target');

@@ -74,7 +74,8 @@ test('divergent bytes retain the journal and both files with account and convers
   const saved = writeConversationRecord({ ...record, phase: 'conflict', transactions: [{ id: receipt.split('/').at(-1)!.slice(0, -5), destination: previous.relative, incomingSize: incoming.length }] });
   reconcileConversationRecords(a.directory, nativeId, entry);
   assert.throws(() => assertConversationJobs(a.directory, nativeId), error => {
-    assert.ok(error instanceof Error); for (const detail of [a.name, nativeId, saved, path]) assert.ok(error.message.includes(detail)); return true;
+    assert.ok(error instanceof Error); for (const detail of [a.name, nativeId, saved, path]) assert.ok(error.message.includes(detail));
+    assert.match(error.message, /보존합니다\. \(.+\)$/s); return true;
   });
   assert.equal(readFileSync(path, 'utf8'), 'divergent external edit\n'); assert.deepEqual(readFileSync(join(a.directory, savedReceipt.retained)), original);
 });
@@ -122,4 +123,14 @@ test('atomic writer drafts cannot block an unrelated conversation or mask a real
   assert.throws(() => assertConversationJobs(a.directory), /보존 기록/);
   unlinkSync(draft); writeFileSync(draft + '.other', 'unknown');
   assert.throws(() => conversationRecords(a.directory), /기록/);
+});
+
+test('opening the preparation records in Finder does not block a conversation', t => {
+  const { a, nativeId, record } = fixture(t), journal = writeConversationRecord(record), finder = join(journal, '../.DS_Store');
+  writeFileSync(finder, 'window');
+  assert.doesNotThrow(() => assertConversationJobs(a.directory, randomUUID()));
+  assert.throws(() => assertConversationJobs(a.directory, nativeId), /이전 준비/);
+  assert.equal(conversationRecords(a.directory).length, 1);
+  unlinkSync(finder); mkdirSync(finder);
+  assert.throws(() => assertConversationJobs(a.directory, randomUUID()), /보존 기록/);
 });

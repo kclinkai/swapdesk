@@ -42,11 +42,14 @@ try {
   }
   const collected = await clickOwnedCommand(app, page.getByRole('button', { name: '지금 수집', exact: true }), 'analytics.collect');
   assert.equal(collected.status, 'fulfilled', collected.message);
-  const query = { from: Date.now() - 7 * 86400000, to: Date.now() + 1000 };
+  const query = { from: Date.now() - 7 * 86400000, to: Date.now() + 1000, rolling: true, calendarZone: await page.evaluate(() => Intl.DateTimeFormat().resolvedOptions().timeZone) };
   const report = await invoke({ type: 'analytics.get', query });
   assert.equal(report.total.events, 28);
   assert.equal(report.days.length, 7); assert.equal(report.projects.length, 4); assert.equal(report.days[3].costUsd, null);
   const analytics = page.getByLabel('사용량과 비용 분석', { exact: true });
+  const total = analytics.locator('.summary-card').first();
+  await expect(total.locator('.summary-value')).toHaveText(/^최소 \$\d/);
+  await expect(total).toContainText('구독 청구액이 아니라 API 단가로 환산한 추정입니다. 단가·캐시 조건을 모르는 기록 4개는 금액에 넣지 않았습니다.');
   const trend = page.getByRole('region', { name: '일별 사용 추이', exact: true });
   await expect(trend.getByRole('img')).toBeVisible();
   const dayCost = report.days[6].costUsd;
@@ -94,7 +97,7 @@ try {
   await analytics.getByRole('button', { name: '필터 초기화', exact: true }).click();
   await comparison.getByLabel('그래프 비교 기준').selectOption('models');
   await expect(comparison.getByText('fixture-price-unlisted', { exact: true })).toBeVisible();
-  // For this model the fourth UTC day is absent in every project.
+  // For this model the fourth day is absent in every project.
   await analytics.getByLabel('분석 모델').selectOption('claude:claude-sonnet-4-6');
   await expect(comparison.getByText('fixture-price-unlisted', { exact: true })).toHaveCount(0);
   for(const slider of [range, compareDate]) {
@@ -118,6 +121,19 @@ try {
   await expect(comparison.getByRole('button')).toHaveCount(4);
   await analytics.locator('.analytics-details > summary').first().click();
   await expect(analytics.getByRole('region', { name: '상세 사용량' }).getByRole('table')).toBeVisible();
+  // Both plots were removed and drawn again above. Pointing at a day must still select that day.
+  await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1680, 945));
+  for (const [region, slider] of [[trend, range], [multi, compareDate]]) for (const day of [0, 6]) {
+    const plot = region.getByRole('img'); await plot.scrollIntoViewIfNeeded();
+    await expect(async () => {
+      const [x, y] = await plot.evaluate((svg, day) => {
+        const { width, height } = svg.viewBox.baseVal, point = new DOMPoint(12 + day / 6 * (width - 24), height / 2).matrixTransform(svg.getScreenCTM());
+        return [point.x, point.y];
+      }, day);
+      await page.mouse.move(0, 0); await page.mouse.move(x, y);
+      await expect(slider).toHaveValue(String(day), { timeout: 500 });
+    }).toPass({ timeout: 5000 });
+  }
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 700));
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await multi.screenshot({path:join(output,'comparison-980.png')});

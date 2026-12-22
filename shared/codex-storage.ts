@@ -38,17 +38,18 @@ const entry = z.object({
   project: z.string().max(4096).optional(), archived: z.boolean(), modifiedAt: time,
   bytes: count, allocatedBytes: count, kept: z.boolean(), pinLocked: z.literal(true).optional(), reason: reason.optional(),
 }).strict();
+const detail = z.string().max(8192).optional();
 const omitted = z.object({ key, reason }).strict();
 const locations = z.object({ locations: z.array(location) }).strict();
 const inventory = z.object({
-  scan: ticket, location, checkedAt: time, rows: z.array(entry), totalAllocatedBytes: count, unreadable: count,
-  issue: z.enum(['cli-unavailable', 'cli-unsupported', 'unsupported', 'unavailable', 'index', 'incomplete']).optional(),
+  scan: ticket, location, checkedAt: time, rows: z.array(entry), totalAllocatedBytes: count, unreadable: count, detail,
+  issue: z.enum(['connect', 'cli-unavailable', 'cli-unsupported', 'unsupported', 'unavailable', 'index', 'incomplete']).optional(),
 }).strict();
 const review = z.object({
   ticket, expiresAt: time, keys, skipped: z.array(omitted), bytes: count, allocatedBytes: count,
 }).strict();
 const result = z.object({
-  receiptSpaceError,
+  receiptSpaceError, detail,
   ...resultCounts, deletedKeys: keys, omitted: z.array(omitted), at: time,
   status: z.enum(['done', 'partial', 'uncertain', 'cancelled']),
 }).strict();

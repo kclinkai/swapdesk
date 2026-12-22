@@ -145,7 +145,14 @@ try {
   assert.equal(savedSettings.settings.launchAtLogin, true); assert.deepEqual(savedSettings.settingsApplication.pending, { launchAtLogin: true });
   assert.deepEqual(persistedSettings.settingsApplication, savedSettings.settingsApplication);
   await page.screenshot({ animations: 'disabled', path: join(output, 'saved-setup-error.png') });
-  await app.evaluate(({ app }) => { app.setLoginItemSettings = () => {}; });
+  const loginItem = status => app.evaluate(({ app }, status) => {
+    app.setLoginItemSettings = () => {}; app.getLoginItemSettings = () => ({ openAtLogin: status === 'enabled', status });
+  }, status);
+  await loginItem('requires-approval');
+  await general.getByRole('button', { name: '저장한 설정 다시 적용', exact: true }).click();
+  await expect(general.getByRole('alert').filter({ hasText: '시스템 설정 → 일반 → 로그인 항목에서 SwapDesk를 허용' })).toBeVisible();
+  await page.screenshot({ animations: 'disabled', path: join(output, 'login-item-approval.png') });
+  await loginItem('enabled');
   await general.getByRole('button', { name: '저장한 설정 다시 적용', exact: true }).click();
   await expect(general.getByRole('button', { name: '저장한 설정 다시 적용', exact: true })).toHaveCount(0);
   assert.equal((await snapshot()).settingsApplication, undefined); assert.equal(JSON.parse(readFileSync(join(root, '.swapdesk/state.json'), 'utf8')).settingsApplication, undefined);
@@ -243,7 +250,7 @@ try {
       if (message === '세션 준비 또는 계정 작업이 진행 중입니다. 잠시 기다려 주세요.') { busyRefusals++; return false; }
       restartError = error; return true;
     }, { timeout: 5000 }).toBe(true);
-    assert.match(restartError, /이 작업의 전환 복구 화면에서 연결을 확인하세요\./);
+    assert.match(restartError, /계정 전환이 끝나지 않았습니다\. 작업 전환 기록에서 이어갈 계정을 고르세요\./);
     assert.equal(await digest(work.transcript), bytes);
     const canonical = (await sessionNow(work.id)).transcript; assert.equal(realpathSync(canonical), realpathSync(work.transcript));
     assert.deepEqual(readFileSync(sourceStartsPath), sourceStartsBefore);
@@ -256,9 +263,9 @@ try {
       assert.ok((await snapshot()).refreshingAccountIds.includes(receiver.id));
       await page.locator('nav').getByRole('button', { name: /작업 세션/ }).click();
       const history = page.getByRole('region', { name: '작업 전환 기록' });
-      await expect(history.getByRole('button', { name: /^기존 계정으로 복구 · Owned G conversation · .+ · Crash target/ })).toBeDisabled();
+      await expect(history.getByRole('button', { name: /^기존 계정으로 복구 · Crash target.* · Owned G conversation · / })).toBeDisabled();
       await expect(history.getByText(/기존 계정으로 복구하려면 계정 화면에서 Crash target.*구독 로그인을 확인하세요/)).toBeVisible();
-      const retry = history.getByRole('button', { name: /^새 계정으로 전환 재시도 · Owned G conversation · .+ · Crash receiver/ });
+      const retry = history.getByRole('button', { name: /^새 계정으로 전환 재시도 · Crash receiver.* · Owned G conversation · / });
       await expect(retry).toBeEnabled();
       const commands = () => app.evaluate(() => globalThis.__swapdeskOwnedCommands.filter(row => row.type === 'session.switch.recover'));
       try {

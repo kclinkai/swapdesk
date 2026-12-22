@@ -1,10 +1,9 @@
 import { memo, useState } from 'react';
-import type { Locale } from '../shared/locale';
+import { localeNames, type Locale } from '../shared/locale-info';
 import type { Command } from '../shared/types';
 import { t, displayMessage } from './i18n';
 import { Icon } from './icons';
 
-const localeNames: Record<Locale, string> = { en: 'English', 'zh-CN': '中文', ko: '한국어' };
 const isLocale = (value: string): value is Locale => value === 'en' || value === 'zh-CN' || value === 'ko';
 
 type Props = { language: Locale; busy: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>; compact?: boolean };

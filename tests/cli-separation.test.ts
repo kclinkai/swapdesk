@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { storageExternal } from '../electron/codex-storage-external';
@@ -10,9 +11,9 @@ import { processBirth } from '../electron/external-sessions';
 import { DatabaseSync } from 'node:sqlite';
 import { validateSnapshot } from '../shared/response-schema';
 import { Controller } from '../electron/controller';
-import { TerminalRouting, terminalRoutingMode } from '../electron/terminal-routing';
+import { TerminalRouting, terminalRoutingSelection } from '../electron/terminal-routing';
 import { publicationBinary } from '../electron/file-publication';
-import type { CliSeparationInspection, Snapshot } from '../shared/types';
+import type { Account, ManagedSession, CliReconnectInspection, CliSeparationInspection, Snapshot } from '../shared/types';
 import { account, readStoredState, temporary, removeAccount } from './helpers';
 
 let bundle: string, entry: string;
@@ -55,7 +56,7 @@ test('native escape is provisioned before corrupt state is parsed and survives w
   assert.equal(existsSync(routing.command), true);
   const result = spawnSync(routing.command, ['--disable'], { encoding: 'utf8' });
   assert.equal(result.status, 0, result.stderr);
-  assert.equal(terminalRoutingMode(directory, 'codex'), 'native');
+  assert.equal(terminalRoutingSelection(directory, 'codex'), 'native');
   assert.equal(readFileSync(join(directory, 'state.json'), 'utf8'), original);
 });
 
@@ -113,7 +114,7 @@ test('emergency native routing and quit bypass storage and terminal recovery fai
   writeFileSync(c.terminalIntegration.configFile, '{broken integration'); c.store.storageError = 'read only after uncertain publication';
   const value = await c.invoke({ type: 'terminal.native' }) as Snapshot;
   assert.equal(value.terminalIntegration.routing, 'native');
-  assert.equal(terminalRoutingMode(directory, 'claude'), 'native');
+  assert.equal(terminalRoutingSelection(directory, 'claude'), 'native');
   assert.equal(await c.invoke({ type: 'terminal.nativeQuit' }), null); assert.equal(quits(), 1);
   assert.deepEqual(readFileSync(c.store.file), original);
 });
@@ -166,7 +167,7 @@ test('an unresolved reset prevents both preview and stale confirmation, but not 
   assert.equal(readStoredState(directory).cliDetachment, undefined);
   assert.equal(c.managedWorkEnabled, true);
   await c.invoke({ type: 'terminal.native' });
-  assert.equal(terminalRoutingMode(directory, 'claude'), 'native');
+  assert.equal(terminalRoutingSelection(directory, 'claude'), 'native');
   assert.equal(readStoredState(directory).accounts[0].pendingRedemption?.idempotencyKey, 'test-pending');
 });
 
@@ -186,7 +187,7 @@ test('detached commands can be repaired without resuming managed work or replayi
   assert.equal(result.cli.codex.available, true);
   await c.invoke({ type: 'separation.copyCommand', id: a.id });
   assert.ok(copied().includes(fixture));
-  assert.equal(terminalRoutingMode(directory, 'codex'), 'native');
+  assert.equal(terminalRoutingSelection(directory, 'codex'), 'native');
   await assert.rejects(c.invoke({ type: 'account.refresh', id: a.id }), /분리/);
   // Upgrading a fully detached installation must retire stale effects from the managed workspace.
   c.store.commit({ settingsApplication: { pending: { accountBanner: true, sharedSkills: true, codexPath: fixture }, error: 'old' } });
@@ -197,6 +198,22 @@ test('detached commands can be repaired without resuming managed work or replayi
     assert.equal(reopened.managedWorkEnabled, false);
     assert.equal(readStoredState(directory).settingsApplication, undefined);
     assert.equal(readStoredState(directory).settings.codexPath, fixture);
+  } finally { await reopened.shutdown(); }
+});
+
+test('a separated app reopens without reporting its working accounts as skill connection errors', async t => {
+  const { c, home, directory, a, b, unlinked } = await shared(t);
+  await c.sharedSkills.refreshStatus(c.store.state.accounts);
+  assert.deepEqual(c.snapshot().skillLinks, [a, b, unlinked].map(profile => ({ accountId: profile.id, status: 'shared' })));
+  const { revision } = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
+  const detached = await c.invoke({ type: 'separation.apply', revision }) as Snapshot;
+  assert.deepEqual(detached.skillLinks, []);
+  await c.shutdown();
+  const reopened = new Controller(home, directory, { ...host, launcherEntry: entry }, () => {});
+  try {
+    await reopened.init();
+    const state = reopened.snapshot();
+    assert.equal(state.cliSeparation.status, 'detached'); assert.deepEqual(state.skillLinks, []);
   } finally { await reopened.shutdown(); }
 });
 
@@ -239,12 +256,21 @@ test('app-dependent user hooks require review and remain unchanged', async t => 
 test('active managed work or an independent launcher lease refuses detach without terminating it', async t => {
   const { c, directory } = setup(t), preview = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
   const routing = new TerminalRouting(directory); routing.prepare({}, 'managed'); const lease = routing.admit('codex');
-  await assert.rejects(c.invoke({ type: 'separation.apply', revision: preview.revision }), /외부 터미널/);
+  for (const command of [{ type: 'separation.inspect' }, { type: 'separation.apply', revision: preview.revision }]) await assert.rejects(c.invoke(command), /외부 터미널/);
   assert.equal(routing.activeRuns().length, 1); assert.equal(c.store.state.cliDetachment, undefined);
   lease.release(); assert.equal(routing.activeRuns().length, 0);
   c.sessions.terminals.set('owned-live', {} as any);
   try { await assert.rejects(c.invoke({ type: 'separation.apply', revision: preview.revision }), /진행 중인 작업/); }
   finally { c.sessions.terminals.delete('owned-live'); }
+});
+
+test('running app work is refused when the data is reviewed, before anything can be confirmed', async t => {
+  const { c, home } = setup(t), a = account(home);
+  const row = { id: randomUUID(), accountId: a.id, provider: a.provider, name: 'Running', cwd: home, state: 'idle', kind: 'work', startedAt: Date.now(), nativeId: null, transcript: null } as ManagedSession;
+  c.store.commit({ accounts: [a], sessions: [row] });
+  await assert.rejects(c.invoke({ type: 'separation.inspect' }), /실행 중인 작업을 종료/);
+  c.store.commit({ sessions: [{ ...row, state: 'stopped' }] });
+  assert.equal((await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection).status, 'connected');
 });
 
 test('separation identifies an uncertain legacy PID and its retained record without asking to terminate it', async t => {
@@ -265,6 +291,7 @@ test('separation retains an ambiguous legacy Codex admission through a clock rol
   const { c, directory } = setup(t);
   const routing = new TerminalRouting(directory);
   routing.prepare({}, 'managed');
+  const preview = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
   const child = c.childScope.spawn(process.execPath, ['-e', 'process.stdin.resume()'], { cwd: directory, env: {} });
   await once(child, 'spawn');
   const exited = once(child, 'exit');
@@ -276,7 +303,7 @@ test('separation retains an ambiguous legacy Codex admission through a clock rol
   const guard = await storageExternal(directory, c.childScope, new Set());
   try {
     assert(!guard.current());
-    const preview = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
+    await assert.rejects(c.invoke({ type: 'separation.inspect' }), /시작 시각/);
     await assert.rejects(c.invoke({ type: 'separation.apply', revision: preview.revision }), /시작 시각/);
     assert.equal(readFileSync(file, 'utf8'), bytes);
     assert.equal(c.store.state.cliDetachment, undefined);
@@ -311,4 +338,79 @@ test('a re-registered default Codex directory gets one detach plan before starti
   assert.equal(result.cliSeparation.status, 'detached');
   assert.equal(readFileSync(join(restored.directory, 'agents/example.md'), 'utf8'), 'current');
   assert.ok(readFileSync(join(restored.directory, 'config.toml'), 'utf8').includes(preview.portableRoots[0].directory));
+});
+
+test('a separated installation can be connected again from the app and separated once more', async t => {
+  const { c, home, directory, a, b, unlinked, work } = await shared(t);
+  writeFileSync(join(work.directory, 'agents', 'current.md'), 'shared record');
+  c.store.commit({ active: { codex: a.id } });
+  await assert.rejects(c.invoke({ type: 'separation.reconnect.apply', revision: '0'.repeat(64) }), /이미 연결/);
+  const { revision } = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
+  const kept = (await c.invoke({ type: 'separation.apply', revision }) as Snapshot).cliSeparation.portableRoots[0].directory;
+  writeFileSync(join(a.directory, 'agents', 'later.md'), 'written while separated');
+  mkdirSync(join(b.directory, 'skills', 'later')); writeFileSync(join(b.directory, 'skills', 'later', 'SKILL.md'), 'added while separated');
+  await c.shutdown();
+
+  const separated = new Controller(home, directory, { ...host, launcherEntry: entry }, () => {});
+  t.mock.method(separated as any, 'refreshCli', async () => {});
+  await separated.init();
+  const preview = await separated.invoke({ type: 'separation.reconnect.preview' }) as CliReconnectInspection;
+  assert.deepEqual(preview.altered, []); assert.deepEqual(preview.portableRoots, [{ provider: 'codex', directory: kept }]); assert.equal(preview.linkedAccounts, 2);
+  assert.equal(await separated.invoke({ type: 'separation.reconnect.apply', revision: preview.revision }), null);
+  assert.equal(readStoredState(directory).cliDetachment, undefined); await separated.shutdown();
+
+  const again = new Controller(home, directory, { ...host, launcherEntry: entry }, () => {});
+  t.mock.method(again as any, 'refreshCli', async () => {});
+  await again.init(); assert.equal(again.managedWorkEnabled, true);
+  // The user turned the terminal over to the original CLI by separating. It stays that way until an account is chosen.
+  assert.equal(terminalRoutingSelection(directory, 'codex'), 'native'); assert.equal(readStoredState(directory).settings.launchAtLogin, false);
+  for (const saved of again.store.state.accounts) {
+    await (again as any).prepareWork(saved);
+    assert.equal(realpathSync(join(saved.directory, 'agents')), join(work.directory, 'agents'));
+    assert.doesNotMatch(readFileSync(join(saved.directory, 'config.toml'), 'utf8'), /sqlite_home/);
+    assert.equal(realpathSync(join(saved.directory, 'skills')), join(home, '.codex', 'skills'));
+  }
+  assert.equal(again.store.state.accounts.length, 3); assert.equal(unlinked.id, again.store.state.accounts[2].id);
+  assert.equal(readFileSync(join(work.directory, 'agents', 'later.md'), 'utf8'), 'written while separated');
+  assert.equal(readFileSync(join(home, '.codex', 'skills', 'later', 'SKILL.md'), 'utf8'), 'added while separated');
+  writeFileSync(join(home, '.codex', 'skills', 'example', 'SKILL.md'), 'edited after reconnecting');
+  const next = await again.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
+  const result = await again.invoke({ type: 'separation.apply', revision: next.revision }) as Snapshot;
+  assert.equal(result.cliSeparation.status, 'detached'); assert.equal(result.cliSeparation.portableRoots[0].directory, kept);
+  assert.equal(readFileSync(join(a.directory, 'skills', 'example', 'SKILL.md'), 'utf8'), 'edited after reconnecting');
+  await again.shutdown();
+});
+
+test('an unfinished separation can be undone by connecting again', async t => {
+  const { c, directory, a, work } = await shared(t), preview = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
+  t.mock.method(c.host, 'setLaunchAtLogin', () => { throw new Error('owned finalization interrupted'); });
+  await assert.rejects(c.invoke({ type: 'separation.apply', revision: preview.revision }), /finalization interrupted/);
+  const back = await c.invoke({ type: 'separation.reconnect.preview' }) as CliReconnectInspection; assert.equal(back.status, 'detaching');
+  await c.invoke({ type: 'separation.reconnect.apply', revision: back.revision });
+  assert.equal(c.workspace.status().status, 'connected'); assert.equal(readStoredState(directory).cliDetachment, undefined);
+  assert.equal(realpathSync(join(a.directory, 'agents')), join(work.directory, 'agents'));
+  assert.doesNotMatch(readFileSync(join(a.directory, 'config.toml'), 'utf8'), /sqlite_home/);
+});
+
+test('a new installation reads the default accounts that separation left behind', async t => {
+  const { c, home, directory } = setup(t); t.mock.method(c, 'refresh', async () => {});
+  const add = (target: Controller, provider: 'claude' | 'codex') => target.invoke({ type: 'account.add', existing: true, provider, name: 'Default' }) as Promise<Account>;
+  for (const provider of ['claude', 'codex'] as const) {
+    mkdirSync(join(home, `.${provider}`), { mode: 0o700 });
+    const item = await add(c, provider), work = await c.workspace.prepare(item); writeFileSync(join(work.directory, 'agents', 'kept.md'), provider);
+  }
+  const { revision } = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection;
+  const roots = (await c.invoke({ type: 'separation.apply', revision }) as Snapshot).cliSeparation.portableRoots;
+  await c.shutdown(); rmSync(directory, { recursive: true });
+
+  const fresh = new Controller(home, directory, { ...host, launcherEntry: entry }, () => {});
+  try {
+    t.mock.method(fresh, 'refresh', async () => {});
+    for (const { provider, directory: kept } of roots) {
+      const item = await add(fresh, provider);
+      if (provider === 'codex') assert.doesNotMatch(readFileSync(join(item.directory, 'config.toml'), 'utf8'), /sqlite_home/);
+      await (fresh as any).prepareWork(item);
+      assert.equal(fresh.workspace.access(item).directory, kept); assert.equal(readFileSync(join(item.directory, 'agents', 'kept.md'), 'utf8'), provider);
+    }
+  } finally { await fresh.shutdown(); }
 });

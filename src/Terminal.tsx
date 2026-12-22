@@ -1,5 +1,5 @@
 import { t, displayMessage } from './i18n';
-import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { Terminal as XTerm, type IBufferCell } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -134,7 +134,7 @@ function restoreReading(terminal: XTerm, position: ReadingPosition) {
   }
   terminal.scrollToLine(row);
 }
-export function Terminal({ id, generation, login = false, writable, themeKey, screenReaderMode, reportInputError, resumeFocus }: { resumeFocus?: () => boolean; reportInputError?: (message: string) => void; id: string; generation?: number; login?: boolean; writable: boolean; themeKey: string; screenReaderMode: boolean }) {
+export function Terminal({ id, generation, login = false, writable, themeKey, screenReaderMode, reportInputError, resumeFocus, takeInput, blank }: { blank?: ReactNode; resumeFocus?: () => boolean; takeInput?: RefObject<(() => boolean) | null>; reportInputError?: (message: string) => void; id: string; generation?: number; login?: boolean; writable: boolean; themeKey: string; screenReaderMode: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const themeKeyRef = useRef(themeKey);
   themeKeyRef.current = themeKey;
@@ -153,6 +153,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
   const reconnect = useRef<(() => void) | null>(null);
   const [connectionError, setConnectionError] = useState('');
   const [connecting, setConnecting] = useState(true);
+  const [recorded, setRecorded] = useState(true);
   const [urls, setUrls] = useState<string[]>([]);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
   const [fontOffset, setFontOffset] = useState(0);
@@ -161,13 +162,17 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
   const [baseFontSize, setBaseFontSize] = useState(13);
   const [copyNotice, setCopyNotice] = useState<{ text: string; error?: boolean } | null>(null);
   useEffect(() => {
-    if (!copyNotice) return;
+    if (!copyNotice || copyNotice.error) return;
     const timer = setTimeout(() => setCopyNotice(null), 3000);
     return () => clearTimeout(timer);
   }, [copyNotice]);
   async function copy(url: string) {
     try { await window.relay.invoke({ type: 'clipboard.copy', text: url }); setNotice({ text: t("로그인 주소를 복사했습니다.") }); }
     catch { setNotice({ text: t("주소를 복사하지 못했습니다. 다시 시도해 주세요."), error: true }); }
+  }
+  async function copyOutput(text: string, copied: string, failed: string) {
+    try { await window.relay.invoke({ type: 'clipboard.copy', text }); setCopyNotice({ text: copied }); }
+    catch { setCopyNotice({ text: failed, error: true }); }
   }
   async function copyVisibleBuffer() {
     const terminal = opened.current;
@@ -189,12 +194,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       setCopyNotice({ text: t("복사할 터미널 출력이 없습니다."), error: true });
       return;
     }
-    try {
-      await window.relay.invoke({ type: 'clipboard.copy', text });
-      setCopyNotice({ text: t("터미널 출력을 복사했습니다.") });
-    } catch {
-      setCopyNotice({ text: t("복사할 터미널 출력이 없습니다."), error: true });
-    }
+    await copyOutput(text, t("터미널 출력을 복사했습니다."), t("터미널 출력을 복사하지 못했습니다. 다시 시도하거나 창을 줄인 뒤 복사하세요."));
   }
   useEffect(() => {
     if (!ref.current) return;
@@ -213,7 +213,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     opened.current = terminal;
     const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(ref.current);
     const core = (terminal as unknown as { _core?: {
-      viewport?: { syncScrollArea?: (immediate?: boolean) => void };
+      viewport?: { syncScrollArea?: (immediate?: boolean) => void; getLinesScrolled?: (event: WheelEvent) => number };
       coreService?: { onUserInput?: (listener: () => void) => { dispose(): void } };
       _coreBrowserService?: { _screenDprMonitor?: { dispose?(): void } };
     } })._core;
@@ -239,18 +239,31 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       viewport?.syncScrollArea?.(true);
     }
     scrollArea?.addEventListener('scroll', syncClampedTail, true);
-    let restored: { top: number; base: number } | undefined;
-    function checkRestoredScroll() {
-      const saved = restored;
-      restored = undefined;
-      const buffer = terminal.buffer.active;
-      if (!scrollArea?.clientHeight || !saved || buffer.type !== 'normal' ||
-          buffer.viewportY !== saved.top || buffer.baseY !== saved.base) return;
-      const range = scrollArea.scrollHeight - scrollArea.clientHeight;
-      if (range <= 0) return;
-      const row = Math.round(scrollArea.scrollTop * buffer.baseY / range);
-      if (row !== buffer.viewportY) terminal.scrollToLine(row);
+    // xterm 5.5 ignores the next scroll event after moving the thumb itself.
+    // Chromium can merge a user's scroll into that event. Once xterm's pending
+    // frame has run, rows that still differ from the thumb missed that scroll.
+    let thumbFrame = 0;
+    function followThumb() {
+      cancelAnimationFrame(thumbFrame);
+      thumbFrame = requestAnimationFrame(() => {
+        const buffer = terminal.buffer.active;
+        if (!scrollArea?.clientHeight || buffer.type !== 'normal') return;
+        const range = scrollArea.scrollHeight - scrollArea.clientHeight;
+        if (range <= 0) return;
+        const row = Math.round(scrollArea.scrollTop * buffer.baseY / range);
+        if (row !== buffer.viewportY) terminal.scrollToLine(row);
+      });
     }
+    scrollArea?.addEventListener('scroll', followThumb);
+    // xterm 5.5 reads each wheel step from the thumb. A full scrollback drops its oldest
+    // lines before the thumb follows, so the text would move by the lines that arrived.
+    terminal.attachCustomWheelEventHandler(event => {
+      const buffer = terminal.buffer.active;
+      if (!viewport?.getLinesScrolled || buffer.type !== 'normal' || terminal.modes.mouseTrackingMode !== 'none' || !event.deltaY || event.shiftKey) return true;
+      if (event.deltaY < 0 ? buffer.viewportY > 0 : buffer.viewportY < buffer.baseY) event.preventDefault();
+      terminal.scrollLines(viewport.getLinesScrolled(event));
+      return false;
+    });
     const update = () => { if (disposed) return; const next = appearance(themeKeyRef.current); setBaseFontSize(next.fontSize); terminal.options.theme = next.theme; terminal.options.fontFamily = next.fontFamily; terminal.options.fontSize = Math.max(10, Math.min(24, next.fontSize + fontOffsetRef.current)); terminal.options.minimumContrastRatio = minimumContrastRatio(); resize(); };
     const updateContrast = () => { if (disposed) return; terminal.options.minimumContrastRatio = minimumContrastRatio(); };
     updateAppearance.current = update;
@@ -259,7 +272,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     const activateLink = (text: string) => {
       if (!isSafeHttpUrl(text)) return;
       if (login) void copy(text);
-      else void window.relay.invoke({ type: 'clipboard.copy', text }).catch(() => {});
+      else void copyOutput(text, t("주소를 복사했습니다."), t("주소를 복사하지 못했습니다. 다시 시도해 주세요."));
     };
     terminal.options.linkHandler = { allowNonHttpProtocols: false, activate: (_event, text) => activateLink(text) };
     terminal.registerLinkProvider({ provideLinks: (row, callback) => callback(loginLinks(terminal.buffer.active, row).map(link => ({ ...link, activate: (_event, text) => activateLink(text) }))) });
@@ -290,7 +303,11 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     };
     textarea?.addEventListener('compositionstart', startComposition);
     textarea?.addEventListener('compositionend', finishComposition);
+    // A key held since before the terminal took focus must not reach the prompt.
+    let carried = false;
     terminal.attachCustomKeyEventHandler(event => {
+      if (carried && event.repeat) { event.preventDefault(); return false; }
+      if (event.type !== 'keypress') carried = false;
       if (event.type !== 'keydown' || !event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey ||
           (event.code !== 'KeyK' && event.key.toLowerCase() !== 'k')) return true;
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing || committing ||
@@ -305,6 +322,11 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     const accepting = () => inputState.current.writable && !!streamGeneration && streamGeneration === inputState.current.generation;
     const syncInput = () => { terminal.options.disableStdin = (!hydrated && replying !== inputState.current && reflowing !== inputState.current) || !accepting(); };
     updateStdin.current = syncInput;
+    if (takeInput) takeInput.current = () => {
+      if (!hydrated || !accepting()) return false;
+      carried = true; terminal.focus();
+      return true;
+    };
     let sequence = 0, bufferedSize = 0, frame = 0;
     let buffered: { data: string; sequence: number; generation?: number }[] = [];
     let droppedThrough = 0;
@@ -379,13 +401,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
           if (disposed || !reading || target !== inputState.current || inputVersion !== inputAtStart) return;
           if (visibleEnd <= 0) terminal.scrollToTop();
           else restoreReading(terminal, reading);
-          // xterm 5.5 ignores its own next scroll. Chromium can merge a user's
-          // scroll into that event, leaving the thumb and displayed rows apart.
-          const { viewportY, baseY } = terminal.buffer.active;
-          restored = { top: viewportY, base: baseY };
-          scrollArea?.addEventListener('scroll', checkRestoredScroll, { once: true });
         };
-        restored = undefined;
         terminal.reset(); sequence = snapshot.sequence; streamGeneration = snapshot.generation;
         const allowReplies = () => {
           if (disposed || !target.generation || snapshot.generation !== target.generation || target !== inputState.current) return;
@@ -406,7 +422,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
           terminal.write(snapshot.data.slice(cursor, end), done);
           cursor = end;
         };
-        if (snapshot.bracketedPaste) terminal.write('\x1b[?2004h');
+        if (snapshot.modes) terminal.write(snapshot.modes);
         // xterm runs each write callback before parsing the next queued chunk.
         // Allow replies only inside unanswered queries, even when a later
         // query has already been answered. Drain the last write before live I/O.
@@ -428,7 +444,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
           }
           if (!overflow) await parse(fresh.join(''));
         }
-        if (!disposed && !overflow) hydrated = true;
+        if (!disposed && !overflow) { hydrated = true; setRecorded(!!snapshot.data || !!snapshot.generation || sequence > snapshot.sequence); }
       } catch (error) {
         if (!disposed && waiting.size) { writeNext(); await drainWrites(); }
         buffered = []; bufferedSize = 0;
@@ -467,11 +483,21 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     const subscribe = () => window.relay.subscribe(receive, { type: 'terminal', id, background });
     let unsubscribe = subscribe();
     let settle: ReturnType<typeof setTimeout> | undefined;
+    let reported = false;
+    const report = (size: { cols: number; rows: number }) => {
+      reported = true;
+      void window.relay.invoke({ type: 'session.resize', id, ...size })
+        .catch(() => { /* Only a removed session or a closing app rejects a size. */ });
+    };
     const fitVisible = (settled = false) => {
       if (disposed || !ref.current?.clientWidth || !ref.current.clientHeight) return;
       const fitted = fit.proposeDimensions(); if (!fitted) return;
       const size = boundedTerminalSize(fitted.cols, fitted.rows);
-      if (terminal.cols === size.cols && terminal.rows === size.rows) return;
+      if (terminal.cols === size.cols && terminal.rows === size.rows) {
+        // The CLI started with an estimate, which can differ even when xterm's own default fits.
+        if (!reported) report(size);
+        return;
+      }
       // xterm 5.5 skips the cursor's logical line on reflow. Only a narrowing
       // that could truncate it needs a replay, once the window drag settles.
       const buffer = terminal.buffer.active, row = buffer.baseY + buffer.cursorY;
@@ -480,7 +506,6 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
           || !!buffer.getLine(row)?.translateToString(true, size.cols));
       if (replay && !settled) { settle = setTimeout(() => fitVisible(true), 100); return; }
       const position = size.cols === terminal.cols ? undefined : readingPosition(terminal);
-      restored = undefined;
       terminal.resize(size.cols, size.rows);
       // During a replay xterm has temporarily clipped the prompt's rows.
       // Its own cell offset is only meaningful once the text is parsed.
@@ -490,7 +515,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
         // before xterm's next frame. Sync it to the restored row now.
         viewport?.syncScrollArea?.(true);
       }
-      void window.relay.invoke({ type: 'session.resize', id, ...size }).catch(() => {});
+      report(size);
       if (replay) void hydrate(true, position);
     };
     const resize = () => { clearTimeout(settle); cancelAnimationFrame(frame); frame = requestAnimationFrame(() => fitVisible()); };
@@ -548,7 +573,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     const element = ref.current; element.addEventListener('paste', pasted, true);
     return () => { disposed = true; clearTimeout(recoveryTimer); cancelAnimationFrame(frame); reconnect.current = null; updateStdin.current = null; buffered = []; opened.current = null; updateAppearance.current = null; media.removeEventListener('change', update); contrastMedia.removeEventListener('change', updateContrast); element.removeEventListener('paste', pasted, true); observer.disconnect(); input.dispose(); unsubscribe(); terminal.options.disableStdin = true;
       waiting.clear(); drained?.();
-      scrollArea?.removeEventListener('scroll', checkRestoredScroll);
+      scrollArea?.removeEventListener('scroll', followThumb); cancelAnimationFrame(thumbFrame);
       scrollArea?.removeEventListener('scroll', syncClampedTail, true);
       clearTimeout(settle); clearTimeout(compositionTimer); user?.dispose();
       textarea?.removeEventListener('compositionstart', startComposition);
@@ -561,11 +586,12 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
   useEffect(() => { updateAppearance.current?.(); }, [themeKey, fontOffset]);
   useEffect(() => { if (opened.current) opened.current.options.screenReaderMode = screenReaderMode; }, [screenReaderMode]);
   const activeFontSize = Math.max(10, Math.min(24, baseFontSize + fontOffset));
-  return <>{inputError && <p className="inline-error terminal-error" role="alert">{displayMessage(inputError)}</p>}{(connecting || connectionError) && <div className="terminal-error" role={connectionError ? 'alert' : 'status'}><p>{connectionError ? displayMessage(connectionError) : t("터미널을 다시 연결하고 있습니다.")}</p>{connectionError && <button type="button" className="button small" disabled={connecting} onClick={() => reconnect.current?.()}>{t("다시 연결")}</button>}</div>}{login && urls.length > 0 && <div className="login-links">{urls.map(url => <button key={url} className="login-url" title={t("클릭하여 로그인 주소 복사")} aria-label={t("로그인 주소 복사")} onClick={() => void copy(url)}><Icon name="link"/><span>{url}</span><small>{t("복사")}</small></button>)}</div>}{login && notice && <p className={`login-feedback ${notice.error ? 'inline-error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}<div ref={ref} className="terminal-canvas" role="region" aria-label={t("CLI 터미널")} aria-description={[!writable && t("읽기 전용 터미널 기록"), t("터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다.")].filter(Boolean).join(" ")}/><div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 'var(--dos-space-2)', padding: 'var(--dos-space-2) var(--dos-space-5)', borderTop: '1px solid var(--dos-border-hairline)', fontSize: 'var(--dos-text-xs)', color: 'var(--dos-text-secondary)' }}>
+  const replaced = !recorded && !writable && blank;
+  return <>{inputError && <p className="inline-error terminal-error" role="alert">{displayMessage(inputError)}</p>}{(connecting || connectionError) && <div className="terminal-error" role={connectionError ? 'alert' : 'status'}><p>{connectionError ? displayMessage(connectionError) : t("터미널을 다시 연결하고 있습니다.")}</p>{connectionError && <button type="button" className="button small" disabled={connecting} onClick={() => reconnect.current?.()}>{t("다시 연결")}</button>}</div>}{login && urls.length > 0 && <div className="login-links">{urls.map(url => <button key={url} className="login-url" title={t("클릭하여 로그인 주소 복사")} aria-label={t("로그인 주소 복사")} onClick={() => void copy(url)}><Icon name="link"/><span>{url}</span><small>{t("복사")}</small></button>)}</div>}{login && notice && <p className={`login-feedback ${notice.error ? 'inline-error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}{replaced && <div className="quiet-empty">{blank}</div>}<div ref={ref} hidden={!!replaced} className="terminal-canvas" role="region" aria-label={t("CLI 터미널")} aria-description={[!writable && t("읽기 전용 터미널 기록"), t("터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다.")].filter(Boolean).join(" ")}/>{!replaced && <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 'var(--dos-space-2)', padding: 'var(--dos-space-2) var(--dos-space-5)', borderTop: '1px solid var(--dos-border-hairline)', fontSize: 'var(--dos-text-xs)', color: 'var(--dos-text-secondary)' }}>
     {copyNotice && <span className={copyNotice.error ? 'inline-error' : undefined} role={copyNotice.error ? 'alert' : 'status'} style={{ marginRight: 'auto' }}>{copyNotice.text}</span>}
     <button type="button" className="text-button" aria-label={t("글자 작게")} title={t("글자 작게")} disabled={activeFontSize <= 10} onClick={() => setFontOffset(n => Math.max(10 - baseFontSize, n - 1))}>A-</button>
     <button type="button" className="text-button" aria-label={t("글자 크기 초기화")} title={t("글자 크기 초기화")} disabled={fontOffset === 0} onClick={() => setFontOffset(0)}>{activeFontSize}px</button>
     <button type="button" className="text-button" aria-label={t("글자 크게")} title={t("글자 크게")} disabled={activeFontSize >= 24} onClick={() => setFontOffset(n => Math.min(24 - baseFontSize, n + 1))}>A+</button>
     <button type="button" className="text-button" aria-label={t("화면 출력 복사")} title={t("화면 출력 복사")} onClick={() => void copyVisibleBuffer()}><Icon name="copy"/>{t("화면 출력 복사")}</button>
-  </div></>;
+  </div>}</>;
 }

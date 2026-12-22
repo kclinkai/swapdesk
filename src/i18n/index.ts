@@ -1,13 +1,5 @@
-import {
-  createContext,
-  createElement,
-  useContext,
-  useEffect,
-  useInsertionEffect,
-  useMemo,
-  useSyncExternalStore,
-  type ReactNode,
-} from 'react';
+import { useInsertionEffect, useSyncExternalStore } from 'react';
+import { displayEmails } from '../../shared/email-display';
 import type { Locale } from '../../shared/locale-info';
 import {
   hasLocaleCatalog,
@@ -24,6 +16,12 @@ let revision = 0;
 const listeners = new Set<() => void>();
 const loadedLocales = new Set<Locale>(['ko']);
 const pendingLoads = new Map<Exclude<Locale, 'ko'>, Promise<void>>();
+// The missing catalog cannot translate its own failure.
+const loadFailures: Record<Exclude<Locale, 'ko'>, string> = {
+  en: 'Could not load English, so the app is shown in Korean. Restart SwapDesk.',
+  'zh-CN': '无法加载中文，应用暂以韩文显示。请重新启动 SwapDesk。',
+};
+const reportedLoads = new Set<Locale>();
 
 function notify() {
   revision += 1;
@@ -89,7 +87,9 @@ export function ensureLocaleLoaded(locale: Locale): Promise<void> {
     },
     error => {
       pendingLoads.delete(target);
-      throw error;
+      if (!reportedLoads.has(target)) console.error('SwapDesk could not load a language file:', target, error);
+      reportedLoads.add(target);
+      throw new Error(loadFailures[target], { cause: error });
     },
   );
   pendingLoads.set(target, load);
@@ -135,7 +135,7 @@ export const t = (source: string, values?: MessageValues): string => {
 
 export const displayMessage = (message: string | undefined | null): string => {
   if (language !== 'ko' && !loadedLocales.has(language)) loadLocaleSyncInNode(language);
-  return localizeMessageWithCatalog(message, language);
+  return displayEmails(localizeMessageWithCatalog(message, language));
 };
 
 export const localizeMessage = (message: string | undefined | null, targetLocale: Locale = language): string => {
@@ -144,62 +144,6 @@ export const localizeMessage = (message: string | undefined | null, targetLocale
 };
 
 export const intlLocale = () => numberLocale(language);
-
-export interface I18nContextValue {
-  locale: Locale;
-  loaded: boolean;
-  setLocale: (next: Locale) => void;
-  ensureLocaleLoaded: (locale: Locale) => Promise<void>;
-  t: (source: string, values?: MessageValues) => string;
-  displayMessage: (message: string | undefined | null) => string;
-  intlLocale: () => string;
-}
-
-const I18nContext = createContext<I18nContextValue | null>(null);
-
-export function I18nProvider({ locale, children }: { locale?: Locale; children: ReactNode }) {
-  const active = useLocale();
-  const effective = locale ?? active;
-  const loaded = isLocaleLoaded(effective);
-
-  useEffect(() => {
-    if (locale && locale !== language) setLocale(locale);
-    else if (!isLocaleLoaded(effective)) void ensureLocaleLoaded(effective).catch(() => {});
-  }, [locale, effective]);
-
-  const value = useMemo<I18nContextValue>(
-    () => ({
-      locale: effective,
-      loaded,
-      setLocale,
-      ensureLocaleLoaded,
-      t,
-      displayMessage,
-      intlLocale,
-    }),
-    [effective, loaded],
-  );
-
-  return createElement(I18nContext.Provider, { value }, children);
-}
-
-export function useI18n(): I18nContextValue {
-  const active = useLocale();
-  const ctx = useContext(I18nContext);
-  const loaded = isLocaleLoaded(active);
-  return useMemo<I18nContextValue>(
-    () => ctx ?? {
-      locale: active,
-      loaded,
-      setLocale,
-      ensureLocaleLoaded,
-      t,
-      displayMessage,
-      intlLocale,
-    },
-    [ctx, active, loaded],
-  );
-}
 
 const DEFAULT_DATE_FORMAT_OPTIONS: Intl.DateTimeFormatOptions = Object.freeze({});
 const dateFormatByOptions = new WeakMap<object, Map<string, Intl.DateTimeFormat>>();
@@ -263,6 +207,12 @@ const COMPACT_RESET_OPTIONS_EN: Intl.DateTimeFormatOptions = {
   minute: '2-digit',
 };
 
+const TODAY_OPTIONS_CJK: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
+const TODAY_OPTIONS_EN: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' };
+const DAY_OPTIONS_CJK: Intl.DateTimeFormatOptions = { month: 'numeric', day: 'numeric' };
+const DAY_OPTIONS_EN: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' };
+const DATE_OPTIONS: Intl.DateTimeFormatOptions = { dateStyle: 'short' };
+
 const SHORT_DATETIME_OPTIONS: Intl.DateTimeFormatOptions = {
   dateStyle: 'short',
   timeStyle: 'short',
@@ -312,6 +262,14 @@ export function formatCompactResetTime(ms: number): string {
   return cachedDateFormat(language === 'en' ? COMPACT_RESET_OPTIONS_EN : COMPACT_RESET_OPTIONS_CJK).format(ms);
 }
 
+/** The time for today, the day for this year, and the full date before that. */
+export function formatLastUsed(ms: number, now: number): string {
+  const at = new Date(ms), today = new Date(now), english = language === 'en';
+  const options = at.toDateString() === today.toDateString() ? english ? TODAY_OPTIONS_EN : TODAY_OPTIONS_CJK
+    : at.getFullYear() === today.getFullYear() ? english ? DAY_OPTIONS_EN : DAY_OPTIONS_CJK : DATE_OPTIONS;
+  return cachedDateFormat(options).format(ms);
+}
+
 export function formatShortDateTime(ms: number, timeZone?: string): string {
   return cachedDateFormat(timeZone ? zonedDateOptions(SHORT_DATETIME_OPTIONS, shortDateTimeByZone, timeZone) : SHORT_DATETIME_OPTIONS).format(ms);
 }
@@ -326,24 +284,6 @@ export function formatChartDate(isoDate: string): string {
   const ms = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   if (!Number.isFinite(ms)) return isoDate;
   return cachedDateFormat(language === 'en' ? CHART_DATE_OPTIONS_EN : CHART_DATE_OPTIONS_CJK).format(ms);
-}
-
-export function formatPlural(
-  count: number,
-  koTemplate: string,
-  enSingular: string,
-  enPlural: string,
-  zhTemplate: string,
-): string {
-  const template = language === 'ko'
-    ? koTemplate
-    : language === 'zh-CN'
-      ? zhTemplate
-      : Math.abs(count) === 1
-        ? enSingular
-        : enPlural;
-  if (!template.includes('{0}')) return template;
-  return template.replaceAll('{0}', count.toLocaleString(intlLocale()));
 }
 
 const DEFAULT_COLLATOR_OPTIONS: Intl.CollatorOptions = Object.freeze({});

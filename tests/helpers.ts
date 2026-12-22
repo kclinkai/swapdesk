@@ -3,10 +3,11 @@ import { prepareAccountRemoval } from '../shared/account-removal';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdtempSync, realpathSync, rmSync, mkdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { join } from 'node:path';
 import type { TestContext } from 'node:test';
-import type { Account } from '../shared/types';
-import { readClaudeCredential } from '../electron/claude-auth';
+import type { Account, AppState } from '../shared/types';
+import { parseDeviceExport, type DeviceObservation, type DeviceWire, type DeviceWork } from '../shared/devices';
+import { localDevicePayload } from '../electron/device-local';
 import { blankUsage } from '../electron/domain';
 import { ProfileRoots } from '../electron/profile-roots';
 import { readStateJson } from '../electron/state-file';
@@ -18,6 +19,11 @@ export function smallPublicationFixtureInput(input?: PublicationInput) {
   if (input.size > 1024 * 1024) throw new Error('Publication transport fixtures must stay below 1 MiB.');
   const chunks: Buffer[] = []; streamFileReference(input, chunk => chunks.push(chunk));
   return Buffer.concat(chunks, input.size);
+}
+
+/** The payload of this device as a peer receives it. */
+export function localDeviceData(state: AppState, external: DeviceWork[], id: string, name: string, observation: DeviceObservation = 'complete'): DeviceWire {
+  return parseDeviceExport(localDevicePayload(state, external, id, name, observation));
 }
 
 export async function removeAccount(controller: Controller, id: string) {
@@ -53,8 +59,8 @@ export function profileGuard(home: string, directory: string, accounts: () => Ac
   return (a: Account) => roots.access(a, accounts());
 }
 
-const fixtureKeychainReader: NonNullable<Parameters<typeof readClaudeCredential>[3]> = async (_binary, args) => {
-  if (args[0] === 'list-keychains' || args[0] === 'default-keychain') return { stdout: `${JSON.stringify(resolve('tests/fixtures/absent.keychain-db'))}\n`, stderr: '', code: 0 };
-  return { stdout: '', stderr: '', code: 44 };
-};
-export const fixtureClaudeCredentialReader: typeof readClaudeCredential = (current, verify, scope) => readClaudeCredential(current, verify, scope, fixtureKeychainReader);
+/** One row of the `/usage` report of Claude Code: the 5-hour limit, the weekly limit, or the weekly limit of a model. */
+export function claudeLimit(limit: 'session' | 'weekly_all' | { model: string }, percent: number, resetsAt: number | null = null) {
+  const model = typeof limit === 'object' && { model: { id: null, display_name: limit.model }, surface: null };
+  return { kind: model ? 'weekly_scoped' : limit, group: limit === 'session' ? 'session' : 'weekly', percent, resets_at: resetsAt === null ? null : new Date(resetsAt).toISOString(), scope: model || null, severity: 'normal', is_active: false };
+}

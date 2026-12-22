@@ -4,7 +4,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { account, temporary } from './helpers';
 import { accountFolderHint, accountLabel, accountLabels } from '../shared/account-label';
-import { accountQuotas, Meter, quotaReading } from '../src/AccountUsage';
+import { accountEmail, accountQuotas, pastUsage, Meter, quotaReading } from '../src/AccountUsage';
 import { accountPages } from '../src/AccountPages';
 import { launchAlternatives, rankLaunchAccounts } from '../src/LaunchAccounts';
 import { DashboardAccounts, Quota } from '../src/DashboardAccounts';
@@ -57,7 +57,7 @@ test('the narrow launch header shows differences inside long profile names witho
 
 test('fractional balances agree in the dashboard, card, details and low-usage filter', t => {
   const a = account(temporary(t)), now = Date.now();
-  const context = { now, claudeUsageEnabled: true };
+  const context = { now };
   a.usage.updatedAt = now;
   for (const [used, expected] of [[100, '0%'], [99.7, '<1%'], [80, '20%'], [79.999, '>20%'], [79.7, '20.3%'], [0.01, '<100%'], [0, '100%']] as const) {
     const window = { key: 'five_hour', label: '5시간', usedPercent: used, resetsAt: now + 30000 };
@@ -74,28 +74,28 @@ test('fractional balances agree in the dashboard, card, details and low-usage fi
   }
 });
 
-test('a missing Fable window is distinct from expired or disabled readback', t => {
-  const a = account(temporary(t)), now = Date.now();
-  a.usage.updatedAt = now;
-  const context = { now, claudeUsageEnabled: true };
-  setLocale('ko');
-  try {
-    assert.equal(accountQuotas(a, context).fableAbsent, '미제공');
-    const disabled = { ...context, claudeUsageEnabled: false };
-    assert.equal(accountQuotas(a, disabled).fableAbsent, '사용량 조회 꺼짐');
-    a.usage.windows.push({ key: 'seven_day_fable', label: 'Fable', resetsAt: now, usedPercent: 25 });
-    assert.equal(accountQuotas(a, context).fable, undefined);
-    assert.equal(accountQuotas(a, context).fableAbsent, '조회 필요');
-    a.usage.updatedAt = now - 7 * 60_000;
-    assert.equal(accountQuotas(a, context).fableAbsent, '갱신 필요');
-    for (const [language, label] of [['ko', '사용량 조회 꺼짐'], ['en', 'Usage checks off'], ['zh-CN', '用量查询已关闭']] as const) {
-      setLocale(language);
-      const quota = accountQuotas(a, disabled);
-      assert.equal(quota.absent, label);
-      assert.equal(quota.fableAbsent, label);
-      assert.equal(renderToStaticMarkup(createElement(Quota, { now, absent: quota.absent })).includes(label), true);
-    }
-  } finally { setLocale('en'); }
+test('a missing value says whether it was never read, is old, passed its reset or is not offered', t => {
+  const a = account(temporary(t)), now = Date.now(), hour = 3600_000;
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const labels = (time = now) => { const { short, weekly, fable, absent } = accountQuotas(a, time); return [short ? '' : absent.short, weekly ? '' : absent.weekly, fable ? '' : absent.fable]; };
+  assert.deepEqual(labels(), ['조회 필요', '조회 필요', '조회 필요']);
+  assert.equal(pastUsage(a, now), undefined);
+  const five = { key: 'five_hour', label: '5시간', usedPercent: 12, resetsAt: now + 60_000 }, week = { key: 'seven_day', label: '주간', usedPercent: 34, resetsAt: now + 72 * hour };
+  a.usage = { ...a.usage, source: 'claude', updatedAt: now, windows: [five, week] };
+  assert.deepEqual(labels(), ['', '', '미제공']);
+  assert.equal(pastUsage(a, now), undefined);
+  assert.deepEqual(labels(now + 60_001), ['리셋 시각 지남', '', '미제공']);
+  assert.match(pastUsage(a, now + 60_001)!, /에 확인한 값: 5시간 88% 남음 \(리셋 시각 지남\)$/);
+  assert.deepEqual(labels(now + 7 * 60_000), ['갱신 필요', '갱신 필요', '갱신 필요']);
+  assert.match(pastUsage(a, now + 7 * 60_000)!, /에 확인한 값: 5시간 88% 남음 \(리셋 시각 지남\) · 주간 66% 남음$/);
+  // A response of running work says nothing about Fable.
+  a.usage.source = 'claude-work';
+  assert.deepEqual(labels(), ['', '', '조회 필요']);
+  a.usage.error = 'offline';
+  assert.deepEqual(labels(), ['조회 실패', '조회 실패', '조회 실패']);
+  assert.match(renderToStaticMarkup(createElement(Quota, { now, absent: accountQuotas(a, now).absent.short })), /조회 실패/);
+  a.provider = 'codex';
+  assert.equal(accountQuotas(a, now).absent.fable, '해당 없음');
 });
 
 test('large account lists are bounded in the DOM without dropping search matches or separating small peer groups', t => {
@@ -107,10 +107,10 @@ test('large account lists are bounded in the DOM without dropping search matches
   assert.equal(pages[1].groups[0].accounts.length, 2);
   assert.ok(pages.every(page => page.end - page.start <= 24));
   assert.deepEqual(pages.flatMap(page => page.groups.flatMap(group => group.accounts.map(a => a.id))), accounts.map(a => a.id));
-  const results = dashboardGroups(accounts, { ...defaultFilters, query: 'Team499' }, { now, claudeUsageEnabled: true });
+  const results = dashboardGroups(accounts, { ...defaultFilters, query: 'Team499' }, { now });
   assert.equal(accountPages(results)[0].groups[0].accounts[0].id, '499');
   const dashboard = renderToStaticMarkup(createElement(DashboardAccounts, {
-    accounts, active: {}, now, busy: false, claudeUsageEnabled: true, sessions: [],
+    accounts, active: {}, now, busy: false, sessions: [],
     select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {},
   }));
   assert.equal((dashboard.match(/<tr role="row"/g) ?? []).length, 24);
@@ -122,7 +122,7 @@ test('the Claude-only Fable column uses the whole result, including accounts on 
   const codex = account(home, { provider: 'codex' });
   const accounts = Array.from({ length: 24 }, (_, i) => ({ ...codex, id: String(i), name: 'A' + i }));
   const table = () => renderToStaticMarkup(createElement(DashboardAccounts, {
-    accounts, active: {}, now: Date.now(), busy: false, claudeUsageEnabled: true, sessions: [],
+    accounts, active: {}, now: Date.now(), busy: false, sessions: [],
     select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {},
   }));
   const onlyCodex = table();
@@ -149,19 +149,17 @@ test('session comparison ranks the tighter current limit and preserves the order
   const stale = profile('stale', 0, 0); stale.usage.updatedAt = now - 3600_000;
   const partial = profile('partial', 2, 0); partial.usage.windows.pop();
   const blocked = profile('blocked', 1, 2); blocked.usage.codexAccess = { accountId: null, ordinaryUsageAllowed: false, rateLimitReachedType: null, spendControlReached: false };
-  const limited = profile('limited', 0, 0); limited.usage.retryAt = now + 1000;
+  const limited = profile('limited', 0, 0); limited.usage.error = 'HTTP 429';
   const first = profile('first', 40, 30, 'claude');
   first.usage.windows.push({ key: 'seven_day_fable', label: 'Fable', usedPercent: 100, resetsAt: null });
   const tie = profile('tie', 37, 40);
   const list = [stale, profile('low', 5, 90), partial, blocked, first, limited, tie, profile('lower', 92.2, 8)];
   const order = list.map(a => a.id);
-  const context = { now, claudeUsageEnabled: true };
-  const result = rankLaunchAccounts(list, context);
+  const result = rankLaunchAccounts(list, now);
   assert.equal(result.count, 4);
   assert.deepEqual(result.accounts.map(a => a.name), ['first', 'tie', 'low', 'lower', 'stale', 'partial', 'blocked', 'limited']);
   assert.deepEqual(list.map(a => a.id), order);
-  assert.equal(rankLaunchAccounts(list, { ...context, claudeUsageEnabled: false }).count, 3);
-  const expired = rankLaunchAccounts(list, { ...context, now: now + 500 });
+  const expired = rankLaunchAccounts(list, now + 500);
   assert.equal(expired.count, 0);
   assert.deepEqual(expired.accounts, list);
 });
@@ -169,7 +167,6 @@ test('session comparison ranks the tighter current limit and preserves the order
 test('low balance in a new session offers other eligible logins for the same provider and periods only', t => {
   const root = temporary(t), now = Date.now();
   const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
-  const context = { now, claudeUsageEnabled: true };
   const profile = (identity: string, used: number) => {
     const item = account(root, { provider: 'codex', identity, name: 'Team' });
     item.usage = { ...item.usage, source: 'codex', updatedAt: now, windows: [
@@ -180,7 +177,7 @@ test('low balance in a new session offers other eligible logins for the same pro
   };
   const selected = profile('current', 80), first = profile('first', 22), next = profile('next', 12);
   const list = [selected, first, next, profile('current', 1), profile('also low', 80)];
-  const compare = () => launchAlternatives(selected, list, context, cli, id => id === first.id);
+  const compare = () => launchAlternatives(selected, list, now, cli, id => id === first.id);
   const before = structuredClone(list);
   assert.deepEqual(compare()?.peers, [next]);
   assert.equal(compare()?.best.short, next.usage.windows[0]);
@@ -193,7 +190,6 @@ test('low balance in a new session offers other eligible logins for the same pro
     (p: typeof next) => { p.usage.windows.pop(); },
     (p: typeof next) => { p.usage.windows[1].key = 'codex:secondary:10080'; },
     (p: typeof next) => { p.usage.error = 'offline'; },
-    (p: typeof next) => { p.usage.retryAt = now + 500; },
     (p: typeof next) => { p.usage.windows[0].usedPercent = -1; },
     (p: typeof next) => { p.pendingRedemption = { idempotencyKey: 'pending' }; },
     (p: typeof next) => { p.usage.source = 'manual'; },
@@ -213,18 +209,45 @@ test('low balance in a new session offers other eligible logins for the same pro
   assert.equal(compare(), undefined);
 });
 
-test('Claude comparisons follow usage consent and use only the two main limits', t => {
+test('Claude comparisons use only the two main limits', t => {
   const root = temporary(t), now = Date.now();
   const selected = account(root, { identity: 'selected' }), other = account(root, { identity: 'other' });
-  for (const row of [selected, other]) row.usage = { ...row.usage, source: 'claude-oauth', updatedAt: now, windows: [
+  for (const row of [selected, other]) row.usage = { ...row.usage, source: 'claude', updatedAt: now, windows: [
     { key: 'five_hour', label: '5시간', usedPercent: 25, resetsAt: now + 1000 },
     { key: 'seven_day', label: '주간', usedPercent: 30, resetsAt: now + 1000 },
     { key: 'seven_day_fable', label: 'Fable', usedPercent: 100, resetsAt: now + 1000 },
   ] };
   const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
-  const compare = (claudeUsageEnabled: boolean) => launchAlternatives(selected, [selected, other], { now, claudeUsageEnabled }, cli, () => false);
-  assert.equal(compare(true), undefined);
+  const compare = () => launchAlternatives(selected, [selected, other], now, cli, () => false);
+  assert.equal(compare(), undefined);
   selected.usage.windows[1].usedPercent = 96;
-  assert.equal(compare(false), undefined);
-  assert.equal(compare(true)?.best.used, 30);
+  assert.equal(compare()?.best.used, 30);
+});
+
+test('an organization name appears only where it tells accounts with the same email apart', t => {
+  const root = temporary(t), email = 'same@example.test';
+  const profile = (id: string, name: string | null, overrides = {}) => account(root, { email, identity: email, organization: { id, name }, ...overrides });
+  const company = profile('company', 'Company Team'), personal = profile('personal', 'Personal', { email: 'Same@example.test' });
+  const shown = (...accounts: Parameters<typeof accountEmail>[0][]) => accounts.map(item => accountEmail(item, accounts));
+  assert.deepEqual(shown(company, personal), ['Company Team · same@example.test', 'Personal · Same@example.test']);
+  assert.deepEqual(shown(company, account(root, { email })), ['Company Team · same@example.test', email]);
+  assert.deepEqual(shown(company, profile('unnamed', null)), ['Company Team · same@example.test', email]);
+  assert.deepEqual(shown(company, profile('company', 'Company Team')), [email, email]);
+  assert.deepEqual(shown(company, account(root, { provider: 'codex', email })), [email, email]);
+  assert.deepEqual(shown(company, account(root, { email: 'other@example.test' }), account(root)), [email, 'other@example.test', null]);
+});
+
+test('another organization with the same email is offered when the selected one runs low', t => {
+  const root = temporary(t), now = Date.now(), email = 'same@example.test';
+  const profile = (used: number, organization?: string) => {
+    const item = account(root, { email, identity: email, ...(organization ? { organization: { id: organization, name: null } } : {}) });
+    item.usage = { ...item.usage, source: 'claude', updatedAt: now, windows: [
+      { key: 'five_hour', label: '5시간', usedPercent: used, resetsAt: now + 1000 }, { key: 'seven_day', label: '주간', usedPercent: used, resetsAt: now + 1000 },
+    ] };
+    return item;
+  };
+  const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
+  const selected = profile(90, 'company'), personal = profile(10, 'personal');
+  const list = [selected, personal, profile(5, 'company'), profile(5)];
+  assert.deepEqual(launchAlternatives(selected, list, now, cli, () => false)?.peers, [personal]);
 });

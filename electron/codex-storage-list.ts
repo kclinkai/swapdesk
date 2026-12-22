@@ -75,11 +75,12 @@ function managedIndex(source: CodexRoot, context: StorageAccounts) {
     const list = sessions.get(id);
     if (list) list.push(session); else sessions.set(id, [session]);
   }
-  return (file: CodexDiskFile) => {
+  // Work continued after its project moved keeps the first folder in its file, while Codex lists the current one.
+  return (file: CodexDiskFile, current?: string) => {
     const id = file.id!, matches = sessions.get(id) ?? [];
     let reason: StorageReason | undefined;
     if (recovery.has(id)) reason = 'recovery';
-    else if (file.cwd && (pending.size > 0 && pending.has(projectHoldPath(file.cwd).normalize()) || external(file.cwd))) reason = 'active';
+    else if ([...new Set([file.cwd, current])].some(cwd => cwd && (pending.size > 0 && pending.has(projectHoldPath(cwd).normalize()) || external(cwd)))) reason = 'active';
     for (const session of matches) {
       const profile = profiles.get(session.accountId);
       if (!context.inactive(session)) { reason = 'active'; break; }
@@ -146,7 +147,7 @@ export async function catalogue(source: CodexRoot, disk: CodexDiskInventory, ind
     // an archive moves or another copy is removed.
     const pinLocked = multiple || !id || file.physicalId !== id || !!file.issue;
     const kept = !!threadKey && source.pins.has(threadKey);
-    const { reason: held, matches } = managed(file);
+    const { reason: held, matches } = managed(file, thread?.cwd);
     const path = join(location.path, file.relative);
     const modifiedAt = Math.max(file.createdAt ?? 0, file.modifiedAt, thread?.updatedAt ?? 0);
     let reason: StorageReason | undefined;
@@ -156,13 +157,13 @@ export async function catalogue(source: CodexRoot, disk: CodexDiskInventory, ind
     else if (family.has(id) || file.parents.length || thread?.parents.length || thread?.sessionId && thread.sessionId !== id) reason = 'dependent';
     else if (held) reason = held;
     else if (issue) reason = issue === 'incomplete' ? 'incomplete' : 'unavailable';
-    else if (!thread || thread.ephemeral || thread.archived !== file.archived || thread.cwd !== file.cwd || thread.path !== path) reason = 'unrecognized';
+    else if (!thread || thread.ephemeral || thread.archived !== file.archived || thread.path !== path) reason = 'unrecognized';
     else if (thread.active || index?.loaded.has(id)) reason = 'active';
     else if (modifiedAt <= 0 || modifiedAt > scan.checkedAt) reason = 'recent';
     else reason = terminal?.(id, thread.cwd) ?? guard?.get(file.relative);
     const name = (matches[0]?.name || thread?.name)?.slice(0, 512);
     const row: StorageEntry = {
-      key, thread: id, name, project: file.cwd, archived: file.archived, reason, kept,
+      key, thread: id, name, project: thread?.cwd ?? file.cwd, archived: file.archived, reason, kept,
       ...(pinLocked && { pinLocked: true }),
       modifiedAt: Math.min(modifiedAt, 8_640_000_000_000_000),
       bytes: file.bytes, allocatedBytes: file.allocatedBytes,

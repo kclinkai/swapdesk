@@ -2,77 +2,39 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync, readFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { createServer } from 'node:http';
-import { Providers, ProviderReadUnavailableError, ProviderSendNotStartedError, accountCredentialStamp, claudeKeychainService } from '../electron/providers';
+import { Providers, ProviderReadUnavailableError, ProviderSendNotStartedError, accountCredentialStamp, loginMismatch } from '../electron/providers';
+import { localizeMessage } from '../shared/localization';
+import { displayEmails } from '../shared/email-display';
+import { serverUnreachable } from '../shared/operation-error';
 import { keychainMetadataStamp, volumeAddon } from '../electron/native-volume';
 import { identityCompatible } from '../electron/domain';
 import { CodexRpc, CodexTransportError, CodexRequestError } from '../electron/rpc';
 import { defaultSettings } from '../electron/state-schema';
 import { directoryIdentity } from '../electron/file-publication';
-import { ClaudeCredentialReadError } from '../electron/claude-auth';
-import { account, temporary, fixtureClaudeCredentialReader } from './helpers';
+import { account, temporary } from './helpers';
+import { identityCliFixture } from './fixtures/identity-cli';
 import { usageStatus } from '../shared/usage-status';
-import { safeError } from '../electron/runtime';
+import { claudeKeychainService, safeError } from '../electron/runtime';
 
-test('Claude usage bounds decoded bytes, cancels oversized JSON and preserves cached usage without exposing body data', async t => {
-  const home = temporary(t), a = account(home), before = structuredClone(a.usage);
-  const bytes = Buffer.from(JSON.stringify({ private_padding: `SENSITIVE_USAGE_BODY${'가'.repeat(1000000)}`, five_hour: { utilization: 12, resets_at: null } }));
-  let offset = 0, canceled = 0;
-  const body = new ReadableStream<Uint8Array>({
-    pull(controller) { if (offset === bytes.length) return controller.close(); const end = Math.min(offset + 64 * 1024, bytes.length); controller.enqueue(bytes.subarray(offset, end)); offset = end; },
-    cancel() { canceled++; },
-  }, { highWaterMark: 0 });
-  const providers = new Providers(home, () => ({ ...defaultSettings, claudeUsageEnabled: true }), current => directoryIdentity(current.directory), {
-    claudeAuthRenewal: 'disabled', claudeCredentialReader: async () => ({ accessToken: 'fixture-owned-token', expiresAt: null, refreshable: false }),
-    usageFetch: async () => new Response(body, { headers: { 'content-length': '1' } }),
-  });
-  t.after(() => providers.scope.shutdown());
-  await assert.rejects(providers.usage(a), (error: unknown) => { assert.ok(error instanceof ProviderReadUnavailableError); assert.doesNotMatch(safeError(error), /SENSITIVE_USAGE_BODY/); assert.equal(error.cause, undefined); return true; });
-  assert.equal(canceled, 1); assert.ok(offset < bytes.length); assert.ok(offset <= 2 * 1024 * 1024 + 64 * 1024); assert.deepEqual(a.usage, before);
-});
-
-test('Claude usage body reads honor timeout and shutdown without exposing stream errors', async t => {
-  for (const mode of ['timeout', 'shutdown']) {
-    const home = temporary(t), a = account(home), timeout = new AbortController(); let reading!: () => void;
-    const ready = new Promise<void>(resolve => { reading = resolve; });
-    const injection = t.mock.method(AbortSignal, 'timeout', () => timeout.signal);
-    const providers = new Providers(home, () => ({ ...defaultSettings, claudeUsageEnabled: true }), current => directoryIdentity(current.directory), {
-      claudeAuthRenewal: 'disabled', claudeCredentialReader: async () => ({ accessToken: 'fixture-owned-token', expiresAt: null, refreshable: false }),
-      usageFetch: async (_url, options) => new Response(new ReadableStream<Uint8Array>({
-        start(controller) { options.signal.addEventListener('abort', () => controller.error(new Error('SENSITIVE_STREAM_ERROR')), { once: true }); },
-        pull() { reading(); },
-      }, { highWaterMark: 0 })),
-    });
-    const request = providers.usage(a);
-    const rejected = assert.rejects(request, (error: unknown) => { assert.doesNotMatch(safeError(error), /SENSITIVE_STREAM_ERROR/); return mode === 'timeout' ? error instanceof ProviderReadUnavailableError && error.retryable && error.cause === undefined : error instanceof Error && /종료/.test(error.message); });
-    await ready;
-    if (mode === 'timeout') timeout.abort(); else await providers.scope.shutdown();
-    await rejected; await providers.scope.shutdown(); injection.mock.restore();
+test('only a confirmed connection failure asks to check the internet connection', async t => {
+  const home = temporary(t), codex = account(home, { provider: 'codex' });
+  writeFileSync(join(codex.directory, '.fixture-auth.json'), '{}');
+  const settings = { ...defaultSettings, codexPath: resolve('tests/fixtures/fake-cli.mjs') };
+  const reader = new Providers(home, () => settings, current => directoryIdentity(current.directory)); t.after(() => reader.scope.shutdown());
+  for (const [message, expected] of [
+    ['error sending request for url (https://chatgpt.com/backend-api/wham/usage)', serverUnreachable],
+    ['error decoding response body', '제공자 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'],
+    ['GET https://chatgpt.com/backend-api/wham/usage failed: 503 Service Unavailable; body={}', '제공자 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'],
+  ]) {
+    writeFileSync(join(codex.directory, '.fixture-rpc-errors.json'), JSON.stringify({ 'account/rateLimits/read': { code: -32603, message: `failed to fetch codex rate limits: ${message}` } }));
+    const { identity, usageError } = await reader.readAccount(codex);
+    assert.equal(identity.connected, true); assert.equal(safeError(usageError), expected);
   }
-});
-
-test('Claude usage failures expose neither response-body excerpts nor redirected bearer requests', async t => {
-  const home = temporary(t), a = account(home); let redirect = false, targetRequests = 0;
-  const providers = new Providers(home, () => ({ ...defaultSettings, claudeUsageEnabled: true }), current => directoryIdentity(current.directory), { claudeAuthRenewal: 'disabled', claudeCredentialReader: async () => ({ accessToken: 'fixture-owned-token', expiresAt: null, refreshable: false }) });
-  t.after(() => providers.scope.shutdown());
-  const server = createServer((request, response) => {
-    if (request.url === '/redirect-target') { targetRequests++; response.end('{}'); return; }
-    assert.equal(request.headers.authorization, 'Bearer fixture-owned-token');
-    if (redirect) { response.writeHead(302, { Location: '/redirect-target' }); response.end(); }
-    else response.end('SENSITIVE_USAGE_BODY');
-  });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
-  t.after(() => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }));
-  const fetch = globalThis.fetch, address = server.address() as { port: number };
-  t.mock.method(providers, 'usageFetch', (url: string, options: RequestInit) => { assert.equal(url, 'https://api.anthropic.com/api/oauth/usage'); return fetch(`http://127.0.0.1:${address.port}/usage`, options); });
-  await assert.rejects(providers.usage(a), (error: unknown) => { assert.doesNotMatch(safeError(error), /SENSITIVE/); return true; });
-  redirect = true;
-  await assert.rejects(providers.usage(a), ProviderReadUnavailableError); assert.equal(targetRequests, 0);
 });
 
 test('Claude identity rejects malformed metadata and contradictory exits instead of reporting signed out', async t => {
   const home = temporary(t), a = account(home), path = join(a.directory, '.fixture-identity-response.json');
-  const providers = new Providers(home, () => ({ ...defaultSettings, claudePath: resolve('tests/fixtures/fake-cli.mjs') }), current => directoryIdentity(current.directory), { claudeCredentialReader: fixtureClaudeCredentialReader });
+  const providers = new Providers(home, () => ({ ...defaultSettings, claudePath: resolve('tests/fixtures/fake-cli.mjs') }), current => directoryIdentity(current.directory));
   t.after(() => providers.scope.shutdown());
   for (const [raw, code] of [[{}, 0], [{ loggedIn: 'false' }, 0], [null, 0], [{ loggedIn: true, authMethod: 'claude.ai' }, 1], [{ loggedIn: false }, 2], [{ loggedIn: true }, 0], [{ loggedIn: true, authMethod: 'claude.ai', email: 2 }, 0], [{ loggedIn: true, authMethod: 'future' }, 0], [{ loggedIn: false, authMethod: null, configDirectory: join(home, 'foreign-profile') }, 1]] as const) {
     writeFileSync(path, JSON.stringify({ code, stdout: JSON.stringify(raw) }));
@@ -88,19 +50,19 @@ test('Claude identity rejects malformed metadata and contradictory exits instead
   assert.equal((await providers.identity(a)).subscription, false);
 });
 
-test('Claude identity rejects a malformed or contradictory retry without consulting credentials', async t => {
+test('Claude identity rejects a malformed or contradictory retry without looking at the stored login', async t => {
   const home = temporary(t), a = account(home), sequenceFile = join(a.directory, '.fixture-identity-sequence.json');
-  let credentialReads = 0;
+  let loginChecks = 0;
   const providers = new Providers(home, () => ({ ...defaultSettings, claudePath: resolve('tests/fixtures/fake-cli.mjs') }), current => directoryIdentity(current.directory), {
-    claudeCredentialReader: async () => { credentialReads++; throw new Error('The invalid identity must stop before reading credentials'); },
+    keychainStamp: () => { loginChecks++; return 'missing'; },
   });
   t.after(() => providers.scope.shutdown());
   for (const response of [{ code: 0, stdout: JSON.stringify({ loggedIn: 'false' }) }, { code: 2, stdout: JSON.stringify({ loggedIn: false }) }]) {
     writeFileSync(sequenceFile, JSON.stringify([{ code: 0, stdout: JSON.stringify({ loggedIn: false, authMethod: null }) }, response]));
     writeFileSync(join(a.directory, '.fixture-identity-sequence-index'), '0');
-    await assert.rejects(providers.identity(a), /로그인 응답/);
+    loginChecks = 0; await assert.rejects(providers.identity(a), /로그인 응답/);
     assert.equal(readFileSync(join(a.directory, '.fixture-identity-sequence-index'), 'utf8'), '2');
-    assert.equal(credentialReads, 0);
+    assert.equal(loginChecks, 1, 'only the check before the first answer');
   }
 });
 
@@ -141,62 +103,6 @@ test('Codex usage refuses a changed active account or account-bound snapshot wit
     await assert.rejects(providers.usage(a), /계정과 일치/); assert.deepEqual(a.usage, good);
   }
 });
-test('read-only Claude usage never renews credentials or mutates cooldown on expiry and 401', async t => {
-  const home = temporary(t), a = account(home), file = join(a.directory, '.credentials.json');
-  const providers = new Providers(home, () => ({ ...defaultSettings, claudePath: resolve('tests/fixtures/fake-cli.mjs'), claudeUsageEnabled: true }), current => directoryIdentity(current.directory), { claudeAuthRenewal: 'disabled', claudeCredentialReader: fixtureClaudeCredentialReader });
-  t.after(() => providers.scope.shutdown());
-  Object.assign(a.usage, { retryAt: Date.now() + 10000, rateLimitCount: 2, rateLimitTokenExpiresAt: Date.now() - 10000 });
-  const before = structuredClone(a.usage);
-  writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-owned-token', refreshToken: 'fixture-owned-refresh', expiresAt: Date.now() - 1 } }));
-  const expired = readFileSync(file, 'utf8'); let calls = 0;
-  t.mock.method(providers, 'usageFetch', async () => { calls++; return new Response('{}', { status: 401 }); });
-  await assert.rejects(providers.usage(a), /읽기 전용/);
-  assert.equal(calls, 0); assert.deepEqual(a.usage, before); assert.equal(readFileSync(file, 'utf8'), expired);
-  writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-owned-token', refreshToken: 'fixture-owned-refresh', expiresAt: Date.now() + 100000 } }));
-  await assert.rejects(providers.usage(a), /429/); assert.equal(calls, 0); assert.deepEqual(a.usage, before);
-  delete a.usage.retryAt;
-  const valid = readFileSync(file, 'utf8'), withoutRetry = structuredClone(a.usage);
-  await assert.rejects(providers.usage(a), /만료/);
-  assert.equal(calls, 1); assert.deepEqual(a.usage, withoutRetry); assert.equal(readFileSync(file, 'utf8'), valid);
-  assert.equal(existsSync(join(a.directory, '.fixture-auth-initializations.jsonl')), false);
-});
-test('invalid credential encoding and expiry metadata fail without provider or renewal traffic', async t => {
-  const home = temporary(t), a = account(home), file = join(a.directory, '.credentials.json');
-  for (const bytes of [Buffer.from([0xff]), Buffer.from(JSON.stringify({ claudeAiOauth: { accessToken: 'owned-token', expiresAt: '100' } }))]) {
-    writeFileSync(file, bytes);
-    await assert.rejects(fixtureClaudeCredentialReader(a, current => directoryIdentity(current.directory)), (error: unknown) => error instanceof ClaudeCredentialReadError && error.kind === 'unavailable');
-    assert.deepEqual(readFileSync(file), bytes);
-  }
-});
-test('a failed Claude read after external renewal leaves persisted cooldown metadata intact', async t => {
-  const home = temporary(t), a = account(home), providers = new Providers(home, () => ({ ...defaultSettings, claudePath: resolve('tests/fixtures/fake-cli.mjs'), claudeUsageEnabled: true }), current => directoryIdentity(current.directory), { claudeCredentialReader: fixtureClaudeCredentialReader });
-  t.after(() => providers.scope.shutdown());
-  Object.assign(a.usage, { retryAt: Date.now() + 30000, rateLimitCount: 4, rateLimitTokenExpiresAt: Date.now() - 10000 });
-  writeFileSync(join(a.directory, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-owned-new-token', expiresAt: Date.now() + 60000 } }));
-  const before = structuredClone(a.usage); let requests = 0;
-  t.mock.method(providers, 'usageFetch', async () => { requests++; return new Response(JSON.stringify({ five_hour: { utilization: 'bad' } }), { status: 200 }); });
-  await assert.rejects(providers.usage(a), /사용량 응답/);
-  assert.equal(requests, 1); assert.deepEqual(a.usage, before);
-});
-
- test('Claude 401 renews a future-dated isolated credential once and refuses unchanged renewal', async t => {
-  const home = temporary(t), a = account(home), file = join(a.directory, '.credentials.json');
-  const providers = new Providers(home, () => ({ ...defaultSettings, claudePath: resolve('tests/fixtures/fake-cli.mjs'), claudeUsageEnabled: true }), current => directoryIdentity(current.directory), { claudeCredentialReader: fixtureClaudeCredentialReader });
-  t.after(() => providers.scope.shutdown());
-  a.identity = 'owned';
-  writeFileSync(join(a.directory, '.fixture-identity-response.json'), JSON.stringify({ code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', accountUuid: a.identity }) }));
-  const writeCredential = () => writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-expired-access', refreshToken: 'fixture-refresh', expiresAt: Date.now() + 60000 } }));
-  writeCredential(); let calls = 0;
-  t.mock.method(providers, 'usageFetch', async (_url: string, options: RequestInit) => {
-    calls++;
-    if (calls === 1) return new Response('{}', { status: 401 });
-    assert.equal((options.headers as Record<string, string>).Authorization, 'Bearer fixture-refreshed-access');
-    return new Response('{"five_hour":{"utilization":12,"resets_at":null}}');
-  });
-  assert.equal((await providers.usage(a)).windows[0].usedPercent, 12); assert.equal(calls, 2);
-  writeCredential(); writeFileSync(join(a.directory, '.fixture-auth-mode'), 'unchanged'); calls = 0;
-  await assert.rejects(providers.usage(a), /인증 갱신/); assert.equal(calls, 1);
- });
  test('Codex reset unknown or malformed outcomes remain uncertain rather than terminal failure', async t => {
   const home = temporary(t), a = account(home, { provider: 'codex', identity: 'owned-account' });
   const providers = new Providers(home, () => defaultSettings, current => directoryIdentity(current.directory));
@@ -216,7 +122,8 @@ test('a failed Claude read after external renewal leaves persisted cooldown meta
   const refusal = new CodexRequestError(403, 'explicit refusal');
   outcome = refusal;
   await assert.rejects(providers.consume(a, 'same-key'), refusal);
-  for (outcome of [new CodexTransportError('lost during consume'), null, {}, { outcome: 'future' }, { outcome: 1 }])
+  // A server failure, or a success the CLI could not read, does not prove that the credit was kept.
+  for (outcome of [new CodexTransportError('lost during consume'), new CodexRequestError(503, 'gateway failure'), new CodexRequestError(-32603, 'unreadable success'), new Error('invalid frame'), null, {}, { outcome: 'future' }, { outcome: 1 }])
     await assert.rejects(providers.consume(a, 'same-key'), { code: 'uncertain', retryable: false, message: /결과 확인 필요.*계정만 조회/ });
   for (const value of ['reset', 'alreadyRedeemed', 'noCredit', 'nothingToReset']) { outcome = { outcome: value }; assert.equal((await providers.consume(a, 'same-key')).outcome, value); }
  });
@@ -249,7 +156,7 @@ test('Codex new plan metadata and empty multi-bucket view retain the valid legac
 
 for (const provider of ['claude', 'codex'] as const) test(`${provider} execution requires the registered live login identity and preserves cached metadata`, async t => {
   const home = temporary(t), a = account(home, { provider, identity: 'owned-account', email: 'owned@example.test' });
-  const providers = new Providers(home, () => ({ ...defaultSettings, [`${provider}Path`]: resolve('tests/fixtures/fake-cli.mjs') }), current => directoryIdentity(current.directory), { claudeCredentialReader: fixtureClaudeCredentialReader });
+  const providers = new Providers(home, () => ({ ...defaultSettings, [`${provider}Path`]: resolve('tests/fixtures/fake-cli.mjs') }), current => directoryIdentity(current.directory));
   t.after(() => providers.scope.shutdown());
   const identityFile = join(a.directory, provider === 'claude' ? '.fixture-identity-response.json' : '.fixture-account-response.json');
   const write = (id: string | null, connected = true) => writeFileSync(identityFile, JSON.stringify(provider === 'claude'
@@ -403,44 +310,6 @@ test('Codex model lookup follows provider cursors and distinguishes invalid resp
   next = { data: [{ unrelated: true }] }; await assert.rejects(providers.hasCodexModel(a, 'needed'), /응답 형식/);
 });
 
-test('Claude usage binding verification runs identity and credential checks in parallel while preserving identity error precedence', async t => {
-  const home = temporary(t), a = account(home, { identity: 'owned-claude' });
-  let credentialCalls = 0, overlap = 0, maxOverlap = 0, release!: () => void;
-  let barrier = new Promise<void>(resolve => { release = resolve; });
-  let failBoth = false;
-  const providers = new Providers(home, () => ({ ...defaultSettings, claudeUsageEnabled: true }), current => directoryIdentity(current.directory), {
-    claudeAuthRenewal: 'disabled',
-    claudeCredentialReader: async () => {
-      credentialCalls++;
-      if (credentialCalls >= 2) {
-        overlap++; maxOverlap = Math.max(maxOverlap, overlap);
-        if (overlap === 2) release();
-        await barrier;
-        overlap--;
-        if (failBoth) throw new Error('credential-failure');
-      }
-      return { accessToken: 'fixture-owned-token', expiresAt: null, refreshable: false };
-    },
-    usageFetch: async () => new Response('{"five_hour":{"utilization":22,"resets_at":null}}'),
-  });
-  t.after(() => providers.scope.shutdown());
-  t.mock.method(providers, 'identity', async () => {
-    overlap++; maxOverlap = Math.max(maxOverlap, overlap);
-    if (overlap === 2) release();
-    await barrier;
-    overlap--;
-    if (failBoth) throw new Error('identity-failure');
-    return { connected: true, subscription: true, email: a.email, identity: a.identity, plan: 'max' };
-  });
-  const usage = await providers.usage(a);
-  assert.equal(usage.windows[0].usedPercent, 22);
-  assert.equal(maxOverlap, 2);
-
-  failBoth = true; credentialCalls = 0; overlap = 0;
-  barrier = new Promise<void>(resolve => { release = resolve; });
-  await assert.rejects(providers.usage(a), /identity-failure/);
-});
-
 test('macOS Keychain metadata stamp enables fail-closed executionIdentityCache for Keychain-backed Claude accounts', async t => {
   const home = temporary(t);
   const a = account(home, { provider: 'claude', identity: 'keychain-claude-id', email: 'kc@example.test' });
@@ -507,6 +376,42 @@ exit 0
     await providers.assertExecutionIdentity(a);
     assert.equal(probes(), probeCount + 2);
   }
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`a verified ${provider} login is reused until its credential file changes, and another login is then refused`, async t => {
+  const home = temporary(t), a = account(home, { provider, identity: 'owner-id', email: 'owner@example.test' });
+  const login = join(a.directory, provider === 'claude' ? '.credentials.json' : 'auth.json'), binary = join(home, 'cli'), log = join(home, 'checks');
+  const signIn = (identity: string) => writeFileSync(login, JSON.stringify({ identity }), { mode: 0o600 });
+  writeFileSync(binary, identityCliFixture([a], '').replace(/fixtureIdentity\.identity/g, 'signedIn()').replace('const fixtureArgs =', `function signedIn() {
+  const fs = require('node:fs'); fs.appendFileSync(${JSON.stringify(log)}, 'x');
+  return JSON.parse(fs.readFileSync(${JSON.stringify(login)}, 'utf8')).identity;
+}
+const fixtureArgs =`), { mode: 0o700 });
+  const providers = new Providers(home, () => ({ ...defaultSettings, [`${provider}Path`]: binary }), current => directoryIdentity(current.directory), { keychainStamp: () => 'missing' });
+  t.after(() => providers.scope.shutdown());
+  const checks = () => readFileSync(log, 'utf8').length;
+  signIn('owner-id');
+  await providers.assertExecutionIdentity(a); await providers.assertExecutionIdentity(a);
+  assert.equal(checks(), 1);
+  signIn('other-id');
+  await assert.rejects(providers.assertExecutionIdentity(a), /owner@example\.test.*계정 ID나 작업 공간이 등록한 계정과 다릅니다/);
+  assert.equal(checks(), 2);
+});
+
+test('a refused login names the registered and the current email', t => {
+  const a = account(temporary(t), { identity: 'registered-id', email: 'jane@example.test' });
+  const refusal = (email: string | null, identity = 'other-id') => loginMismatch(a, { connected: true, subscription: true, email, identity, plan: null }).message;
+  const shown = (message: string) => [message, localizeMessage(message, 'en'), localizeMessage(message, 'zh-CN')];
+  for (const text of shown(refusal('john@example.org'))) {
+    assert.match(text, /jane@example\.test.*john@example\.org/);
+    assert.match(displayEmails(text, true), /j\*\*\*@example\.test.*j\*\*\*@example\.org/); assert.doesNotMatch(displayEmails(text, true), /jane|john/);
+  }
+  // One email can belong to several workspaces, so two equal emails would not explain the refusal.
+  for (const text of shown(refusal('Jane@example.test'))) { assert.equal(text.match(/jane@example\.test/gi)!.length, 1); assert.match(text, /작업 공간|workspace|工作区/); }
+  for (const text of shown(refusal(null))) assert.match(text, /jane@example\.test/);
+  for (const text of [refusal('john@example.org'), refusal('Jane@example.test'), refusal(null)]) for (const locale of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(text, locale), /[가-힣]/);
+  a.email = null;
+  assert.equal(refusal('john@example.org'), '등록한 계정과 현재 로그인 계정(john@example.org)이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.');
 });
 
 test('readAccount populates executionIdentityCache fail-closed and assertExecutionIdentity honors request-scoped binary, env, and signal', async t => {

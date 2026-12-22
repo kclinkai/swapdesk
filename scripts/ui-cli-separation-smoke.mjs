@@ -56,9 +56,12 @@ async function separationCommand(button, type, expected) {
     .find(record => record.sequence >= start && record.type === type && record.settled)?.status, { start, type }),
     { timeout: type === 'separation.apply' ? 55000 : type === 'separation.inspect' ? 25000 : 15000 }).toBe(expected);
 }
-async function preview() {
+async function openSeparation() {
   const summary = page.getByRole('dialog').locator('summary', { hasText: '완전 분리·삭제 준비' });
   if (await summary.count() && !(await summary.evaluate(node => node.closest('details')?.open))) await summary.click();
+}
+async function preview() {
+  await openSeparation();
   await separationCommand(separation().getByRole('button', { name: '분리할 데이터 확인', exact: true }), 'separation.inspect', 'fulfilled');
   await expect(page.getByRole('group', { name: '완전 분리 확인', exact: true })).toBeVisible();
 }
@@ -91,9 +94,9 @@ try {
     await sendOwnedInput(invoke, session.id, 'owned completed continuation\r');
     await expect.poll(async () => { const work = (await snapshot()).sessions.find(s => s.id === session.id); return work.state === 'idle' && !!work.transcript && (provider === 'claude' || work.codexBinding?.status === 'verified'); }, { timeout: 30000 }).toBe(true);
     await panel();
-    await preview();
-    await confirmSeparation('rejected');
-    await expect(page.getByRole('dialog').getByRole('alert').filter({ hasText: '진행 중인 작업을 종료' }).first()).toContainText('진행 중인 작업을 종료');
+    await openSeparation();
+    await expect(separation().getByRole('button', { name: '분리할 데이터 확인', exact: true })).toBeDisabled();
+    await expect(separation().getByRole('button', { name: `${session.name} 작업 열기`, exact: true })).toBeVisible();
     assert.equal((await snapshot()).cliSeparation.status, 'connected');
     await page.getByRole('dialog').getByRole('button', { name: '닫기', exact: true }).first().click();
     await invoke({ type: 'session.stop', id: session.id });
@@ -174,12 +177,18 @@ try {
   assert.equal((await snapshot()).terminalIntegration.routing, 'native');
   await expect(separation().getByRole('status')).toContainText('자동으로 연결하지 않습니다');
   await expect(page.getByRole('button', { name: /^(터미널 연동 켜기|연동 다시 적용)$/ })).toHaveCount(0);
+  assert.match(readFileSync(join(root, '.zshrc'), 'utf8'), /SwapDesk/);
+  await expect(separation()).toContainText('셸 설정 파일에는 SwapDesk가 추가한 부분이 남아 있습니다.');
   await assertOwnedClipboard(app); await page.screenshot({ animations: 'disabled', path: join(output, 'detached-restart.png') });
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 700));
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   const topbar = await page.locator('.topbar').boundingBox();
   assert.ok(topbar && topbar.x >= 0 && topbar.x + topbar.width <= 980);
   await page.screenshot({ animations: 'disabled', path: join(output, 'detached-restart-980x700.png') });
+  await separation().getByRole('button', { name: '셸 연동만 제거', exact: true }).click();
+  await expect(separation().getByRole('status').filter({ hasText: '이제 앱을 삭제할 수 있습니다.' })).toBeInViewport();
+  // The integration created this file, and nothing else was added to it.
+  assert.equal(existsSync(join(root, '.zshrc')), false);
   const child = app.process(), exit = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
   await nativeSection().getByRole('button', { name: '기본 CLI로 돌리고 종료', exact: true }).click();
   let quitTimer;

@@ -3,6 +3,7 @@ import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { accountLabels } from '../shared/account-label';
 import type { AccountNotification, Command, Snapshot } from '../shared/types';
 import { Icon } from './icons';
+import { groupNotifications, type NotificationGroup } from './notification-groups';
 
 function preventRepeatedClick(event: React.MouseEvent) {
   if (event.detail > 1 && event.target instanceof Element && event.target.closest('button')) {
@@ -13,8 +14,10 @@ function preventRepeatedClick(event: React.MouseEvent) {
 
 type BulkAction = 'notifications.read' | 'notifications.dismiss';
 const titles = { access: '사용 한도 확인', auth: '로그인 확인', usage: '사용량 조회 확인', schedule: '자동 개시 확인' };
+const causes = { connection: '인터넷 연결 확인', cli: 'CLI 연결 확인' };
+const title = ({ cause, items: [item] }: NotificationGroup) => t(cause ? causes[cause] : titles[item.kind]);
 export const Notifications = memo(function Notifications({ state, busy, act, details }: {
-  state: Snapshot; busy: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>; details: (id: string) => void;
+  state: Snapshot; busy: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean | (() => boolean)) => Promise<unknown>; details: (id: string) => void;
 }) {
   useLocale();
   const panel = useRef<HTMLDivElement>(null), generation = useRef(0);
@@ -24,9 +27,11 @@ export const Notifications = memo(function Notifications({ state, busy, act, det
   const cursor = useRef<{ element: HTMLElement; row: HTMLElement | null; limit: number; checking?: boolean } | null>(null);
   const [open, setOpen] = useState(false), [error, setError] = useState('');
   const [visible, setVisible] = useState(24);
-  const all = state.notifications ?? [];
-  const count = all.reduce((total, item) => total + Number(!item.read && !item.dismissed), 0);
-  const items = useMemo(() => open ? all.filter(item => !item.dismissed) : [], [open, all]);
+  const { accounts, cli, notifications } = state;
+  const items = useMemo(() => notifications?.filter(item => !item.dismissed) ?? [], [notifications]);
+  const shown = useMemo(() => groupNotifications(items, { accounts, cli }), [items, accounts, cli]);
+  const count = shown.reduce((total, group) => total + Number(group.items.some(item => !item.read)), 0);
+  const groups = open ? shown : [];
   const labels = useMemo(() => open ? accountLabels(state.accounts) : null, [open, state.accounts]);
   const currentLabels = useRef(labels);
   useLayoutEffect(() => { currentLabels.current = labels; }, [labels]);
@@ -39,10 +44,10 @@ export const Notifications = memo(function Notifications({ state, busy, act, det
     if (!panel.current?.matches(':popover-open')) return;
     if (document.activeElement !== saved.element && document.activeElement !== document.body) return;
     // A readback can reorder the list before removing a focused alert.
-    const index = Math.min(Number(saved.row?.dataset.index ?? saved.limit), visible - 1, items.length - 1);
+    const index = Math.min(Number(saved.row?.dataset.index ?? saved.limit), visible - 1, groups.length - 1);
     const heading = list.current.children[index]?.querySelector('strong');
     (heading ?? close.current)?.focus({ preventScroll: !expanded });
-  }, [open, visible, items]);
+  }, [open, visible, shown]);
   const submit = async (command: Command, row?: Element | null) => {
     // An in-flight command disables the action buttons. Keep keyboard focus in the list.
     (row?.querySelector('strong') ?? close.current)?.focus();
@@ -50,9 +55,9 @@ export const Notifications = memo(function Notifications({ state, busy, act, det
     const check = command.type === 'notifications.read' && cursor.current;
     if (check) check.checking = true;
     const opened = generation.current;
-    const current = () => opened === generation.current && panel.current?.matches(':popover-open');
+    const current = () => opened === generation.current && !!panel.current?.matches(':popover-open');
     setError('');
-    try { await act(command, undefined, true); return current(); }
+    try { await act(command, undefined, current); return current(); }
     catch { if (current()) setError(t("알림 변경을 저장하지 못했습니다. 다시 시도하세요.")); return false; }
     finally { if (check) check.checking = false; }
   };
@@ -106,20 +111,24 @@ export const Notifications = memo(function Notifications({ state, busy, act, det
       <div ref={list} className="notification-list" onFocus={event => {
         cursor.current = { element: event.target, row: event.target.closest('article'), limit: visible };
       }} onBlur={event => { if (event.relatedTarget || event.target.isConnected) cursor.current = null; }}>
-        {items.length ? items.slice(0, visible).map((item, index) => {
-          const dismissLabel = t("{0} {1} 알림 삭제", [labels?.get(item.accountId) ?? t("계정"), t(titles[item.kind])]);
-          return <article data-index={index} className={`notification-item ${item.read ? '' : 'unread'}`} key={item.id}>
-          <div className="notification-item-heading"><strong tabIndex={-1}>{!item.read && <span className="timeline-dot" aria-hidden="true" style={{ display: 'inline-block', verticalAlign: 'middle', marginInlineEnd: 'var(--dos-space-3)' }}/>}{labels?.get(item.accountId) ?? t("계정")} · {t(titles[item.kind])}</strong><button className="icon-button" disabled={busy} aria-label={dismissLabel} title={dismissLabel} onClick={event => {
+        {groups.length ? groups.slice(0, visible).map((group, index) => {
+          const { key, items: [item] } = group, ids = group.items.map(item => item.id), read = group.items.every(item => item.read);
+          const names = group.items.map(item => labels?.get(item.accountId) ?? t("계정"));
+          const subject = ids.length > 1 ? t("계정 {0}개", [ids.length]) : names[0];
+          const dismissLabel = t("{0} {1} 알림 삭제", [subject, title(group)]);
+          return <article data-index={index} className={`notification-item ${read ? '' : 'unread'}`} key={key}>
+          <div className="notification-item-heading"><strong tabIndex={-1}>{!read && <span className="timeline-dot" aria-hidden="true" style={{ display: 'inline-block', verticalAlign: 'middle', marginInlineEnd: 'var(--dos-space-3)' }}/>}{subject} · {title(group)}</strong><button className="icon-button" disabled={busy} aria-label={dismissLabel} title={dismissLabel} onClick={event => {
             const row = event.currentTarget.closest('article');
-            void submit({ type: 'notifications.dismiss', ids: [item.id] }, row?.nextElementSibling ?? row?.previousElementSibling);
+            void submit({ type: 'notifications.dismiss', ids }, row?.nextElementSibling ?? row?.previousElementSibling);
           }}><Icon name="close"/></button></div>
           <p>{displayMessage(item.message)}</p>
-          <div className="notification-item-actions"><span>{item.read ? t("읽음") : t("읽지 않음")}</span><time dateTime={new Date(item.at).toISOString()}>{formatShortDateTime(item.at)}</time><button className="text-button" disabled={busy} aria-haspopup="dialog"
-            aria-label={[t("계정 확인"), labels?.get(item.accountId), t(titles[item.kind])].join(' · ')}
-            onClick={event => void checkAccount(item, event.currentTarget)}>{t("계정 확인")}</button></div>
+          {ids.length > 1 && <p>{names.join(' · ')}</p>}
+          <div className="notification-item-actions"><span>{read ? t("읽음") : t("읽지 않음")}</span><time dateTime={new Date(item.at).toISOString()}>{formatShortDateTime(item.at)}</time>{ids.length === 1 && <button className="text-button" disabled={busy} aria-haspopup="dialog"
+            aria-label={[t("계정 확인"), names[0], title(group)].join(' · ')}
+            onClick={event => void checkAccount(item, event.currentTarget)}>{t("계정 확인")}</button>}</div>
         </article>;
         }) : <p className="notification-empty">{t("알림이 없습니다.")}</p>}
-        {visible < items.length && <button className="button small" style={{ marginTop: 'var(--dos-space-4)' }} onClick={() => setVisible(n => n + 24)}>{t("더 보기 ({0}/{1})", [visible, items.length])}</button>}
+        {visible < groups.length && <button className="button small" style={{ marginTop: 'var(--dos-space-4)' }} onClick={() => setVisible(n => n + 24)}>{t("더 보기 ({0}/{1})", [visible, groups.length])}</button>}
       </div>
     </div>
   </div>;

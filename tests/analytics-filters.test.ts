@@ -20,7 +20,9 @@ test('usage dates follow local day boundaries even when midnight or a whole date
       process.env.TZ = zone;
       const range = usageRange('custom', date, date);
       assert.deepEqual(analyticsQuerySchema.parse(range), { from: Date.parse(start), to: Date.parse(end), calendarZone: zone });
-      assert.equal(usageRange('today', '', '', new Date(range.to - 1)).from, range.from);
+      const today = usageRange('today', '', '', new Date(range.to - 1));
+      assert.equal(today.from, range.from);
+      assert.deepEqual(analyticsQuerySchema.parse(today), { from: range.from, to: range.to, rolling: true, calendarZone: zone });
       assert.equal(usageRange('today', '', '', new Date(range.to)).from, range.to);
     }
     process.env.TZ = 'Pacific/Apia';

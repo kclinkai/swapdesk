@@ -3,6 +3,7 @@ import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promi
 import { randomUUID, createHash } from 'node:crypto';
 import { statSync, realpathSync } from 'node:fs';
 import { join, isAbsolute, dirname } from 'node:path';
+import { noticeAccountName } from '../shared/account-label';
 import type { Account, AppEvent, AppState, Command, ManagedSession, SwitchPreview, SwitchOperation, SwitchEntry, SessionResumeDescriptor, TerminalStream } from '../shared/types';
 import type { Store, SwitchStart } from './store';
 import { StatePublicationError } from './state-file';
@@ -10,28 +11,32 @@ import { switchEntryResolved, switchEntryRunning, switchReferences, switchStatus
 import type { Providers } from './providers';
 import { accountEnv, safeError } from './runtime';
 import { presentation } from './cli-presentation';
-import { assertSubscription } from './domain';
+import { assertSubscription, organizationChanged } from './domain';
 import { newCodexBinding, validBinding, recoveryHint } from './codex-binding';
-import { SessionActivity } from './session-activity';
+import { continuedClaudeConversation, firstRequest, SessionActivity } from './session-activity';
+import { awaitsWorkName, publicWorkName, requestName } from './work-name';
 import { TerminalControl, terminalBufferLimit } from '../shared/terminal-control';
 import { TerminalBuffers } from './terminal-buffers';
 import { ConversationExecutionChanged, ConversationJobs, type NativeRunner } from './conversation-jobs';
 import type { ConversationJob, ConversationResult } from './conversation-job-records';
 import { terminalSize, type TerminalSize } from '../shared/terminal-size';
 import { ClaudeSettingsOverlays } from './claude-settings';
+import { backgroundClaudeJob, movedClaudeConversation, startedClaudeConversation } from './claude-process';
 import { CliSettings } from './cli-settings';
 import { WorkHistory } from './work-history';
+import { LimitSamples, readLimitSample, type LimitSample } from './limit-samples';
 import { ledgerBusy } from './usage-ledger';
 import type { SharedWorkspace } from './shared-workspace';
 import { assertResumeFiles, directoryIdentity } from './file-publication';
 import { volumeAddon } from './native-volume';
-import { OperationError } from './operation-error';
+import { OperationError, failureDetail } from './operation-error';
+import { projectUnavailable } from '../shared/operation-error';
 import { canonicalEdit, discardWidths, nextLine, rememberLine, type CanonicalEdit, type TerminalLine } from './terminal-line';
 
 type Execution = {
   sessionIndex: number; inputHeld?: boolean; awaitingEcho?: boolean; stopRevision?: number; control: TerminalControl; terminal: pty.IPty;
-  exited: boolean; finished: Promise<void>; stop?: Promise<void>; history?: { id: string; nativeId: string | null };
-  line?: TerminalLine; inputWait?: AbortController;
+  exited: boolean; finished: Promise<void>; stop?: Promise<void>; switchStop?: boolean; history?: { id: string; nativeId: string | null; settingsRevision: number; movedAt?: number };
+  job?: string; line?: TerminalLine; inputWait?: AbortController; limits?: { file: string; login: Pick<Account, 'identity' | 'organization'>; at?: number };
 };
 
 const finishingExit = 'CLI가 종료되었습니다. 세션 종료 처리가 끝날 때까지 잠시 기다려 주세요.';
@@ -63,7 +68,7 @@ function cancelInput(execution?: Execution) {
 
 type Discovery = 'automatic' | 'direct' | 'final';
 
-const projectUnavailable = '기존 프로젝트 폴더를 확인할 수 없습니다. 원래 경로에 프로젝트 폴더를 복원한 뒤 다시 시도하세요.';
+const activityUnreadable = '대화 파일이 바뀌었거나 읽을 수 없어 작업 상태를 확인하지 못했습니다. 터미널에서 작업을 확인하세요. 종료한 뒤 재접속하면 다시 확인합니다.';
 type SessionProject = { cwd: string; dev: bigint; ino: bigint };
 type PreparedSessionProject = SessionProject & { settingsRevision?: number | string };
 const sameProject = (a: SessionProject, b: SessionProject) => a.cwd === b.cwd && a.dev === b.dev && a.ino === b.ino;
@@ -85,12 +90,15 @@ export function sessionProjectDirectory(cwd: string, saved = false, expected?: S
       // A rename can put another ordinary directory at the same path during CLI preparation.
       if (!expected || sameProject(project, expected)) return project;
     }
-  } catch { /* Missing or inaccessible directory. */ }
+  } catch (error) {
+    if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
+      throw new Error(`프로젝트 폴더를 읽을 수 없습니다. 폴더 권한과 디스크 연결을 확인한 뒤 다시 시도하세요. (${safeError(error)})`, { cause: error });
+  }
   throw new Error(saved || expected ? projectUnavailable : '존재하는 프로젝트 폴더를 선택하세요.');
 }
 
 function assertLoginProfile(account: Account) {
-  if (!account.owned) throw new Error('기본 계정의 로그인은 원래 CLI에서 갱신한 뒤 계정을 새로고침하세요.');
+  if (!account.owned) throw new Error('기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.');
 }
 
 function initialDimensions(dimensions?: { cols: number; rows: number }): TerminalSize | undefined {
@@ -106,6 +114,7 @@ export class Sessions {
   buffers = new TerminalBuffers();
   readonly jobs: ConversationJobs;
   private discoveries = new Map<string, Promise<void>>();
+  private finalDiscovery = Promise.resolve();
   private starting = new Map<string, { cancelled: boolean; finished: Promise<void> }>();
   private executions = new Map<string, Execution>();
   // The session object survives a stopped PTY and its switch recovery, but not an app restart.
@@ -114,6 +123,8 @@ export class Sessions {
   private closingDeadline = Infinity;
   private drained?: Promise<void>;
   private closingFailures: Error[] = [];
+  // An ended CLI can leave modes on that the open terminal view keeps, so the next one starts by undoing them.
+  private leftModes = new Map<string, string>();
   private generations = new Map<string, number>();
   private restarting = new Set<string>();
   private runningSave?: { id: string; done: Promise<void>; cancel: AbortController };
@@ -131,9 +142,13 @@ export class Sessions {
   private windowVisible = true;
   private activities = new Map<string, SessionActivity>();
   private dimensions = new Map<string, TerminalSize>();
+  private redrawing = new Set<pty.IPty>();
   private readonly workHistory: WorkHistory;
-  workHistoryError?: string;
-  constructor(readonly store: Store, readonly providers: Providers, readonly emit: (event: AppEvent) => void, readonly changed: () => void, readonly afterLogin: (session: ManagedSession) => void, readonly launcherEntry = join(process.cwd(), 'dist-electron/launcher.cjs'), private readonly spawnTerminal: typeof pty.spawn = pty.spawn, nativeRunner?: NativeRunner, readonly workspace?: SharedWorkspace, private readonly appearanceMode?: () => 'dark' | 'light' | 'system' | undefined) { this.jobs = new ConversationJobs(launcherEntry, nativeRunner); this.workHistory = new WorkHistory(store.directory); }
+  private readonly limitSamples: LimitSamples;
+  // Keyed by the step of one execution. Another execution's success never hides a lost record.
+  private historyFailures = new Map<string, string>();
+  get workHistoryError() { return [...this.historyFailures.values()].at(-1); }
+  constructor(readonly store: Store, readonly providers: Providers, readonly emit: (event: AppEvent) => void, readonly changed: () => void, readonly afterLogin: (session: ManagedSession) => void, readonly launcherEntry = join(process.cwd(), 'dist-electron/launcher.cjs'), private readonly spawnTerminal: typeof pty.spawn = pty.spawn, nativeRunner?: NativeRunner, readonly workspace?: SharedWorkspace, private readonly appearanceMode?: () => 'dark' | 'light' | 'system' | undefined, private readonly limitsChanged?: (account: Account, sample: LimitSample) => boolean) { this.limitSamples = new LimitSamples(store.directory); this.jobs = new ConversationJobs(launcherEntry, nativeRunner); this.workHistory = new WorkHistory(store.directory); }
   beginClosing(deadline = performance.now() + 10000) {
     const started = !this.closing;
     this.closing = true; this.closingDeadline = Math.min(this.closingDeadline, deadline);
@@ -172,6 +187,8 @@ export class Sessions {
     || this.switching.has(id)
     || this.watched?.has(id) === true;
   private inBackground(id: string) { return this.watched?.get(id) === 'background'; }
+  /** The app window is showing this terminal, whether or not the window is in front. */
+  shown(id: string) { return this.watched?.get(id) === 'active'; }
   setWindowVisible(visible: boolean) {
     if (this.windowVisible === visible) return;
     this.windowVisible = visible;
@@ -326,7 +343,10 @@ export class Sessions {
       needIdentity = true;
     }
     let resumeResult: ConversationResult | undefined;
-    if (resume && session.kind === 'work') {
+    // Claude refuses to resume a conversation that its background process still runs.
+    const job = resume && session.kind === 'work' && account.provider === 'claude' && session.nativeId ? await backgroundClaudeJob(account.directory, session.nativeId) : undefined;
+    assertCurrent();
+    if (resume && session.kind === 'work' && !job) {
       const stampBeforeResume = options.identityVerified ? this.providers.credentialStamp(account) : null;
       resumeResult = await this.conversation('resume', session, account);
       assertCurrent(); this.applyConversation(session, resumeResult);
@@ -349,16 +369,20 @@ export class Sessions {
       : undefined;
     let args: string[];
     if (session.kind === 'login') args = account.provider === 'claude' ? ['auth', 'login', '--claudeai'] : ['login'];
-    else if (account.provider === 'claude') args = resume ? ['--resume', session.transcript!] : ['--session-id', session.nativeId!];
-    else args = [...(resume && session.nativeId ? ['resume', session.nativeId] : []), '--no-daemon', '--no-alt-screen', '-C', session.cwd, '-c', 'tui.terminal_title=["status"]'];
+    else if (account.provider === 'claude') args = job ? ['attach', job] : resume ? ['--resume', session.transcript!] : ['--session-id', session.nativeId!];
+    else args = [...(resume && session.nativeId ? ['resume', session.nativeId] : []), '--no-daemon', '--no-alt-screen', '-C', session.cwd, '-c', 'tui.terminal_title=["status","thread-id"]',
+      // Only these launch options report a question. The title keeps saying Working.
+      '-c', 'tui.notifications=["approval-requested","plan-mode-prompt"]', '-c', 'tui.notification_method="osc9"', '-c', 'tui.notification_condition="always"'];
     if (needIdentity) { await this.providers.assertExecutionIdentity(account); assertCurrent(); this.registered(account); }
     session.startedAt = Date.now(); session.state = 'starting'; delete session.error;
     if (session.kind === 'login') { session.loginState = 'waiting'; this.buffers.delete(session.id); }
     const overlays = account.provider === 'claude' && session.kind === 'work' ? new ClaudeSettingsOverlays(this.store.directory, true) : undefined;
+    const limitsFile = overlays && this.limitSamples.file();
     let display: ReturnType<typeof presentation>;
-    try { display = presentation(account, this.store.state.settings, args, session.kind === 'work', process.execPath, dirname(this.launcherEntry), overlays); }
+    try { display = presentation(account, this.store.state.settings, args, session.kind === 'work', process.execPath, dirname(this.launcherEntry), overlays, limitsFile); }
     catch (error) { overlays?.abort(); throw error; }
-    const banner = (this.buffers.has(session.id) ? '\x1b[?2004l' : '') + (display.banner ?? '');
+    const banner = (this.leftModes.get(session.id) ?? '') + (display.banner ?? '');
+    this.leftModes.delete(session.id);
     const generation = (this.generations.get(session.id) ?? 0) + 1; this.generations.set(session.id, generation);
     if (banner) this.output(session.id, generation, banner);
     const env = accountEnv(account, binary, this.providers.home);
@@ -366,6 +390,9 @@ export class Sessions {
     if (theme === 'light') env.COLORFGBG = '0;15';
     else if (theme === 'dark') env.COLORFGBG = '15;0';
     if (session.kind === 'work') this.workspace?.environment(account, env);
+    // The transcript keeps its first owner, so Claude would ask on every resume with Exit preselected.
+    // The user already accepted sharing it with this account in the switch preview.
+    if (resume && session.switched && account.provider === 'claude') env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG = '1';
     if (session.kind === 'work' && account.provider === 'codex') {
       if (!validBinding(session.codexBinding)) throw new Error(`실행 식별자를 확인하지 못했습니다. ${recoveryHint}`);
       env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE = session.codexBinding.originator;
@@ -375,6 +402,7 @@ export class Sessions {
     const initial = initialDimensions(options.dimensions);
     if (initial) this.dimensions.set(session.id, initial);
     const size = initial ?? this.dimensions.get(session.id) ?? { cols: 120, rows: 32 };
+    if (activity) activity.columns = size.cols;
     let terminal: pty.IPty;
     try {
       overlays?.beforeSpawn(); assertCurrent();
@@ -392,12 +420,14 @@ export class Sessions {
     if (activity) this.activities.set(session.id, activity);
     let workExecutionId: string | undefined;
     if (settingsRevision !== undefined) {
-      try { workExecutionId = this.workHistory.start(session, account, settingsRevision); this.workHistoryError=undefined; }
-      catch { this.workHistoryError='작업의 실행 이력을 저장하지 못했습니다. 사용량 화면에서 저장 위치를 확인하세요.'; }
+      try { workExecutionId = this.workHistory.start(session, account, settingsRevision); }
+      catch (error) { this.historyFailed(`start:${session.id}:${generation}`, session, '작업의 실행 이력을 저장하지 못했습니다. 사용량 화면에서 저장 위치를 확인하세요.', error); }
     }
     let finish!: (error?: Error) => void;
     const execution: Execution = { sessionIndex: this.store.state.sessions.indexOf(session), control: activity?.terminal ?? new TerminalControl(), terminal, exited: false, finished: new Promise<void>((resolve, reject) => { finish = error => error ? reject(error) : resolve(); }) };
-    if (workExecutionId) execution.history = { id: workExecutionId, nativeId: session.nativeId };
+    if (job) execution.job = job;
+    if (workExecutionId) execution.history = { id: workExecutionId, nativeId: session.nativeId, settingsRevision: settingsRevision! };
+    if (limitsFile) execution.limits = { file: limitsFile, login: { identity: account.identity, organization: account.organization } };
     void execution.finished.catch(() => {});
     this.executions.set(session.id, execution);
     const current = () => this.sessionById(session.id) === session && this.store.state.accounts.includes(account)
@@ -418,20 +448,25 @@ export class Sessions {
       if (data) onOutput?.();
       this.output(session.id, generation, data);
       if (this.closing) return;
+      const waiting = activity?.waiting;
       const requested = activity ? activity.output(data) : execution.control.output(data);
       // An echo observer can read the buffer or answer a query synchronously.
       if (execution.awaitingEcho || (requested && (!this.windowVisible || this.inBackground(session.id)))) {
         execution.awaitingEcho = false; this.flushOutput(session.id);
       }
       if (activity?.working && session.state !== 'busy') { session.state = 'busy'; this.changed(); }
-      else if (session.state === 'starting' && (session.kind === 'login' || account.provider === 'claude' || activity?.safe)) { session.state = 'idle'; this.changed(); }
+      else if (activity?.waiting !== waiting) this.changed();
+      else if (session.state === 'starting' && (session.kind === 'login' || activity?.ready)) { session.state = 'idle'; this.changed(); }
     });
     terminal.onExit(({ exitCode, signal }) => {
       if (execution.exited) return;
       execution.exited = true;
       const endedAt = Math.max(session.startedAt, Date.now());
       cancelInput(execution);
-      if (this.executions.get(session.id) === execution) this.flushOutput(session.id);
+      if (this.executions.get(session.id) === execution) {
+        this.flushOutput(session.id);
+        this.leftModes.set(session.id, execution.control.modeReset);
+      }
       onEarlyExit?.();
       // A CLI can survive SIGTERM. Only a receipt for input submitted after
       // that request proves the user continued work on the same execution.
@@ -439,11 +474,13 @@ export class Sessions {
       const stopping = this.closing || this.stopping.has(session.id), revision = execution.stopRevision;
       let cancelled = stopping || (revision !== undefined && !activity?.acknowledgedAfter(revision));
       const pending = !successful && !stopping && cancelled && revision !== undefined ? activity?.pendingAtExit(revision) : undefined;
+      let ended: string | undefined;
       const recordEnd = () => {
-        if (workExecutionId) try { this.workHistory.end(workExecutionId, successful || cancelled ? 'stopped' : 'interrupted', endedAt); } catch (error) {
+        ended = execution.history?.id;
+        if (ended) try { this.workHistory.end(ended, successful || cancelled ? 'stopped' : 'interrupted', endedAt); } catch (error) {
           // WorkHistory rethrows a SQLite lock only after saving the cutoff.
           // Reports already track that file as pending until collection succeeds.
-          if (!ledgerBusy(error)) this.workHistoryError='작업 종료 이력을 저장하지 못했습니다. 사용량 귀속이 불완전할 수 있습니다.';
+          if (!ledgerBusy(error)) this.historyFailed(`end:${ended}`, session, '작업 종료 이력을 저장하지 못했습니다. 사용량 귀속이 불완전할 수 있습니다.', error);
         }
       };
       recordEnd();
@@ -455,6 +492,8 @@ export class Sessions {
           if (this.closing) await this.finalDiscover(session, account);
           else await this.discover(session, account);
           if (!current()) return;
+          // The process can exit while it is being followed to another conversation.
+          if (execution.history?.id !== ended) recordEnd();
           // The last turn can be recorded between polls. Only read the file
           // observed at exit, once prior discovery has finished using the parser.
           if (pending && activity && !this.closing && this.store.writable && session.transcript &&
@@ -465,13 +504,15 @@ export class Sessions {
             if (!current()) return;
             if (eligible() && activity.acknowledgedAfter(pending.revision)) { cancelled = false; recordEnd(); }
           }
+          if (session.error === activityUnreadable) delete session.error;
           session.state = this.closing || cancelled || successful ? 'stopped' : 'error';
           if (session.state === 'error' && !session.error) session.error = `CLI가 종료되었습니다 (${signal ? 'SIG ' + signal : exitCode}). 터미널의 안내를 확인하세요.`;
           if (session.kind === 'login') {
-            session.loginState = this.closing || cancelled ? 'cancelled' : successful && this.store.writable ? 'checking' : 'error';
+            session.loginState = this.closing && revision === undefined ? 'waiting' : cancelled ? 'cancelled' : successful && this.store.writable ? 'checking' : 'error';
             if (session.loginState === 'cancelled') delete session.error;
           }
-          if (this.store.writable) {
+          // A switch still waiting for this exit saves the stopped row with its next phase.
+          if (this.store.writable && (this.closing || !execution.switchStop)) {
             if (session.loginState === 'checking') this.publishEffect(() => this.store.save());
             else this.store.save();
           }
@@ -481,7 +522,7 @@ export class Sessions {
           failure = new Error(safeError(error));
           if (current()) {
             session.state = this.closing ? 'stopped' : 'error'; session.error = failure.message;
-            if (session.kind === 'login') session.loginState = this.closing || cancelled ? 'cancelled' : 'error';
+            if (session.kind === 'login') session.loginState = this.closing && revision === undefined ? 'waiting' : cancelled ? 'cancelled' : 'error';
             try { if (this.store.writable) this.store.save(); } catch (saveError) { failure = new Error(safeError(saveError)); }
             this.changed();
           }
@@ -525,6 +566,10 @@ export class Sessions {
       }
     }
   }
+  /** Work that has stopped for the user's approval or answer. */
+  waitingSessions() { return [...this.activities].flatMap(([id, activity]) => activity.waiting && this.terminals.has(id) ? id : []); }
+  /** Why the last request of this work ended without an answer. */
+  unfinishedRequest(id: string) { return this.activities.get(id)?.unfinished; }
   switchingRows() { return this.switching.size ? this.snapshotSessions() : undefined; }
   snapshotSessions() {
     const sessions = this.store.state.sessions;
@@ -552,6 +597,27 @@ export class Sessions {
     const generation = this.connectedTerminal(id) ? this.generations.get(id) : undefined;
     const data = this.buffers.get(id) ?? '';
     return { data, sequence: this.sequences.get(id) ?? 0, ...(generation !== undefined && { generation, ...this.executions.get(id)?.control.snapshot(data) }) };
+  }
+  /** What a terminal needs to draw this session from the start. */
+  replay(id: string) {
+    const snapshot = this.buffer(id);
+    // A full-screen CLI only sends what changed. Once its first drawing is no longer retained, it has to draw the screen again.
+    if (snapshot.modes?.includes('\x1b[?1049h')) this.redraw(id);
+    return snapshot;
+  }
+  private redraw(id: string) {
+    const terminal = this.connectedTerminal(id);
+    if (!terminal || this.redrawing.has(terminal)) return;
+    const size = this.dimensions.get(id) ?? { cols: terminal.cols, rows: terminal.rows };
+    this.redrawing.add(terminal);
+    terminal.resize(size.cols, size.rows - 1);
+    // The CLI ignores a size that is back before it looks.
+    setTimeout(() => {
+      this.redrawing.delete(terminal);
+      if (this.connectedTerminal(id) !== terminal) return;
+      const { cols, rows } = this.dimensions.get(id) ?? size;
+      terminal.resize(cols, rows);
+    }, 50);
   }
   input(id: string, data: string, generation?: number, plainMultiline = false) {
     this.assertOpen();
@@ -582,15 +648,17 @@ export class Sessions {
   private sendInput(session: ManagedSession, execution: Execution, data: string, plan?: InputPlan) {
     const { id } = session;
     if ((data.includes('\r') || data.includes('\n')) && session.kind === 'work') {
-      if (!session.hasInput) this.updateSession(session, { ...session, hasInput: true });
-      else this.changed();
+      const usedAt = Date.now();
+      if (!session.hasInput) this.updateSession(session, { ...session, hasInput: true, usedAt });
+      else { session.usedAt = usedAt; this.changed(); }
     }
-    const activity = this.activities.get(id);
+    const activity = this.activities.get(id), waiting = activity?.waiting;
     // Take the transcript boundary before submitting. A single canonical
     // edit cannot submit and must not clear a draft if the write fails.
     if (!activity) execution.control.consume(data);
     else if (!plan?.edit) activity.input(data);
     if (activity?.working && session.state !== 'busy') { session.state = 'busy'; this.changed(); }
+    else if (activity?.waiting !== waiting) this.changed();
     execution.awaitingEcho = true;
     execution.terminal.write(data);
     if (plan?.edit) activity?.input(data, plan.edit);
@@ -611,6 +679,7 @@ export class Sessions {
     this.assertOpen();
     this.assertTerminalSession(id); const size = terminalSize(cols, rows); this.dimensions.set(id, size);
     this.connectedTerminal(id)?.resize(size.cols, size.rows);
+    const activity = this.activities.get(id); if (activity) activity.columns = size.cols;
   }
   private sessionById(id: string) {
     const execution = this.executions.get(id), sessions = this.store.state.sessions;
@@ -645,6 +714,7 @@ export class Sessions {
     if (execution) {
       if (execution.stop) return execution.stop;
       this.stopping.add(id);
+      execution.switchStop = switching;
       cancelInput(execution);
       execution.stop = new Promise<void>((resolve, reject) => {
         const interactiveClaude = session.kind === 'work' && session.provider === 'claude' && execution.control.bracketedPasteEnabled;
@@ -662,7 +732,7 @@ export class Sessions {
           else timeout();
         }, 5000);
         execution.finished.then(() => { clearTimeout(timer); resolve(); }, error => { clearTimeout(timer); reject(error); });
-      }).finally(() => { this.stopping.delete(id); delete execution.stop; });
+      }).finally(() => { this.stopping.delete(id); delete execution.stop; delete execution.switchStop; });
       return execution.stop;
     }
     // A stop confirmation can arrive after the CLI has already failed.
@@ -676,18 +746,42 @@ export class Sessions {
   assertRestartable(id: string) {
     this.assertOpen();
     const session = this.get(id); if (session.archivedAt) throw new Error('보관된 작업을 복원한 뒤 다시 접속하세요.');
-    if (switchReferences(this.store.state.switchOperations).pending.has(id)) throw new Error('이 작업의 전환 복구 화면에서 연결을 확인하세요.');
+    if (switchReferences(this.store.state.switchOperations).pending.has(id)) throw new Error('계정 전환이 끝나지 않았습니다. 작업 전환 기록에서 이어갈 계정을 고르세요.');
     if (this.terminals.has(id) || this.starting.has(id) || this.stopping.has(id) || this.restarting.has(id) || this.switching.has(id) || this.switchingProviders.has(session.provider)) throw new Error('이미 실행 중이거나 전환 중인 세션입니다.');
     if (session.kind === 'login' && this.store.state.sessions.some(s => s.kind === 'login' && s.provider === session.provider && (this.terminals.has(s.id) || s.loginState === 'checking'))) throw new Error('진행 중인 로그인을 먼저 완료하거나 종료해 주세요.');
     return session;
   }
-  async restart(id: string, prepared?: PreparedSessionProject | boolean, dimensions?: { cols: number; rows: number }, settingsRevision?: number | string) {
+  /** The saved folder of ended work, or the one chosen to replace it. The work keeps saying when it is gone. */
+  projectFolder(session: ManagedSession, chosen?: string, expected?: SessionProject) {
+    return this.reportMissingProject(session, () => chosen === undefined
+      ? sessionProjectDirectory(session.cwd, session.kind === 'work', expected) : sessionProjectDirectory(chosen, false, expected));
+  }
+  /** Another account can continue ended work whose own account cannot start, so the folder also changes without a restart. */
+  relocate(id: string, cwd: string) {
+    const session = this.assertRestartable(id);
+    if (session.kind !== 'work') throw new OperationError('invalid', '작업 세션만 프로젝트 폴더를 바꿀 수 있습니다.');
+    const project = this.projectFolder(session, cwd);
+    this.updateSession(session, { ...session, cwd: project.cwd, error: undefined });
+    this.projects.set(session, project);
+  }
+  private reportMissingProject<T>(session: ManagedSession, read: () => T): T {
+    try { return read(); }
+    catch (error) {
+      if (safeError(error) === projectUnavailable && !this.terminals.has(session.id) && session.error !== projectUnavailable && this.store.writable) {
+        try { this.updateSession(session, { ...session, error: projectUnavailable }); }
+        catch { /* The missing folder is reported either way. */ }
+      }
+      throw error;
+    }
+  }
+  async restart(id: string, prepared?: PreparedSessionProject | boolean, dimensions?: { cols: number; rows: number }, settingsRevision?: number | string, moved = false) {
     const session = this.assertRestartable(id);
     const account = this.store.state.accounts.find(a => a.id === session.accountId);
     if (!account) throw new Error('계정을 찾을 수 없습니다.');
     const preparedProject = prepared && typeof prepared === 'object' ? prepared : undefined;
     const isPrepared = Boolean(prepared);
-    const project = session.kind === 'work' ? this.workProject(session, preparedProject) : sessionProjectDirectory(session.cwd);
+    const relocated = moved && session.kind === 'work' ? preparedProject : undefined;
+    const project = relocated ?? (session.kind === 'work' ? this.reportMissingProject(session, () => this.workProject(session, preparedProject)) : sessionProjectDirectory(session.cwd));
     if (session.kind === 'login') assertLoginProfile(account);
     if (session.kind === 'work') assertSubscription(account);
     this.restarting.add(id);
@@ -705,7 +799,14 @@ export class Sessions {
         await this.workspace.prepare(account);
       }
       if (session.kind === 'work' && account.provider === 'codex') await this.requireCodex(session, account);
+      // After /background the CLI ends before the first row of the copied conversation is written.
+      else if (session.kind === 'work') await this.followConversation(session, account, () => this.sessionById(id) === session && session.accountId === account.id, 'direct');
       this.assertOpen();
+      if (relocated) {
+        // Both CLIs append to the saved conversation file from any folder, so only this work's folder changes.
+        this.updateSession(session, { ...session, cwd: relocated.cwd });
+        this.projects.set(session, relocated);
+      }
       await this.spawn(session, account, true, {
         workspacePrepared: true,
         settingsPrepared: isPrepared,
@@ -759,8 +860,10 @@ export class Sessions {
     try { result = await this.conversation('discover', session, account, undefined, true, () => { if (!current()) throw new Error('세션 실행이 변경되었습니다.'); }, mode); }
     catch (error) { if (!current()) return; throw error; }
     if (!current()) return;
-    const previous = session.transcript;
+    const previous = session.transcript, activity = this.activities.get(session.id);
     this.applyConversation(session, result);
+    // Requests sent before this conversation was opened belong to an earlier one.
+    if (!previous && session.transcript && activity?.thread) activity.follow(session.transcript, activity.threadAt);
     if (mode === 'direct' && this.restarting.has(session.id) && previous !== session.transcript) {
       // A relocated transcript has just been committed. Let timers run before
       // the resume job publishes its own durable record.
@@ -768,22 +871,108 @@ export class Sessions {
       this.assertOpen();
       if (!current() || session.transcript !== result.transcript || session.nativeId !== result.nativeId) throw new Error('세션 실행이 변경되었습니다.');
     }
+    this.recordConversation(session, account);
+    await this.nameWork(session, account, current);
+    await this.readActivity(session, account, current);
+    if (await this.followConversation(session, account, current, mode)) await this.readActivity(session, account, current);
+    if (current()) this.readLimits(session, account);
+  }
+  private async workName(session: Pick<ManagedSession, 'provider' | 'transcript'>, account: Account) {
+    try {
+      const request = await firstRequest(session.provider, (this.workspace?.access(account) ?? account).directory, session.transcript!);
+      if (request === undefined) return;
+      const name = request && requestName(request);
+      return name ? { name, autoName: true } : { autoName: false };
+    } catch { /* The file can be gone or unreadable. Reading the work itself reports that, so only its default name stays. */ }
+  }
+  private async nameWork(session: ManagedSession, account: Account, current: () => boolean) {
+    if (!session.transcript || !awaitsWorkName(session)) return;
+    const named = await this.workName(session, account);
+    if (named && current() && awaitsWorkName(session)) this.updateSession(session, { ...session, ...named });
+  }
+  /** Names work from before names were taken from its first request, or work whose request was saved after the last check. */
+  async nameSavedWork() {
+    const accounts = new Map(this.store.state.accounts.map(account => [account.id, account])), names = new Map<string, { name?: string; autoName: boolean }>();
+    for (const session of this.store.unnamedWork()) {
+      if (this.closing) return;
+      const account = accounts.get(session.accountId), named = account && await this.workName(session, account);
+      if (named) names.set(session.id, named);
+    }
+    if (!names.size || this.closing || !this.store.writable) return;
+    this.store.commitWorkNames(names);
+    this.changed();
+  }
+  private readLimits(session: ManagedSession, account: Account) {
+    const limits = this.executions.get(session.id)?.limits;
+    // After another login in the same folder, this process can still use the earlier one.
+    if (!limits || limits.login.identity !== account.identity || organizationChanged(limits.login, account)) return;
+    const sample = readLimitSample(limits.file, limits.at);
+    if (sample && this.limitsChanged?.(account, sample)) limits.at = sample.at;
+  }
+  private recordConversation(session: ManagedSession, account: Account) {
     const history = this.executions.get(session.id)?.history;
-    if (history && session.nativeId && history.nativeId !== session.nativeId) {
-      try {
-        this.workHistory.bind(history.id, session.nativeId);
-        history.nativeId = session.nativeId;
-      } catch { this.workHistoryError = '대화와 실행 이력을 연결하지 못했습니다. 사용량 귀속이 불완전할 수 있습니다.'; }
+    if (!history || !session.nativeId || history.nativeId === session.nativeId) return;
+    const step = `bind:${history.id}`;
+    try {
+      if (history.movedAt === undefined) this.workHistory.bind(history.id, session.nativeId);
+      else {
+        // The previous conversation keeps its own time range, so its usage stays with this work and account.
+        // WorkHistory rethrows a SQLite lock only after saving the cutoff. After the exit the start is queued behind it.
+        try { this.workHistory.end(history.id, 'stopped', history.movedAt); }
+        catch (error) { if (!ledgerBusy(error) || this.terminals.has(session.id)) throw error; }
+        history.id = this.workHistory.start({ ...session, startedAt: history.movedAt }, account, history.settingsRevision);
+        delete history.movedAt;
+      }
+      history.nativeId = session.nativeId;
+      this.historyFailures.delete(step);
+    } catch (error) {
+      // The next check of a running session tries a locked ledger again.
+      if (ledgerBusy(error) && this.terminals.has(session.id)) return;
+      this.historyFailed(step, session, '대화와 실행 이력을 연결하지 못했습니다. 사용량 귀속이 불완전할 수 있습니다.', error);
     }
-    if (session.transcript && this.terminals.has(session.id) && (account.provider !== 'codex' || session.codexBinding?.status === 'verified')) {
-      const activity = this.activities.get(session.id);
-      if (!activity) return;
-      const work = this.workspace?.access(account) ?? account;
-      await activity.read(work.directory, session.transcript, () => current() && this.activities.get(session.id) === activity && this.terminals.has(session.id));
-      if (!current() || !this.terminals.has(session.id)) return;
-      const state = activity.working ? 'busy' : activity.idle ? 'idle' : session.state;
-      if (state !== session.state) this.updateSession(session, { ...session, state });
-    }
+  }
+  private async readActivity(session: ManagedSession, account: Account, current: () => boolean) {
+    if (!session.transcript || !this.terminals.has(session.id) || account.provider === 'codex' && session.codexBinding?.status !== 'verified') return;
+    const activity = this.activities.get(session.id);
+    if (!activity) return;
+    const work = this.workspace?.access(account) ?? account;
+    const waiting = activity.waiting;
+    await activity.read(work.directory, session.transcript, () => current() && this.activities.get(session.id) === activity && this.terminals.has(session.id));
+    if (!current() || !this.terminals.has(session.id)) return;
+    const candidate = { ...session, state: activity.working ? 'busy' as const : activity.idle ? 'idle' as const : session.state };
+    if (activity.unreadable) candidate.error ??= activityUnreadable;
+    else if (candidate.error === activityUnreadable) delete candidate.error;
+    if (candidate.state !== session.state || candidate.error !== session.error) this.updateSession(session, candidate);
+    else if (activity.waiting !== waiting) this.changed();
+  }
+  // The previous transcript has been read to its end before this process is followed to another one.
+  private async followConversation(session: ManagedSession, account: Account, current: () => boolean, mode: Discovery) {
+    const terminal = this.terminals.get(session.id), activity = this.activities.get(session.id), execution = this.executions.get(session.id), history = execution?.history;
+    if (!session.nativeId) return false;
+    let moved: { nativeId: string; at: number; copied?: boolean } | undefined;
+    if (account.provider === 'codex') moved = terminal && activity?.movedThread(session.nativeId);
+    else if (terminal) moved = await movedClaudeConversation(account.directory, terminal.pid, session.startedAt, execution?.job);
+    else if (session.transcript) moved = await continuedClaudeConversation((this.workspace?.access(account) ?? account).directory, session.transcript, session.startedAt)
+      .catch(() => undefined /* The file can be gone. Resuming or transferring it reports that. */);
+    else moved = await startedClaudeConversation(account.directory, session.nativeId);
+    if (!moved || moved.nativeId === session.nativeId || !current()) return false;
+    let result: ConversationResult;
+    try { result = await this.conversation('discover', session, account, undefined, true, () => { if (!current()) throw new Error('세션 실행이 변경되었습니다.'); }, mode, moved.nativeId); }
+    catch (error) { if (!current()) return false; throw error; }
+    // An ended first request to /background names the conversation before its file exists.
+    if (!result.transcript && (terminal || session.transcript) || !result.nativeId?.startsWith(moved.nativeId) || !current()) return false;
+    this.applyConversation(session, result);
+    if (result.transcript) activity?.follow(result.transcript, moved.at, moved.copied);
+    if (history) history.movedAt = moved.at;
+    this.recordConversation(session, account);
+    return true;
+  }
+  private historyFailed(step: string, session: ManagedSession, message: string, error: unknown) {
+    const known = this.historyFailures.has(step);
+    this.historyFailures.set(step, message);
+    if (known) return;
+    try { this.store.log(message, 'error', session.accountId, `${publicWorkName(session)}: ${failureDetail(error)}`); }
+    catch { /* The usage report still shows the failure when the activity cannot be saved. */ }
   }
   private updateSession(session: ManagedSession, candidate: ManagedSession) {
     this.publishEdit(() => this.store.commitSession(session, candidate));
@@ -805,14 +994,16 @@ export class Sessions {
     else if (session.error === session.codexBinding?.error) delete candidate.error;
     if (JSON.stringify(candidate) !== JSON.stringify(session)) this.updateSession(session, candidate);
   }
-  private async conversation(action: ConversationJob['action'], session: ManagedSession, account: Account, target?: Account, dryRun = false, extraGuard = () => {}, mode: Discovery | 'repair-transfer' = 'direct') {
+  private async conversation(action: ConversationJob['action'], session: ManagedSession, account: Account, target?: Account, dryRun = false, extraGuard = () => {}, mode: Discovery | 'repair-transfer' = 'direct', moved?: string) {
     const final = mode === 'final';
     if (!final) this.assertOpen();
+    if (action === 'transfer' && account.provider === 'claude' && session.nativeId && await backgroundClaudeJob(account.directory, session.nativeId, this.terminals.get(session.id)?.pid))
+      throw new Error(`${publicWorkName(session)}의 대화를 현재 계정의 Claude가 백그라운드에서 실행하고 있습니다. 작업을 열거나 재접속해 대화에 /stop을 입력한 뒤 전환하세요.`);
     if (target && target.id === account.id) this.registered(target);
     const accounts = target && target.id !== account.id ? [account, target] : [account];
     const profiles = accounts.map(a => {
       const work = this.registered(a, this.workspace);
-      return { id: a.id, name: a.name, provider: a.provider, directory: work.directory, root: directoryIdentity(work.directory) };
+      return { id: a.id, name: noticeAccountName(a, this.store.state.accounts), provider: a.provider, directory: work.directory, root: directoryIdentity(work.directory) };
     });
     const selected = profiles.find(p => p.id === account.id)!;
     const destination = target ? profiles.find(p => p.id === target.id) : undefined;
@@ -824,10 +1015,13 @@ export class Sessions {
         if (candidate.provider !== 'codex' || accounts.includes(candidate)) continue;
         let work: Account;
         try { access ??= this.workspace.resumeSourceBatch(); work = access(candidate); }
-        catch { continue; } // Unavailable profiles cannot supply a verified source directory.
+        catch (error) {
+          if (!this.workspace.mayHoldConversations(candidate)) continue;
+          throw new Error(`${candidate.name} 계정의 대화 폴더를 확인할 수 없어 이 대화의 최신 기록인지 비교하지 못했습니다. 계정 폴더를 복원하거나 계정을 새로고침한 뒤 다시 시도하세요. (${safeError(error)})`, { cause: error });
+        }
         if (directories.has(work.directory)) continue;
         directories.add(work.directory);
-        profiles.push({ id: candidate.id, name: candidate.name, provider: candidate.provider, directory: work.directory, root: directoryIdentity(work.directory) });
+        profiles.push({ id: candidate.id, name: noticeAccountName(candidate, this.store.state.accounts), provider: candidate.provider, directory: work.directory, root: directoryIdentity(work.directory) });
         sources.set(candidate, work.directory);
       }
     }
@@ -858,8 +1052,8 @@ export class Sessions {
     if (originalRoot) roots.push(originalRoot);
     try {
       return this.jobs.run({ action, home: this.providers.home, storageDirectory: this.store.directory, entry: this.launcherEntry, account: selected, target: destination, profiles, roots,
-        ...(mode === 'repair-transfer' && { repairTransfer: true }),
-        session: { id: session.id, kind: session.kind, provider: session.provider, accountId: session.accountId, cwd: session.cwd, nativeId: session.nativeId, transcript, originalRoot, hasInput: session.hasInput, codexBinding: session.codexBinding }, dryRun }, guard, action === 'discover' ? `${session.id}:${generation}:discover` : undefined);
+        ...(mode === 'repair-transfer' && { repairTransfer: true }), ...(action === 'discover' && account.provider === 'codex' && { thread: this.activities.get(session.id)?.thread }),
+        session: { id: session.id, kind: session.kind, provider: session.provider, accountId: session.accountId, cwd: session.cwd, nativeId: moved ? account.provider === 'claude' ? moved : null : session.nativeId, transcript: moved ? null : transcript, originalRoot: moved ? undefined : originalRoot, hasInput: session.hasInput, codexBinding: session.codexBinding }, dryRun }, guard, action === 'discover' ? `${session.id}:${generation}:discover` : undefined);
     } finally { prepared = false; }
   }
   poll(mode: 'direct' | 'automatic' = 'direct'): Promise<void> {
@@ -870,7 +1064,7 @@ export class Sessions {
   }
   private async pollCurrent(mode: 'direct' | 'automatic') {
     const accounts = new Map(this.store.state.accounts.map(account => [account.id, account]));
-    const failures: unknown[] = [];
+    const failures: unknown[] = [], names: string[] = [];
     for (const id of [...this.terminals.keys()]) {
       if (this.closing) return;
       const session = this.sessionById(id);
@@ -878,9 +1072,17 @@ export class Sessions {
       const account = accounts.get(session.accountId);
       if (!account) continue;
       try { await this.discover(session, account, mode); }
-      catch (error) { failures.push(error); }
+      catch (error) { failures.push(error); names.push(`${publicWorkName(session)}: ${safeError(error)}`); }
     }
-    if (failures.length) throw failures[0];
+    if (failures.length) throw new AggregateError(failures, names.join('\n'));
+  }
+  workUsing(transcript: string) {
+    const work = this.store.state.sessions.find(session => {
+      if (!session.transcript || !this.terminals.has(session.id)) return false;
+      try { return realpathSync(session.transcript) === transcript; }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
+    });
+    return work && publicWorkName(work);
   }
   private descriptor(session: ManagedSession): SessionResumeDescriptor {
     return structuredClone({ accountId: session.accountId, nativeId: session.nativeId, transcript: session.transcript, ...(session.codexBinding ? { codexBinding: session.codexBinding } : {}) });
@@ -917,28 +1119,28 @@ export class Sessions {
       const session = this.get(id);
       let reason: string | undefined;
       try {
-        if (session.kind !== 'work' || session.provider !== target.provider || session.accountId === target.id || !this.terminals.has(id) || session.archivedAt) throw new Error('현재 실행 중인 같은 서비스의 다른 계정 작업만 전환할 수 있습니다.');
+        if (session.kind !== 'work' || session.provider !== target.provider || session.accountId === target.id || session.archivedAt) throw new Error('같은 서비스의 다른 계정에 있고 보관하지 않은 작업만 전환할 수 있습니다.');
         if (this.store.referencesSession(id)) throw new Error('이 작업의 이전 전환 복구를 먼저 완료하세요.');
         this.assertInputClear(session);
-        this.workProject(session);
+        this.reportMissingProject(session, () => this.workProject(session));
         const source = this.sourceAccount(session.accountId);
         if (source.provider === 'codex') await this.requireCodex(session, source); else await this.discover(session, source);
-        this.assertSwitchable(session);
-        await this.conversation('transfer', session, source, target, true, () => this.assertSwitchable(session));
+        this.assertSwitchReady(session);
+        await this.conversation('transfer', session, source, target, true, () => this.assertSwitchReady(session));
       } catch (error) { reason = safeError(error); }
       rows.push({ id, name: session.name, cwd: session.cwd, accountId: session.accountId, state: session.state, eligible: !reason, ...(reason ? { reason } : {}) });
     }
     for (const row of rows.filter(row => row.eligible)) {
       try {
         const session = this.get(row.id);
-        if (!this.terminals.has(row.id) || session.accountId !== row.accountId || session.archivedAt) throw new Error('현재 실행 중인 같은 서비스의 다른 계정 작업만 전환할 수 있습니다.');
-        this.assertSwitchable(session);
+        if (session.accountId !== row.accountId || session.archivedAt) throw new Error('같은 서비스의 다른 계정에 있고 보관하지 않은 작업만 전환할 수 있습니다.');
+        this.assertSwitchReady(session);
       }
       catch (error) { row.eligible = false; row.reason = safeError(error); }
     }
     const preview: SwitchPreview = { id: randomUUID(), revision: this.switchRevision(target, sessionIds), targetId: target.id, expiresAt: Date.now() + 60000, sessions: rows };
     if (this.previews.size >= 32) this.previews.delete(this.previews.keys().next().value!);
-    this.previews.set(preview.id, { ...preview, generations: rows.map(row => this.generations.get(row.id)) });
+    this.previews.set(preview.id, { ...preview, generations: rows.map(row => this.terminals.has(row.id) ? this.generations.get(row.id) : undefined) });
     return structuredClone(preview);
     } finally { this.previewingProviders.delete(target.provider); }
   }
@@ -986,7 +1188,7 @@ export class Sessions {
     const check = () => {
       for (const [index, { id, execution, generation }] of targets.entries()) {
         if (this.executions.get(id) !== execution || this.generations.get(id) !== generation || execution?.exited ||
-            (generations && (!execution || generations[index] !== generation)))
+            (generations && generations[index] !== (execution ? generation : undefined)))
           throw new Error('작업 상태가 변경되었습니다. 전환 영향을 다시 확인하세요.');
         if (execution) this.assertInputClear(this.get(id));
       }
@@ -1058,7 +1260,7 @@ export class Sessions {
       for (const entry of interrupted.entries) {
         if (!switchEntryRunning(entry)) continue;
         entry.phase = entry.phase === 'planned' && this.terminals.has(entry.sessionId) ? 'failed' : 'recovery-required';
-        entry.error = '중단된 작업의 원본과 연결 대상을 확인한 뒤 복구하세요.';
+        entry.error = '전환이 중간에 멈췄습니다. 대화는 남아 있습니다. 이어갈 계정을 고르세요.';
       }
       interrupted.status = switchStatus(interrupted.entries);
       interrupted.revision++; interrupted.updatedAt = Date.now();
@@ -1087,7 +1289,7 @@ export class Sessions {
       const guard = () => {
         this.assertOpen();
         if (this.switchRevision(target, ids) !== revision) throw new Error('작업 상태가 변경되었습니다. 전환 영향을 다시 확인하세요.');
-        for (const { session } of rows) this.assertSwitchable(session);
+        for (const { session } of rows) this.assertSwitchReady(session);
       };
       await this.prepareTransfers(rows, target, guard, prepareTarget);
       const now = Date.now();
@@ -1115,8 +1317,7 @@ export class Sessions {
         const prepared = await this.conversation('transfer', session, source, target, false, () => this.workProject(session));
         this.assertOpen(); this.registered(source); this.registered(target); this.workProject(session);
         entry.target = { accountId: target.id, nativeId: prepared.nativeId, transcript: prepared.transcript, ...(prepared.codexBinding ? { codexBinding: prepared.codexBinding } : {}) };
-        this.saveSwitch(operation, entry, 'prepared'); entry = operation.entries.find(item => item.sessionId === id)!;
-        this.saveSwitch(operation, entry, { session, descriptor: entry.target! });
+        this.saveSwitch(operation, entry, { session, descriptor: entry.target });
         await this.spawn(session, target, !!prepared.transcript, { workspacePrepared: true, settingsPrepared: false, identityVerified: false, project });
         entry.target = this.descriptor(session);
         this.saveSwitch(operation, entry, 'completed');
@@ -1125,7 +1326,7 @@ export class Sessions {
         entry = operation.entries.find(item => item.sessionId === id)!;
         const session = this.get(id);
         if (!this.executions.has(id) && session.state === 'starting') { session.state = 'error'; session.error = safeError(error); }
-        const phase = entry.target || entry.phase === 'source-stopped' || entry.phase === 'prepared' || entry.phase === 'target-starting' || session.accountId !== entry.source.accountId || this.closing ? 'recovery-required' : 'failed';
+        const phase = entry.target || entry.phase === 'source-stopped' || entry.phase === 'target-starting' || session.accountId !== entry.source.accountId || this.closing ? 'recovery-required' : 'failed';
         this.saveSwitch(operation, entry, phase, error);
         let commonFailure = this.closing;
         try { this.registered(target); const owner = this.sourceAccount(entry.source.accountId); this.registered(owner); this.providers.binary(target); } catch { commonFailure = true; }
@@ -1165,9 +1366,8 @@ export class Sessions {
       this.assertOpen();
       this.operation(operationId, revision);
       for (const { session, source } of rows) {
-        this.assertExitSettled(session.id);
         if (session.accountId !== source.id) throw new Error('원본 연결을 먼저 복구하세요.');
-        if (this.terminals.has(session.id)) this.assertSwitchable(session);
+        this.assertSwitchReady(session);
       }
     };
     await this.prepareTransfers(rows, target, guard, prepareTarget, true);
@@ -1242,7 +1442,7 @@ export class Sessions {
   recoverSwitch(operationId: string, sessionId: string, action: 'source' | 'target', revision: number, prepareTarget?: () => Promise<void>) { return this.switchRecover(operationId, sessionId, action, revision, prepareTarget); }
   assertReconnectable(accountId: string) { this.assertAccountInactive(accountId); }
   private sessionWorkPending(session: Pick<ManagedSession, 'id' | 'loginState'>) {
-    return this.runtimeWorkPending(session.id) || session.loginState === 'checking';
+    return this.runtimeWorkPending(session.id) || session.loginState === 'checking' || session.loginState === 'waiting';
   }
   private runtimeWorkPending(id: string) {
     return this.starting.has(id) || this.terminals.has(id) || this.executions.has(id) || this.discoveries.has(id) ||
@@ -1267,7 +1467,7 @@ export class Sessions {
     this.store.removeSessions(removed, () => { this.forget(sessions); this.changed(); });
   }
   archive(id: string) { this.setArchived(id, true); }
-  archiveMany(ids: string[]): number {
+  archiveMany(ids: string[], archived = true): number {
     this.assertOpen();
     if (!ids.length) return 0;
     const requested = new Set(ids);
@@ -1275,15 +1475,20 @@ export class Sessions {
     const eligible = new Set<string>();
     for (const session of this.store.state.sessions) {
       if (!requested.has(session.id)) continue;
-      if (session.kind !== 'work' || session.archivedAt) continue;
+      if (session.kind !== 'work' || !!session.archivedAt === archived) continue;
       if ((session.state !== 'stopped' && session.state !== 'error') || this.sessionWorkPending(session) || referenced.has(session.id)) continue;
       eligible.add(session.id);
     }
     if (!eligible.size) return 0;
     const archivedAt = Date.now();
-    const next = this.store.state.sessions.map(session => eligible.has(session.id) ? { ...session, archivedAt } : session);
+    const mark = (session: ManagedSession) => {
+      if (archived) session.archivedAt = archivedAt;
+      else delete session.archivedAt;
+      return session;
+    };
+    const next = this.store.state.sessions.map(session => eligible.has(session.id) ? mark({ ...session }) : session);
     this.publishEdit(() => this.store.commit({ sessions: next }, () => {
-      for (const session of this.store.state.sessions) if (eligible.has(session.id)) session.archivedAt = archivedAt;
+      for (const session of this.store.state.sessions) if (eligible.has(session.id)) mark(session);
     }));
     return eligible.size;
   }
@@ -1296,7 +1501,7 @@ export class Sessions {
     const trimmed = name.trim();
     if (!trimmed || trimmed.length > 80) throw new OperationError('invalid', '세션 이름을 확인하세요.');
     if (session.name === trimmed) return;
-    this.publishEdit(() => this.store.commitSession(session, { ...session, name: trimmed }));
+    this.publishEdit(() => this.store.commitSession(session, { ...session, name: trimmed, autoName: false }));
   }
   private setArchived(id: string, archived: boolean) {
     this.publishEdit(() => {
@@ -1337,7 +1542,11 @@ export class Sessions {
     const excluded = new Set(before.filter(item => this.sessionWorkPending(item)).map(item => item.id));
     this.store.trimLogins(excluded, ids => { this.forget(before.filter(item => ids.has(item.id))); this.changed(); });
   }
-  private async finalDiscover(session: ManagedSession, account: Account) {
+  // The worker reads one conversation at a time behind a bounded queue, so works that exit together take turns.
+  private finalDiscover(session: ManagedSession, account: Account) {
+    return this.finalDiscovery = this.finalDiscovery.then(() => this.discoverAtClose(session, account));
+  }
+  private async discoverAtClose(session: ManagedSession, account: Account) {
     if (session.kind !== 'work') return;
     const deadline = Math.min(this.closingDeadline, performance.now() + 2000);
     let timer: NodeJS.Timeout | undefined;
@@ -1403,14 +1612,21 @@ export class Sessions {
     const wait = this.executions.get(session.id)?.inputWait;
     if (wait && !wait.signal.aborted) throw new Error('터미널 입력을 확인하는 중입니다. 입력이 처리된 뒤 다시 전환하세요.');
     const state = this.activities.get(session.id)?.inputState;
-    if (state === 'draft') throw new Error(`${session.name}에 아직 전송하지 않은 입력이 있습니다. 입력을 지우거나 제출해 응답이 끝난 뒤 전환하세요.`);
-    if (state === 'unknown') throw new Error(`${session.name}의 입력 상태를 확인하지 못했습니다. 메뉴와 입력을 확인하거나 세션을 종료한 뒤 재접속하세요.`);
+    if (state === 'draft') throw new Error(`${publicWorkName(session)}에 아직 전송하지 않은 입력이 있습니다. 입력을 지우거나 제출해 응답이 끝난 뒤 전환하세요.`);
+    if (state === 'unknown') throw new Error(`${publicWorkName(session)}의 입력 상태를 확인하지 못했습니다. 메뉴와 입력을 확인하거나 세션을 종료한 뒤 재접속하세요.`);
   }
   private assertSwitchable(session: ManagedSession) {
-    if (session.state === 'busy') throw new Error(`${session.name}의 응답 또는 도구 실행이 끝난 후 전환하세요.`);
+    if (session.state === 'busy' && !this.activities.get(session.id)?.unreadable) throw new Error(`${publicWorkName(session)}의 응답 또는 도구 실행이 끝난 후 전환하세요.`);
     this.assertInputClear(session);
-    if (!this.activities.get(session.id)?.safe) throw new Error(`${session.name}의 작업 완료를 확인하지 못했습니다. 터미널에서 입력과 작업 상태를 확인하거나 종료 후 재접속하세요.`);
-    if (session.hasInput && !session.transcript) throw new Error(`${session.name}의 대화 기록을 아직 찾지 못했습니다. 기록이 저장된 뒤 전환하세요.`);
+    if (!this.activities.get(session.id)?.safe) throw new Error(`${publicWorkName(session)}의 작업 완료를 확인하지 못했습니다. 터미널에서 입력과 작업 상태를 확인하거나 종료 후 재접속하세요.`);
+    if (session.hasInput && !session.transcript) throw new Error(`${publicWorkName(session)}의 대화 기록을 아직 찾지 못했습니다. 기록이 저장된 뒤 전환하세요.`);
+  }
+  // Work that ended has no input or reply to protect, so only its conversation is checked.
+  private assertSwitchReady(session: ManagedSession) {
+    this.assertExitSettled(session.id);
+    if (this.terminals.has(session.id)) return this.assertSwitchable(session);
+    if (this.starting.has(session.id)) throw new Error('이미 실행 중이거나 전환 중인 세션입니다.');
+    if (session.hasInput && !session.transcript) throw new Error(`${publicWorkName(session)}의 대화 기록을 찾지 못해 다른 계정에서 이어갈 수 없습니다.`);
   }
   private registered(account: Account, workspace?: SharedWorkspace) {
     const current = this.store.state.accounts.find(a => a.id === account.id);

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { MessageChannel, Worker, type MessagePort } from 'node:worker_threads';
 import { cliSettingsViewSchema, type CliSettingsView } from '../shared/cli-settings';
@@ -10,7 +11,8 @@ import type { DirectoryIdentity } from './file-publication';
 import { nativeDirectory } from './native-volume';
 
 type Refresh = { active: Partial<Record<Provider, string>>; cli: Record<Provider, { version?: string }> };
-export type SettingsCommand = Extract<Command, { type: 'cliSettings.get' | 'cliSettings.update' | 'cliSettings.account' }>;
+export type SettingsCommand = Extract<Command, { type: `cliSettings.${string}` }>;
+export const savesCliSettings = (command: Command): command is Exclude<SettingsCommand, { type: 'cliSettings.get' }> => command.type.startsWith('cliSettings.') && command.type !== 'cliSettings.get';
 type Job = {
   home: string;
   directory: DirectoryIdentity;
@@ -39,16 +41,46 @@ export function inspectCliSettings<A extends SettingsProfile>(settings: CliSetti
   return view;
 }
 
+// Adds the conflicts of every other shared setting, so that one screen can settle all of them.
+function addConflicts<A extends SettingsProfile>(workspace: WorkspaceLinks, view: CliSettingsView, profiles: A[], verify: (profile: A) => DirectoryIdentity) {
+  const { conflicts, stamp, failures } = workspace.settings.conflicts(profiles, verify);
+  // A conflict in the provider replaces an account's own error, so the reason that this account cannot be compared is kept apart.
+  for (const item of view.accounts) {
+    const reason = failures.has(item.id) ? safeError(failures.get(item.id)) : undefined;
+    if (reason && reason !== item.error) item.workspaceError ??= reason;
+  }
+  view.conflicts = [...view.conflicts ?? [], ...conflicts];
+  view.conflictRevision = createHash('sha256').update(JSON.stringify([view.revision, view.observations, view.conflicts, stamp])).digest('hex');
+}
+
+export function resolveConflicts<A extends SettingsProfile>(settings: CliSettings, workspace: WorkspaceLinks, command: Extract<SettingsCommand, { type: 'cliSettings.resolve' }>, profiles: A[], verify: (profile: A) => DirectoryIdentity) {
+  const { provider, choices, revision } = command, view = settings.inspect(profiles, verify, false);
+  addConflicts(workspace, view, profiles, verify);
+  if (view.conflictRevision !== revision) throw new Error('공통 설정이 변경되었습니다. 최신 값을 불러온 뒤 다시 저장하세요.');
+  for (const { id, separable, accounts } of view.conflicts!.filter(item => item.provider === provider)) {
+    const choice = choices[id];
+    if (choice !== 'shared' && !(choice === 'each' && separable) && !accounts.some(account => account.id === choice)) throw new Error('계속 사용할 내용을 항목마다 선택하세요.');
+  }
+  const found = view.conflicts!.filter(item => item.provider === provider), peers = profiles.filter(profile => profile.provider === provider);
+  if (found.some(item => item.id.startsWith(`${provider}:cli:`))) settings.settle(peers, choices, verify);
+  // An account that cannot be compared has nothing to choose and does not stop the others.
+  workspace.settings.settle(peers.filter(peer => found.some(item => item.accounts.some(({ id }) => id === peer.id))), choices, verify);
+}
+
 export function workspaceStatus<A extends SettingsProfile>(workspace: WorkspaceLinks, view: CliSettingsView, profiles: A[], verify: (profile: A) => DirectoryIdentity) {
   const accounts = new Map(profiles.map(a => [a.id, a])), access = workspace.currentAccessBatch(verify);
-  let local: Set<string> | undefined;
-  try { local = workspace.settings.localPermissions(); }
+  let local: ReturnType<WorkspaceLinks['settings']['localAccounts']> | undefined;
+  try { local = workspace.settings.localAccounts(); }
   catch { for (const item of view.accounts) item.workspaceError ??= '공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.'; }
   for (const item of view.accounts) {
-    if (local?.has(item.id)) item.permissionsLocal = true;
+    if (local?.permissions.has(item.id)) item.permissionsLocal = true;
+    if (local?.hooks.has(item.id)) item.hooksLocal = true;
+    if (local?.settings.has(item.id)) item.settingsLocal = local.settings.get(item.id);
     try { const account = accounts.get(item.id)!; item.workspaceShared = access(account).directory !== account.directory; }
     catch (error) { item.workspaceShared = false; item.workspaceError = safeError(error); }
   }
+  try { addConflicts(workspace, view, profiles, verify); }
+  catch (error) { for (const item of view.accounts) item.workspaceError ??= safeError(error); }
   return view;
 }
 
@@ -66,7 +98,7 @@ export function runCliSettings(
   const workerData: SettingsWork = { ...job, reply: port2, ready };
   const worker = new Worker(join(dirname(nativeDirectory), 'cli-settings-worker.cjs'), { workerData, transferList: [port2], execArgv: [], resourceLimits: { maxOldGenerationSizeMb: 128 } });
   return new Promise<CliSettingsView>((resolve, reject) => {
-    let result: Result | undefined, failed = false, cancelError: Error | undefined;
+    let result: Result | undefined, failed = false, failure: unknown, cancelError: Error | undefined;
     let timeoutTimer: NodeJS.Timeout | undefined, forceTimer: NodeJS.Timeout | undefined;
     const cancel = (error: Error) => {
       if (cancelError) return;
@@ -106,7 +138,7 @@ export function runCliSettings(
         Atomics.notify(ready, 0);
       } catch { /* Worker or port already closed. */ }
     });
-    worker.on('error', () => { failed = true; });
+    worker.on('error', error => { failed = true; failure = error; });
     worker.on('messageerror', () => { failed = true; });
     worker.once('exit', code => {
       signal?.removeEventListener('abort', onAbort);
@@ -122,7 +154,7 @@ export function runCliSettings(
         const { code, message, retryable } = result.error;
         return reject(new OperationError(code, message, retryable));
       }
-      reject(new OperationError('storage', unconfirmedSettings(job.command)));
+      reject(new OperationError('storage', unconfirmedSettings(job.command), false, failure));
     });
   });
 }

@@ -6,22 +6,18 @@
 #include <string.h>
 #include <errno.h>
 #include <stdio.h>
-#include <stdarg.h>
 static int intercepted;
 static int receipt_writes;
 static int receipt_renames;
 static int old_fd = -1;
 static void append_later(void) { if (old_fd >= 0) { write(old_fd, "late\n", 5); close(old_fd); } }
-static int test_dprintf(int fd, const char *format, ...) {
-  va_list args; va_start(args, format); int result = vdprintf(fd, format, args); va_end(args);
-  const char *mode = getenv("RELAY_PUBLICATION_TEST_ACTION");
-  if (strstr(format, "\"phase\"") && ++receipt_writes == 2 && mode && !strcmp(mode, "receipt-partial")) _exit(99);
-  return result;
-}
 static ssize_t test_write(int fd, const void *bytes, size_t count) {
   char path[1024]; const char *mode = getenv("RELAY_PUBLICATION_TEST_ACTION");
   if (mode && !strcmp(mode, "draft-partial") && count > 1 && !fcntl(fd, F_GETPATH, path) && strstr(path, ".swapdesk-draft-")) { write(fd, bytes, count / 2); _exit(99); }
-  if (mode && !strcmp(mode, "record-partial") && count > 32 && !fcntl(fd, F_GETPATH, path) && strstr(path, ".swapdesk-receipt-")) { write(fd, bytes, count / 2); _exit(99); }
+  if (count > 32 && !fcntl(fd, F_GETPATH, path) && strstr(path, ".swapdesk-receipt-")) {
+    receipt_writes++;
+    if (mode && (!strcmp(mode, "record-partial") || (!strcmp(mode, "receipt-partial") && receipt_writes == 2))) { write(fd, bytes, count / 2); _exit(99); }
+  }
   return write(fd, bytes, count);
 }
 static int test_rename(int from, const char *stage, int to, const char *name, unsigned flags) {
@@ -59,6 +55,5 @@ static int test_capabilities(int fd, struct attrlist *attrs, void *data, size_t 
 }
 #define renameatx_np test_rename
 #define fgetattrlist test_capabilities
-#define dprintf test_dprintf
 #define write test_write
 #include "../../native/file-publication.c"

@@ -1,14 +1,30 @@
 import packageInfo from '../package.json' with { type: 'json' };
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { ChildScope } from './runtime';
+import { ChildScope, safeError } from './runtime';
 
 const FRAME_BYTES = 8 * 1024 * 1024;
 const validId = (id: unknown): id is string | number => typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id));
 const object = (value: unknown): value is Record<string, any> => value !== null && typeof value === 'object' && !Array.isArray(value);
+const INTERNAL_ERROR = -32603;
 export class CodexTransportError extends Error {}
+/** Codex could not send the request. Any other lost answer may come from a server that was reached. */
+export class CodexUnreachableError extends CodexTransportError {}
 export class CodexRequestError extends Error {
   constructor(readonly code: number, message: string) { super(message); }
+  // A server failure, or a success the CLI could not read, leaves the result unknown.
+  get refused() { return this.code !== INTERNAL_ERROR && this.code < 500; }
+}
+// The official app-server reports each HTTP and connection failure as an internal error
+// and names the cause only in the message. The workspace check names no cause but a 401.
+const HTTP_STATUS = /^failed to [^:]+: [A-Z]+ \S+ failed: (\d{3}) |^workspace routing discovery unauthorized \((401)\)$/;
+const NO_ANSWER = /^failed to [^:]+: error (?:(sending request for url)|decoding response body)|^workspace routing discovery failed$/;
+function requestError({ code, message }: Record<string, any>) {
+  const lost = code === INTERNAL_ERROR && NO_ANSWER.exec(message);
+  if (lost) return new (lost[1] ? CodexUnreachableError : CodexTransportError)('Codex가 서버 응답을 확인하지 못했습니다. 네트워크를 확인하고 다시 시도하세요.');
+  const http = code === INTERNAL_ERROR ? HTTP_STATUS.exec(message) : null;
+  const cause = http ? Number(http[1] ?? http[2]) : code;
+  return new CodexRequestError(cause, `Codex 요청이 거절되었습니다 (${cause}). 원래 CLI에서 상태를 확인하세요.`);
 }
 
 export class CodexRpc extends EventEmitter {
@@ -26,6 +42,7 @@ export class CodexRpc extends EventEmitter {
     super();
     this.child = scope.spawn(binary, ['app-server'], { env, cwd });
     scope.signal.addEventListener('abort', this.closing, { once: true });
+    // Codex can write an email or conversation text here, so its output is never kept.
     this.child.stderr.on('data', () => {});
     this.child.stdout.on('data', (bytes: Buffer) => {
       if (this.stopped) return;
@@ -47,9 +64,13 @@ export class CodexRpc extends EventEmitter {
       } catch { this.stop(new Error('Codex 응답 형식을 확인하지 못했습니다. 다시 조회하세요.')); }
     });
     this.child.stdout.on('end', () => { if (this.frameBytes) this.stop(new Error('Codex 응답이 완전하지 않습니다. 다시 조회하세요.')); });
-    const fail = () => this.stop(new CodexTransportError('Codex 연결이 종료되었습니다.'));
-    this.child.on('exit', fail); this.child.on('error', fail);
-    this.child.stdin.on('error', fail); this.child.stdout.on('error', fail); this.child.stderr.on('error', fail);
+    let ended = '';
+    const fail = (error?: Error) => this.stop(new CodexTransportError('Codex 연결이 종료되었습니다.', { cause: new Error(ended || safeError(error)) }));
+    // The last response can arrive just after the process ends, and a broken pipe just before.
+    const soon = (error?: Error) => { setTimeout(fail, 100, error).unref(); };
+    this.child.on('exit', (code, signal) => { ended = signal ?? `exit ${code}`; soon(); });
+    this.child.on('close', () => fail()); this.child.on('error', fail);
+    this.child.stdin.on('error', soon); this.child.stdout.on('error', soon); this.child.stderr.on('error', soon);
   }
   private receive(message: unknown) {
     if (!object(message)) throw new Error('Invalid envelope');
@@ -66,14 +87,14 @@ export class CodexRpc extends EventEmitter {
     if (hasError && (!object(message.error) || !Number.isSafeInteger(message.error.code) || typeof message.error.message !== 'string')) throw new Error('Invalid error');
     const pending = this.requests.get(message.id); if (!pending) return;
     this.requests.delete(message.id); clearTimeout(pending.timer);
-    if (hasError) pending.reject(new CodexRequestError(message.error.code, `Codex 요청이 거절되었습니다 (${message.error.code}). 원래 CLI에서 상태를 확인하세요.`)); else pending.resolve(message.result);
+    if (hasError) pending.reject(requestError(message.error)); else pending.resolve(message.result);
   }
   private write(message: unknown) {
     if (this.stopped) throw this.stopped;
     this.scope.assertOpen();
     const line = JSON.stringify(message) + '\n';
     if (this.child.stdin.writableLength + Buffer.byteLength(line) > FRAME_BYTES) throw new Error('Codex 요청 대기열이 허용된 byte 상한을 초과했습니다.');
-    this.child.stdin.write(line, error => { if (error) this.stop(error); });
+    this.child.stdin.write(line);
   }
   private stop(error: Error) {
     if (this.stopped) return;

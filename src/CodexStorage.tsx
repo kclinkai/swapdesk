@@ -63,6 +63,9 @@ function Folder({ location, home }: { location: StorageLocation; home: string })
   return <span className="cs-folder"><strong>{locationName(location)}</strong>
     {!!location.accounts.length && <span>{location.accounts.join(' · ')}</span>}
     <code>{displayPath(location.path, home)}</code>
+    {location.kind === 'unavailable' && <small>{location.rule && !location.accounts.length
+      ? t("연결된 Codex 계정이 없어 대화 조회와 자동 삭제를 멈췄습니다. 대화 파일은 그대로 있으며 Codex 계정을 추가하면 다시 사용할 수 있습니다.")
+      : t("저장 위치를 확인할 수 없습니다.")}</small>}
     {location.receiptSpaceError && <small>{location.receiptSpaceError === 'before'
       ? pausedRule(location)
         ? t("저장 공간이 부족해 자동 삭제를 시작하지 못했습니다. 공간을 확보한 뒤 예약을 확인하고 재개하세요.")
@@ -182,6 +185,7 @@ function Identity({ row, home }: { row: StorageEntry; home: string }) {
 
 function issueText(issue: NonNullable<StorageScan['issue']>) {
   switch (issue) {
+    case 'connect': return t("Codex CLI에 연결하지 못했습니다.");
     case 'cli-unavailable': return t("Codex CLI를 실행할 수 없습니다. 설정 → CLI 연결에서 설치 상태와 실행 파일 경로를 확인하세요.");
     case 'cli-unsupported': return t("Codex CLI의 대화 정리 기능을 확인하지 못했습니다. CLI를 업데이트하거나 설정 → CLI 연결에서 다른 실행 파일을 선택하세요.");
     case 'unsupported': return t("파일 사용 여부를 확인할 수 없습니다. SwapDesk 업데이트를 확인하세요.");
@@ -230,7 +234,7 @@ function Browser({ inventory, home, review, keep, release }: {
   keep: (keys: string[]) => void;
   release: (row: StorageEntry) => void;
 }) {
-  const { rows, checkedAt, issue, unreadable, location } = inventory;
+  const { rows, checkedAt, issue, detail, unreadable, location } = inventory;
   const [search, setSearch] = useState(''), [days, setDays] = useState(''), [order, setOrder] = useState('size');
   const deferredSearch = useDeferredValue(search);
   const [scope, setScope] = useState('all'), [selected, setSelected] = useState(new Map<string, number>());
@@ -293,7 +297,8 @@ function Browser({ inventory, home, review, keep, release }: {
       <div className="cs-bar" aria-hidden="true"><span style={{ transform: 'scaleX(' + available / (total || 1) + ')' }}/>
         <span style={{ transform: 'scaleX(' + chosen / (total || 1) + ')' }}/></div>
     </div>
-    {issue && <p className="cs-alert" role="alert"><Icon name="alert"/><span>{issueText(issue)} {t("삭제와 자동 삭제 설정을 제한합니다. 다시 조회하세요.")}</span></p>}
+    {issue && <p className="cs-alert" role="alert"><Icon name="alert"/><span>{issueText(issue)} {displayMessage(detail)} {t("삭제와 자동 삭제 설정을 제한합니다. 다시 조회하세요.")}</span></p>}
+    {!issue && detail && <p role="status">{t("보존 기록을 확인하지 못한 대화는 정리하지 않습니다.")} {displayMessage(detail)}</p>}
     {!!unreadable && <p role="status">{t("읽지 못한 파일 {0}개는 제외했습니다.", [count(unreadable)])}</p>}
     <div className="cs-filters">
       <label className="search-input cs-search"><Icon name="search"/><input type="search" aria-keyshortcuts="Meta+f Control+f"
@@ -846,7 +851,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
     const next = await window.relay.invoke({ type: 'codexStorage.scan', location: target.id });
     hold(next.scan);
     if (!mounted.current) return hold();
-    if (overlay?.mode === 'result' && next.issue) return setError(refreshFailed(issueText(next.issue)));
+    if (overlay?.mode === 'result' && next.issue) return setError(refreshFailed(issueText(next.issue) + (next.detail ? ' ' + displayMessage(next.detail) : '')));
     setUnverified(false); setInventory(next); setOverlay(showRule ? { mode: 'policy', target: next.location } : undefined);
   });
   const refresh = () => location && scan(location);
@@ -956,7 +961,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
     ? [scheduledHere && scheduleStatus(location), scheduledElsewhere && otherChecks].filter(Boolean).join(' ')
     : location && !scheduledHere ? otherChecks : waiting();
   const activeSchedule = activeRule(schedule) ? schedule : undefined;
-  const showWarning = !!result?.receiptSpaceError || uncertain || !!error || unverified || !!activeSchedule || schedule === null;
+  const showWarning = !!result?.receiptSpaceError || !!result?.detail || uncertain || !!error || unverified || !!activeSchedule || schedule === null;
   return <dialog ref={dialog} className="codex-storage" aria-labelledby="cs-title" onCancel={event => { event.preventDefault(); closeOrBack(); }}
     onMouseDown={event => { if (event.detail > 1 && event.target === event.currentTarget) event.preventDefault(); }}
     onClick={event => { if (!job && !locked.current && event.detail <= 1 && event.target === event.currentTarget) closeOrBack(); }}
@@ -1007,7 +1012,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
       </div>}
       {!!notice && <p className="cs-note" role="status">{notice}</p>}
       {!job && !error && !unverified && !automatic && !location && <>
-        <p>{t("조회할 위치를 선택하세요. 일반·보관 대화를 함께 표시하며 대화 본문은 표시하지 않습니다.")}</p>
+        <p>{t("조회할 위치를 선택하세요. 일반·보관 대화를 함께 표시하며 대화 본문은 표시하지 않습니다.")} {t("SwapDesk에는 Claude 대화를 정리하는 기능이 없습니다.")}</p>
         <div className="cs-locations">{locations.map(target => <div key={target.id} className="cs-line" data-location={target.id}>
           <button className="cs-target" disabled={target.kind === 'unavailable'} title={target.kind === 'unavailable' ? t("저장 위치를 확인할 수 없습니다.") : undefined} onClick={() => scan(target)}>
             <Icon name="folder"/><Folder location={target} home={home}/><Icon name="chevron"/>
@@ -1066,7 +1071,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
             : t("저장 공간이 부족해 삭제 결과 기록을 마치지 못했습니다. 공간을 확보하고 남은 대화를 다시 조회하세요.")}<br/></>}
             {result?.omitted.some(row => row.reason === 'restored') ?
             t("대화 파일을 원래 위치에 복원했습니다. 다시 조회하고 Codex에서 대화를 열 수 있는지 확인하세요.") :
-            uncertain && !result?.receiptSpaceError && t("삭제 결과를 확인할 수 없습니다. 재시도 전에 다시 조회하세요.")} {receipt.failure}
+            uncertain && !result?.receiptSpaceError && t("삭제 결과를 확인할 수 없습니다. 재시도 전에 다시 조회하세요.")} {displayMessage(result?.detail)} {receipt.failure}
             {schedule !== undefined && <>{uncertain && <br/>}{schedule?.rule?.days && pausedRule(schedule)
               ? t("이 위치의 자동 삭제는 일시 중지 상태입니다. 남은 대화를 확인한 뒤 재개하세요.")
               : scheduleStatus(schedule ?? undefined)}</>}

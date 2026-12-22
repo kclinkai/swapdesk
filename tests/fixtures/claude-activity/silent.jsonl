@@ -1,0 +1,2 @@
+{"type":"user","uuid":"r1","parentUuid":null,"isSidechain":false,"turnOrigin":"human","promptSource":"typed","message":{"role":"user","content":"MODE:silent please"}}
+{"type":"user","uuid":"r13","parentUuid":null,"isSidechain":false,"turnOrigin":"human","promptSource":"typed","message":{"role":"user","content":"MODE:silent pleasenext question"}}

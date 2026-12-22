@@ -23,7 +23,7 @@ import type { Account, AppState, Provider, Settings } from '../shared/types';
 import { claudeSettingsArgument, parseClaudeArguments } from './claude-arguments';
 import { readClaudeSettings } from './claude-settings';
 import { resolveCliCapabilities } from './cli-capabilities';
-import { changesLogin, commandKind, presentation } from './cli-presentation';
+import { changesLogin, commandKind, launchRecordNotice, presentation } from './cli-presentation';
 import { CliSettings, assertCliSettingsSupport } from './cli-settings';
 import { isCmuxClaudeLauncher, isCmuxCodexLauncher } from './cmux';
 import { codexArguments, codexConfigOverrides } from './codex-arguments';
@@ -40,10 +40,11 @@ import {
   isNativeBinary,
   usesDefaultClaudeProfile,
 } from './runtime';
+import { separatedKey } from './shared-profile-settings';
 import { sharedStagingLock } from './staging-files';
 import { readStateJson } from './state-file';
 import { TerminalRouting, terminalRoutingSelection } from './terminal-routing';
-import { UsageLedger, ledgerBusy } from './usage-ledger';
+import { MigrationRequired, UsageLedger, ledgerBusy } from './usage-ledger';
 import { workspaceFolders } from './workspace-folders';
 import { WorkspaceLinks } from './workspace-links';
 
@@ -60,6 +61,7 @@ export interface LauncherDaemonConfig extends LauncherDaemonOptions {
   entry: string;
   configFile: string;
   getState: () => AppState;
+  onUnsavedStart?: (account: Account, error: unknown) => void;
 }
 
 type FastpathRequest = {
@@ -68,6 +70,7 @@ type FastpathRequest = {
   provider: Provider;
   cwd: string;
   argv: string[];
+  sentAt: number;
   tty: boolean;
   stdinTty: boolean;
   stdoutTty: boolean;
@@ -85,6 +88,7 @@ type FastpathReply =
       env: Record<string, string>;
       unsetEnv: string[];
       banner: string;
+      notice: string;
     };
 
 type CachedTerminalConfig = {
@@ -220,6 +224,7 @@ function parseRequest(raw: unknown): FastpathRequest | null {
   if (!Array.isArray(raw.argv) || !raw.argv.every((item): item is string => typeof item === 'string' && !item.includes('\0'))) {
     return null;
   }
+  if (typeof raw.sentAt !== 'number' || !Number.isSafeInteger(raw.sentAt)) return null;
   if (
     typeof raw.tty !== 'boolean' ||
     typeof raw.stdinTty !== 'boolean' ||
@@ -244,6 +249,7 @@ function parseRequest(raw: unknown): FastpathRequest | null {
     provider: raw.provider,
     cwd: raw.cwd,
     argv: raw.argv,
+    sentAt: raw.sentAt,
     tty: raw.tty,
     stdinTty: raw.stdinTty,
     stdoutTty: raw.stdoutTty,
@@ -260,6 +266,7 @@ export class LauncherDaemon {
   private server?: Server;
   private readonly sockets = new Set<Socket>();
   private readonly inFlight = new Set<Promise<void>>();
+  private queuedStarts: Promise<void> = Promise.resolve();
   private readonly scope: ChildScope;
   private readonly ownsScope: boolean;
   private readonly env?: NodeJS.ProcessEnv;
@@ -274,6 +281,8 @@ export class LauncherDaemon {
   private closePromise?: Promise<void>;
   private readyResolve?: (ok: boolean) => void;
   private readonly readyPromise: Promise<boolean>;
+  /** Why start() could not open the fast path. */
+  failure?: unknown;
   private cachedConfig?: CachedTerminalConfig;
   private recoveryCache?: { stamp: string; observed: string[] };
   private ownerCache?: { stamp: string; alive: boolean; selfOwned: boolean; checkedAt: number };
@@ -340,10 +349,12 @@ export class LauncherDaemon {
         (uid !== undefined && dirStat.uid !== BigInt(uid)) ||
         (Number(dirStat.mode) & 0o022) !== 0
       ) {
+        this.failure = new Error('SwapDesk 데이터 폴더의 소유자와 쓰기 권한을 확인하세요.');
         this.settleReady(false);
         return;
       }
       if (Buffer.byteLength(this.socketPath, 'utf8') > MAX_UNIX_SOCKET_BYTES) {
+        this.failure = new Error('SwapDesk 데이터 폴더의 경로가 너무 깁니다.');
         this.settleReady(false);
         return;
       }
@@ -354,7 +365,8 @@ export class LauncherDaemon {
       const server = createServer(socket => this.onConnection(socket));
       server.maxConnections = MAX_SERVER_CONNECTIONS;
       this.server = server;
-      server.on('error', () => {
+      server.on('error', error => {
+        this.failure = error;
         if (this.server === server) this.server = undefined;
         try {
           server.close();
@@ -376,7 +388,8 @@ export class LauncherDaemon {
           this.writeTokenAtomic(tokenHex, dirStat);
           server.unref();
           this.settleReady(true);
-        } catch {
+        } catch (error) {
+          this.failure = error;
           if (this.server === server) this.server = undefined;
           try {
             server.close();
@@ -385,7 +398,8 @@ export class LauncherDaemon {
           this.settleReady(false);
         }
       });
-    } catch {
+    } catch (error) {
+      this.failure = error;
       this.cleanupFiles();
       this.settleReady(false);
     }
@@ -539,7 +553,7 @@ export class LauncherDaemon {
     ) {
       return true;
     }
-    const alive = this.routes.ownerAlive();
+    const alive = this.routes.ownerStatus() === 'active';
     let selfOwned = false;
     if (alive) {
       try {
@@ -606,16 +620,16 @@ export class LauncherDaemon {
     cwd: string,
     settingsRevision: number,
     owner: { pid: number; birth: string },
-  ) {
+  ): (() => Promise<void>) | undefined {
     const dbPath = join(this.config.directory, 'usage.sqlite');
-    const before = lstatSync(dbPath, { bigint: true, throwIfNoEntry: false });
-    if (
-      this.warmLedger &&
-      (!before || !before.isFile() || before.nlink !== 1n || before.dev !== this.warmLedger.dev || before.ino !== this.warmLedger.ino)
-    ) {
-      this.closeWarmLedger();
-    }
     try {
+      const before = lstatSync(dbPath, { bigint: true, throwIfNoEntry: false });
+      if (
+        this.warmLedger &&
+        (!before || !before.isFile() || before.nlink !== 1n || before.dev !== this.warmLedger.dev || before.ino !== this.warmLedger.ino)
+      ) {
+        this.closeWarmLedger();
+      }
       if (!this.warmLedger) {
         const ledger = new UsageLedger(this.config.directory, 0, {
           deferMigration: !!before?.size,
@@ -635,10 +649,19 @@ export class LauncherDaemon {
       this.scheduleWarmLedgerClose();
     } catch (error) {
       this.closeWarmLedger();
-      if (ledgerBusy(error)) {
-        return;
-      }
+      if (!ledgerBusy(error) && !(error instanceof MigrationRequired)) throw error;
+      return () => UsageLedger.queueTerminal(this.config.directory, account, nativeId, cwd, settingsRevision, owner);
     }
+  }
+
+  // The terminal starts its CLI once answered. It must not wait for this save.
+  // Saves take turns because each one replaces the whole queue file.
+  private queueStart(account: Account, answered: Promise<void>, queue: () => Promise<void>) {
+    const task = Promise.all([answered, this.queuedStarts]).then(queue)
+      .catch(error => this.config.onUnsavedStart?.(account, error))
+      .finally(() => { this.inFlight.delete(task); });
+    this.queuedStarts = task;
+    this.inFlight.add(task);
   }
 
   private writeTokenAtomic(tokenHex: string, expectedDir: { dev: bigint; ino: bigint }) {
@@ -759,7 +782,8 @@ export class LauncherDaemon {
         return;
       }
       const isAborted = () => this.closed || this.closeAbort.signal.aborted || socket.destroyed || !socket.writable;
-      const task = this.handleRequest(req, isAborted)
+      const answered = new Promise<void>(resolveAnswered => { socket.once('close', () => resolveAnswered()); });
+      const task = this.handleRequest(req, isAborted, answered)
         .catch(() => FALLBACK)
         .then(reply => {
           if (socket.destroyed || !socket.writable) return;
@@ -904,10 +928,8 @@ export class LauncherDaemon {
     }
     if (!raw || raw === 'error' || raw.version !== 1) return false;
     if (!isPlainObject(raw.defaults) || !isPlainObject(raw.defaults[account.provider])) return false;
-    const hasAccount =
-      (isPlainObject(raw.baselines) && isPlainObject(raw.baselines[account.id])) ||
-      (isPlainObject(raw.applied) && isPlainObject(raw.applied[account.id]));
-    if (!hasAccount) return false;
+    const known = isPlainObject(raw.baselines) ? raw.baselines[account.id] : undefined;
+    if (!isPlainObject(known) || !Object.hasOwn(known, separatedKey)) return false;
     if (Array.isArray(raw.permissionsPending) && raw.permissionsPending.includes(account.provider)) return false;
     const profileSettingsPath = join(account.directory, account.provider === 'claude' ? 'settings.json' : 'config.toml');
     const profileStat = lstatSync(profileSettingsPath, { bigint: true, throwIfNoEntry: false });
@@ -1112,10 +1134,15 @@ export class LauncherDaemon {
     }
   }
 
-  private async handleRequest(req: FastpathRequest, isAborted: () => boolean): Promise<FastpathReply> {
-    const startedAt = performance.now();
-    const overBudget = () => performance.now() - startedAt > FASTPATH_BUDGET_MS;
-    if (isAborted()) return FALLBACK;
+  private async handleRequest(req: FastpathRequest, isAborted: () => boolean, answered: Promise<void>): Promise<FastpathReply> {
+    // The terminal waits from the moment it sent the request, not from when this process got to it.
+    // A clock set back since then leaves no way to tell, so it counts as too late.
+    const remainingMs = () => {
+      const elapsed = Date.now() - req.sentAt;
+      return elapsed < 0 ? 0 : FASTPATH_BUDGET_MS - elapsed;
+    };
+    const overBudget = () => remainingMs() <= 0;
+    if (isAborted() || overBudget()) return FALLBACK;
     if (req.env.SWAPDESK_LAUNCH_PID === String(req.pid) || req.env.SWAPDESK_NATIVE_PID === String(req.pid)) {
       return FALLBACK;
     }
@@ -1213,6 +1240,8 @@ export class LauncherDaemon {
       return FALLBACK;
     }
 
+    // Copying the plugins folder can take longer than this path allows.
+    try { if (this.workspaceLinks.sharesPlugins(account)) return FALLBACK; } catch { return FALLBACK; }
     const verify = (candidate: Account) => this.verifyAccount(candidate, state.accounts);
     let precheckedWorkDirectory: string | undefined;
     let launchCwd = req.cwd;
@@ -1268,7 +1297,7 @@ export class LauncherDaemon {
     if (working) {
       const identityOk = await this.verifyLiveIdentityBounded(
         account,
-        FASTPATH_BUDGET_MS - (performance.now() - startedAt),
+        remainingMs(),
         binary,
         effectiveEnv,
       );
@@ -1357,22 +1386,9 @@ export class LauncherDaemon {
     if (!warmWorkHit) verify(account);
 
     const lease = this.routes.admitProcess(req.provider, req.pid, once);
-    let handedOff = false;
+    let handedOff = false, notice = '', queue: (() => Promise<void>) | undefined;
     try {
-      if (settingsRevision !== undefined) {
-        try {
-          const destination = claude?.forkSession ? null : (claude?.newSessionId ?? null);
-          this.recordTerminalStart(account, destination, launchCwd, settingsRevision, lease.owner);
-        } catch {}
-      }
-
-      if (interactive && this.devicesEnabledCached()) {
-        try {
-          recordExternalLaunch(this.config.directory, account, args, req.cwd, req.pid);
-        } catch {}
-      }
-
-      // Final TOCTOU gate immediately before emitting EXEC handoff.
+      // Final TOCTOU gate. Once a start is recorded the reply must hand off, or launcher.cjs records it again.
       if (
         isAborted() ||
         overBudget() ||
@@ -1383,13 +1399,32 @@ export class LauncherDaemon {
         return FALLBACK;
       }
 
+      if (settingsRevision !== undefined) {
+        try {
+          const destination = claude?.forkSession ? null : (claude?.newSessionId ?? null);
+          queue = this.recordTerminalStart(account, destination, launchCwd, settingsRevision, lease.owner);
+        } catch (error) {
+          notice += launchRecordNotice('history', error, language);
+        }
+      }
+
+      if (interactive && this.devicesEnabledCached()) {
+        try {
+          recordExternalLaunch(this.config.directory, account, args, req.cwd, req.pid);
+        } catch (error) {
+          notice += launchRecordNotice('work', error, language);
+        }
+      }
+
       handedOff = true;
+      if (queue) this.queueStart(account, answered, queue);
       return {
         executable: binary,
         args: display.args,
         env: replyEnv,
         unsetEnv,
         banner: display.banner,
+        notice,
       };
     } finally {
       if (!handedOff) {

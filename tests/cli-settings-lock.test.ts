@@ -26,7 +26,7 @@ test('reading and applying an unchanged CLI profile need no new lock or settings
   assert.deepEqual(owner.initialValues('claude', {}), {});
   assert.equal(owner.inspect(accounts, verify).accounts[0].applied, true);
   assert.equal(owner.apply(a, verify), 0);
-  owner.forget(a.id);
+  owner.forget(a);
   owner.seedDefaults('claude', {});
   for (const path of [file, ledger, lock]) assert.equal(existsSync(path), false);
   writeFileSync(ledger, JSON.stringify({ version: 1, revision: 1, defaults: { claude: {}, codex: {} }, overrides: {},
@@ -108,7 +108,7 @@ test('a pending CLI publication excludes competing settings operations until rea
       () => other.apply(a, verify),
       () => other.prepareShared(accounts, a, verify),
       () => other.seedDefaults('codex', { model: 'different' }),
-      () => other.forget(a.id),
+      () => other.forget(a),
       () => other.update(accounts, 'claude', { model: 'replaced' }, 1, verify),
       () => owner.update(accounts, 'claude', { model: 'nested' }, 1, verify),
     ]) {

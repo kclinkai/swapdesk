@@ -9,7 +9,6 @@ import { Worker } from 'node:worker_threads';
 import { randomUUID, createHash } from 'node:crypto';
 import { DeviceService, tailscaleAddress } from '../electron/device-service';
 import { ExternalSessions, recordExternalLaunch, launchProject, processBirth } from '../electron/external-sessions';
-import { localDeviceData } from '../electron/device-local';
 import { DEVICE_LIMITS, DEVICE_MAX_BODY_BYTES, DeviceExportError, deviceJsonBytes, parseDeviceExport, deviceAccountSchema, deviceWireSchema, type DeviceView, type DeviceWork } from '../shared/devices';
 import { groupDeviceAccounts } from '../shared/device-usage';
 import type { StateFileOperations } from '../electron/state-file';
@@ -17,7 +16,7 @@ import { commandSchema, Controller } from '../electron/controller';
 import { unwrapCommandResult } from '../shared/response-schema';
 import { Store } from '../electron/store';
 import { ChildScope } from '../electron/runtime';
-import { account, temporary } from './helpers';
+import { account, localDeviceData, temporary } from './helpers';
 
 const deviceFixtures = new Set<DeviceService>();
 function deviceService(...args: ConstructorParameters<typeof DeviceService>) {
@@ -672,8 +671,8 @@ test('oversized structurally valid exports return a bounded error and recover wi
 });
 
 test('export limits isolate local view and authenticated HTTP while retaining healthy remote data and recovering without re-pairing', async t => {
-  const root = temporary(t), state = new Store(root).state, a = account(root); state.accounts.push(a); state.settings.claudeUsageEnabled = true;
-  a.usage = { ...a.usage, source: 'claude-oauth', updatedAt: Date.now(), windows: [{ key: 'five_hour', label: 'window', usedPercent: 10, resetsAt: null }] };
+  const root = temporary(t), state = new Store(root).state, a = account(root); state.accounts.push(a);
+  a.usage = { ...a.usage, source: 'claude', updatedAt: Date.now(), windows: [{ key: 'five_hour', label: 'window', usedPercent: 10, resetsAt: null }] };
   const peerId = randomUUID(), id = randomUUID(), viewerId = randomUUID(), token = 'a'.repeat(64);
   const peerData = localDeviceData(state, [], peerId, 'Healthy peer');
   writeFileSync(join(root, 'devices.json'), JSON.stringify({ version: 1, id, name: 'Owned local', enabled: true, address: '127.0.0.1', port: 0,
@@ -1066,6 +1065,17 @@ test('failed, offline and expired usage never contributes old percentages to gro
   assert.deepEqual(groupDeviceAccounts([good], now)[0].windows, [], 'Legacy peers cannot attest that their cached usage is still valid');
 });
 
+test('a signed-out profile keeps the wire format and is shown as needing a login', t => {
+  const now = Date.now(), root = temporary(t), state = new Store(root).state;
+  const a = account(root, { provider: 'codex', auth: 'signed-out', authError: '로그인이 필요합니다.' });
+  a.usage = { ...a.usage, updatedAt: now, error: '로그인이 필요합니다.' };
+  state.accounts.push(a);
+  const data = localDeviceData(state, [], randomUUID(), 'A');
+  assert.equal(data.accounts[0].usageStatus, 'unknown');
+  const device: DeviceView = { id: data.id, name: 'A', local: false, online: true, fetchedAt: now, data };
+  assert.equal(groupDeviceAccounts([device], now)[0].usageStatus, 'signed-out');
+});
+
 test('legacy one-way authorization does not silently expose peer metadata to a new group', async t => {
   const root = temporary(t), stores = ['A', 'B', 'C'].map(n => new Store(join(root, n)));
   stores[1].state.accounts.push(account(root, { identity: 'legacy-only', email: 'legacy@example.test' }));
@@ -1285,6 +1295,26 @@ test('workspace-specific Codex quotas stay independent and only negotiated keys 
   const legacyGroups=groupDeviceAccounts([{id:data.id,name:data.name,local:false,online:true,fetchedAt:now,data}],now);
   assert.equal(legacyGroups.length,1);
   assert.deepEqual(legacyGroups[0].members.map(m=>m.profileQuota?.windows[0].usedPercent),[95,10]);
+});
+
+test('Claude organizations with one email keep separate quotas and a peer that sends none joins the only one',t=>{
+  const root=temporary(t),now=Date.now(),email='same@example.test';
+  const device=(...profiles:Array<[organization:string|null,used:number]>):DeviceView=>{
+    const store=new Store(join(root,randomUUID())),id=randomUUID();
+    for(const [organization,used] of profiles){
+      const a=account(root,{name:'Demo',email,identity:email,...(organization?{organization:{id:organization,name:'Private '+organization}}:{})});
+      a.usage={...a.usage,source:'claude',updatedAt:now-used,windows:[{key:'five_hour',label:'5시간',usedPercent:used,resetsAt:null}]};
+      store.state.accounts.push(a);
+    }
+    const data=localDeviceData(store.state,[],id,'Peer');
+    assert.ok(!/company|personal/i.test(JSON.stringify(data)));
+    return {id,name:'Peer',local:false,online:true,fetchedAt:now,data};
+  };
+  const quotas=(...devices:DeviceView[])=>groupDeviceAccounts(devices,now).map(g=>[g.windows[0].usedPercent,g.members.length]).sort(([a],[b])=>a-b);
+  assert.deepEqual(quotas(device(['company',95],['personal',10])),[[10,1],[95,1]]);
+  assert.deepEqual(quotas(device(['company',95]),device(['company',10])),[[10,2]]);
+  assert.deepEqual(quotas(device(['company',95]),device([null,10])),[[10,2]]);
+  assert.deepEqual(quotas(device(['company',95],['personal',10]),device([null,40])),[[10,1],[40,1],[95,1]]);
 });
 
 test('the newest usable quota survives newer empty, expired and unrelated windows',()=>{
@@ -1550,4 +1580,44 @@ test('DeviceService auto-recovers after post-start server close or error, drains
   } finally {
     hung.mock.restore();
   }
+});
+
+test('an unreachable legacy device keeps the connection advice instead of claiming a saved pairing', async t => {
+  const root = temporary(t), state = new Store(root).state, service = deviceService(root, (id, name) => localDeviceData(state, [], id, name), () => {}, true);
+  await service.configure({ enabled: true, name: 'Current', address: '127.0.0.1', port: 0 });
+  const closed = createHttpServer(); await new Promise<void>(resolve => closed.listen(0, '127.0.0.1', resolve));
+  const { port } = closed.address() as { port: number }; await new Promise(resolve => closed.close(resolve));
+  await assert.rejects(service.add('127.0.0.1', port, 'legacy-code'), /기기에 연결하지 못했습니다/);
+});
+
+test('damaged device settings name the field without quoting stored tokens', t => {
+  const saved = { version: 1, id: randomUUID(), name: 'Owned', enabled: false, address: '', port: 48171, peers: [], viewers: [] };
+  for (const [content, reason] of [[JSON.stringify({ ...saved, port: 'private-token' }), /\(port invalid_type\)$/], ['{"token":"private-token"', /\(JSON\)$/]] as const) {
+    const root = temporary(t), state = new Store(root).state;
+    writeFileSync(join(root, 'devices.json'), content);
+    const { error } = deviceService(root, (id, name) => localDeviceData(state, [], id, name), () => {}, true).snapshot();
+    assert.match(error!, reason); assert.doesNotMatch(error!, /private-token/);
+  }
+});
+
+test('an incoming pairing that cannot be saved is reported on this device too', async t => {
+  const root = temporary(t), make = (name: string) => { const path = join(root, name), state = new Store(path).state; return deviceService(path, (id, label) => localDeviceData(state, [], id, label), () => {}, true); };
+  const host = make('host'), guest = make('guest');
+  for (const [service, name] of [[host, 'Host'], [guest, 'Guest']] as const) await service.configure({ enabled: true, name, address: '127.0.0.1', port: 0 });
+  host.createPairing(); const { port, pairing } = host.snapshot(), code = pairing!.code;
+  const io = deviceIO(host), fail = t.mock.method(io, 'renameSync', () => { throw Object.assign(new Error('ENOSPC: fixture full disk'), { code: 'ENOSPC' }); });
+  await assert.rejects(guest.add('127.0.0.1', port, code));
+  fail.mock.restore();
+  assert.match(host.snapshot().error!, /^다른 기기의 연결 요청을 저장하지 못했습니다\. \(디스크에 남은 공간이 없습니다\./);
+});
+
+test('an unreadable launch record is named in the observation problem', async t => {
+  const fixture = trackedLaunch(t), tracker = new ExternalSessions(fixture.directory), name = `${randomUUID()}.json`;
+  await tracker.poll(); assert.equal(tracker.problem, undefined);
+  writeFileSync(join(fixture.directory, name), '{', { mode: 0o600 });
+  await tracker.poll();
+  assert.equal(tracker.observation, 'partial');
+  assert.match(String(tracker.problem), new RegExp(`${name}: `));
+  rmSync(join(fixture.directory, name));
+  await tracker.poll(); assert.equal(tracker.problem, undefined);
 });

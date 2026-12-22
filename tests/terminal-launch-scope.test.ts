@@ -20,7 +20,7 @@ for (const count of process.env.SWAPDESK_PERFORMANCE_TESTS === '1' ? [1, 10, 50]
     const home = realpathSync(temporary(t)), directory = join(home, '.swapdesk'), store = new Store(directory);
     const accounts = Array.from({ length: count }, (_, index) => account(home, { identity: 'fixture-' + index }));
     if (count === 3) for (const profile of accounts) writeFileSync(join(profile.directory, 'settings.json'), '{"language":"en"}\n');
-    const selected = accounts[0], binary = join(home, 'fixture-cli'), calls = join(home, 'fixture-calls'), meter = join(home, 'measure.cjs'), reads = join(home, 'fixture-reads');
+    const selected = accounts[0], binary = join(home, 'fixture-cli'), calls = join(home, 'fixture-calls'), meter = join(home, 'measure.cjs'), runtime = join(home, 'metered-runtime'), reads = join(home, 'fixture-reads');
     writeFileSync(binary, identityCliFixture(accounts, 'console.log("READY:" + process.env.CLAUDE_CONFIG_DIR);')
       .replace('const fixtureArgs = process.argv.slice(2);', `require('node:fs').appendFileSync(${JSON.stringify(calls)}, 'call\\n');\nconst fixtureArgs = process.argv.slice(2);`), { mode: 0o700 });
     store.commit({ accounts, active: { claude: selected.id }, settings: { ...store.state.settings, claudePath: binary, accountBanner: false, unifiedStatusline: false } });
@@ -42,13 +42,14 @@ for (const count of process.env.SWAPDESK_PERFORMANCE_TESTS === '1' ? [1, 10, 50]
       const execve = process.execve;
       process.execve = function(...args) { flush(); return execve.apply(this, args); };
     `);
-    const integration = new TerminalIntegration(home, directory, process.execPath, resolve('dist-electron/launcher.cjs'));
+    writeFileSync(runtime, `#!/bin/sh\nexec '${process.execPath}' --require '${meter}' "$@"\n`, { mode: 0o700 });
+    const integration = new TerminalIntegration(home, directory, runtime, resolve('dist-electron/launcher.cjs'));
     t.after(() => integration.terminateOwned());
     await integration.install('zsh', { claude: binary }, [], ['claude']);
     const begin = performance.now();
     const child = pty.spawn(join(integration.bin, 'claude'), ['fixture task'], {
       cwd: home, cols: 120, rows: 30,
-      env: { HOME: home, PATH: dirname(process.execPath) + ':/bin:/usr/bin', TERM: 'xterm-256color', NODE_OPTIONS: '--require=' + meter },
+      env: { HOME: home, PATH: dirname(process.execPath) + ':/bin:/usr/bin', TERM: 'xterm-256color' },
     });
     let output = '';
     child.onData(data => output += data);

@@ -9,25 +9,41 @@ import { UsageLedger, usageKey, quotaSnapshot, migrationFailure, ledgerBusy, typ
 import { RemoteUsageLedger, readRemotes, type Remote } from './analytics-remote-ledger';
 import { liveProcessBirths } from './external-sessions';
 import type { UsageSource } from './usage-collector';
-import { equivalentCost, PRICE_SOURCES, PRICE_VERSION } from './usage-pricing';
+import { explained } from './operation-error';
+import { safeError } from './runtime';
+import { costAt, equivalentCost, requestRate, PRICE_SOURCES, PRICE_VERSION } from './usage-pricing';
 import { analyticsQuerySchema, type AnalyticsQuery } from '../shared/analytics-query';
-import { analyticsReportSchema, analyticsPageRequestSchema, analyticsPageSchema, type AnalyticsReport, type AnalyticsRow, type UsageEvent, type AnalyticsPageRequest, type AnalyticsPage } from '../shared/analytics';
+import { analyticsReportSchema, analyticsPageRequestSchema, analyticsPageSchema, usageProblemsSchema, type AnalyticsReport, type UsageProblem, type AnalyticsRow, type CountedEvent, type AnalyticsPageRequest, type AnalyticsPage } from '../shared/analytics';
 import type { Account, ManagedSession } from '../shared/types';
 import { UsagePriceBook, type PriceBook } from './usage-price-book';
+import { errorMessage } from './system-error';
 import type { PriceOverride } from '../shared/pricing';
+import { FORECAST_HISTORY, forecastQuotas } from '../shared/quota-forecast';
 
 const collectPrompt=z.object({sequence:z.number().int().positive(),kind:z.enum(['sources','observe-launches'])}).strict();
-const workerResult=z.discriminatedUnion('ok',[z.object({sequence:z.number().int().positive().optional(),ok:z.literal(true),collectedAt:z.number().int().nonnegative(),partial:z.boolean(),pending:z.boolean(),loss:z.boolean(),processed:z.number().int().nonnegative(),bytes:z.number().int().nonnegative()}).strict(),z.object({sequence:z.number().int().positive().optional(),ok:z.literal(false),error:z.string().max(600)}).strict()]);
+const workerResult=z.discriminatedUnion('ok',[z.object({sequence:z.number().int().positive().optional(),ok:z.literal(true),collectedAt:z.number().int().nonnegative(),partial:z.boolean(),pending:z.boolean(),loss:z.boolean(),processed:z.number().int().nonnegative(),bytes:z.number().int().nonnegative(),problems:usageProblemsSchema}).strict(),z.object({sequence:z.number().int().positive().optional(),ok:z.literal(false),error:z.string().max(600)}).strict()]);
 const csvResult=z.discriminatedUnion('ok',[z.object({ok:z.literal(true),csv:z.string().max(32*1024*1024)}).strict(),z.object({ok:z.literal(false),error:z.string().max(600)}).strict()]);
 const reportResult=z.discriminatedUnion('ok',[z.object({sequence:z.number().int().positive(),ok:z.literal(true),report:analyticsReportSchema}).strict(),z.object({sequence:z.number().int().positive(),ok:z.literal(false),error:z.string().max(600)}).strict()]);
-type PeerGrant={id:string;authorization?:string;origin?:string|null};
+const quotaResult=z.discriminatedUnion('ok',[z.object({ok:z.literal(true)}).strict(),z.object({ok:z.literal(false),error:z.string().max(600)}).strict()]);
+const quotaFailure='한도 조회 이력을 저장하지 못했습니다. 원장 상태를 확인하세요.';
+const reason=(error:unknown)=>safeError(error).slice(0,400);
+const because=(message:string,error:unknown)=>explained(message,error).message.slice(0,600);
+const calculationFailure=(message:string,error:unknown)=>(error as NodeJS.ErrnoException|undefined)?.code==='ERR_WORKER_OUT_OF_MEMORY'
+  ?new Error('계산할 기록이 많아 메모리가 부족합니다. 기간이나 필터를 좁히세요.',{cause:error}):explained(message,error);
+function ledgerFailure(error:unknown) {
+  const code=((error as {errcode?:number}|undefined)?.errcode??0)&0xff;
+  return explained(code===11||code===26?'사용량 원장 파일이 손상됐습니다. 원본을 보존한 뒤 확인하세요.':migrationFailure,error);
+}
+type PeerGrant={id:string;authorization?:string;grants?:string[];origin?:string|null};
 type AnalyticsTarget=PeerGrant&{name:string;online:boolean};
-const allows=(target:PeerGrant,remote:Remote)=>target.id===remote.id&&target.authorization===remote.authorization&&(target.origin===undefined||target.origin===remote.origin);
+// A device behind several relays has one grant for each route that is still allowed.
+const permits=(target:PeerGrant,authorization?:string)=>target.authorization===authorization||authorization!==undefined&&!!target.grants?.includes(authorization);
+const allows=(target:PeerGrant,remote:Remote)=>target.id===remote.id&&permits(target,remote.authorization)&&(target.origin===undefined||target.origin===remote.origin);
 function pin(targets:AnalyticsTarget[],remotes:Remote[]) {
   const peers=new Map(remotes.map(peer=>[peer.id,peer]));
   return targets.map(target=>{
     const peer=peers.get(target.id);
-    return {...target,origin:peer&&allows(target,peer)?peer.origin:null};
+    return peer&&allows(target,peer)?{...target,authorization:peer.authorization,origin:peer.origin}:{...target,origin:null};
   });
 }
 function reportPeers(query:AnalyticsQuery,targets:Array<PeerGrant&{name:string}>,stored:Remote[]) {
@@ -49,25 +65,24 @@ const quotaUnits=(sample:AnalyticsReport['quotaSamples'][number])=>sample.window
   (total,window)=>total+window.key.length+window.label.length+96,sample.accountName.length+96);
 type DeviceConnector={targets:()=>AnalyticsTarget[];fetch:(id:string,query:AnalyticsPageRequest,signal:AbortSignal)=>Promise<AnalyticsPage>};
 const empty=(key:string,label:string,provider:AnalyticsRow['provider']=null):AnalyticsRow=>({key,label:label.slice(0,160),provider,input:0,output:0,cacheRead:0,cacheWrite:0,cacheWrite5m:0,cacheWrite1h:0,cacheWriteUnknown:0,events:0,unknownCostEvents:0,costUsd:null});
-const modelKey=(e:UsageEvent)=>e.model===null?`unknown:${e.provider}`:`${e.provider}:${e.model}`;
+const modelKey=(e:CountedEvent)=>e.model===null?`unknown:${e.provider}`:`${e.provider}:${e.model}`;
 type ActiveWork=Pick<ManagedSession,'id'|'cwd'>;
 type Rows=Map<string,AnalyticsRow>;
-function add(row:AnalyticsRow,event:UsageEvent,cost:number|null) {
+function add(row:AnalyticsRow,event:CountedEvent,cost:number|null) {
   row.input+=event.input;row.output+=event.output;row.cacheRead+=event.cacheRead;row.cacheWrite+=event.cacheWrite;
   row.cacheWrite5m+=event.cacheWrite5m;row.cacheWrite1h+=event.cacheWrite1h;row.cacheWriteUnknown+=event.cacheWriteUnknown;
   row.events++;
   if(cost===null)row.unknownCostEvents++;else row.costUsd=(row.costUsd??0)+cost;
 }
-function accumulate(rows:Rows,id:string,label:string,event:UsageEvent,cost:number|null,provider=true) {
+function rowOf(rows:Rows,id:string,label:string,provider:AnalyticsRow['provider']=null) {
   let row=rows.get(id);
-  if(!row){row=empty(id,label,provider?event.provider:null);rows.set(id,row);}
-  add(row,event,cost);
+  if(!row){row=empty(id,label,provider);rows.set(id,row);}
+  return row;
 }
 const tokens=(row:AnalyticsRow)=>row.input+row.output+row.cacheRead+row.cacheWrite+row.cacheWrite5m+row.cacheWrite1h+row.cacheWriteUnknown;
 const byCost=(a:AnalyticsRow,b:AnalyticsRow)=>(b.costUsd??-1)-(a.costUsd??-1)||b.events-a.events;
 const byTokens=(a:AnalyticsRow,b:AnalyticsRow)=>tokens(b)-tokens(a)||a.key.localeCompare(b.key);
 function rerank(report:AnalyticsReport,rank:typeof byTokens) {
-  if(report.eventTruncated)return;
   const next={...report};
   for(const group of ['projects','accounts','models','devices'] as const){
     const rows=report[group];
@@ -99,8 +114,18 @@ function parseAnalyticsQuery(input: AnalyticsQuery): AnalyticsQuery {
   validatedQueries.add(parsed);
   return parsed;
 }
+// Zone offsets change on quarter hours, so every moment within one shares its date.
+function localDays(timeZone='UTC') {
+  const format=new Intl.DateTimeFormat('en-CA',{timeZone,year:'numeric',month:'2-digit',day:'2-digit'});
+  let quarter=-1,day='';
+  return (at:number)=>{
+    const next=Math.floor(at/900000);
+    if(quarter!==next){quarter=next;day=format.format(at);}
+    return day;
+  };
+}
 /** Builds the report from the ledger; it runs in the usage worker so large ranges do not block the main process. */
-export function analyticsReport(directory:string,input:AnalyticsQuery,targets:Array<PeerGrant&{name:string}>,status:{collecting:boolean;error?:string},activeWorks:ActiveWork[]=[]):AnalyticsReport {
+export function analyticsReport(directory:string,input:AnalyticsQuery,targets:Array<PeerGrant&{name:string}>,status:{collecting:boolean;error?:string;problems?:UsageProblem[]},activeWorks:ActiveWork[]=[]):AnalyticsReport {
     const query=isMainThread?parseAnalyticsQuery(input):input,ledger=new UsageLedger(directory);
     try {
       const prices=new UsagePriceBook(ledger);
@@ -113,28 +138,30 @@ export function analyticsReport(directory:string,input:AnalyticsQuery,targets:Ar
         names.set(ledger.origin,'이 기기');
         const total=empty('total','전체'),projectsById:Rows=new Map(),accountsById:Rows=new Map(),modelsById:Rows=new Map(),devicesById:Rows=new Map(),daily:Rows=new Map();
         const comparisonDays=new Map<string,Rows>(),compare=query.comparison;
-        let truncated=false,unknownAttributionEvents=0,customPricedEvents=0,day='',previousDay=-1;
-        for(const event of ledger.iterateEvents(query,100001,allowedOrigins)) {
-          if(total.events>=100000){truncated=true;break;}
-          const cost=equivalentCost(event,book),device=names.get(event.origin)??event.origin;
-          const model=modelKey(event),account=event.accountId??`unknown:${event.provider}:${event.origin}`;
-          const date=Math.floor(event.at/86400000);
-          if(previousDay!==date){previousDay=date;day=new Date(event.at).toISOString().slice(0,10);}
-          if(event.attribution==='unknown')unknownAttributionEvents++;
-          if(cost!==null&&book.byModel.has(model))customPricedEvents++;
-          add(total,event,cost);
-          accumulate(projectsById,event.projectId,`${device} · ${event.project}`,event,cost);
-          accumulate(accountsById,account,event.accountName,event,cost);
-          accumulate(modelsById,model,event.model??'모델 미확인',event,cost);
-          accumulate(devicesById,event.origin,device,event,cost,false);
-          accumulate(daily,day,day,event,cost,false);
-          if(compare) {
-            const key=compare.group==='projects'?event.projectId:compare.group==='accounts'?account:compare.group==='models'?model:event.origin;
-            if(compare.keys&&!compare.keys.includes(key))continue;
-            let series=comparisonDays.get(key);
-            if(!series){series=new Map();comparisonDays.set(key,series);}
-            accumulate(series,day,day,event,cost,false);
+        const dayOf=localDays(query.calendarZone);let unknownAttributionEvents=0,customPricedEvents=0,today=total;
+        const scopes=new Map<CountedEvent,{price:ReturnType<typeof requestRate>;rows:AnalyticsRow[];series:Rows|null}>();
+        for(const event of ledger.iterateEvents(query,-1,allowedOrigins)) {
+          let scope=scopes.get(event);
+          if(!scope) {
+            const {provider}=event,device=names.get(event.origin)??event.origin;
+            const model=modelKey(event),account=event.accountId??`unknown:${provider}:${event.origin}`;
+            const rows=[rowOf(projectsById,event.projectId,`${device} · ${event.project}`,provider),rowOf(accountsById,account,event.accountName,provider),
+              rowOf(modelsById,model,event.model??'모델 미확인',provider),rowOf(devicesById,event.origin,device)];
+            let series:Rows|null=null;
+            if(compare) {
+              const key={projects:event.projectId,accounts:account,models:model,devices:event.origin}[compare.group];
+              if(!compare.keys||compare.keys.includes(key)){series=comparisonDays.get(key)??new Map();comparisonDays.set(key,series);}
+            }
+            scopes.set(event,scope={price:requestRate(event,book),rows,series});
           }
+          const day=dayOf(event.at);
+          if(today.key!==day)today=rowOf(daily,day,day);
+          const cost=scope.price&&costAt(scope.price.rate,event);
+          if(event.attribution==='unknown')unknownAttributionEvents++;
+          if(cost!==null&&scope.price!.custom)customPricedEvents++;
+          add(total,event,cost);add(today,event,cost);
+          for(const row of scope.rows)add(row,event,cost);
+          if(scope.series)add(rowOf(scope.series,today.key,today.label),event,cost);
         }
         const rank=query.rankBy==='tokens'?byTokens:byCost;
         const projects=[...projectsById.values()].sort(rank),accounts=[...accountsById.values()].sort(rank);
@@ -151,10 +178,10 @@ export function analyticsReport(directory:string,input:AnalyticsQuery,targets:Ar
         }
         const executions=ledger.executionHistory(query),{rows:quotaSamples,truncated:quotaTruncated}=ledger.samples(query);
         const pending=ledger.metadata('collection-pending')==='true'||ledger.hasPendingReconciliation()||hasDeferred();
-        const report:AnalyticsReport={origin:ledger.origin,collectedAt:Number(ledger.metadata('collected-at'))||null,collecting:status.collecting,pending,loss:ledger.metadata('collection-loss')==='true',...(status.error?{error:status.error}:{}),
-          partial:pending||quotaTruncated||!!status.error||ledger.metadata('partial')==='true'||truncated||executions.length>100||projects.length>500||accounts.length>500||models.length>500||devices.length>128||!!query.allDevices&&(remotes.filter(r=>r.status!=='revoked').length>128||remotes.some(r=>r.status!=='ready'&&r.status!=='revoked')),
+        const report:AnalyticsReport={origin:ledger.origin,collectedAt:Number(ledger.metadata('collected-at'))||null,collecting:status.collecting,pending,loss:ledger.metadata('collection-loss')==='true',...(status.error?{error:status.error}:{}),...(status.problems?{problems:status.problems}:{}),
+          partial:pending||quotaTruncated||!!status.error||ledger.metadata('partial')==='true'||executions.length>100||projects.length>500||accounts.length>500||models.length>500||devices.length>128||!!query.allDevices&&(remotes.filter(r=>r.status!=='revoked').length>128||remotes.some(r=>r.status!=='ready'&&r.status!=='revoked')),
           total,projects:projects.slice(0,500),accounts:accounts.slice(0,500),models:models.slice(0,500),devices:devices.slice(0,128),days,...(comparison?{comparison}:{}),executions:executions.slice(0,100),quotaSamples,unknownAttributionEvents,
-          activeWorkCosts,quotaTruncated,eventTruncated:truncated,customPricedEvents,selectedOverrides:book.overrides,
+          activeWorkCosts,quotaTruncated,customPricedEvents,selectedOverrides:book.overrides,
           prices:PRICE_SOURCES,priceVersion:book.version,customModels:book.overrides.map(value=>`${value.provider}:${value.model}`),remote:peerSummary(remotes)};
         if(!isMainThread)return report;
         const parsed=analyticsReportSchema.parse(report);
@@ -201,12 +228,15 @@ export class AnalyticsService {
   private schemaReady?:LedgerIdentity;
   private migration?:Promise<void>;
   private migrationWorker?:Worker;
+  /** An existing ledger is changing its format, which can take minutes. Work starts meanwhile. */
+  converting=false;
   private closeTimeoutMs=15000;
   private quotaWorker?: Worker;
   private quotaStopping?: Promise<void>;
   private quotaQueue: ReturnType<typeof quotaSnapshot>[] = [];
   private quotaFlight?: Promise<void>;
   private quotaIdle?: NodeJS.Timeout;
+  private quotaUnsaved: ReturnType<typeof quotaSnapshot>[] = [];
   private quotaError?: string;
   private workBackfill?:Pick<ManagedSession,'id'|'provider'|'nativeId'|'cwd'>[];
   private workOffset=0;
@@ -225,6 +255,7 @@ export class AnalyticsService {
   private remoteRange?:string;
   private remotePending?:{range:string;query:AnalyticsQuery;promise:Promise<void>;resolve:()=>void;reject:(error:Error)=>void};
   private remoteError?:string;
+  private problems?:UsageProblem[];
   private pageReader?:AnalyticsPageReader;
   private remoteAbort?:AbortController;
   private remoteLedger?:RemoteUsageLedger;
@@ -313,13 +344,14 @@ export class AnalyticsService {
   private buildReportKey(
     query:AnalyticsQuery,
     db:{ranges:Remote[];sortedRanges:Remote[];localRevision:string;rangeKey:unknown;priceActive:string|null;pendingReconciliation:boolean;deferred:boolean;quotaKey:unknown;peerChanges:string|null;metaFlags:(string|null)[];collectedAt:number|null},
+    deviceError?:string,
   ) {
     const targets=query.allDevices?pin(this.targets(),db.ranges):[];
     const remote=peerSummary(reportPeers(query,targets,db.ranges));
     const priceVersion=query.priceVersion??db.priceActive??PRICE_VERSION;
-    const activeWorks=this.activeWorks(),status=this.status(query);
+    const activeWorks=this.activeWorks(),status=this.status(query,deviceError);
     // Keep ranking and comparison separate from the underlying ledger snapshot.
-    const scope=JSON.stringify([{...query,rankBy:undefined,comparison:undefined,priceVersion:undefined,from:undefined,to:undefined},priceVersion,db.rangeKey,targets.map(({id,name,authorization,origin})=>[id,name,authorization,origin]),status.error,activeWorks,
+    const scope=JSON.stringify([{...query,rankBy:undefined,comparison:undefined,priceVersion:undefined,from:undefined,to:undefined},priceVersion,db.rangeKey,targets.map(({id,name,authorization,origin})=>[id,name,authorization,origin]),status.error,status.problems,activeWorks,
       db.pendingReconciliation,db.deferred,
       db.sortedRanges.map(({fetchedAt,collectedAt,...r})=>[r,r.from>query.from||r.to<query.to]),
       db.localRevision,db.quotaKey,db.peerChanges,
@@ -331,12 +363,12 @@ export class AnalyticsService {
     const key=cacheKey+JSON.stringify(remote.map(row=>[row.id,row.fetchedAt,row.collectedAt]));
     return {key,cacheKey,scope,ranking,remote,priceVersion,localRevision:db.localRevision,targets,activeWorks,status,collectedAt:db.collectedAt};
   }
-  private reportKey(query:AnalyticsQuery) {
+  private reportKey(query:AnalyticsQuery,deviceError?:string) {
     const queryScope=JSON.stringify([!!query.allDevices,!!query.rolling,query.from,query.to,query.origin??null,query.accountId??null]);
     const existing=this.readReportStamp(false);
     if(existing&&this.reportLedgerCache?.stamp===existing.stamp){
       const cached=this.reportLedgerCache.queries.get(queryScope);
-      if(cached)return this.buildReportKey(query,cached);
+      if(cached)return this.buildReportKey(query,cached,deviceError);
     }
     let before:{stamp:string;version:unknown;journals:string}|null=null;
     const ledger=new UsageLedger(this.directory);
@@ -374,20 +406,21 @@ export class AnalyticsService {
         this.reportLedgerCache.queries.set(queryScope,db);
       }
     }
-    return this.buildReportKey(query,db);
+    return this.buildReportKey(query,db,deviceError);
   }
   attachDevices(connector:DeviceConnector) {this.devices=connector;this.refreshRemoteGrants();}
   refreshRemoteGrants() {this.remoteLedger?.refreshGrants();}
   prices(beforeRevision?: number) {const ledger=new UsageLedger(this.directory);try{return new UsagePriceBook(ledger).view(beforeRevision);}finally{ledger.close();}}
+  forecast(accountId: string) {const ledger=new UsageLedger(this.directory);try{return forecastQuotas(ledger.recentSamples(accountId,Date.now()-FORECAST_HISTORY));}finally{ledger.close();}}
   updatePrices(values:PriceOverride[],expected:number) {this.reportLedgerCache=undefined;const ledger=new UsageLedger(this.directory);try{return new UsagePriceBook(ledger).update(values,expected);}finally{ledger.close();}}
-  private targets() {try{return this.devices?.targets()??[];}catch{return [];}}
+  private targets() {return this.devices?.targets()??[];}
   private verifyGrants(targets:AnalyticsTarget[]) {
     const pinned=targets.map(({id,authorization,origin})=>({id,authorization,origin}));
     return ()=>{
       if(this.closed)throw new Error('사용량 분석이 종료되었습니다.');
       if(!pinned.length)return;
       const current=new Map(this.targets().map(target=>[target.id,target]));
-      const valid=pinned.every(({id,authorization})=>current.has(id)&&current.get(id)!.authorization===authorization);
+      const valid=pinned.every(({id,authorization})=>current.has(id)&&permits(current.get(id)!,authorization));
       const bindings=pinned.filter(target=>!!target.origin);
       let bound=true;
       if(valid&&bindings.length){const ledger=new UsageLedger(this.directory);try{const remotes=readRemotes(ledger);bound=bindings.every(target=>remotes.some(remote=>allows(target,remote)));}finally{ledger.close();}}
@@ -419,7 +452,9 @@ export class AnalyticsService {
       return promise;
     }
     if(!force&&this.remoteRange===range&&Date.now()-this.remoteAt<4500)return Promise.resolve();
-    const targets=this.targets();
+    let targets:AnalyticsTarget[];
+    // The report reads the same device settings and shows why they cannot be used.
+    try{targets=this.targets();}catch{return Promise.resolve();}
     if(!targets.length){this.remoteError=undefined;return Promise.resolve();}
     this.remoteAt=Date.now();
     this.remoteRange=range;
@@ -432,20 +467,29 @@ export class AnalyticsService {
       // A stopped round can finish without starting any network requests.
       void stopped.catch(()=>{});
       let requests=0;
+      let failure:string|undefined;
       try {
         const {origin:localOrigin,offset,known}=await ledger.initial();
         const byId=new Map(known.map(remote=>[remote.id,remote]));
         const interrupted=new Map<number,Pick<Remote,'id'|'authorization'>>();
         const queue=Array.from({length:Math.min(targets.length,16)},(_,i)=>targets[(offset+i)%targets.length]);let index=0;
         await Promise.all(Array.from({length:Math.min(4,queue.length)},async()=>{while(index<queue.length&&!abort.signal.aborted&&!this.closed){const target=queue[index++];
-          const authorized=()=>!this.closed&&!abort.signal.aborted&&this.targets().some(value=>value.id===target.id&&value.authorization===target.authorization);
+          const authorized=()=>{
+            if(this.closed||abort.signal.aborted)return false;
+            try{return this.targets().some(value=>value.id===target.id&&value.authorization===target.authorization);}catch{return false;}
+          };
+          let answered=false;
           const position=requests++;
-          interrupted.set(position,{id:target.id,authorization:target.authorization});
-          const prior=byId.get(target.id),changedGrant=!!prior&&prior.authorization!==target.authorization,old=changedGrant?undefined:prior,sameRange=old?.from===from&&old.to===to;let next:Remote={id:target.id,authorization:target.authorization,name:target.name,status:'offline',fetchedAt:old?.fetchedAt??null,collectedAt:old?.collectedAt??null,scoped:true,origin:old?.origin??null,from,to,cursor:sameRange&&(old.version!==3||old.tracked)?old.cursor:null,tracked:old?.tracked,segmentFrom:sameRange?old?.segmentFrom:undefined,segmentPartial:sameRange?old?.segmentPartial:undefined,completed:old?.completed,revision:old?.revision??0,version:old?.version??1};
+          const prior=byId.get(target.id),changedGrant=!!prior&&prior.authorization!==target.authorization,kept=changedGrant&&permits(target,prior.authorization)?prior:undefined;
+          interrupted.set(position,{id:target.id,authorization:(kept??target).authorization});
+          const old=changedGrant?undefined:prior,sameRange=old?.from===from&&old.to===to;let next:Remote={id:target.id,authorization:target.authorization,name:target.name,status:'offline',fetchedAt:old?.fetchedAt??null,collectedAt:old?.collectedAt??null,scoped:true,origin:old?.origin??null,from,to,cursor:sameRange&&(old.version!==3||old.tracked)?old.cursor:null,tracked:old?.tracked,segmentFrom:sameRange?old?.segmentFrom:undefined,segmentPartial:sameRange?old?.segmentPartial:undefined,completed:old?.completed,revision:old?.revision??0,version:old?.version??1};
           try {
             const fetchAuthorized=async(request:AnalyticsPageRequest)=>{
               if(!authorized())throw new Error('기기 조회 권한이 변경됐습니다.');
-              const response=await Promise.race([this.devices!.fetch(target.id,request,abort.signal),stopped]);
+              answered=false;
+              const response=await Promise.race([this.devices!.fetch(target.id,request,abort.signal),stopped])
+                .catch(error=>{answered=(error as {status?:number}).status!==undefined||error instanceof z.ZodError;throw error;});
+              answered=true;
               if(!authorized())throw new Error('기기 조회 권한이 변경됐습니다.');
               return analyticsPageSchema.parse(response);
             };
@@ -472,9 +516,11 @@ export class AnalyticsService {
               tracked:page.version===3,completed:page.version===3&&page.next===null&&!partial?{from,to,origin:page.origin,revision}:old?.completed};
             await ledger.publish(received,authorized,target.origin,{page,from,to,requestCursor,partial});
           }catch(error){
-            if(changedGrant||!authorized())continue;
-            next.status=(error as {status?:number}).status===404?'unsupported':'offline';
-            await ledger.publish(next,authorized,target.origin);
+            if(changedGrant&&!kept||!authorized())continue;
+            next.status=(error as {status?:number}).status===404?'unsupported':answered?'partial':'offline';
+            if(next.status==='partial')failure??=because(`${target.name} 기기의 분석 기록을 확인하지 못했습니다.`,error);
+            const stillKept=()=>authorized()&&this.targets().some(value=>value.id===target.id&&permits(value,kept!.authorization));
+            await ledger.publish(kept?{...kept,status:next.status}:next,kept?stillKept:authorized,target.origin);
           }finally{
             if(!abort.signal.aborted)interrupted.delete(position);
           }
@@ -484,10 +530,10 @@ export class AnalyticsService {
           const first=interrupted.keys().next().value;
           const advance=first!==undefined&&interrupted.size<requests?Math.max(1,first):requests;
           await ledger.rotate((offset+advance)%targets.length,[...interrupted.values()]);
-          this.remoteError=undefined;
+          this.remoteError=failure;
         }
       }finally{clearTimeout(timer);abort.abort();this.remoteAbort=undefined;this.remoteLedger=undefined;await ledger.close();}
-    })().catch(()=>{if(!this.closed)this.remoteError='연결 기기의 분석 기록을 확인하지 못했습니다.';}).finally(()=>{
+    })().catch(error=>{if(!this.closed)this.remoteError=because('연결 기기의 분석 기록을 확인하지 못했습니다.',error);}).finally(()=>{
       this.remoteFlight=null;
       const pending=this.remotePending;
       this.remotePending=undefined;
@@ -524,10 +570,11 @@ export class AnalyticsService {
     if(this.migration)return this.migration;
     let schema;
     try{schema=UsageLedger.inspectSchema(this.directory,this.schemaReady,mode==='initialize');}
-    catch(error){return Promise.reject((error as NodeJS.ErrnoException).code==='ERR_SQLITE_ERROR'?new Error(migrationFailure):error);}
+    catch(error){return Promise.reject((error as NodeJS.ErrnoException).code==='ERR_SQLITE_ERROR'?ledgerFailure(error):error);}
     if(!schema?.upgrade){this.schemaReady=schema?.file;return;}
     const {file}=schema;
-    let locked=false;
+    this.setConverting(!!schema.converts);
+    let cause:unknown;
     const migration=new Promise<void>((resolve,reject)=>{
       const worker=new Worker(this.workerPath(),{workerData:{task:'migrate',directory:this.directory,file},resourceLimits:{maxOldGenerationSizeMb:256}});
       this.migrationWorker=worker;
@@ -536,16 +583,21 @@ export class AnalyticsService {
       // Closing the app still terminates the worker.
       let committed=false;
       worker.once('message',value=>{committed=value===true;});
-      worker.once('error',error=>{committed=false;locked=ledgerBusy(error);});
+      worker.once('error',error=>{committed=false;cause=error;});
       worker.once('exit',code=>{if(code===0&&committed)resolve();else reject();});
     });
     this.migration=migration.then(()=>{
       // A replacement cannot inherit the worker's successful initialization.
       UsageLedger.assertPrepared(this.directory,file);
       this.schemaReady=file;
-    },()=>{throw locked?new LockedMigration(file):new Error(migrationFailure);})
-      .finally(()=>{this.migrationWorker=undefined;this.migration=undefined;});
+    },()=>{throw ledgerBusy(cause)?new LockedMigration(file):ledgerFailure(cause);})
+      .finally(()=>{this.migrationWorker=undefined;this.migration=undefined;this.setConverting(false);});
     return this.migration;
+  }
+  private setConverting(value:boolean) {
+    if(this.converting===value)return;
+    this.converting=value;
+    if(!this.closed)this.changed();
   }
   start() {
     if(this.closed||this.started)return;
@@ -579,7 +631,7 @@ export class AnalyticsService {
   }
   // Terminal launches replace the launcher with the CLI under the same PID; once that process
   // is gone (or the PID belongs to a newer process), its attribution window ends.
-  private async closeFinishedLaunches() {
+  private async closeFinishedLaunches():Promise<string|undefined> {
     try {
       const reader=new UsageLedger(this.directory,0);let open;try{open=reader.openExternal();}finally{reader.close();}
       for(let index=0;!this.closed&&index<open.length;index+=100) {
@@ -589,7 +641,11 @@ export class AnalyticsService {
         const writer=new UsageLedger(this.directory,0);
         try{writer.observeExternal(batch,live,at,checkedAt);}finally{writer.close();}
       }
-    }catch{/* An unreadable process table keeps the launches open until the next collection. */}
+    }catch(error){
+      // A busy ledger or a slow process check keeps the launches open until the next collection.
+      if(ledgerBusy(error)||error instanceof Error&&/응답 시간이 초과/.test(error.message))return;
+      return because('터미널 실행이 끝났는지 확인하지 못했습니다.',error);
+    }
   }
   private trackRetiring(worker:Worker) {
     if(this.retiringWorkers.has(worker))return;
@@ -650,6 +706,7 @@ export class AnalyticsService {
         await new Promise<void>((resolve,reject)=>{
           const worker=this.collectThread(this.workerPath());
           const sequence=++this.collectSequence;
+          let launchProblem:string|undefined;
           let preparing:Promise<void>|undefined,transmitted:number|undefined,failure:Error|undefined;
           let completed=false,settled=false,exited=false;
           const budget=15000,started=performance.now();
@@ -675,7 +732,7 @@ export class AnalyticsService {
           const expire=()=>fail(new Error('사용량 수집 시간이 초과됐습니다. 다음 수집에서 이어갑니다.'));
           timeout=setTimeout(expire,budget);
           const prepare=async(observe:boolean,remaining:number)=>{
-            if(observe)await this.closeFinishedLaunches();
+            if(observe)launchProblem=await this.closeFinishedLaunches();
             if(this.closed||failure||exited)return;
             const sources=this.sources();
             if(!this.workBackfill){
@@ -716,13 +773,14 @@ export class AnalyticsService {
               this.workOffset+=transmitted;
               this.collectionActive=this.workOffset<this.workBackfill!.length||result.bytes>0||result.pending;
               if(this.workOffset>=this.workBackfill!.length){this.workBackfill=[];this.workOffset=0;}
-              this.error=this.sourceProblems().join(' · ').slice(0,600)||undefined;
+              this.problems=result.problems;
+              this.error=[launchProblem,...this.sourceProblems()].filter(Boolean).join(' · ').slice(0,600)||undefined;
               completed=true;
               this.idleCollectThread(worker);
               settle();
             }catch(error){fail(error as Error);}
           };
-          const onError=()=>{fail(new Error('사용량 수집 작업을 시작하지 못했습니다.'));};
+          const onError=(error:unknown)=>{fail(explained('사용량 수집 작업을 시작하지 못했습니다.',error));};
           const onExit=async(code:number)=>{
             exited=true;
             clearTimeout(timeout);
@@ -736,7 +794,7 @@ export class AnalyticsService {
           try{worker.postMessage({kind:'start',sequence});}
           catch(error){fail(error instanceof Error?error:new Error('사용량 수집 작업을 시작하지 못했습니다.'));}
         });
-      }catch(error){if(this.startupBefore!==undefined)this.collectionActive=true;if(!this.closed)this.error=error instanceof Error?error.message.slice(0,600):'사용량 기록을 확인하지 못했습니다.';}
+      }catch(error){if(this.startupBefore!==undefined)this.collectionActive=true;if(!this.closed)this.error=error instanceof Error?errorMessage(error).slice(0,600):'사용량 기록을 확인하지 못했습니다.';}
     })().finally(()=>{this.flight=null;if(!this.closed){this.schedule();this.changed();}});return this.flight;
   }
   sample(account: Account, status: 'ready' | 'failed' | 'unknown') {
@@ -744,26 +802,30 @@ export class AnalyticsService {
     if (this.quotaQueue.length >= AnalyticsService.MAX_QUOTA_QUEUE) {
       this.quotaQueue.splice(0, this.quotaQueue.length - AnalyticsService.MAX_QUOTA_QUEUE + 1);
       if (!this.quotaError) {
-        this.quotaError = '한도 조회 이력을 저장하지 못했습니다. 원장 상태를 확인하세요.';
+        this.quotaError = quotaFailure;
         this.changed();
       }
     }
+    this.quotaQueue.push(...this.quotaUnsaved.splice(0));
     this.quotaQueue.push(quotaSnapshot(account, status));
     void this.flushSamples();
   }
-  private async writeSamples(batch: ReturnType<typeof quotaSnapshot>[]) {
-    // An accepted batch may be the first ledger user, even as shutdown begins.
-    // Share startup's migration before starting the quota write deadline.
-    let source:LedgerIdentity|undefined;
-    try{
-      const migration=this.prepareLedgerFile('initialize');
-      if(migration)await migration;
-      source=this.schemaReady;
-    }catch(error){
+  // An accepted batch may be the first ledger user. Share startup's migration
+  // before starting the quota write deadline. close() ends that migration, and
+  // the batch then goes into the ledger as it is.
+  private async sampleLedger():Promise<LedgerIdentity|undefined> {
+    try{await (this.closed?this.migration:this.prepareLedgerFile('initialize'));}
+    catch(error){
       // Only a writer lock permits a bounded retry against the same file.
-      if(!(error instanceof LockedMigration))throw error;
-      source=error.file;
+      if(error instanceof LockedMigration)return error.file;
+      if(!this.closed)throw error;
     }
+    return this.closed?UsageLedger.inspectSchema(this.directory,this.schemaReady,true)?.file:this.schemaReady;
+  }
+  /** Why limit samples were still unsaved when the service closed. */
+  get unsavedSamples() {return this.closed&&this.quotaUnsaved.length?this.quotaError??quotaFailure:undefined;}
+  private async writeSamples(batch: ReturnType<typeof quotaSnapshot>[]): Promise<void> {
+    const source=await this.sampleLedger();
     if (this.quotaStopping) await this.quotaStopping;
     if (!this.quotaWorker) {
       const worker = new Worker(this.workerPath(), { workerData: { task: 'quota', directory: this.directory }, resourceLimits: { maxOldGenerationSizeMb: 128 } });
@@ -773,24 +835,28 @@ export class AnalyticsService {
     }
     const worker = this.quotaWorker;
     worker.ref();
-    return new Promise<boolean>(resolve => {
+    return new Promise<void>((resolve, reject) => {
       let settled = false;
-      const finish = (ok: boolean) => {
+      const detach = () => { worker.off('message', done); worker.off('error', finish); worker.off('exit', exited); };
+      const finish = (error?: unknown) => {
         if (settled) return;
         settled = true;
         clearTimeout(deadline);
-        worker.off('message', done); worker.off('error', fail); worker.off('exit', fail);
-        resolve(ok);
+        detach();
+        if (error === undefined) resolve(); else reject(error);
       };
-      const fail = () => finish(false);
-      const done = (ok: unknown) => finish(ok === true);
+      const exited = () => finish(new Error('한도 조회 이력을 저장하던 작업이 중단됐습니다.'));
+      const done = (raw: unknown) => {
+        const result = quotaResult.safeParse(raw);
+        finish(result.success ? result.data.ok ? undefined : new Error(result.data.error) : result.error);
+      };
       const deadline = setTimeout(() => {
-        worker.off('message', done); worker.off('error', fail); worker.off('exit', fail);
-        void this.stopQuotaWorker().finally(() => finish(false));
+        detach();
+        void this.stopQuotaWorker().finally(() => finish(new Error('한도 조회 이력의 저장 시간이 초과됐습니다.')));
       }, 10000);
       deadline.unref();
-      worker.once('message', done); worker.once('error', fail); worker.once('exit', fail);
-      try { worker.postMessage({batch,source}); } catch { fail(); }
+      worker.once('message', done); worker.once('error', finish); worker.once('exit', exited);
+      try { worker.postMessage({batch,source}); } catch (error) { finish(error); }
     });
   }
   private stopQuotaWorker(): Promise<void> {
@@ -820,9 +886,13 @@ export class AnalyticsService {
           size += units; count++;
         }
         const batch = this.quotaQueue.splice(0, count);
-        const ok = await this.writeSamples(batch).catch(() => false);
-        if (!ok && !this.quotaError) {
-          this.quotaError = '한도 조회 이력을 저장하지 못했습니다. 원장 상태를 확인하세요.';
+        const error = await this.writeSamples(batch).then(() => undefined, error => {
+          // The next observation carries these again. The ledger keeps one copy of each.
+          this.quotaUnsaved = [...this.quotaUnsaved, ...batch].slice(-32);
+          return because(quotaFailure, error);
+        });
+        if (error !== this.quotaError) {
+          this.quotaError = error;
           if (!this.closed) this.changed();
         }
       }
@@ -836,10 +906,19 @@ export class AnalyticsService {
     });
     return this.quotaFlight;
   }
-  report(input:AnalyticsQuery):AnalyticsReport {return analyticsReport(this.directory,input,input.allDevices?this.targets():[],this.status(input),this.activeWorks());}
-  private status(query:AnalyticsQuery) {
-    const error=this.error??this.quotaError??(query.allDevices?this.remoteError:undefined);
-    return {collecting:!!this.flight,...(error?{error}:{})};
+  report(input:AnalyticsQuery):AnalyticsReport {
+    const {query,error}=this.reachable(parseAnalyticsQuery(input));
+    return analyticsReport(this.directory,query,query.allDevices?this.targets():[],this.status(query,error),this.activeWorks());
+  }
+  // Records from other devices need current device settings. Without them, count this Mac only.
+  private reachable(query:AnalyticsQuery):{query:AnalyticsQuery;error?:string} {
+    if(!query.allDevices)return {query};
+    try{this.targets();return {query};}
+    catch(error){return {query:{...query,allDevices:false},error:reason(error)};}
+  }
+  private status(query:AnalyticsQuery,deviceError?:string) {
+    const error=deviceError??this.error??this.quotaError??(query.allDevices?this.remoteError:undefined);
+    return {collecting:!!this.flight,...(error?{error}:{}),...(this.problems?.length?{problems:this.problems}:{})};
   }
   reportInWorker(input:AnalyticsQuery,mode:'read'|'collect'='read'):Promise<AnalyticsReport> {
     // A manual collection can finish after a newer filter has reached the queue.
@@ -857,9 +936,9 @@ export class AnalyticsService {
     const migration=this.prepareLedger();
     if(migration)return migration.then(()=>this.queueReport(input,order));
     if (this.quotaFlight || this.quotaQueue.length) return this.flushSamples().then(() => this.queueReport(input,order));
-    const query=parseAnalyticsQuery(input);
+    const {query,error:deviceError}=this.reachable(parseAnalyticsQuery(input));
     let snapshot;
-    try{snapshot=this.reportKey(query);}catch(error){return Promise.reject(error);}
+    try{snapshot=this.reportKey(query,deviceError);}catch(error){return Promise.reject(error);}
     if(snapshot.localRevision!==this.cachedLocalRevision){
       this.reportCache.clear();this.cachedLocalRevision=snapshot.localRevision;
     }
@@ -908,7 +987,7 @@ export class AnalyticsService {
         const series=keys.flatMap(key=>{
           const saved=prior.find(item=>item.total.key===key);
           if(saved)return [saved];
-          // Each event contributes once per group and once per UTC day in ledger order.
+          // Each event contributes once per group and once per day in ledger order.
           // A single group shares the daily rows. On a single day each group total is its daily row.
           if(rows.length!==1&&report.days.length!==1)return [];
           const total=rows.find(row=>row.key===key);
@@ -927,7 +1006,7 @@ export class AnalyticsService {
     if(this.reportActive){
       if(this.reportPending)return Promise.reject(supersededQuery());
       let resolve!:(value:AnalyticsReport)=>void,reject!:(error:Error)=>void;
-      const promise=new Promise<AnalyticsReport>((yes,no)=>{resolve=yes;reject=no;});this.reportPending={key,order,query,resolve,reject,promise};return promise;
+      const promise=new Promise<AnalyticsReport>((yes,no)=>{resolve=yes;reject=no;});this.reportPending={key,order,query:deviceError?{...query,allDevices:true}:query,resolve,reject,promise};return promise;
     }
     return this.beginReport(query,snapshot);
   }
@@ -970,7 +1049,7 @@ export class AnalyticsService {
         clearTimeout(timeout);
         reject(failure??new Error('사용량 보고서 계산이 중단되었습니다.'));
       };
-      const failed=()=>{failure??=new Error('사용량 보고서를 계산하지 못했습니다.');};
+      const failed=(error:unknown)=>{failure??=calculationFailure('사용량 보고서를 계산하지 못했습니다.',error);};
       worker.once('error',failed);
       worker.once('exit',interrupted);
       worker.once('message',(raw:unknown)=>{
@@ -1030,7 +1109,7 @@ export class AnalyticsService {
       const timeout=setTimeout(()=>{failure=new Error('CSV 계산 시간이 초과됐습니다. 기간이나 필터를 좁히세요.');void this.terminateWorker(worker);},30000);
       timeout.unref();
       worker.once('message',(raw:unknown)=>{try{const result=csvResult.parse(raw);if(!result.ok)throw new Error(result.error);value=result.csv;}catch(error){failure=error as Error;void this.terminateWorker(worker);}});
-      worker.once('error',()=>{failure=new Error('CSV를 계산하지 못했습니다.');});
+      worker.once('error',error=>{failure=calculationFailure('CSV를 계산하지 못했습니다.',error);});
       worker.once('exit',code=>{
         clearTimeout(timeout);this.csvWorker=null;
         if(this.closed)failure=new Error('사용량 분석이 종료되었습니다.');
@@ -1051,13 +1130,13 @@ export class AnalyticsService {
     this.reportPending?.reject(new Error('사용량 분석이 종료되었습니다.'));this.reportPending=null;
     this.closeReportReadDb();
     const deadline=performance.now()+this.closeTimeoutMs;
-    const migratingSamples=this.quotaFlight||this.quotaQueue.length;
+    this.quotaQueue.push(...this.quotaUnsaved.splice(0));
     const pending=Promise.allSettled([this.migration,this.flight,this.remoteFlight,this.reportActive?.promise,this.csvActive?.promise,
       this.pageReader?.close(),this.flushSamples()]);
     const collectWorker=this.worker;
     this.worker=null;
     const retiring=[...this.retiringWorkers];
-    const stopped=await Promise.allSettled([migratingSamples?undefined:this.migrationWorker?.terminate(),this.csvWorker?.terminate(),this.reportWorker?.terminate(),collectWorker?.terminate(),...retiring.map(worker=>this.terminateWorker(worker))]);
+    const stopped=await Promise.allSettled([this.migrationWorker?.terminate(),this.csvWorker?.terminate(),this.reportWorker?.terminate(),collectWorker?.terminate(),...retiring.map(worker=>this.terminateWorker(worker))]);
     let timer:NodeJS.Timeout|undefined;
     const timedOut=await Promise.race([
       pending.then(()=>false),
@@ -1069,12 +1148,10 @@ export class AnalyticsService {
     if(timer)clearTimeout(timer);
     if(timedOut){
       this.quotaQueue.length=0;
-      const migrationWorker=this.migrationWorker; this.migrationWorker=undefined;
       const lateCollectWorker=this.worker as Worker|null;
       this.worker=null;
       await Promise.allSettled([
-        migrationWorker ? this.terminateWorker(migrationWorker) : undefined,
-        this.stopQuotaWorker(),
+        this.stopQuotaWorker().then(()=>this.quotaFlight),
         this.csvWorker ? this.terminateWorker(this.csvWorker) : undefined,
         this.reportWorker ? this.terminateWorker(this.reportWorker) : undefined,
         lateCollectWorker ? this.terminateWorker(lateCollectWorker) : undefined,

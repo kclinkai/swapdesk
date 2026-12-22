@@ -5,22 +5,42 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
 import { join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { conversationRevision, reconcilesConversation, verifyConversationRecord, ancestorRecovery, assertConversationJobs, jobSchema, jobResultSchema, enterConversationJob, readConversationRecord, preserveConversationRecord, completeConversationRecord, reconcileConversationRecords, setConversationMutationGuard, type ConversationJob, type ConversationResult } from './conversation-job-records';
+import { conversationRevision, reconcilesConversation, rootVolume, verifyConversationRecord, ancestorRecovery, assertConversationJobs, jobSchema, jobResultSchema, enterConversationJob, readConversationRecord, preserveConversationRecord, completeConversationRecord, reconcileConversationRecords, setConversationMutationGuard, type ConversationJob, type ConversationResult } from './conversation-job-records';
 import { assertResumeFiles, fileReferenceExtends, setPublicationTransport, setFileReferenceGuard, verifyDirectory, assertPublicationHistory } from './file-publication';
 import { CodexTranscripts, isUuid, validBinding, recoveryHint, readCodexHeader } from './codex-binding';
 import { codexRollouts, matchesCodexProject, physicalRolloutId, readCodexRolloutReference } from './codex-rollout';
+import { CodexHistoryConflict } from './codex-history';
 import { prepareCodexResume } from './codex-resume';
-import { claudeSessionFiles, managedClaudeResume, validateClaudeTransfer } from './claude-resume';
+import { claudeSessionFiles, DivergedTransfer, managedClaudeResume, validateClaudeTransfer } from './claude-resume';
+import { explained } from './operation-error';
 import { copyTranscript } from './transcripts';
 import { nativeRequestSchema, type NativeRequest, type NativeResponse } from './conversation-protocol';
-import { mergeWorkspaceFolder, inspectWorkspaceFolder, checkWorkspaceRetention, resolvePreservedWorkspaceFiles, inspectWorkspaceGoals, resolveWorkspaceGoals, type WorkspaceCheck } from './shared-workspace-files';
+import { divergedHistory, mergeWorkspaceFolder, inspectWorkspaceFolder, checkWorkspaceRetention, resolvePreservedWorkspaceFiles, inspectWorkspaceGoals, resolveWorkspaceGoals, type WorkspaceCheck } from './shared-workspace-files';
+import { errorMessage } from './system-error';
 
 const port = parentPort!;
 const sqlite = new DatabaseSync(':memory:'); sqlite.prepare('SELECT 1').get(); sqlite.close();
 const codex = new CodexTranscripts();
 let running = false;
+const missingTranscript = (path: string) => `저장된 위치에서 원본 대화 파일을 찾을 수 없습니다. 파일을 원래 위치에 복원한 뒤 재접속하세요. 작업 기록이 필요 없으면 ‘목록에서 제거’를 선택하세요. 대화 파일: ${path}`;
 function safeMessage(error: unknown) {
-  return (error instanceof Error ? error.message : '대화 준비를 완료하지 못했습니다.').replace(/\b(?:sk-|sk-ant-|eyJ)[A-Za-z0-9._-]{16,}/g, '[숨김]').replace(/(Bearer\s+)\S+/gi, '$1[숨김]').slice(0, 4096);
+  return (error instanceof Error ? errorMessage(error) : '대화 준비를 완료하지 못했습니다.').replace(/\b(?:sk-|sk-ant-|eyJ)[A-Za-z0-9._-]{16,}/g, '[숨김]').replace(/(Bearer\s+)\S+/gi, '$1[숨김]').slice(0, 4096);
+}
+// An account that is not connected yet keeps its own copies. Its conflict check in the app compares them with the shared ones.
+function forkMessage(error: unknown, job: ConversationJob) {
+  const goal = error instanceof CodexGoalConflict ? '계정별 Goal이 서로 다르게 변경되었습니다. 계정 상세에서 공통 파일 충돌을 확인하고 이어갈 Goal을 선택하세요.' : undefined;
+  if (goal && job.action === 'workspace') return goal;
+  if (!job.storageDirectory || !(error instanceof CodexGoalConflict || error instanceof CodexHistoryConflict || error instanceof DivergedTransfer)) return;
+  let storage: string;
+  // The app data folder can be moved or removed while the job runs. The fork then keeps its own text, followed by that reason.
+  try { storage = realpathSync(job.storageDirectory); } catch (cause) { return explained(safeMessage(error), cause).message; }
+  const shared = join(storage, 'workspaces', job.account.provider);
+  const accounts = error.choices.map(({ profile }) => job.profiles.find(({ directory, root }) => [directory, root.requested, root.path].includes(profile)));
+  const index = accounts.findIndex(account => account && account.root.path !== shared), name = accounts[index]?.name;
+  if (!name || !accounts.some(account => account?.root.path === shared)) return;
+  if (goal) return `${name}: ${goal}`;
+  const { profile, path } = (error as CodexHistoryConflict | DivergedTransfer).choices[index];
+  return `${name}: ${divergedHistory(relative(profile, path)).message}`;
 }
 async function discover(job: ConversationJob, account = job.account, session = job.session, allowMissing = false): Promise<ConversationResult> {
   verifyDirectory(account.root);
@@ -31,7 +51,10 @@ async function discover(job: ConversationJob, account = job.account, session = j
       if (candidates.length > 1) throw new Error('이 작업의 Claude 대화 기록이 여러 곳에 있습니다. 원본을 확인하세요.');
       result.transcript = candidates[0] ?? null;
     }
-    if (result.transcript) assertPublicationHistory(account.directory, result.transcript);
+    if (result.transcript) {
+      if (!existsSync(result.transcript)) throw new Error(missingTranscript(result.transcript));
+      assertPublicationHistory(account.directory, result.transcript);
+    }
     verifyDirectory(account.root); return result;
   }
   const binding = result.codexBinding;
@@ -53,20 +76,19 @@ async function discover(job: ConversationJob, account = job.account, session = j
       path = result.transcript = candidates[0];
     }
     const header = await readCodexHeader(account.directory, path);
-    if (header.kind === 'complete' && header.meta.id === session.nativeId && header.meta.originator === binding.originator && header.meta.source === 'cli'
-      && typeof header.meta.cwd === 'string' && matchesCodexProject(header.meta.cwd, session.cwd)) {
+    if (header.kind === 'complete' && header.meta.id === session.nativeId && header.meta.originator === binding.originator && header.meta.source === 'cli') {
       result.codexBinding = { ...binding, status: 'verified' }; delete result.codexBinding.error;
       return result;
     }
     if (header.kind === 'missing') verifyDirectory(account.root);
-    const reason = header.kind === 'complete' ? '저장된 대화의 실행 계정·프로젝트·식별자가 현재 원본과 일치하지 않습니다.'
-      : header.kind === 'missing' && !session.originalRoot && job.action !== 'transfer'
-        ? '저장된 위치에서 원본 대화 파일을 찾을 수 없습니다. 파일을 원래 위치에 복원한 뒤 재접속하세요. 작업 기록이 필요 없으면 ‘목록에서 제거’를 선택하세요.'
-        : '대화 헤더가 손상됐거나 안전하게 읽을 수 없습니다.';
-    result.codexBinding = { ...binding, status: 'blocked', error: `${reason} 대화 파일: ${session.transcript}`.slice(0, 1000) };
-    result.error = result.codexBinding.error; return result;
+    const error = (header.kind === 'missing' && !session.originalRoot && job.action !== 'transfer' ? missingTranscript(session.transcript)
+      : `${header.kind === 'complete' ? '저장된 대화의 실행 계정·프로젝트·식별자가 현재 원본과 일치하지 않습니다.'
+        : '대화 헤더가 손상됐거나 안전하게 읽을 수 없습니다.'} 대화 파일: ${session.transcript}`).slice(0, 1000);
+    result.codexBinding = { ...binding, status: 'blocked', error };
+    result.error = error; return result;
   }
-  const scan = await codex.scan(account.directory), owned: { path: string; id: string }[] = [];
+  const scan = await codex.scan(account.directory);
+  const written: { path: string; meta: Record<string, unknown> }[] = [], owned: { path: string; id: string }[] = [];
   let issue = '', unknown = scan.incomplete ? '대화 폴더 탐색을 완료하지 못했습니다.' : '', pending = false;
   for (const { path, header } of scan.candidates) {
     if (header.kind !== 'complete') {
@@ -74,8 +96,12 @@ async function discover(job: ConversationJob, account = job.account, session = j
       else unknown = '대화 헤더가 손상됐거나 안전하게 읽을 수 없습니다.';
       continue;
     }
-    if (header.meta.originator !== binding.originator) continue;
-    const { id, cwd, source } = header.meta;
+    if (header.meta.originator === binding.originator) written.push({ path, meta: header.meta });
+  }
+  // One execution writes several conversations after /new or /fork; its title names the current one.
+  // Earlier ones can name the folder this work was moved from.
+  const shown = written.filter(({ meta }) => job.thread && isUuid(meta.id) && meta.id.startsWith(job.thread));
+  for (const { path, meta: { id, cwd, source } } of shown.length ? shown : written) {
     if (!isUuid(id) || typeof cwd !== 'string' || source !== 'cli') { issue = '대화의 ID 또는 CLI 출처를 확인하지 못했습니다.'; continue; }
     const sameProject = matchesCodexProject(cwd, session.cwd);
     if (!sameProject) {
@@ -99,8 +125,10 @@ async function discover(job: ConversationJob, account = job.account, session = j
   return result;
 }
 function recover(job: ConversationJob, approve: (revision: string) => NativeResponse) {
-  if (!job.ledger || !existsSync(job.ledger)) return;
-  const root = (job.target ?? job.account).root, record = readConversationRecord(root, job.ledger, job.entry, 'current');
+  // The record of this job can be created after its request was sent.
+  const root = (job.target ?? job.account).root, ledger = job.ledger ?? join(root.path, '.swapdesk-conversation-jobs', `${job.id}.json`);
+  if (!existsSync(ledger)) return;
+  const record = readConversationRecord(root, ledger, job.entry, 'current');
   if (record.phase === 'complete') return;
   const result = approve(conversationRevision(record));
   if (result.status !== 0 || result.error) throw new Error('대화 작업 기록이 변경됐습니다.');
@@ -155,6 +183,9 @@ port.on('message', async (message: unknown) => {
       const owners = job.action === 'workspace' ? job.roots : [(job.target ?? job.account).root];
       for (const root of owners) { check(); reconcileConversationRecords(root.path, key, job.entry, { home: job.home, directory: job.storageDirectory ?? join(job.home, '.swapdesk') }); }
     }
+    // The volume cannot be requested after a cancellation, but is needed to read
+    // a record created later in this job. Look it up while requests are accepted.
+    if (!job.dryRun && job.action !== 'recover') rootVolume((job.target ?? job.account).root, job.entry);
     const recoverAncestor = job.account.provider === 'codex' && (job.action === 'resume' || job.action === 'transfer' && !job.dryRun)
       ? ancestorRecovery((job.target ?? job.account).root.path, job.entry, { home: job.home, directory: job.storageDirectory ?? join(job.home, '.swapdesk') })
       : undefined;
@@ -189,7 +220,7 @@ port.on('message', async (message: unknown) => {
       else {
         result = await discover(job);
         if (!validBinding(result.codexBinding) || result.codexBinding.status !== 'verified' || !result.nativeId || !result.transcript) throw new Error(result.error ?? recoveryHint);
-        const bound = { profile: job.account.directory, path: result.transcript, execution: { cwd: job.session.cwd, originator: result.codexBinding.originator } };
+        const bound = { profile: job.account.directory, path: result.transcript, execution: { originator: result.codexBinding.originator } };
         const prepared = prepareCodexResume(job.home, job.account, job.profiles, ['resume', result.nativeId], job.dryRun, undefined, {}, job.entry, 'owned',
           { bound, files, recover: recoverAncestor });
         if (prepared) result.transcript = prepared.destination;
@@ -200,7 +231,7 @@ port.on('message', async (message: unknown) => {
       if (job.action === 'resume' && !job.dryRun) { assertResumeFiles(files); result.resumeFiles = files; }
     } else {
       const target = job.target; if (!target || target.provider !== job.account.provider) throw new Error('같은 제공자의 대상 프로필이 필요합니다.');
-      const execution = validBinding(job.session.codexBinding) ? { cwd: job.session.cwd, originator: job.session.codexBinding.originator } : undefined;
+      const execution = validBinding(job.session.codexBinding) ? { originator: job.session.codexBinding.originator } : undefined;
       const bound = job.session.transcript && execution ? { profile: job.account.directory, path: job.session.transcript, execution } : undefined;
       if (target.provider === 'codex' && job.session.nativeId) prepareCodexResume(job.home, target, job.profiles, ['resume', job.session.nativeId], true, undefined, {}, job.entry, 'owned', { bound, recover: recoverAncestor });
       const validate = target.provider === 'claude' ? (source: Parameters<typeof validateClaudeTransfer>[0], destination: string, previous: Parameters<typeof validateClaudeTransfer>[4]) => validateClaudeTransfer(source, target, job.session.nativeId, destination, previous) : undefined;
@@ -223,7 +254,7 @@ port.on('message', async (message: unknown) => {
   } catch (error) {
     setFileReferenceGuard();
     try { if (job.action !== 'recover') recoverCurrent(); } catch { /* The durable incomplete record blocks automatic retry. */ }
-    port.postMessage({ type: 'done', version: 1, id: job.id, ok: false, error: safeMessage(error), ...(error instanceof CodexGoalConflict ? { goalId: error.id } : {}) });
+    port.postMessage({ type: 'done', version: 1, id: job.id, ok: false, error: forkMessage(error, job) ?? safeMessage(error), ...(error instanceof CodexGoalConflict ? { goalId: error.id } : {}) });
   } finally { setPublicationTransport(); setFileReferenceGuard(); setConversationMutationGuard(); enterConversationJob(); running = false; }
 });
 if (!realpathSync(__filename).endsWith('conversation-worker.cjs')) throw new Error('빌드된 대화 worker를 찾을 수 없습니다.');

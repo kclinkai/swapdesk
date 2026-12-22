@@ -1,0 +1,6 @@
+{"type":"user","uuid":"r1","parentUuid":null,"isSidechain":false,"turnOrigin":"human","promptSource":"typed","message":{"role":"user","content":"MODE:limit please"}}
+{"type":"assistant","uuid":"r13","parentUuid":"r1","isSidechain":false,"isApiErrorMessage":true,"message":{"role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 1:47pm (Asia/Seoul)"}]}}
+{"type":"system","subtype":"informational","uuid":"r14","parentUuid":"r13","isMeta":false,"isSidechain":false}
+{"type":"user","uuid":"r15","parentUuid":"r14","isSidechain":false,"turnOrigin":"human","promptSource":"typed","message":{"role":"user","content":"next question"}}
+{"type":"system","subtype":"informational","uuid":"r17","parentUuid":"r15","isMeta":false,"isSidechain":false}
+{"type":"assistant","uuid":"r18","parentUuid":"r17","isSidechain":false,"isApiErrorMessage":true,"message":{"role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your 5-hour limit · resets 1:47pm (Asia/Seoul)"}]}}

@@ -1,11 +1,12 @@
 #!/usr/bin/env node
 // Test-only subprocess: exercises the real PTY/IPC/filesystem flow without provider traffic.
-import { mkdirSync, writeFileSync, readFileSync, existsSync, appendFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, appendFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, basename } from 'node:path';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 const args = process.argv.slice(2);
-if (args.includes('--version')) { console.log('SwapDesk test CLI 1.0'); process.exit(0); }
+if (args.includes('--version')) { console.log('2.1.354 (SwapDesk test CLI)'); process.exit(0); }
 // Capability probes must be read-only and work before profile initialization.
 if (args.includes('--help')) {
   if (args[0] === 'app-server') console.log('app-server generate-json-schema');
@@ -70,17 +71,27 @@ if (args.includes('status')) {
   if (existsSync(identityFile)) { const result = JSON.parse(readFileSync(identityFile, 'utf8')); process.stdout.write(result.stdout); process.exit(result.code); }
   console.log(JSON.stringify({ loggedIn: existsSync(auth), authMethod: existsSync(auth) ? 'claude.ai' : 'none', email: existsSync(auth) ? `${basename(home)}@example.test` : null })); process.exit(existsSync(auth) ? 0 : 1);
 }
-if (args.includes('--input-format') && args.includes('stream-json')) {
-  const input = readFileSync(0, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  appendFileSync(join(home, '.fixture-auth-initializations.jsonl'), JSON.stringify({ args, input, cwd: process.cwd() }) + '\n');
-  if (input.length !== 1 || input[0].type !== 'control_request' || input[0].request?.subtype !== 'initialize') process.exit(2);
-  const modePath = join(home, '.fixture-auth-mode'), mode = existsSync(modePath) ? readFileSync(modePath, 'utf8') : 'success';
-  if (mode === 'success') {
-    const file = join(home, '.credentials.json'), credentials = JSON.parse(readFileSync(file, 'utf8'));
-    Object.assign(credentials.claudeAiOauth, { accessToken: 'fixture-refreshed-access', refreshToken: 'fixture-refreshed-refresh', expiresAt: Date.now() + 3600000 });
-    writeFileSync(file, JSON.stringify(credentials), { mode: 0o600 });
+// Claude answers `/usage` from its own login, without a request to the model.
+if (process.env.CLAUDE_CONFIG_DIR && args.includes('-p') && args.includes('--no-session-persistence')) {
+  const streamed = args.includes('--input-format');
+  const prompts = streamed ? readFileSync(0, 'utf8').trim().split('\n').map(line => JSON.parse(line).message.content) : [args[args.indexOf('-p') + 1]];
+  const print = value => console.log(JSON.stringify(value));
+  for (const prompt of prompts) {
+    if (prompt === '/usage') {
+      // A start knows its own new window, while a separate check can still answer from an older copy.
+      const started = join(home, '.fixture-started-usage.json'), file = streamed && existsSync(started) ? started : join(home, '.fixture-usage.json'), hours = value => new Date(Date.now() + value * 3600000).toISOString();
+      const rate_limits = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { limits: [
+        { kind: 'session', group: 'session', percent: 12, resets_at: hours(3), scope: null, severity: 'normal', is_active: true },
+        { kind: 'weekly_all', group: 'weekly', percent: 34, resets_at: hours(72), scope: null, severity: 'normal', is_active: false },
+      ], extra_usage: null };
+      appendFileSync(join(home, '.fixture-usage-reads.jsonl'), JSON.stringify({ args, cwd: process.cwd() }) + '\n');
+      print({ type: 'assistant', message: { content: [{ type: 'text', text: 'Fixture usage' }] }, usage_report: { session: {}, rate_limits } });
+    } else {
+      appendFileSync(join(home, '.fixture-kickoff-starts.jsonl'), JSON.stringify({ at: Date.now(), args, prompt }) + '\n');
+      if (existsSync(join(home, '.fixture-kickoff-error'))) { console.error('Fixture lost response after submission'); process.exit(2); }
+    }
+    print({ type: 'result', subtype: 'success', is_error: false, result: 'OK' });
   }
-  console.log(JSON.stringify({ type: 'control_response', response: { subtype: mode === 'failure' ? 'error' : 'success', request_id: input[0].request_id } }));
   process.exit(0);
 }
 if (args[0] === 'app-server') {
@@ -88,6 +99,10 @@ if (args[0] === 'app-server') {
   createInterface({ input: process.stdin }).on('line', async line => {
     const request = JSON.parse(line); if (!('id' in request)) return;
     let result = {};
+    const errorsFile = join(home, '.fixture-rpc-errors.json');
+    const error = existsSync(errorsFile) && JSON.parse(readFileSync(errorsFile, 'utf8'))[request.method];
+    if (request.method === 'account/rateLimitResetCredit/consume' && error) appendFileSync(join(home, '.fixture-reset-attempts.jsonl'), JSON.stringify(request.params) + '\n');
+    if (error) { process.stdout.write(JSON.stringify({ id: request.id, error }) + '\n'); return; }
     if (request.method === 'initialize') result = { userAgent: 'test-cli' };
     if (request.method === 'account/read') {
       await waitForIdentity();
@@ -95,7 +110,7 @@ if (args[0] === 'app-server') {
       result = existsSync(accountFile) ? JSON.parse(readFileSync(accountFile, 'utf8')) : { account: existsSync(auth) ? { type: 'chatgpt', email: `${basename(home)}@example.test`, planType: 'plus' } : null };
     }
     if (request.method === 'account/rateLimits/read') {
-      if (existsSync(join(home, '.fixture-usage-error'))) { process.stdout.write(JSON.stringify({ id: request.id, error: { code: 429, message: 'HTTP 429 Too many requests' } }) + '\n'); return; }
+      if (existsSync(join(home, '.fixture-usage-error'))) { process.stdout.write(JSON.stringify({ id: request.id, error: { code: -32603, message: 'failed to fetch codex rate limits: GET https://fixture.invalid/backend-api/wham/usage failed: 429 Too Many Requests; content-type=application/json; body={}' } }) + '\n'); return; }
       const weeklyFile = join(home, '.fixture-weekly-used');
       const used = existsSync(weeklyFile) ? Number(readFileSync(weeklyFile, 'utf8')) : basename(home).includes('studio') ? 90 : 34;
       const creditsFile = join(home, '.fixture-reset-credits.json');
@@ -133,19 +148,77 @@ if (args[0] === 'app-server') {
   const root = claude ? join(home, 'projects', process.cwd().replace(/[^a-zA-Z0-9-]/g, '-')) : join(home, 'sessions'); mkdirSync(root, { recursive: true });
   const resume = ['resume', '--resume'].includes(args[0]) ? args[1] : null;
   let nativeId = resume ?? (args.includes('--session-id') ? args[args.indexOf('--session-id') + 1] : randomUUID()), file;
-  if (claude && resume?.startsWith('/')) {
+  // The official CLI can hand its conversation to a background process, which copies it to a new one and outlives the terminal.
+  const jobs = () => (existsSync(join(home, 'sessions')) ? readdirSync(join(home, 'sessions')) : []).flatMap(name => {
+    // Another process can be writing or removing its own record.
+    try { const record = JSON.parse(readFileSync(join(home, 'sessions', name), 'utf8')); return record.kind === 'bg' ? [record] : []; } catch { return []; }
+  });
+  let job = claude && args[0] === 'attach' ? args[1] : undefined;
+  if (job) {
+    const held = jobs().find(record => record.jobId === job);
+    if (!held) { console.error(`No background session ${job}`); process.exit(1); }
+    nativeId = held.sessionId; file = join(root, `${nativeId}.jsonl`);
+  } else if (claude && resume?.startsWith('/')) {
     file = resume;
     nativeId = readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).find(row => row.sessionId)?.sessionId;
   } else if (resume) {
     const name = readdirSync(root).find(name => name.includes(resume));
     if (name) file = join(root, name);
   }
+  const holder = claude && resume && jobs().find(record => record.sessionId === nativeId);
+  if (holder) { console.error(`That session is running in the background (${holder.jobId}).`); process.exit(1); }
   if (resume && !file) { console.error('Test rollout was not transferred'); process.exit(2); }
   file ??= join(root, claude ? `${nativeId}.jsonl` : `rollout-${nativeId}.jsonl`);
   const event = value => { if (mode !== 'pending') appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...(claude ? { sessionId: nativeId } : {}), ...value }) + '\n'); };
-  if (!existsSync(file)) event(claude ? { type: 'system', subtype: 'fixture_init', sessionId: nativeId } : { type: 'session_meta', payload: { id: nativeId, cwd: process.cwd(), source: 'cli', originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? 'codex_cli_rs', base_instructions: mode === 'long' ? '가'.repeat(24000) : '' } });
-  const title = value => process.stdout.write(`\x1b]0;${value}\x07`);
-  let activeTurn;
+  let original;
+  const begin = () => {
+    if (existsSync(file)) return;
+    if (original && existsSync(original)) writeFileSync(file, readFileSync(original, 'utf8').split('\n').filter(line => line && !line.includes('"continued-in"')).map(line => JSON.stringify({ ...JSON.parse(line), sessionId: nativeId }) + '\n').join(''));
+    else event(claude ? { type: 'system', subtype: 'fixture_init', sessionId: nativeId } : { type: 'session_meta', payload: { id: nativeId, cwd: process.cwd(), source: 'cli', originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? 'codex_cli_rs', base_instructions: mode === 'long' ? '가'.repeat(24000) : '' } });
+  };
+  // The official Claude creates the file with the first request.
+  if (mode !== 'unsaved') begin();
+  // The official CLI keeps the conversation of each running process here and replaces it on /clear.
+  const startedAt = Date.now(), registry = join(home, 'sessions', `${process.pid}.json`), attached = !!job;
+  const register = moved => {
+    if (!claude) return;
+    mkdirSync(join(home, 'sessions'), { recursive: true });
+    const held = job && jobs().find(record => record.jobId === job);
+    if (held) writeFileSync(join(home, 'sessions', `${held.pid}.json`), JSON.stringify({ ...held, sessionId: nativeId, sessionSince: moved }));
+    else writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId: nativeId, startedAt, kind: 'interactive', ...(moved ? { sessionSince: moved } : {}) }));
+  };
+  if (!attached) register(); process.on('exit', () => { if (claude) rmSync(registry, { force: true }); });
+  const background = () => {
+    original = file; nativeId = randomUUID(); job = nativeId.slice(0, 8); file = join(root, `${nativeId}.jsonl`);
+    const state = join(home, 'jobs', job, 'state.json'), record = { state: 'working', sessionId: nativeId, cwd: process.cwd(), createdAt: new Date().toISOString() };
+    mkdirSync(join(home, 'jobs', job), { recursive: true }); writeFileSync(`${state}.next`, JSON.stringify(record));
+    writeFileSync(state, JSON.stringify({ ...record, movedFromSessionId: basename(original, '.jsonl') }));
+    if (existsSync(original)) appendFileSync(original, JSON.stringify({ type: 'continued-in', timestamp: new Date().toISOString(), sessionId: basename(original, '.jsonl'), continuedInSessionId: nativeId }) + '\n');
+    // Its first turn drops the origin from the job's record and creates the file of a conversation that was never saved.
+    // This process ends with its record, so removing the test directory leaves nothing running.
+    const { pid } = spawn('/bin/sh', ['-c', 'sleep 1; for next in "$@"; do [ -e "$next.next" ] && mv "$next.next" "$next"; done; while [ -e "$0/$$.json" ]; do sleep 0.1; done', join(home, 'sessions'), file, state], { detached: true, stdio: 'ignore' });
+    writeFileSync(join(home, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId: nativeId, startedAt: Date.now(), kind: 'bg', jobId: job }));
+    writeFileSync(registry, JSON.stringify({ ...JSON.parse(readFileSync(registry, 'utf8')), parkedJobId: job }));
+  };
+  const title = value => process.stdout.write(`\x1b]0;${value}${args.some(arg => arg.includes('"thread-id"')) ? ` | ${nativeId.slice(0, 29)}...` : ''}\x07`);
+  let activeTurn, answer;
+  // The official Codex reports a question only with these launch options and hides the cursor while its dialog is open.
+  // Claude settles its title under an unanswered tool call.
+  const frame = dialog => { if (!claude) process.stdout.write(`\x1b[?2026h\x1b[?25${dialog ? 'l' : 'h'}\x1b[?2026l`); };
+  const ask = (turnId, finish) => {
+    const call = { id: randomUUID(), name: 'Bash', input: { command: 'true' } };
+    event(claude ? { type: 'assistant', uuid: randomUUID(), parentUuid: turnId, message: { role: 'assistant', stop_reason: 'tool_use', content: [{ type: 'tool_use', ...call }] } }
+      : { type: 'response_item', payload: { type: 'function_call', call_id: call.id, name: 'exec_command' } });
+    if (claude) process.stdout.write('\x1b]0;✳ Claude Code\x07');
+    else if (args.includes('tui.notification_method="osc9"')) process.stdout.write('\x1b]9;Approval requested: true\x07');
+    console.log('\r\nWould you like to run the following command?'); frame(true);
+    answer = () => {
+      answer = undefined; frame(false);
+      event(claude ? { type: 'user', uuid: randomUUID(), parentUuid: turnId, message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: call.id, content: 'done' }] } }
+        : { type: 'response_item', payload: { type: 'function_call_output', call_id: call.id } });
+      finish();
+    };
+  };
   if (mode === 'defer-raw') {
     console.log('Preparing terminal');
     let brackets = false;
@@ -154,15 +227,44 @@ if (args[0] === 'app-server') {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   }
-  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '';
+  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '', stashed = '';
   process.stdin.on('data', buffer => {
-    for (const char of buffer.toString()) {
+    if (claude && !input && !job && buffer.toString() === '\x1b[D') { background(); console.log('\r\nMOVED TO THE BACKGROUND'); return; }
+    for (const char of buffer.toString().replace(/\x1b\[[IO]/g, '')) {
+      if (answer) { if (char === 'y') answer(); else if (char === 'j') frame(true); continue; }
       if (char === '\r' || char === '\n') {
         const dispatchText = claude ? input.trim() : input.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
         if (!dispatchText || ['/status', '/model', '/diff'].includes(dispatchText)) {
           if (dispatchText === '/status') appendFileSync(join(home, '.fixture-session-sizes.jsonl'), JSON.stringify({ nativeId, cols: process.stdout.columns, rows: process.stdout.rows }) + '\n');
           console.log('\r\nLOCAL COMMAND COMPLETE'); input = ''; continue;
         }
+        if (claude && dispatchText === '/clear') {
+          nativeId = randomUUID(); file = join(root, `${nativeId}.jsonl`); register(Date.now());
+          event({ type: 'user', uuid: randomUUID(), rowSource: 'local', message: { role: 'user', content: '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>' } });
+          console.log('\r\nNEW CONVERSATION'); input = ''; continue;
+        }
+        if (claude && job && dispatchText === '/stop') {
+          event({ type: 'user', uuid: randomUUID(), rowSource: 'local', message: { role: 'user', content: '<command-name>/stop</command-name>\n<command-message>stop</command-message>\n<command-args></command-args>' } });
+          rmSync(join(home, 'sessions', `${jobs().find(record => record.jobId === job).pid}.json`)); console.log('\r\nBACKGROUND STOPPED'); input = ''; continue;
+        }
+        if (claude && dispatchText.startsWith('/background ')) {
+          background(); begin(); const uuid = randomUUID();
+          event({ type: 'user', uuid, message: { role: 'user', content: dispatchText.slice(12) } });
+          event({ type: 'assistant', uuid: randomUUID(), parentUuid: uuid, message: { role: 'assistant', stop_reason: 'end_turn', content: [{ type: 'text', text: 'done' }] } });
+          if (!existsSync(original)) renameSync(file, `${file}.next`);
+          process.exit(0);
+        }
+        // Resuming inside the CLI returns to an existing file and records no command.
+        if (claude && dispatchText.startsWith('/resume ')) {
+          nativeId = dispatchText.slice(8); file = join(root, `${nativeId}.jsonl`); register(Date.now());
+          console.log('\r\nCONVERSATION RESUMED'); input = ''; continue;
+        }
+        // Codex names the new conversation at once but creates its file with the first request.
+        if (!claude && ['/new', '/clear'].includes(dispatchText)) {
+          nativeId = randomUUID(); file = join(root, `rollout-${nativeId}.jsonl`); title('Ready');
+          console.log('\r\nNEW CONVERSATION'); input = ''; continue;
+        }
+        begin();
         const submitted = claude ? input : dispatchText, turnId = randomUUID(); activeTurn = turnId;
         title('Working');
         const start = () => {
@@ -176,26 +278,36 @@ if (args[0] === 'app-server') {
             const usageFile=join(home,'.fixture-token-usage.json'),usage=existsSync(usageFile)?JSON.parse(readFileSync(usageFile,'utf8')):null;
             if(usage&&!claude){const previous=readFileSync(file,'utf8').split('\n').filter(Boolean).map(line=>JSON.parse(line)).findLast(row=>row.type==='event_msg'&&row.payload?.type==='token_count')?.payload.info.total_token_usage??{input_tokens:0,cached_input_tokens:0,output_tokens:0};const last={input_tokens:usage.input+usage.cacheRead+(usage.cacheWrite??0),cached_input_tokens:usage.cacheRead,cache_write_input_tokens:usage.cacheWrite??0,output_tokens:usage.output,reasoning_output_tokens:0};event({type:'turn_context',payload:{model:usage.model,cwd:process.cwd()}});event({type:'event_msg',payload:{type:'token_count',turn_id:turnId,info:{total_token_usage:{input_tokens:previous.input_tokens+last.input_tokens,cached_input_tokens:previous.cached_input_tokens+last.cached_input_tokens,output_tokens:previous.output_tokens+last.output_tokens,cache_write_input_tokens:(previous.cache_write_input_tokens??0)+last.cache_write_input_tokens},last_token_usage:last}}});}
             event(claude?{type:'assistant',uuid:randomUUID(),parentUuid:turnId,...(usage?{cwd:process.cwd()}:{}),message:{role:'assistant',stop_reason:'end_turn',...(usage?{id:randomUUID(),model:usage.model,usage:{input_tokens:usage.input,output_tokens:usage.output,cache_read_input_tokens:usage.cacheRead,cache_creation_input_tokens:(usage.cacheWrite5m??0)+(usage.cacheWrite1h??0),cache_creation:{ephemeral_5m_input_tokens:usage.cacheWrite5m??0,ephemeral_1h_input_tokens:usage.cacheWrite1h??0}}}:{})}}:{type:'event_msg',payload:{type:'task_complete',turn_id:turnId}});activeTurn=undefined;title('Ready');console.log('\r\nOK · test reply\r');
+            // Claude runs its status line after each response, with the limits from that response.
+            const limits=join(home,'.fixture-rate-limits.json');
+            if(claude&&existsSync(limits))execFileSync('/bin/sh',['-c',JSON.parse(args[args.indexOf('--settings')+1]).statusLine.command],{input:JSON.stringify({rate_limits:JSON.parse(readFileSync(limits,'utf8'))})});
           };
           if (mode === 'delayed') {
             const timer = setInterval(() => { if (existsSync(join(home, '.fixture-complete-turn'))) { clearInterval(timer); finish(); } }, 10);
-          } else setTimeout(finish, 50);
+          } else if (submitted === 'Ask before running') ask(turnId, finish);
+          else setTimeout(finish, 50);
         };
         if (mode === 'delayed') {
           console.log('\r\nSUBMISSION ACCEPTED');
           const timer = setInterval(() => { if (existsSync(join(home, '.fixture-start-turn'))) { clearInterval(timer); start(); } }, 10);
         } else start();
-        input = '';
+        input = stashed; stashed = '';
       } else if (char === '\u001b') { input = ''; }
       else if (char === '\x7f' || char === '\b') { input = Array.from(input).slice(0, -1).join(''); process.stdout.write('\b \b'); }
       else if (char === '\u0003') process.exit(0);
+      // Ctrl+S sets Claude's draft aside. The next request or another Ctrl+S puts it back.
+      else if (claude && char === '\x13') [input, stashed] = input ? ['', input] : [stashed, ''];
       else { input += char; process.stdout.write(char); }
     }
   });
   process.stdin.resume();
+  // Both CLIs ask the terminal to report when it gains or loses focus.
+  process.stdout.write('\x1b[?1004h');
   // PTY tests may send a full paste as soon as they see this banner.
   console.log(`TEST TERMINAL · ${basename(home)} · ${nativeId}`);
   if (resume) console.log('Conversation resumed.');
+  if (attached) console.log('Conversation attached.');
   title('Ready');
+  if (mode === 'terminal-modes') process.stdout.write('\x1b[?25l\x1b[?1000h\x1b[?1006h' + 'x'.repeat(160_000) + '\r\nMODES SET');
   if (mode === 'terminal-queries') process.stdout.write('\x1b]4;999;?\x07\x1b[5n\x1b[c\x1b[>0c');
 }

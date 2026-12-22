@@ -1,0 +1,508 @@
+{
+ "a Claude fork repeats the responses of its source": {
+  "events": [
+   ["00000000-0000-4000-8000-000000000001", "msg_1", 1000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000002", "msg_1", 1000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000002", "msg_2", 2000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000001", "msg_2", 2000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000001", "msg_3", 3000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000002", "msg_3", 3000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000002", "msg_4", 9000, "claude-opus-5-5", 100, 10]
+  ],
+  "cursors": {
+   "projects/project/00000000-0000-4000-8000-000000000001.jsonl": {
+    "offset": 1872,
+    "state": {
+     "nativeId": "00000000-0000-4000-8000-000000000001",
+     "cwd": "/owned/project"
+    }
+   },
+   "projects/project/00000000-0000-4000-8000-000000000002.jsonl": {
+    "offset": 2892,
+    "state": {
+     "nativeId": "00000000-0000-4000-8000-000000000002",
+     "cwd": "/owned/project"
+    }
+   }
+  },
+  "coverage": {},
+  "loss": false
+ },
+ "Claude notices count as requests": {
+  "events": [
+   ["00000000-0000-4000-8000-000000000001", "msg_1", 1000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000001", "msg_2", 2000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000001", "msg_3", 3000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000008", 3500, "<synthetic>", 0, 0],
+   ["00000000-0000-4000-8000-000000000001", "00000000-0000-4000-8000-000000000009", 3700, "<synthetic>", 0, 0]
+  ],
+  "cursors": {
+   "projects/project/00000000-0000-4000-8000-000000000001.jsonl": {
+    "offset": 2506,
+    "state": {
+     "nativeId": "00000000-0000-4000-8000-000000000001",
+     "cwd": "/owned/project"
+    }
+   }
+  },
+  "coverage": {},
+  "loss": false
+ },
+ "Claude fast mode has the standard price": {
+  "events": [
+   ["00000000-0000-4000-8000-000000000001", "msg_1", 1000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000001", "msg_2", 2000, "claude-opus-5-5", 100, 10]
+  ],
+  "cursors": {
+   "projects/project/00000000-0000-4000-8000-000000000001.jsonl": {
+    "offset": 1240,
+    "state": {
+     "nativeId": "00000000-0000-4000-8000-000000000001",
+     "cwd": "/owned/project"
+    }
+   }
+  },
+  "coverage": {},
+  "loss": false
+ },
+ "a large Claude row counts as lost usage": {
+  "events": [
+   ["00000000-0000-4000-8000-000000000001", "msg_1", 1000, "claude-opus-5-5", 100, 10],
+   ["00000000-0000-4000-8000-000000000001", "msg_2", 2000, "claude-opus-5-5", 100, 10]
+  ],
+  "cursors": {
+   "projects/project/00000000-0000-4000-8000-000000000001.jsonl": {
+    "offset": 1201372,
+    "state": {
+     "nativeId": "00000000-0000-4000-8000-000000000001",
+     "cwd": "/owned/project",
+     "partial": true,
+     "loss": true
+    }
+   }
+  },
+  "coverage": {},
+  "loss": true
+ },
+ "a large Codex row counts as lost usage": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:02.000Z:3000:0:300:0", 2000, null, 2000, 200]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 1201326,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "totals": [3000, 0, 300, 0],
+     "checkpointAt": 2000,
+     "partial": true,
+     "loss": true
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [3000, 0, 300, 0],
+    "checkpointAt": 2000,
+    "partial": false
+   }
+  },
+  "loss": true
+ },
+ "requests after a context overflow are missing": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:02.000Z:3000:0:300:0", 2000, "gpt-6.1-sol", 2000, 200]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 3504,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [3000, 0, 300, 0],
+     "checkpointAt": 2000,
+     "partial": true,
+     "loss": true
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [3000, 0, 300, 0],
+    "checkpointAt": 2000,
+    "partial": false
+   }
+  },
+  "loss": true
+ },
+ "requests of a Codex fork belong to its source": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:02.000Z:3000:0:300:0", 2000, "gpt-6.1-sol", 2000, 200],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.200Z:4500:0:450:0", 5200, "gpt-6.1-sol", 1500, 150],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:06.000Z:6000:0:600:0", 6000, "gpt-6.1-sol", 3000, 300],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:08.200Z:5000:0:500:0", 8200, "gpt-6.1-sol", 500, 50]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 2485,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "model": "gpt-6.1-sol",
+     "cwd": "/owned/project",
+     "totals": [6000, 0, 600, 0],
+     "checkpointAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 2722,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [4500, 0, 450, 0],
+     "checkpointAt": 5200
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-fa40-7000-8000-000000000003.jsonl": {
+    "offset": 3723,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [5000, 0, 500, 0],
+     "checkpointAt": 8200
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [5000, 0, 500, 0],
+    "checkpointAt": 8200,
+    "partial": false
+   }
+  },
+  "loss": false
+ },
+ "a source read after its Codex forks lacks its own requests": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:06.000Z:6000:0:600:0", 6000, "gpt-6.1-sol", 3000, 300],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:08.002Z:1000:0:100:0", 8002, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:08.002Z:3000:0:300:0", 8002, "gpt-6.1-sol", 2000, 200],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:08.002Z:4500:0:450:0", 8002, "gpt-6.1-sol", 1500, 150],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:08.200Z:5000:0:500:0", 8200, "gpt-6.1-sol", 500, 50]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 2485,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [6000, 0, 600, 0],
+     "checkpointAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 2722,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [4500, 0, 450, 0],
+     "checkpointAt": 5200
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-fa40-7000-8000-000000000003.jsonl": {
+    "offset": 3723,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [5000, 0, 500, 0],
+     "checkpointAt": 8200
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [5000, 0, 500, 0],
+    "checkpointAt": 8200,
+    "partial": false
+   }
+  },
+  "loss": false
+ },
+ "a fork that continues the counters lacks its first request": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:02.000Z:3000:0:300:0", 2000, "gpt-6.1-sol", 2000, 200],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:06.000Z:6000:0:600:0", 6000, "gpt-6.1-sol", 3000, 300]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 2485,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [6000, 0, 600, 0],
+     "checkpointAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 1121,
+    "state": {
+     "nativeId": "01a29b30-ee88-7000-8000-000000000002",
+     "inheritedBefore": 5000,
+     "model": "gpt-6.1-sol",
+     "cwd": "/owned/project",
+     "totals": [4500, 0, 450, 0],
+     "checkpointAt": 5200,
+     "partial": true,
+     "gap": [4500, 0, 450, 0],
+     "gapAt": 5200,
+     "inheritedFrom": "01a29b30-dee8-7000-8000-000000000001"
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-fa40-7000-8000-000000000003.jsonl": {
+    "offset": 1117,
+    "state": {
+     "nativeId": "01a29b30-fa40-7000-8000-000000000003",
+     "inheritedBefore": 8000,
+     "model": "gpt-6.1-sol",
+     "cwd": "/owned/project",
+     "totals": [5000, 0, 500, 0],
+     "checkpointAt": 8200,
+     "partial": true,
+     "gap": [5000, 0, 500, 0],
+     "gapAt": 8200,
+     "inheritedFrom": "01a29b30-ee88-7000-8000-000000000002"
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [6000, 0, 600, 0],
+    "checkpointAt": 6000,
+    "partial": false
+   }
+  },
+  "loss": true
+ },
+ "a failed first request of a fork repeats the request of its source": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-ee88-7000-8000-000000000002", "1970-01-01T00:00:05.200Z:1000:0:100:0", 5200, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-ee88-7000-8000-000000000002", "1970-01-01T00:00:05.300Z:1500:0:150:0", 5300, "gpt-6.1-sol", 500, 50]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 949,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [1000, 0, 100, 0],
+     "checkpointAt": 1100
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 1679,
+    "state": {
+     "nativeId": "01a29b30-ee88-7000-8000-000000000002",
+     "cwd": "/owned/project",
+     "inheritedBefore": 5000,
+     "inheritedFrom": "01a29b30-dee8-7000-8000-000000000001",
+     "model": "gpt-6.1-sol",
+     "totals": [1500, 0, 150, 0],
+     "checkpointAt": 5300
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [1000, 0, 100, 0],
+    "checkpointAt": 1100,
+    "partial": false
+   },
+   "01a29b30-ee88-7000-8000-000000000002": {
+    "totals": [1500, 0, 150, 0],
+    "checkpointAt": 5300,
+    "partial": false
+   }
+  },
+  "loss": false
+ },
+ "a failed first request repeats a request from two forks before": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-fa40-7000-8000-000000000003", "1970-01-01T00:00:08.200Z:1000:0:100:0", 8200, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-fa40-7000-8000-000000000003", "1970-01-01T00:00:08.300Z:1500:0:150:0", 8300, "gpt-6.1-sol", 500, 50]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 949,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [1000, 0, 100, 0],
+     "checkpointAt": 1100
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 1186,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [1000, 0, 100, 0],
+     "checkpointAt": 5002
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-fa40-7000-8000-000000000003.jsonl": {
+    "offset": 1679,
+    "state": {
+     "nativeId": "01a29b30-fa40-7000-8000-000000000003",
+     "cwd": "/owned/project",
+     "inheritedBefore": 8000,
+     "inheritedFrom": "01a29b30-ee88-7000-8000-000000000002",
+     "model": "gpt-6.1-sol",
+     "totals": [1500, 0, 150, 0],
+     "checkpointAt": 8300
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [1000, 0, 100, 0],
+    "checkpointAt": 1100,
+    "partial": false
+   },
+   "01a29b30-fa40-7000-8000-000000000003": {
+    "totals": [1500, 0, 150, 0],
+    "checkpointAt": 8300,
+    "partial": false
+   }
+  },
+  "loss": false
+ },
+ "a source and its fork pass the same totals": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:01.100Z:1000:0:100:0", 1100, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:02.000Z:3000:0:300:0", 2000, "gpt-6.1-sol", 2000, 200],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.200Z:3000:0:300:0", 5200, "gpt-6.1-sol", 2000, 200],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.300Z:6000:0:600:0", 5300, "gpt-6.1-sol", 3000, 300],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:06.000Z:6000:0:600:0", 6000, "gpt-6.1-sol", 3000, 300]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 2485,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "model": "gpt-6.1-sol",
+     "cwd": "/owned/project",
+     "totals": [6000, 0, 600, 0],
+     "checkpointAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 2722,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [6000, 0, 600, 0],
+     "checkpointAt": 5300
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [6000, 0, 600, 0],
+    "checkpointAt": 5300,
+    "partial": false
+   }
+  },
+  "loss": false
+ },
+ "a deleted fork left its time on the requests of its source": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.002Z:1000:0:100:0", 5002, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.002Z:3000:0:300:0", 5002, "gpt-6.1-sol", 2000, 200],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:06.000Z:6000:0:600:0", 6000, "gpt-6.1-sol", 3000, 300]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 2485,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [6000, 0, 600, 0],
+     "checkpointAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 1954,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [3000, 0, 300, 0],
+     "checkpointAt": 5002
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [6000, 0, 600, 0],
+    "checkpointAt": 6000,
+    "partial": false
+   }
+  },
+  "loss": false
+ },
+ "the fork that took the requests of its source was deleted": {
+  "events": [
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.002Z:1000:0:100:0", 5002, "gpt-6.1-sol", 1000, 100],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.002Z:3000:0:300:0", 5002, "gpt-6.1-sol", 2000, 200],
+   ["01a29b30-dee8-7000-8000-000000000001", "1970-01-01T00:00:05.200Z:9000:0:900:0", 5200, "gpt-6.1-sol", 6000, 600]
+  ],
+  "cursors": {
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-dee8-7000-8000-000000000001.jsonl": {
+    "offset": 2485,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [6000, 0, 600, 0],
+     "checkpointAt": 6000
+    }
+   },
+   "sessions/rollout-2026-12-22T00-00-00-01a29b30-ee88-7000-8000-000000000002.jsonl": {
+    "offset": 2722,
+    "state": {
+     "nativeId": "01a29b30-dee8-7000-8000-000000000001",
+     "cwd": "/owned/project",
+     "model": "gpt-6.1-sol",
+     "totals": [9000, 0, 900, 0],
+     "checkpointAt": 5200
+    }
+   }
+  },
+  "coverage": {
+   "01a29b30-dee8-7000-8000-000000000001": {
+    "totals": [9000, 0, 900, 0],
+    "checkpointAt": 5200,
+    "partial": false
+   }
+  },
+  "loss": false
+ }
+}

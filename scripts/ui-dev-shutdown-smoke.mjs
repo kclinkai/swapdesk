@@ -1,4 +1,4 @@
-import { installOwnedNetworkInMain, ownedNetworkOptions } from './owned-ui-harness.mjs';
+import { hiddenUIEnvironment, installOwnedNetworkInMain, ownedNetworkOptions } from './owned-ui-harness.mjs';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync } from 'node:fs';
@@ -10,7 +10,7 @@ import { installMemoryClipboard } from './owned-clipboard.mjs';
 import electronExecutable from 'electron';
 import { createHash } from 'node:crypto';
 
-const output = resolve(process.argv[2] ?? 'artifacts/ui/dev-shutdown');
+const output = resolve('artifacts/ui/dev-shutdown');
 mkdirSync(output, { recursive: true });
 const project = resolve('.'), results = [];
 function birth(pid) {
@@ -53,6 +53,9 @@ async function stopHandle(child) {
   }
 }
 
+// The runner polls these files while the fixtures write them, so publish each one whole.
+const publish = "const publish=(file,text)=>{fs.writeFileSync(file+'.tmp',text);fs.renameSync(file+'.tmp',file);};";
+
 for (const signal of ['SIGINT', 'SIGTERM']) {
   assert.equal(await listening(), false, 'An existing development server must be left untouched');
   const root = mkdtempSync(join(tmpdir(), 'swapdesk-real-dev-shutdown-'));
@@ -63,7 +66,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
   const childExit = join(root, 'owned-electron-exit.json'), beforeQuit = join(root, 'before-quit.jsonl'), mainExit = join(root, 'main-exit.json');
   const errorFile = join(root, 'adapter-error.txt'), logPath = join(output, `${signal.toLowerCase()}.log`);
   const log = [];
-  writeFileSync(cli, `#!${process.execPath}\nconst fs=require('node:fs'),path=require('node:path');const args=process.argv.slice(2);
+  writeFileSync(cli, `#!${process.execPath}\nconst fs=require('node:fs'),path=require('node:path');${publish}const args=process.argv.slice(2);
     if(args.includes('--version')){fs.appendFileSync(${JSON.stringify(versionCalls)},JSON.stringify({pid:process.pid,executable:process.argv[1],args:['--version']})+'\\n');console.log('2.1.283 (Owned offline fixture)');process.exit(0);}
     if(args.length===1&&args[0]==='--help'){console.log('--resume --session-id --print --model --tools --strict-mcp-config --mcp-config --no-session-persistence --output-format --settings app-server resume login --no-daemon --no-alt-screen');process.exit(0);}
     if(args.join(' ')==='auth login --help'){console.log('--claudeai');process.exit(0);}
@@ -73,28 +76,29 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
     if(args[0]==='auth'&&args[1]==='status'){console.log(JSON.stringify({loggedIn:true,authMethod:'oauth_token',accountUuid:'owned-fixture',email:'owned@example.test',subscriptionType:'max'}));process.exit(0);}
     const profile=process.env.CLAUDE_CONFIG_DIR;if(!profile||!profile.startsWith(${JSON.stringify(root)}+'/'))throw Error('Foreign profile refused');
     const id=args[args.indexOf('--session-id')+1];if(!/^[a-f0-9-]{36}$/.test(id))throw Error('Missing owned session ID');
-    const folder=path.join(profile,'projects','owned');fs.mkdirSync(folder,{recursive:true});fs.writeFileSync(path.join(folder,id+'.jsonl'),JSON.stringify({type:'system',sessionId:id})+'\\n');
-    let stopped=false;const stop=()=>{if(stopped)return;stopped=true;fs.writeFileSync(${JSON.stringify(term)},JSON.stringify({pid:process.pid}));setTimeout(()=>{fs.writeFileSync(${JSON.stringify(exited)},JSON.stringify({pid:process.pid}));process.exit(0);},220);};
+    const folder=path.join(profile,'projects','owned');fs.mkdirSync(folder,{recursive:true});publish(path.join(folder,id+'.jsonl'),JSON.stringify({type:'system',sessionId:id})+'\\n');
+    let stopped=false;const stop=()=>{if(stopped)return;stopped=true;publish(${JSON.stringify(term)},JSON.stringify({pid:process.pid}));setTimeout(()=>{publish(${JSON.stringify(exited)},JSON.stringify({pid:process.pid}));process.exit(0);},220);};
     const born=require('node:child_process').spawnSync('/bin/ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8',timeout:2000});if(born.status!==0||!born.stdout.trim())throw Error('Owned PTY identity unavailable');
-    process.on('SIGTERM',stop);process.on('SIGHUP',stop);fs.writeFileSync(${JSON.stringify(ptyReady)},JSON.stringify({pid:process.pid,parentPid:process.ppid,birth:born.stdout.trim(),homeUnchanged:process.env.HOME===${JSON.stringify(process.env.HOME)},id}));console.log('OWNED DELAYED PTY READY');setInterval(()=>{},1000);\n`, { mode: 0o700 });
+    process.on('SIGTERM',stop);process.on('SIGHUP',stop);publish(${JSON.stringify(ptyReady)},JSON.stringify({pid:process.pid,parentPid:process.ppid,birth:born.stdout.trim(),homeUnchanged:process.env.HOME===${JSON.stringify(process.env.HOME)},id}));console.log('OWNED DELAYED PTY READY');setInterval(()=>{},1000);\n`, { mode: 0o700 });
   writeFileSync(codexCli, readFileSync(cli), { mode: 0o700 });
   mkdirSync(join(root, '.swapdesk'), { mode: 0o700 });
-  const seededSettings = { automaticUpdateChecks: false, autoDownloadUpdates: false, unifiedStatusline: false, accountBanner: false, sharedSkills: false, claudePath: cli, codexPath: codexCli, launchAtLogin: false, claudeUsageEnabled: false, closeToTray: false, terminalScreenReaderMode: 'auto' };
+  const seededSettings = { automaticUpdateChecks: false, autoDownloadUpdates: false, unifiedStatusline: false, accountBanner: false, sharedSkills: false, claudePath: cli, codexPath: codexCli, launchAtLogin: false, closeToTray: false, terminalScreenReaderMode: 'auto' };
   writeFileSync(join(root, '.swapdesk/state.json'), JSON.stringify({ version: 1, accounts: [], sessions: [], active: {}, activities: [], settings: seededSettings }) + '\n', { mode: 0o600 });
-  writeFileSync(adapter, `const fs=require('node:fs');let electron;if(process.versions.electron){try{electron=require('electron');}catch{}};
+  writeFileSync(adapter, `const fs=require('node:fs');${publish}let electron;if(process.versions.electron){try{electron=require('electron');}catch{}};
     if(electron?.app&&process.env.SWAPDESK_TEST_ROOT===${JSON.stringify(root)}){
-      const {app}=electron;const born=require('node:child_process').spawnSync('/bin/ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8',timeout:2000});if(born.status!==0||!born.stdout.trim())throw Error('Owned Electron identity unavailable');fs.writeFileSync(${JSON.stringify(main)},JSON.stringify({pid:process.pid,parentPid:process.ppid,birth:born.stdout.trim(),homeUnchanged:process.env.HOME===${JSON.stringify(process.env.HOME)},executable:process.execPath,channelOpen:!!process.channel&&process.connected,packaged:app.isPackaged}));
-      (${installMemoryClipboard.toString()})(electron);app.setLoginItemSettings=()=>{};
+      const {app}=electron;const born=require('node:child_process').spawnSync('/bin/ps',['-p',String(process.pid),'-o','lstart='],{encoding:'utf8',timeout:2000});if(born.status!==0||!born.stdout.trim())throw Error('Owned Electron identity unavailable');publish(${JSON.stringify(main)},JSON.stringify({pid:process.pid,parentPid:process.ppid,birth:born.stdout.trim(),homeUnchanged:process.env.HOME===${JSON.stringify(process.env.HOME)},executable:process.execPath,channelOpen:!!process.channel&&process.connected,packaged:app.isPackaged}));
+      // A hidden app blocks the clipboard while it loads, so install the in-memory one afterwards.
+      app.whenReady().then(()=>(${installMemoryClipboard.toString()})(electron));app.setLoginItemSettings=()=>{};
       (${installOwnedNetworkInMain.toString()})(electron,${JSON.stringify(ownedNetworkOptions())});
       app.on('before-quit',()=>fs.appendFileSync(${JSON.stringify(beforeQuit)},JSON.stringify({pid:process.pid,time:Date.now()})+'\\n'));
-      process.on('exit',code=>fs.writeFileSync(${JSON.stringify(mainExit)},JSON.stringify({pid:process.pid,code})));
-      app.once('will-quit',()=>fs.writeFileSync(${JSON.stringify(quit)},JSON.stringify(globalThis.__swapdeskOwnedClipboard.inspect())));
+      process.on('exit',code=>publish(${JSON.stringify(mainExit)},JSON.stringify({pid:process.pid,code})));
+      app.once('will-quit',()=>publish(${JSON.stringify(quit)},JSON.stringify(globalThis.__swapdeskOwnedClipboard.inspect())));
       let started=false;app.on('browser-window-created',(_event,window)=>window.webContents.once('did-finish-load',()=>{
         if(started)return;started=true;setTimeout(async()=>{try{
           const deadline=Date.now()+5000;let initialVersionCalls=[];for(;;){if(fs.existsSync(${JSON.stringify(versionCalls)}))initialVersionCalls=fs.readFileSync(${JSON.stringify(versionCalls)},'utf8').trim().split('\\n').filter(Boolean).map(line=>JSON.parse(line));if(initialVersionCalls.some(row=>row.executable===${JSON.stringify(cli)})&&initialVersionCalls.some(row=>row.executable===${JSON.stringify(codexCli)}))break;if(Date.now()>deadline)throw Error('Owned initial version probes did not complete');await new Promise(done=>setTimeout(done,20));}
           const result=await window.webContents.executeJavaScript(${JSON.stringify(`(async()=>{
             const invoke=command=>window.relay.invoke(command);
-            await invoke({type:'settings.update',settings:{claudePath:cliPlaceholder,codexPath:codexPlaceholder,sharedSkills:false,unifiedStatusline:false,accountBanner:false,closeToTray:false,claudeUsageEnabled:false,launchAtLogin:false}});
+            await invoke({type:'settings.update',settings:{claudePath:cliPlaceholder,codexPath:codexPlaceholder,sharedSkills:false,unifiedStatusline:false,accountBanner:false,closeToTray:false,launchAtLogin:false}});
             await invoke({type:'account.add',provider:'claude',name:'Owned delayed dev'});
             const account=(await invoke({type:'snapshot'})).accounts.find(account=>account.name==='Owned delayed dev');
             await invoke({type:'account.refresh',id:account.id});
@@ -102,8 +106,8 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
             const state=await invoke({type:'snapshot'});return {home:state.home,accountId:account.id,sessionId:state.sessions.find(session=>session.name==='Owned dev shutdown').id};
           })()`.replace('cliPlaceholder', JSON.stringify(cli)).replace('codexPlaceholder', JSON.stringify(codexCli)).replace('rootPlaceholder', JSON.stringify(root)))});
           const entry=require('node:path').join(app.getAppPath(),'dist-electron/main.cjs');
-          fs.writeFileSync(${JSON.stringify(ready)},JSON.stringify({...result,initialVersionCalls,pid:process.pid,mainEntry:entry,mainLoaded:!!require.cache[entry],electron:process.versions.electron}));
-        }catch(error){fs.writeFileSync(${JSON.stringify(errorFile)},String(error.stack??error));app.exit(1);}},250);
+          publish(${JSON.stringify(ready)},JSON.stringify({...result,initialVersionCalls,pid:process.pid,mainEntry:entry,mainLoaded:!!require.cache[entry],electron:process.versions.electron}));
+        }catch(error){publish(${JSON.stringify(errorFile)},String(error.stack??error));app.exit(1);}},250);
       }));
     }
     if(!process.versions.electron&&process.env.SWAPDESK_TEST_ROOT===${JSON.stringify(root)}&&process.argv[1]===${JSON.stringify(resolve('scripts/dev.mjs'))}){
@@ -113,14 +117,14 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
         const actual=owned?['-r',${JSON.stringify(adapter)},...args]:args;
         const actualOptions=owned?{...options,env:{...options.env}}:options;if(owned){delete actualOptions.env.NODE_OPTIONS;delete actualOptions.env.NODE_PATH;}
         const child=original.call(this,command,actual,actualOptions);
-        if(owned){fs.writeFileSync(${JSON.stringify(childSpawn)},JSON.stringify({parentPid:process.pid,pid:child.pid,executable:command,originalArgv:args,actualArgv:actual,stdio:actualOptions.stdio,detached:actualOptions.detached,environmentKeys:Object.keys(actualOptions.env).sort(),nodeOptionsAbsent:!Object.hasOwn(actualOptions.env,'NODE_OPTIONS'),nodePathAbsent:!Object.hasOwn(actualOptions.env,'NODE_PATH'),homeUnchanged:actualOptions.env.HOME===process.env.HOME}));child.once('exit',(code,signal)=>fs.writeFileSync(${JSON.stringify(childExit)},JSON.stringify({pid:child.pid,code,signal})));}
+        if(owned){publish(${JSON.stringify(childSpawn)},JSON.stringify({parentPid:process.pid,pid:child.pid,executable:command,originalArgv:args,actualArgv:actual,stdio:actualOptions.stdio,detached:actualOptions.detached,environmentKeys:Object.keys(actualOptions.env).sort(),nodeOptionsAbsent:!Object.hasOwn(actualOptions.env,'NODE_OPTIONS'),nodePathAbsent:!Object.hasOwn(actualOptions.env,'NODE_PATH'),homeUnchanged:actualOptions.env.HOME===process.env.HOME}));child.once('exit',(code,signal)=>publish(${JSON.stringify(childExit)},JSON.stringify({pid:child.pid,code,signal})));}
         return child;
       };
       require('node:module').syncBuiltinESMExports();
     }\n`);
   const fixtureEnv = { ...process.env, HTTP_PROXY: 'http://127.0.0.1:1', HTTPS_PROXY: 'http://127.0.0.1:1', ALL_PROXY: 'http://127.0.0.1:1', NO_PROXY: '127.0.0.1,localhost' };
   for (const key of Object.keys(fixtureEnv)) if (/^(ANTHROPIC_|CLAUDE_|CLAUDECODE$|CODEX_|OPENAI_|ELECTRON_|VITE_|SWAPDESK_|NODE_OPTIONS$|NODE_PATH$)/.test(key)) delete fixtureEnv[key];
-  const env = { ...fixtureEnv, SWAPDESK_TEST_ROOT: root, NODE_OPTIONS: `--require ${JSON.stringify(adapter)}` };
+  const env = { ...fixtureEnv, SWAPDESK_TEST_ROOT: root, ...hiddenUIEnvironment(root), NODE_OPTIONS: `--require ${JSON.stringify(adapter)}` };
   let child, sentinel, mainIdentity, ptyIdentity, failure;
   try {
     sentinel = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], { env: fixtureEnv, stdio: 'ignore' });

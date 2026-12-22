@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { mkdirSync, writeFileSync, readFileSync, appendFileSync, realpathSync, lstatSync, readdirSync, renameSync, symlinkSync, mkdtempSync, rmSync, unlinkSync, linkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve, basename } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { SharedWorkspace } from '../electron/shared-workspace';
 import type { StateFileWriter } from '../electron/state-file';
 import { workspaceFolders } from '../electron/shared-workspace-files';
 import { CliSettings } from '../electron/cli-settings';
 import { Controller } from '../electron/controller';
 import { account, temporary, profileGuard } from './helpers';
-import { directoryIdentity, prepareFilePublication, publicationBinary, readFileReference, rebindLegacyProfilePublications, setFileReferenceGuard } from '../electron/file-publication';
+import { directoryIdentity, prepareFilePublication, publicationBinary, readFileReference, readFileSnapshot, rebindLegacyProfilePublications, setFileReferenceGuard } from '../electron/file-publication';
 import { spawnSync } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Account, ManagedSession, SwitchPreview, SwitchOperation } from '../shared/types';
@@ -336,6 +336,29 @@ test('first shared connection automatically reconciles an abandoned account prep
   const work = await workspace.prepare(a);
   assert.equal(readFileSync(path).equals(before), true); assert.equal(realpathSync(join(a.directory, 'sessions')), join(work.directory, 'sessions'));
   assertConversationJobs(a.directory, id); assert.equal(lstatSync(ledger, { throwIfNoEntry: false }), undefined);
+});
+for (const provider of ['claude', 'codex'] as const) test(`${provider} accounts opened in Finder share their work without a file choice`, async t => {
+  const { a, b, workspace } = setup(t, provider), folder = provider === 'claude' ? 'projects/-work' : 'agents/team', top = folder.split('/')[0];
+  for (const profile of [a, b]) {
+    mkdirSync(join(profile.directory, folder), { recursive: true });
+    writeFileSync(join(profile.directory, folder, `${profile.id}.md`), profile.id);
+    for (const place of [top, folder]) writeFileSync(join(profile.directory, place, '.DS_Store'), `window ${profile.id}`);
+  }
+  await workspace.prepare(a); const shared = await workspace.prepare(b);
+  for (const profile of [a, b]) assert.equal(readFileSync(join(shared.directory, folder, `${profile.id}.md`), 'utf8'), profile.id);
+  const originals = join(b.directory, `.swapdesk-workspace-originals-${b.id}`);
+  assert.equal(readFileSync(join(originals, folder, '.DS_Store'), 'utf8'), `window ${b.id}`);
+  writeFileSync(join(originals, top, '.DS_Store'), 'reopened in Finder');
+  assert.deepEqual((await workspace.inspect(b)).conflicts, []);
+  await workspace.prepare(b);
+});
+test('an account whose folder cannot be shared does not fail another account prepared at the same time', async t => {
+  const { a, b, workspace } = setup(t), outside = realpathSync(temporary(t));
+  symlinkSync(outside, join(a.directory, 'projects'));
+  const [first, second] = await Promise.allSettled([workspace.prepare(a), workspace.prepare(b)]);
+  assert.match(String(first.status === 'rejected' && first.reason), /projects/);
+  assert.equal(second.status, 'fulfilled', String(second.status === 'rejected' && second.reason));
+  assert.equal(realpathSync(join(b.directory, 'projects')), join(workspace.access(b).directory, 'projects'));
 });
 for (const provider of ['claude', 'codex'] as const) test(`${provider} sharing moves a non-transcript larger than 16 MiB through a deep existing folder without copying its bytes`, async t => {
   const { a, b, workspace } = setup(t, provider), folder = join('agents', ...Array.from({ length: 15 }, (_, index) => `folder-${index}`));
@@ -681,6 +704,28 @@ for (const provider of ['claude','codex'] as const) test(`Controller ${provider}
   const rows=readFileSync(transcript!,'utf8');assert.ok(rows.includes('first account prompt'));assert.ok(rows.includes(`${b.id} continued`));assert.ok(rows.includes(`${a.id} continued`));
 });
 
+test('starting work records which marketplaces were removed because an earlier version copied their credential', async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-workspace-test-'))), directory = join(home, '.swapdesk');
+  const c = new Controller(home, directory, { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' }, () => {});
+  t.after(async () => { try { await c.shutdown(); } finally { rmSync(home, { recursive: true, force: true }); } });
+  const a = account(home), b = account(home), settings = { theme: 'dark', extraKnownMarketplaces: { team: keyed } };
+  c.store.state.accounts.push(a, b); c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs');
+  for (const profile of [a, b]) {
+    profile.email = profile.identity = `${basename(profile.directory)}@example.test`;
+    writeFileSync(join(profile.directory, '.fixture-auth.json'), JSON.stringify({ email: profile.email }));
+  }
+  c.store.save();
+  writeFileSync(join(a.directory, 'settings.json'), JSON.stringify(settings));
+  prepareFilePublication(b.directory, join(b.directory, 'settings.json'), Buffer.from(JSON.stringify(settings)), null, [], entry, 'config').publish();
+  writeFileSync(join(directory, 'shared-profile-settings.json'), JSON.stringify({ version: 1, defaults: { claude: settings }, applied: {} }), { mode: 0o600 });
+  for (const profile of [b, a, b]) await c.invoke({ type: 'session.start', id: profile.id, cwd: home, name: 'Work' });
+  assert.equal(JSON.parse(readFileSync(join(b.directory, 'settings.json'), 'utf8')).extraKnownMarketplaces, undefined);
+  assert.deepEqual(JSON.parse(readFileSync(join(a.directory, 'settings.json'), 'utf8')).extraKnownMarketplaces, { team: keyed });
+  const records = c.store.state.activities.filter(activity => activity.title.includes('마켓플레이스'));
+  assert.deepEqual(records.map(({ accountId, detail }) => ({ accountId, detail })), [{ accountId: b.id, detail: 'team' }]);
+  assert.ok(!readFileSync(join(directory, 'state.json'), 'utf8').includes('synthetic-'));
+});
+
 test('inspecting an unused workspace leaves it uncreated and never changes the future portable roots', async t => {
   const { directory, a, workspace } = setup(t);
   const preview = await workspace.inspect(a);
@@ -689,7 +734,7 @@ test('inspecting an unused workspace leaves it uncreated and never changes the f
   assert.equal(existsSync(join(directory, 'shared-workspace.json')), false);
 });
 
-for (const provider of ['claude','codex'] as const) test(`${provider} initial transcript forks are visible and require an explicit version before connecting`, async t => {
+for (const provider of ['claude','codex'] as const) for (const use of ['shared', 'original'] as const) test(`${provider} initial transcript forks are visible and require an explicit version before connecting with the ${use} one`, async t => {
   const { home, a, b, workspace } = setup(t, provider), id = randomUUID();
   const relative = provider === 'claude' ? 'projects/example/' + id + '.jsonl' : 'sessions/rollout-' + id + '.jsonl';
   const base = provider === 'claude' ? claudeRows(id, 'base') : JSON.stringify({ type: 'session_meta', payload: { id, cwd: home, source: 'cli', originator: 'test' } }) + '\n';
@@ -706,9 +751,12 @@ for (const provider of ['claude','codex'] as const) test(`${provider} initial tr
   await assert.rejects(workspace.prepare(b), /갈라졌/);
   const preview = await workspace.inspect(b);
   assert.equal(preview.conflicts[0].kind, 'transcript');
-  await workspace.resolve(b, preview.revision, [{ path: relative, use: 'shared' }]);
-  assert.equal(readFileSync(join(common.directory, relative), 'utf8'), first);
-  assert.equal(readFileSync(join(b.directory, '.swapdesk-workspace-originals-' + b.id, relative), 'utf8'), second);
+  assert.deepEqual([preview.conflicts[0].copies?.shared?.request, preview.conflicts[0].copies?.original.request], ['first', 'second']);
+  await workspace.resolve(b, preview.revision, [{ path: relative, use }]);
+  assert.equal(readFileSync(join(common.directory, relative), 'utf8'), use === 'shared' ? first : second);
+  assert.equal(readFileSync(join(preview.originals!, relative), 'utf8'), second);
+  const folder = join(common.directory, relative, '..'), preserved = readdirSync(folder).filter(name => name.startsWith('.swapdesk-preserved-'));
+  assert.deepEqual(preserved.map(name => readFileSync(join(folder, name), 'utf8')), use === 'shared' ? [] : [first]);
   assert.equal((await workspace.inspect(b)).conflicts.length, 0);
 });
 
@@ -718,7 +766,7 @@ test('an absent shared file requires a restore decision and restores from a reta
   const work = await workspace.prepare(a); await workspace.prepare(b);
   unlinkSync(join(work.directory, path));
   const preview = await workspace.inspect(b);
-  assert.equal(preview.conflicts[0].missingShared, true);
+  assert.equal(preview.conflicts[0].missingShared, true); assert.deepEqual(Object.keys(preview.conflicts[0].copies!), ['original']);
   await assert.rejects(workspace.resolve(b, preview.revision), /복원/);
   await workspace.resolve(b, preview.revision, [{ path, use: 'original' }]);
   assert.equal(readFileSync(join(work.directory, path), 'utf8'), 'saved');
@@ -739,6 +787,290 @@ test('a shared theme edit and a command edit preserve local-only hook groups in 
     workspace.settings.sync(accounts,a,guard,root);
     assert.deepEqual(JSON.parse(readFileSync(path(b),'utf8')).hooks.PreToolUse, [http('B'), command(name), http('A')]);
   }
+});
+
+function separateLaunches(t: Parameters<typeof temporary>[0], provider: 'claude' | 'codex') {
+  const { directory, a, b } = setup(t, provider), shared = join(directory, 'shared'); mkdirSync(shared);
+  const root = directoryIdentity(shared), ledger = join(directory, 'shared-profile-settings.json');
+  const path = (x: Account) => join(x.directory, provider === 'claude' ? 'settings.json' : 'config.toml');
+  // A terminal command only synchronizes its own account.
+  const launch = (x: Account) => new SharedProfileSettings(directory, entry).sync([x], x, y => directoryIdentity(y.directory), root);
+  return { a, b, ledger, shared, launch, write: (x: Account, contents: string) => writeFileSync(path(x), contents), read: (x: Account) => readFileSync(path(x), 'utf8') };
+}
+for (const start of ['key added later', 'different key order'] as const) test(`one account's Codex edits reach an untouched account after ${start}`, t => {
+  const { a, b, launch, write, read } = separateLaunches(t, 'codex');
+  if (start === 'key added later') { write(a, '[tui]\nnotifications = true\n'); launch(a); launch(b); }
+  else write(b, '[tui]\ntheme = "one"\nnotifications = true\n');
+  for (const theme of ['one', 'two', 'three']) {
+    write(a, `[tui]\nnotifications = true\ntheme = "${theme}"\n`);
+    launch(a); launch(b); launch(b);
+    assert.deepEqual({ ...parse(read(b)).tui as object }, { notifications: true, theme });
+  }
+});
+test('one account\'s Claude marketplace edits reach an account that keeps its own marketplace header', t => {
+  const { a, b, launch, write, read } = separateLaunches(t, 'claude');
+  const settings = (token: string, repo?: string) => JSON.stringify({ extraKnownMarketplaces: {
+    team: { source: { source: 'url', url: 'https://plugins.invalid/m.json', headers: { Authorization: token } } },
+    ...(repo ? { other: { source: { source: 'github', repo } } } : {}),
+  } });
+  write(a, settings('a')); write(b, settings('b')); launch(a); launch(b);
+  for (const repo of ['x/one', 'x/two', 'x/three']) {
+    write(a, settings('a', repo)); launch(a); launch(b); launch(b);
+    assert.deepEqual(JSON.parse(read(b)), JSON.parse(settings('b', repo)));
+  }
+});
+test('a Claude marketplace with a header stays whole in its own account and out of the others', t => {
+  const { a, b, ledger, launch, write, read } = separateLaunches(t, 'claude');
+  const settings = (marketplaces: object) => JSON.stringify({ extraKnownMarketplaces: marketplaces });
+  const own = { source: { source: 'url', url: 'https://plugins.invalid/m.json', headers: { Authorization: 'Bearer synthetic-b' } } };
+  const github = (repo: string) => ({ source: { source: 'github', repo } });
+  write(a, settings({ common: github('x/common') })); launch(a);
+  write(b, settings({ own })); launch(b);
+  assert.deepEqual(JSON.parse(read(b)).extraKnownMarketplaces, { own, common: github('x/common') });
+  launch(b); launch(a);
+  assert.deepEqual(JSON.parse(read(a)).extraKnownMarketplaces, { common: github('x/common') });
+  // Both accounts can still edit the shared marketplaces.
+  write(a, settings({ common: github('x/common'), fromA: github('x/a') })); launch(a); launch(b);
+  assert.deepEqual(JSON.parse(read(b)).extraKnownMarketplaces, { own, common: github('x/common'), fromA: github('x/a') });
+  write(b, settings({ own, fromA: github('x/a') })); launch(b); launch(a);
+  assert.deepEqual(JSON.parse(read(a)).extraKnownMarketplaces, { fromA: github('x/a') });
+  assert.ok(!readFileSync(ledger, 'utf8').includes('synthetic-'));
+});
+test('removing a shared Claude marketplace leaves another account\'s own header with a working entry', t => {
+  const { a, b, launch, write, read } = separateLaunches(t, 'claude');
+  const team = (token: string) => ({ source: { source: 'url', url: 'https://plugins.invalid/m.json', headers: { Authorization: token } } });
+  for (const account of [a, b]) { write(account, JSON.stringify({ extraKnownMarketplaces: { team: team(account.id) } })); launch(account); }
+  write(a, '{}'); launch(a);
+  for (let time = 0; time < 2; time++) { launch(b); launch(a); }
+  assert.deepEqual(JSON.parse(read(a)), {});
+  assert.deepEqual(JSON.parse(read(b)), { extraKnownMarketplaces: { team: team(b.id) } });
+});
+const plugin = (source: object, more = {}) => ({ source: { source: 'settings', name: 'team', plugins: [{ name: 'tool', source, ...more }] } });
+for (const [place, team] of [
+  ['a request header', { source: { source: 'url', url: 'https://plugins.invalid/m.json', headers: { 'X-Api-Key': 'synthetic-key' } } }],
+  ['a header of a listed plugin', plugin({ source: 'archive', url: 'https://plugins.invalid/tool.zip', headers: { 'X-Api-Key': 'synthetic-key' } })],
+  ['a header of a listed plugin\'s server', plugin({ source: 'npm', package: 'tool' }, { mcpServers: { tool: { type: 'http', url: 'https://plugins.invalid/mcp', headers: { 'X-Api-Key': 'synthetic-key' } } } })],
+  ['a user name and password in a Git address', { source: { source: 'git', url: 'https://user:synthetic-key@git.invalid/team/plugins.git' } }],
+  ['a token as the user name of a Git address', { source: { source: 'git', url: 'https://synthetic-key@git.invalid/team/plugins.git' } }],
+  ['a token in the query of an address', { source: { source: 'url', url: 'https://plugins.invalid/m.json?private_token=synthetic-key' } }],
+  ['a password in a package registry address', plugin({ source: 'npm', package: 'tool', registry: 'https://user:synthetic-key@npm.invalid/' })],
+] as const) test(`the first Claude account keeps a marketplace with ${place} to itself`, t => {
+  const { a, b, ledger, shared, launch, write, read } = separateLaunches(t, 'claude');
+  const common = { source: { source: 'git', url: 'ssh://git@git.invalid/team/common.git' } };
+  const permissions = { allow: ['Bash(npm test:*)'], defaultMode: 'plan' }, statusLine = { type: 'command', command: 'node ./status.mjs' };
+  const first = { theme: 'dark', permissions, statusLine, enabledPlugins: { 'tool@team': true }, extraKnownMarketplaces: { team, common } };
+  write(a, JSON.stringify(first)); launch(a);
+  const { extraKnownMarketplaces: _, ...rest } = first;
+  for (let run = 0; run < 2; run++) {
+    launch(b); launch(a);
+    assert.deepEqual(JSON.parse(read(a)), first);
+    assert.deepEqual(JSON.parse(read(b)), { ...rest, extraKnownMarketplaces: { common } });
+  }
+  for (const file of [ledger, join(shared, 'settings.json')]) assert.ok(!readFileSync(file, 'utf8').includes('synthetic-'), file);
+  // The second account can use the same name with its own credential.
+  const own = JSON.parse(JSON.stringify(team).replaceAll('synthetic-key', 'synthetic-second'));
+  write(b, JSON.stringify({ ...rest, theme: 'light', extraKnownMarketplaces: { team: own } })); launch(b); launch(a); launch(b);
+  assert.deepEqual(JSON.parse(read(a)), { ...first, theme: 'light', extraKnownMarketplaces: { team } });
+  assert.deepEqual(JSON.parse(read(b)), { ...rest, theme: 'light', extraKnownMarketplaces: { team: own } });
+  assert.ok(!readFileSync(ledger, 'utf8').includes('synthetic-'));
+});
+test('a header added to a shared Claude marketplace stays in that account and leaves the shared entry usable', t => {
+  const { a, b, ledger, launch, write, read } = separateLaunches(t, 'claude');
+  const team = { source: { source: 'url', url: 'https://plugins.invalid/m.json' } }, own = { source: { ...team.source, headers: { 'X-Api-Key': 'synthetic-key' } } };
+  const settings = (entry: object, theme = 'dark') => ({ theme, extraKnownMarketplaces: { team: entry } });
+  for (const account of [a, b]) { write(account, JSON.stringify(settings(team))); launch(account); }
+  write(a, JSON.stringify(settings(own))); launch(a); launch(b);
+  assert.deepEqual([a, b].map(account => JSON.parse(read(account))), [settings(own), settings(team)]);
+  write(b, JSON.stringify(settings(team, 'light'))); launch(b); launch(a);
+  assert.deepEqual([a, b].map(account => JSON.parse(read(account))), [settings(own, 'light'), settings(team, 'light')]);
+  write(b, JSON.stringify({ theme: 'light' })); launch(b); launch(a); launch(b);
+  assert.deepEqual([a, b].map(account => JSON.parse(read(account))), [settings(own, 'light'), { theme: 'light' }]);
+  assert.ok(!readFileSync(ledger, 'utf8').includes('synthetic-'));
+});
+test('an account with its own Claude marketplace follows later shared changes, also under the same name', t => {
+  const { a, b, ledger, launch, write, read } = separateLaunches(t, 'claude');
+  const own = { source: { source: 'url', url: 'https://plugins.invalid/m.json', headers: { 'X-Api-Key': 'synthetic-key' } } };
+  const github = (repo: string) => ({ source: { source: 'github', repo } }), save = (account: Account, marketplaces: object) => { write(account, JSON.stringify({ extraKnownMarketplaces: marketplaces })); launch(account); };
+  const marketplaces = (account: Account) => JSON.parse(read(account)).extraKnownMarketplaces;
+  save(a, { team: own }); launch(b);
+  save(b, { team: github('x/team'), other: github('x/other') }); launch(a);
+  assert.deepEqual(marketplaces(a), { team: own, other: github('x/other') });
+  save(a, { team: own, mine: github('x/mine') }); launch(b);
+  assert.deepEqual(marketplaces(b), { team: github('x/team'), mine: github('x/mine') });
+  assert.ok(!readFileSync(ledger, 'utf8').includes('synthetic-'));
+  save(a, { team: github('x/public'), mine: github('x/mine') }); launch(b);
+  assert.deepEqual(marketplaces(b), { team: github('x/public'), mine: github('x/mine') });
+});
+test('a shared Codex permission profile that extends an account\'s own one reaches that account without a false conflict', t => {
+  const { a, b, ledger, launch, write, read } = separateLaunches(t, 'codex');
+  const shared = 'default_permissions = "work"\n[permissions.base.network]\nenabled = true\n[permissions.work]\nextends = "base"\n';
+  const own = '[permissions.base.network]\nenabled = true\nproxy_url = "http://user:synthetic-key@127.0.0.1:8080"\n';
+  write(a, shared); launch(a); write(b, own); launch(b);
+  write(a, shared + '[permissions.extra.network]\nenabled = false\n'); launch(a); launch(b);
+  const { default_permissions: selected, permissions } = parse(read(b)) as { default_permissions: string; permissions: Record<string, unknown> };
+  assert.equal(selected, 'work');
+  assert.deepEqual(JSON.parse(JSON.stringify(permissions)), { ...JSON.parse(JSON.stringify(parse(own).permissions)), work: { extends: 'base' }, extra: { network: { enabled: false } } });
+  assert.ok(!(readFileSync(ledger, 'utf8') + read(a)).includes('synthetic-'));
+});
+test('a Codex permission profile with a credential stays whole in its account with the settings that select it', t => {
+  const { a, b, ledger, shared, launch, write, read } = separateLaunches(t, 'codex');
+  const table = (text: string) => JSON.parse(JSON.stringify(parse(text)));
+  const common = '[permissions.common.network]\nenabled = true\n', multi = '[features.multi_agent_v2]\nenabled = true\n';
+  const first = `default_permissions = "derived"\nnotify = ["node", "notify.mjs"]\n[permissions.derived]\nextends = "guarded"\n[permissions.guarded.network]\nenabled = true\n[permissions.guarded.network.mitm.hooks.api]\nhost = "api.invalid"\nmethods = ["GET"]\npath_prefixes = ["/"]\naction = ["add"]\nheaders = { "X-Api-Key" = ["synthetic-key"] }\n[permissions.guarded.network.mitm.actions.add]\ninject_request_headers = [{ name = "X-Api-Key", secret_env_var = "API_KEY" }]\n${common}[features.network_proxy]\nenabled = true\nproxy_url = "http://user:synthetic-key@127.0.0.1:3128"\n${multi}`;
+  const rest = `notify = ["node", "notify.mjs"]\n${common}${multi}`;
+  write(a, first); launch(a);
+  for (let run = 0; run < 2; run++) {
+    launch(b); launch(a);
+    assert.equal(read(a), first);
+    assert.deepEqual(table(read(b)), table(rest));
+  }
+  for (const file of [ledger, join(shared, 'config.toml')]) assert.ok(!readFileSync(file, 'utf8').includes('synthetic-'), file);
+  // Ordinary permission edits still reach both accounts.
+  write(b, 'default_permissions = "common"\n' + rest.replace('enabled = true', 'enabled = false')); launch(b); launch(a);
+  assert.deepEqual(table(read(a)), table(first.replace(common, common.replace('true', 'false'))));
+  write(a, read(a).replace('"derived"', '":read-only"')); launch(a); launch(b);
+  assert.equal(table(read(b)).default_permissions, ':read-only');
+});
+test('an unreadable shared settings record is reported without quoting it', t => {
+  const { a, ledger, launch, write } = separateLaunches(t, 'claude');
+  write(a, '{}'); launch(a);
+  writeFileSync(ledger, '{"version":1,"defaults":{"claude":{"X-Api-Key":synthetic-key"}}}');
+  assert.throws(() => launch(a), error => error instanceof Error && error.message === '공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.');
+});
+// Earlier ledgers hashed each table in the key order of its source.
+const orderedDigest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+// Version 0.3.31 shared every header except Authorization and hashed settings in the key order of their source.
+function sharedByEarlierVersion(t: Parameters<typeof temporary>[0], provider: 'claude' | 'codex', first: Record<string, unknown>, second = first) {
+  const launches = separateLaunches(t, provider), { a, b, ledger, shared, write } = launches;
+  const print = (value: object) => provider === 'claude' ? JSON.stringify(value) : stringify(value as TomlTable);
+  const hashes = (value: object) => Object.fromEntries(Object.entries(value).map(([key, item]) => [key, orderedDigest(item)]));
+  const name = provider === 'claude' ? 'settings.json' : 'config.toml';
+  write(a, print(first)); writeFileSync(join(shared, name), print(first));
+  writeFileSync(ledger, JSON.stringify({ version: 1, defaults: { [provider]: first }, applied: {}, baselines: { [a.id]: hashes(first), [b.id]: hashes(second) } }), { mode: 0o600 });
+  const publish = (x: Account, value: object) => prepareFilePublication(x.directory, join(x.directory, name), Buffer.from(print(value)), readFileSnapshot(x.directory, join(x.directory, name), true), [], entry, 'config').publish();
+  const clean = () => { for (const file of [ledger, join(shared, name)]) assert.ok(!readFileSync(file, 'utf8').includes('synthetic-'), file); };
+  return { ...launches, publish, clean };
+}
+const keyed = { source: { source: 'url', url: 'https://plugins.invalid/m.json', headers: { 'X-Api-Key': 'synthetic-key' } } };
+const github = (repo: string) => ({ source: { source: 'github', repo } });
+for (const [state, now, then, edit] of [
+  ['both accounts were up to date', { team: keyed, common: github('x/common') }, undefined, {}],
+  ['the second account had not started since another change', { team: keyed, common: github('x/common'), later: github('x/later') }, { team: keyed, common: github('x/common') }, {}],
+  ['the first account changed a marketplace before the update', { team: keyed, common: github('x/common') }, undefined, { mine: github('x/mine') }],
+  ['the first account added a second marketplace before the update', { team: keyed }, undefined, { mine: github('x/mine') }],
+] as const) for (const order of ['first', 'second'] as const) test(`a marketplace credential shared by an earlier version leaves the record and the other account when ${state} and the ${order} account starts`, t => {
+  const settings = (marketplaces: object) => ({ theme: 'dark', extraKnownMarketplaces: marketplaces });
+  const { a, b, shared, launch, write, read, publish, clean } = sharedByEarlierVersion(t, 'claude', settings(now), settings(then ?? now));
+  write(b, JSON.stringify({ theme: 'light' })); publish(b, settings(then ?? now));
+  if (Object.keys(edit).length) write(a, JSON.stringify(settings({ ...now, ...edit })));
+  const accounts = order === 'first' ? [a, b] : [b, a];
+  const removed = [launch(accounts[0])]; clean();
+  for (let run = 0; run < 2; run++) for (const account of accounts) removed.push(launch(account));
+  assert.deepEqual(removed.flat(), ['team']);
+  const { team, ...rest } = { ...now, ...edit };
+  assert.deepEqual(JSON.parse(read(a)), settings({ team, ...rest }));
+  assert.deepEqual(JSON.parse(read(b)), settings(rest));
+  assert.ok(!readdirSync(join(shared, '..')).some(name => name.includes('-retained-')));
+  clean();
+});
+for (const [origin, prepare] of [
+  ['typed in that account', ({ b, write }, value) => write(b, JSON.stringify(value))],
+  ['in a file that account changed afterwards', ({ b, write, publish }, value) => { publish(b, { ...value, theme: 'light' }); write(b, JSON.stringify(value)); }],
+  ['in place of that account\'s own credential', ({ b, write, publish }, value) => { write(b, JSON.stringify(value).replace('synthetic-key', 'synthetic-second')); publish(b, value); }],
+] as [string, (sharing: ReturnType<typeof sharedByEarlierVersion>, value: object) => void][]) test(`a marketplace credential ${origin} stays there while an earlier shared record is cleaned`, t => {
+  const settings = { theme: 'dark', extraKnownMarketplaces: { team: keyed, common: github('x/common') } };
+  const sharing = sharedByEarlierVersion(t, 'claude', settings), { a, b, launch, read, clean } = sharing;
+  prepare(sharing, settings);
+  for (let run = 0; run < 2; run++) { launch(b); launch(a); }
+  for (const account of [a, b]) assert.deepEqual(JSON.parse(read(account)), settings);
+  clean();
+});
+test('an earlier shared record in the oldest format loses its marketplace credential and keeps only hooks in the preserved original', t => {
+  const hooks = { PreToolUse: [{ hooks: [{ type: 'command', command: 'node ./shared.mjs' }, { type: 'http', url: 'https://hooks.invalid/run' }] }] };
+  const settings = { hooks, extraKnownMarketplaces: { team: keyed, common: github('x/common') } };
+  const { a, b, ledger, launch, write, read, clean } = sharedByEarlierVersion(t, 'claude', settings);
+  writeFileSync(ledger, JSON.stringify({ version: 1, defaults: { claude: settings }, applied: { [a.id]: settings, [b.id]: settings } }));
+  write(b, JSON.stringify(settings));
+  launch(a); launch(b); launch(a);
+  for (const account of [a, b]) assert.deepEqual(JSON.parse(read(account)), settings);
+  clean();
+  const directory = join(ledger, '..'), preserved = readdirSync(directory).filter(name => name.includes('-retained-state-'));
+  assert.equal(preserved.length, 1);
+  const contents = Buffer.from(JSON.parse(readFileSync(join(directory, preserved[0]), 'utf8')).contents, 'base64').toString();
+  assert.ok(contents.includes('hooks.invalid')); assert.ok(!contents.includes('synthetic-'));
+});
+test('a Codex permission profile shared by an earlier version stays usable in every account that has it', t => {
+  const guarded = { network: { enabled: true, mitm: { hooks: { api: { host: 'api.invalid', methods: ['GET'], path_prefixes: ['/'], action: ['add'], headers: { 'X-Api-Key': ['synthetic-key'] } } }, actions: { add: { strip_request_headers: ['X-Api-Key'] } } } } };
+  const settings = { default_permissions: 'guarded', personality: 'friendly', permissions: { guarded, common: { network: { enabled: true } } } };
+  const { a, b, launch, read, publish, clean, write } = sharedByEarlierVersion(t, 'codex', settings);
+  publish(b, settings);
+  const table = (account: Account) => JSON.parse(JSON.stringify(parse(read(account))));
+  launch(b); clean(); launch(a); launch(b);
+  for (const account of [a, b]) assert.deepEqual(table(account), settings);
+  write(a, read(a).replace('friendly', 'pragmatic')); launch(a); launch(b);
+  for (const account of [a, b]) assert.deepEqual(table(account), { ...settings, personality: 'pragmatic' });
+  clean();
+});
+for (const [change, saved, common, untouched, expected] of [
+  ['a changed value', { notifications: true, theme: 'one' }, { notifications: true, theme: 'two' }, 'theme = "one"\nnotifications = true', { notifications: true, theme: 'two' }],
+  ['a removed key', { alternate_screen: 'auto', theme: 'one', notifications: true }, { alternate_screen: 'auto', notifications: true }, 'notifications = true\ntheme = "one"\nalternate_screen = "auto"', { alternate_screen: 'auto', notifications: true }],
+  ['a reordered source', { theme: 'one', notifications: true, alternate_screen: 'auto' }, { alternate_screen: 'never', theme: 'one', notifications: true }, 'notifications = true\ntheme = "one"\nalternate_screen = "auto"', { alternate_screen: 'never', theme: 'one', notifications: true }],
+  ['a nested table', { theme: 'one', keymap: { b: 'x', a: 'y' } }, { theme: 'two', keymap: { b: 'x', a: 'y' } }, 'keymap = { a = "y", b = "x" }\ntheme = "one"', { theme: 'two', keymap: { b: 'x', a: 'y' } }],
+] as const) test(`an account blocked by an earlier ledger starts again after ${change}`, t => {
+  const { a, b, ledger, launch, write, read } = separateLaunches(t, 'codex');
+  writeFileSync(ledger, JSON.stringify({ version: 1, defaults: { codex: { tui: common } }, applied: {}, baselines: { [a.id]: { tui: orderedDigest(common) }, [b.id]: { tui: orderedDigest(saved) } } }), { mode: 0o600 });
+  write(a, stringify({ tui: common })); write(b, `[tui]\n${untouched}\n`);
+  launch(b);
+  assert.deepEqual(JSON.parse(JSON.stringify(parse(read(b)).tui)), expected);
+  write(b, read(b).replace(/theme = "\w+"/, '').replace('[tui]', '[tui]\ntheme = "mine"')); launch(b); launch(a);
+  assert.equal((parse(read(a)).tui as TomlTable).theme, 'mine');
+});
+for (const format of ['earlier', 'current'] as const) test(`different edits in two accounts stay refused with ${format} baselines`, t => {
+  const { a, b, ledger, launch, write, read } = separateLaunches(t, 'codex');
+  const table = (theme: string) => `[tui]\nnotifications = true\ntheme = "${theme}"\n`;
+  write(a, table('one')); write(b, table('one')); launch(a); launch(b);
+  if (format === 'earlier') {
+    const state = JSON.parse(readFileSync(ledger, 'utf8'));
+    for (const id of [a.id, b.id]) state.baselines[id].tui = orderedDigest({ notifications: true, theme: 'one' });
+    writeFileSync(ledger, JSON.stringify(state));
+  }
+  write(a, table('from A')); launch(a);
+  write(b, table('from B'));
+  for (let attempt = 0; attempt < 2; attempt++) assert.throws(() => launch(b), /다르게 편집/);
+  assert.equal(read(a), table('from A')); assert.equal(read(b), table('from B'));
+});
+for (const [change, rewrite] of [
+  ['an HTTP hook', (hook: object) => ({ matcher: 'Bash', hooks: [{ type: 'http', url: 'https://hooks.invalid/guard' }] })],
+  ['a hook with a new field', (hook: object) => ({ matcher: 'Bash', hooks: [{ ...hook, newField: true }] })],
+  ['a group with a new field', (hook: object) => ({ matcher: 'Bash', hooks: [hook], newField: true })],
+] as const) test(`a shared hook rewritten as ${change} stays in the other accounts`, async t => {
+  const { directory, a, b, guard, workspace } = setup(t), path = (profile: Account) => join(profile.directory, 'settings.json');
+  const read = (profile: Account) => JSON.parse(readFileSync(path(profile), 'utf8'));
+  const guardHook = { type: 'command', command: 'node ./guard.mjs' }, shared = { PreToolUse: [{ matcher: 'Bash', hooks: [guardHook] }] };
+  for (const profile of [a, b]) writeFileSync(path(profile), JSON.stringify({ theme: 'light', hooks: shared }));
+  const root = directoryIdentity((await workspace.prepare(a)).directory), settings = () => new SharedProfileSettings(directory, entry);
+  const start = (profile: Account) => settings().sync([profile], profile, guard, root);
+  start(a); start(b);
+  const own = { PreToolUse: [rewrite(guardHook)] };
+  writeFileSync(path(a), JSON.stringify({ theme: 'dark', hooks: own }));
+  for (let run = 0; run < 2; run++) {
+    start(a); start(b);
+    assert.deepEqual(read(b), { theme: 'dark', hooks: shared });
+    assert.deepEqual(read(a).hooks, own);
+    assert.deepEqual([...settings().localAccounts().hooks], [a.id]);
+  }
+  const next = { PreToolUse: [{ matcher: 'Bash', hooks: [{ type: 'command', command: 'node ./next.mjs' }] }] };
+  writeFileSync(path(b), JSON.stringify({ theme: 'dark', hooks: next }));
+  start(b); start(a); start(a);
+  assert.deepEqual(read(a).hooks, own);
+  // Without its own hooks the account follows the shared ones, and an ordinary deletion is shared again.
+  writeFileSync(path(a), JSON.stringify({ theme: 'dark' }));
+  start(a); start(b);
+  for (const profile of [a, b]) assert.deepEqual(read(profile), { theme: 'dark', hooks: next });
+  assert.equal(settings().localAccounts().hooks.size, 0);
+  writeFileSync(path(a), JSON.stringify({ theme: 'dark' }));
+  start(a); start(b);
+  assert.deepEqual(read(b), { theme: 'dark' });
 });
 
 test('near-limit settings keep a compact restartable ledger and do not serialize it for unchanged profiles', t => {

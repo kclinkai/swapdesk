@@ -16,11 +16,11 @@ const originalFixture = readFileSync(resolve('tests/fixtures/fake-cli.mjs'), 'ut
 const fixtureMarker = "const auth = join(home, '.fixture-auth.json');";
 assert.ok(originalFixture.includes(fixtureMarker));
 writeFileSync(fixture, originalFixture.replace(fixtureMarker, fixtureMarker + `
-if (args[0] === 'exec' || args.includes('-p')) appendFileSync(join(home, '.fixture-kickoff-starts.jsonl'), JSON.stringify({ args }) + String.fromCharCode(10));
+if (args[0] === 'exec' || args.includes('-p') && !args.includes('/usage')) appendFileSync(join(home, '.fixture-kickoff-starts.jsonl'), JSON.stringify({ args }) + String.fromCharCode(10));
 if ((args.includes('status') || args[0] === 'app-server') && existsSync(join(home, '.fixture-identity-error'))) { console.error('Owned identity failure'); process.exit(2); }
 if (args.includes('status') && existsSync(join(home, '.fixture-api-identity'))) { console.log(JSON.stringify({ loggedIn: true, authMethod: 'api_key', email: basename(home) + '@example.test' })); process.exit(0); }
 `), { mode: 0o700 });
-writeFileSync(stateFile, JSON.stringify({ version: 1, accounts: [], sessions: [], active: {}, activities: [], settings: { automaticUpdateChecks: false, autoDownloadUpdates: false, unifiedStatusline: true, accountBanner: true, sharedSkills: false, claudePath: fixture, codexPath: fixture, launchAtLogin: false, claudeUsageEnabled: false, closeToTray: true } }), { mode: 0o600 });
+writeFileSync(stateFile, JSON.stringify({ version: 1, accounts: [], sessions: [], active: {}, activities: [], settings: { automaticUpdateChecks: false, autoDownloadUpdates: false, unifiedStatusline: true, accountBanner: true, sharedSkills: false, claudePath: fixture, codexPath: fixture, launchAtLogin: false, closeToTray: true } }), { mode: 0o600 });
 const env = ownedUIEnvironment(root);
 let app, page, failure, completed = false; const errors = [], ownedApps = [], pty = {}, schedules = [];
 const invoke = command => page.evaluate(command => window.relay.invoke(command), command);
@@ -58,7 +58,7 @@ async function close() {
 }
 async function authenticate(a) { writeFileSync(join(a.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: a.id }); await expect.poll(async () => (await current(a.id)).auth).toBe('connected'); }
 async function uiStart(a) {
-  await accountsPage(); await card(a.name).getByRole('button', { name: '새 세션', exact: true }).click();
+  await accountsPage(); await card(a.name).getByRole('button', { name: '새 작업', exact: true }).click();
   await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root); await page.getByRole('button', { name: '세션 시작', exact: true }).click();
   await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea')).toBeAttached();
   const work = (await snapshot()).sessions.at(-1);
@@ -131,9 +131,9 @@ try {
   unlinkSync(join(error.directory, '.fixture-identity-error')); writeFileSync(join(error.directory, '.fixture-account-response.json'), JSON.stringify({ account: { type: 'chatgpt', email: 'confirmed-different@example.test', planType: 'plus' } })); await invoke({ type: 'account.refresh', id: error.id }); assert.equal((await current(error.id)).auth, 'error'); assert.equal((await current(error.id)).schedule.enabled, true);
   await offThroughAutomation(auto); await offThroughDetails(detail); await offThroughAutomation(error);
   for (const a of [auto, detail, error]) { await disabledEnableControls(a); schedules.push(a.id); }
-  const claude = await invoke({ type: 'account.add', provider: 'claude', name: 'H Query off' }); await authenticate(claude); assert.equal((await snapshot()).settings.claudeUsageEnabled, false);
-  await schedule(claude.id, true); await offThroughAutomation(claude); await disabledEnableControls(claude, false);
-  await schedule(claude.id, true); await offThroughDetails(claude); await disabledEnableControls(claude, false); schedules.push(claude.id);
+  const claude = await invoke({ type: 'account.add', provider: 'claude', name: 'H Claude' }); await authenticate(claude);
+  await schedule(claude.id, true); await offThroughAutomation(claude);
+  await schedule(claude.id, true); await offThroughDetails(claude); schedules.push(claude.id);
   const api = await invoke({ type: 'account.add', provider: 'claude', name: 'H Non-subscription' }); await authenticate(api); await schedule(api.id, true); writeFileSync(join(api.directory, '.fixture-api-identity'), 'owned API identity'); await invoke({ type: 'account.refresh', id: api.id }); assert.equal((await current(api.id)).subscription, false); assert.equal((await current(api.id)).schedule.enabled, true); await offThroughDetails(api); await disabledEnableControls(api); schedules.push(api.id);
   assert.ok(persistedSchedules(schedules).every(a => !a.enabled)); await page.screenshot({ animations: 'disabled', path: join(output, 'disabled-enable-guards.png') });
   const unknownAccounts = [];
@@ -161,10 +161,10 @@ try {
   await page.screenshot({ animations: 'disabled', path: join(output, 'unsafe-theme-restart.png') }); await close(); unlinkSync(pointerFile); writeFileSync(pointerFile, healthyPointer, { mode: 0o600 });
   await launch(); const final = (await snapshot()).appearance; assert.equal(final.mode, 'light'); assert.equal(final.density, 'compact'); assert.equal(final.reduceMotion, true); assert.equal(final.error, undefined); assert.equal(final.digest, light.digest);
   for (const id of schedules) assert.equal((await current(id)).schedule.enabled, false);
-  for (const a of (await snapshot()).accounts) assert.equal(existsSync(join(a.directory, '.fixture-kickoff-starts.jsonl')), false);
+  assert.deepEqual((await snapshot()).accounts.flatMap(a => rows(join(a.directory, '.fixture-kickoff-starts.jsonl')).map(start => ({ name: a.name, ...start }))), []);
   assert.equal(readFileSync(receiptFile, 'utf8'), damaged); assert.deepEqual(errors, []);
   writeFileSync(join(output, 'result.json'), JSON.stringify({ runtime: await app.evaluate(() => process.versions), packaged: !!process.env.SWAPDESK_APP, pty, sameTerminalDOM: true, unicodeRegistrationAndRestart: true, schedulesOffReadbackAndRestart: schedules.length, appearance: { defaultDigest: baseline.digest, lightDigest: light.digest, corruptFilePreserved: true, explicitSaveRecovery: true, unsafeWriteRefused: true }, fixtureOnly: true, realProviderTurns: 0, clipboardIsolated: true, ownedCleanup: false }, null, 2)); completed = true;
-  console.log('PASS: owned Electron host theme save, corrupt light fallback and explicit keyboard recovery/restart, unsafe pointer refusal, same-DOM actual PTY startup dimensions across restart/switch, signed-out/error/query-off schedule disable from automation and details with reenable guards and persisted off, Unicode registration and restart. Fixtures only; provider turns, user credentials, real HOME, rc and OS clipboard untouched.');
+  console.log('PASS: owned Electron host theme save, corrupt light fallback and explicit keyboard recovery/restart, unsafe pointer refusal, same-DOM actual PTY startup dimensions across restart/switch, signed-out/error/Claude schedule disable from automation and details with reenable guards and persisted off, Unicode registration and restart. Fixtures only; provider turns, user credentials, real HOME, rc and OS clipboard untouched.');
 } catch (error) { failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); if (page && !page.isClosed()) await page.screenshot({ animations: 'disabled', path: join(output, 'failure.png') }); throw error; }
 finally {
   await cleanupOwnedResources([close], () => rmSync(root, { recursive: true, force: true }), failure);

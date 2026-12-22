@@ -1,4 +1,4 @@
-import { mkdirSync, lstatSync, readlinkSync, realpathSync, symlinkSync } from 'node:fs';
+import { mkdirSync, lstatSync, readdirSync, readlinkSync, realpathSync, symlinkSync } from 'node:fs';
 import { join, dirname, basename, resolve, relative } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { setImmediate as nextTurn } from 'node:timers/promises';
@@ -10,25 +10,60 @@ import { assertSharedGoalReviewsComplete, hasPendingGoalReview } from './codex-g
 import { ConversationJobs, type NativeRunner } from './conversation-jobs';
 import { workspaceFiles, type WorkspaceChoice, type WorkspaceConflict, type WorkspaceCheck } from './shared-workspace-files';
 import { workspaceFolders } from './workspace-folders';
-import { WorkspaceLinks, workspaceChanged as changed, workspaceEntry as entryAt, type WorkspaceState, type WorkspacePin, type WorkspaceRelocation, type WorkspaceDetachStatus } from './workspace-links';
+import { WorkspaceLinks, workspaceChanged as changed, workspaceMissing, workspaceEntry as entryAt, type WorkspaceState, type WorkspacePin, type WorkspaceRelocation, type WorkspaceDetachStatus } from './workspace-links';
 import { ChildScope, run } from './runtime';
+import { copySharedPlugins, emptyPluginFolder, leftMarketplaces, pluginFolderKept, removeAbandonedCopies } from './plugin-folder';
+import { failureDetail } from './operation-error';
 
 export type { WorkspaceDetachStatus } from './workspace-links';
 export type WorkspaceDetachInspection = WorkspaceDetachStatus & { revision: string };
+// These folders changed after separation. They keep their files and settings, and stay unconnected.
+type AlteredFolder = { directory: string; reason: string };
+export type WorkspaceReconnect = WorkspaceDetachStatus & { altered: AlteredFolder[]; revision: string };
 export type RetainedCodexWorkspace = { root: StableDirectoryIdentity; profiles: Map<string, string>; unverifiedProfiles?: string[] };
 type ProfileLocation = Pick<Account, 'id' | 'provider' | 'directory' | 'owned' | 'slug'>;
+const originalsFolder = '.swapdesk-workspace-originals-';
+const separatelyLinked = (folder: string) => new Error(`별도로 연결한 ${folder} 폴더를 보존했습니다. 공통 작업 공간에 연결할 수 없습니다.`);
+const pin = ({ requested, path, volume, ino }: StableDirectoryIdentity): WorkspacePin => ({ requested, path, volume, ino });
+export type RestoredWorkspace = ReturnType<SharedWorkspace['inspectRestored']>;
 
 export class SharedWorkspace extends WorkspaceLinks {
   readonly jobs: ConversationJobs;
-  private pending = new Map<string, Promise<Account>>();
+  private pending = new Map<string, Promise<unknown>>();
   private closed = false;
   private detaching = false;
   private readonly inspections = new ChildScope();
+  // Tells the user which marketplaces an account has to add again, or why its plugins folder was not copied.
+  reportPlugins: (accountId: string, message: string, detail: string, failed: boolean) => void | Promise<void> = () => {};
   constructor(home: string, directory: string, entry: string, verify: (account: Account) => DirectoryIdentity, nativeRunner?: NativeRunner, readonlyVerify = verify, private readonly detachVerify = verify, private readonly resumeSourceGuard?: () => (account: Account) => DirectoryIdentity) {
     super(home, directory, entry, verify, readonlyVerify);
     this.jobs = new ConversationJobs(entry, nativeRunner);
   }
-  private createRoot(provider: Provider) {
+  // A new installation continues with the folder that separation kept. The links left in an account
+  // folder name it. Without them it has to be the only one.
+  private keptRoot({ provider, directory }: Account) {
+    const native = join(this.home, `.${provider}`), folder = workspaceFolders[provider][0];
+    for (const path of [join(directory, folder), join(native, folder)]) {
+      const kept = entryAt(path)?.isSymbolicLink() && this.separatedRoot(provider, dirname(resolve(dirname(path), readlinkSync(path))));
+      if (kept) return kept;
+    }
+    if (!entryAt(native)?.isDirectory()) return;
+    const kept = readdirSync(native).flatMap(name => this.separatedRoot(provider, join(native, name)) ?? []);
+    return kept.length === 1 ? kept[0] : undefined;
+  }
+  ownsRoot(provider: Provider, path: string) {
+    return this.readSnapshot().state.roots[provider]?.path === path || !!this.separatedRoot(provider, path);
+  }
+  // Separation also pointed Codex at the storage in that folder. Take that setting back before connecting again.
+  reclaimStorage(account: Account, verify = this.verify) {
+    if (account.provider !== 'codex') return;
+    const root = this.readSnapshot().state.roots.codex ?? this.keptRoot(account);
+    if (root && this.isSeparated('codex', root) && ['sessions', 'archived_sessions'].every(folder => this.points(join(account.directory, folder), join(root.path, folder))))
+      this.settings.releaseStorage(account, root.path, verify);
+  }
+  private createRoot(account: Account) {
+    const { provider } = account, kept = this.keptRoot(account);
+    if (kept) { this.owner(kept.path); return kept; }
     const parent = join(this.directory, 'workspaces');
     if (!entryAt(parent)) mkdirSync(parent, { mode: 0o700 });
     if (directoryIdentity(parent).path !== join(realpathSync(this.directory), 'workspaces')) throw changed();
@@ -45,7 +80,18 @@ export class SharedWorkspace extends WorkspaceLinks {
     if (target.path !== path) throw changed();
     return { requested: target.requested, path, volume: target.volume, ino: target.ino };
   }
-  resumeSourceBatch() { return this.currentAccessBatch(this.resumeSourceGuard?.()); }
+  resumeSourceBatch() { return this.currentAccessBatch(this.resumeSourceGuard?.(), true); }
+  // A profile that failed its checks can be left out of a resume only when the
+  // common workspace already has its conversations or it never had any.
+  mayHoldConversations(account: ProfileLocation) {
+    const { state } = this.readSnapshot(), root = state.roots[account.provider], links = state.accounts[account.id]?.links;
+    const present = entryAt(account.directory);
+    return ['sessions', 'archived_sessions'].some(folder => {
+      if (!present) return links?.[folder]?.phase !== 'linked';
+      const path = join(account.directory, folder);
+      return !!entryAt(path) && !(root && this.points(path, join(root.path, folder)));
+    });
+  }
   sharesDefaultWorkspace(provider: Provider, directory: string) {
     const path = join(realpathSync(this.home), `.${provider}`);
     if (!entryAt(path)) return false;
@@ -94,40 +140,86 @@ export class SharedWorkspace extends WorkspaceLinks {
     state.accounts[account.id] = record;
     this.save(state, bytes);
   }
-  inspectRebind(account: Account, accountRoot: DirectoryIdentity) {
-    const { state, bytes } = this.read(), record = state.accounts[account.id];
+  private ownedFolder(path: string) {
+    if (!entryAt(path)) throw workspaceMissing(path);
+    this.owner(path);
+    return this.identity(path);
+  }
+  // Restored folders keep their paths and contents but get new identities. This only
+  // reads them. apply() records the shared folders and the profiles approved by the caller.
+  inspectRestored(transcripts: () => { provider: Provider; path: string }[]) {
+    const { state, bytes } = this.read(), next = structuredClone(state);
     this.assertConnected(state);
-    if (!record) return;
-    const saved = state.roots[account.provider], path = record.backup.path;
-    if (!saved || record.provider !== account.provider || accountRoot.path !== record.directory ||
-        path !== join(accountRoot.path, `.swapdesk-workspace-originals-${account.id}`)) throw changed();
-    const root = this.check(saved);
-    verifyDirectory(accountRoot); this.owner(path);
-    const backup = this.identity(path);
-    if (backup.path !== path) throw changed();
-    const folders = workspaceFolders[account.provider];
-    for (const folder of folders) this.detachFolder(accountRoot, record, folder, root, root.path);
-    if (filesystemIdentityMatches(backup, record.backup)) return;
-    // A restored copy has no trustworthy inode. Bind consent to its contents and
-    // the corresponding shared files, including the absence of either version.
-    let files = 0, differences = 0;
-    const digest = createHash('sha256').update(bytes!).update(JSON.stringify(backup));
-    for (const folder of folders) {
-      for (const relative of workspaceFiles(path, folder).sort()) {
-        const original = readFileReference(path, join(path, relative))!;
-        const shared = readFileReference(root.path, join(root.path, relative), true);
-        digest.update(JSON.stringify([original, shared]));
-        files++; if (shared?.digest !== original.digest) differences++;
-      }
+    const shared: { directory: string; conversations: number; missing: number }[] = [], failures = new Map<Provider, unknown>();
+    const observed = createHash('sha256').update(bytes ?? '');
+    for (const [provider, saved] of Object.entries(state.roots) as [Provider, WorkspacePin][]) {
+      try {
+        const root = this.sharedPath(provider, saved);
+        const links = Object.values(next.accounts).filter(record => record.provider === provider).flatMap(record => Object.entries(record.links));
+        if (saved.path !== root || links.some(([folder, link]) => link.target.path !== join(root, folder))) throw changed();
+        const current = this.ownedFolder(root), targets = new Map([...new Set(links.map(([folder]) => folder))].map(folder => [folder, this.ownedFolder(join(root, folder))]));
+        if (filesystemIdentityMatches(current, saved) && links.every(([folder, link]) => filesystemIdentityMatches(targets.get(folder)!, link.target))) continue;
+        const known = transcripts().filter(item => item.provider === provider && item.path.startsWith(root + '/'));
+        const missing = known.filter(item => !entryAt(item.path)?.isFile()).length;
+        if (known.length && missing === known.length) throw new Error(`이 폴더에는 SwapDesk에 기록된 대화가 하나도 없어 원래 공통 작업 공간인지 확인할 수 없습니다. 현재 폴더를 보존하고 백업에서 원본을 복원하세요. 이미 삭제한 대화라면 작업 목록에서 해당 기록을 정리한 뒤 다시 검사하세요: ${root}`);
+        next.roots[provider] = pin(current);
+        for (const [folder, link] of links) link.target = pin(targets.get(folder)!);
+        shared.push({ directory: root, conversations: known.length, missing });
+        observed.update(JSON.stringify([current, ...targets.values(), known.length, missing]));
+      } catch (error) { failures.set(provider, error); }
     }
-    verifyDirectory(backup); verifyDirectory(root); verifyDirectory(accountRoot);
-    const revision = digest.digest('hex');
-    return { revision, backup: { directory: path, files, differences }, apply: () => {
-      if (this.inspectRebind(account, accountRoot)?.revision !== revision) throw changed();
-      record.backup = { path, requested: backup.requested, volume: backup.volume, ino: backup.ino };
-      delete record.reviewed;
-      this.save(state, bytes);
-    } };
+    const backups = new Map<string, WorkspacePin>();
+    return {
+      shared,
+      pending: (account: ProfileLocation) => {
+        const backup = state.accounts[account.id]?.backup;
+        return !!backup && (failures.has(account.provider) || !!entryAt(backup.path)?.isDirectory() && !filesystemIdentityMatches(this.identity(backup.path), backup));
+      },
+      // The saved links and the originals folder named after this account prove the folder's owner.
+      profile: (account: ProfileLocation, accountRoot: DirectoryIdentity, compare = false) => {
+        const failure = failures.get(account.provider), record = next.accounts[account.id];
+        if (!record) return { linked: false };
+        if (failure) throw failure;
+        const path = record.backup.path, root = next.roots[account.provider];
+        // A default folder keeps the originals name of its earlier registration.
+        const named = basename(path) === originalsFolder + account.id || !account.owned && basename(path).startsWith(originalsFolder);
+        if (!root || record.provider !== account.provider || accountRoot.path !== record.directory || dirname(path) !== accountRoot.path || !named) throw changed();
+        verifyDirectory(accountRoot);
+        const backup = this.ownedFolder(path), sharedRoot = directoryIdentity(root.path), folders = workspaceFolders[account.provider];
+        for (const folder of folders) {
+          const link = join(accountRoot.path, folder);
+          if (record.links[folder]?.phase === 'linked' && !this.points(link, join(root.path, folder)))
+            throw new Error(`계정 폴더가 공통 작업 공간에 연결되어 있지 않습니다. 현재 파일을 보존하고 백업에서 다음 위치의 연결을 복원한 뒤 다시 검사하세요: ${link}`);
+          this.detachFolder(accountRoot, record, folder, sharedRoot, root.path);
+        }
+        const moved = !filesystemIdentityMatches(backup, record.backup);
+        let files = 0, differences = 0;
+        // Consent covers the retained files, including the absence of a shared version.
+        if (moved) for (const folder of folders) for (const relative of workspaceFiles(path, folder).sort()) {
+          files++;
+          if (!compare) { const { dev, ino, size, mtimeNs, ctimeNs } = lstatSync(join(path, relative), { bigint: true }); observed.update([relative, dev, ino, size, mtimeNs, ctimeNs].join(':')); continue; }
+          const original = readFileReference(path, join(path, relative))!, current = readFileReference(root.path, join(root.path, relative), true);
+          observed.update(JSON.stringify([original, current]));
+          if (current?.digest !== original.digest) differences++;
+        }
+        verifyDirectory(sharedRoot); verifyDirectory(accountRoot);
+        if (moved) { backups.set(account.id, pin(backup)); observed.update(JSON.stringify(backup)); }
+        return { linked: true, ...(moved ? { backup: { directory: path, files, differences } } : {}) };
+      },
+      revision: () => shared.length || backups.size ? observed.copy().digest('hex') : undefined,
+      apply: (approved: string[]) => {
+        const accounts = approved.filter(id => backups.has(id));
+        if (!shared.length && !accounts.length) return;
+        for (const id of accounts) { next.accounts[id].backup = backups.get(id)!; delete next.accounts[id].reviewed; }
+        this.save(next, bytes);
+      },
+    };
+  }
+  private assertConnectable(account: Account, accountRoot: DirectoryIdentity, shared?: string) {
+    for (const folder of workspaceFolders[account.provider]) {
+      const path = join(accountRoot.path, folder), entry = entryAt(path);
+      if (entry && !entry.isDirectory() && !(shared && this.points(path, join(shared, folder)))) throw separatelyLinked(folder);
+    }
   }
   private async inspectFiles(account: Account) {
     if (this.closed) throw changed();
@@ -135,10 +227,12 @@ export class SharedWorkspace extends WorkspaceLinks {
     this.assertConnected(state);
     if (!saved) {
       if (record) throw changed();
+      this.assertConnectable(account, accountRoot, this.keptRoot(account)?.path);
       return { conflicts: [] as WorkspaceConflict[], revision: createHash('sha256').update(JSON.stringify([account.id, accountRoot])).digest('hex') };
     }
     const root = this.check(saved);
     if (record && (record.provider !== account.provider || record.directory !== accountRoot.path)) throw changed();
+    if (!record) this.assertConnectable(account, accountRoot, root.path);
     const conflicts: WorkspaceConflict[] = [];
     for (const folder of workspaceFolders[account.provider]) {
       const retained = record?.links[folder]?.phase === 'linked';
@@ -160,19 +254,23 @@ export class SharedWorkspace extends WorkspaceLinks {
     }
     conflicts.sort((a, b) => a.path.localeCompare(b.path));
     const incomplete = !!record && workspaceFolders[account.provider].some(folder => record.links[folder]?.phase !== 'linked');
-    return { conflicts, incomplete, revision: createHash('sha256').update(JSON.stringify({ account: account.id, accountRoot, root, record, conflicts })).digest('hex') };
+    return { conflicts, incomplete, originals: record?.backup.path ?? join(accountRoot.path, originalsFolder + account.id),
+      revision: createHash('sha256').update(JSON.stringify({ account: account.id, accountRoot, root, record, conflicts: conflicts.map(({ copies: _copies, ...conflict }) => conflict) })).digest('hex') };
   }
   async inspect(account: Account): Promise<WorkspaceInspection> {
-    const { conflicts, revision, incomplete } = await this.inspectFiles(account);
-    return { revision, ...(incomplete ? { incomplete } : {}), conflicts: conflicts.map(({ path, original, shared, kind, goal, missingShared }) => ({ path, original, shared, ...(kind && kind !== 'file' ? { kind } : {}), ...(goal ? { goal } : {}), ...(missingShared ? { missingShared } : {}) })) };
+    const { conflicts, revision, incomplete, originals } = await this.inspectFiles(account);
+    return { revision, ...(incomplete ? { incomplete } : {}), ...(conflicts.length ? { originals } : {}), conflicts: conflicts.map(({ path, original, shared, kind, goal, missingShared, copies }) => ({ path, original, shared, ...(kind && kind !== 'file' ? { kind } : {}), ...(goal ? { goal } : {}), ...(missingShared ? { missingShared } : {}), ...(copies ? { copies } : {}) })) };
   }
-  async resolve(account: Account, revision: string, selections?: { path: string; use: 'original' | 'shared' }[]) {
+  // `workUsing` names the running work that has a shared conversation open. Its CLI would keep writing to the replaced file.
+  async resolve(account: Account, revision: string, selections?: { path: string; use: 'original' | 'shared' }[], workUsing: (path: string) => string | undefined = () => undefined) {
     if (this.pending.has(account.provider)) throw new Error('공통 작업 공간을 준비 중입니다. 완료한 뒤 다시 확인하세요.');
     const operation = (async () => {
       const inspected = await this.inspectFiles(account);
       if (inspected.revision !== revision) throw new Error('확인하는 동안 공통 작업 파일이 변경되었습니다. 충돌을 다시 확인하세요.');
       const selected = new Map(selections?.map(choice => [choice.path, choice.use]));
       if (selections && (selected.size !== selections.length || inspected.conflicts.length !== selected.size || inspected.conflicts.some(item => !selected.has(item.path)))) throw changed();
+      const work = inspected.conflicts.filter(item => item.kind === 'transcript' && selected.get(item.path) === 'original').map(item => workUsing(item.shared)).find(Boolean);
+      if (work) throw new Error(`실행 중인 작업이 바꾸려는 공통본을 쓰고 있습니다: ${work}. 작업을 종료한 뒤 다시 선택하세요.`);
       if (!selections && inspected.conflicts.some(item => item.kind === 'goal' || item.kind === 'transcript')) throw new Error('이어갈 대화와 Goal을 명시적으로 선택하세요.');
       if (!selections && inspected.conflicts.some(item => item.missingShared)) throw new Error('공통본이 없습니다. 계정 원본 복원 여부를 선택하세요.');
       const choices = inspected.conflicts.map(item => ({ path: item.path, revision: item.revision, use: selected.get(item.path) ?? 'shared' as const }));
@@ -184,7 +282,8 @@ export class SharedWorkspace extends WorkspaceLinks {
     this.assertConnected();
     if (this.closed) throw new Error('앱 종료 중에는 공통 작업 공간을 변경할 수 없습니다.');
     const key = account.provider, existing = this.pending.get(key);
-    if (existing) { await existing; return this.prepare(account); }
+    // The account that started it reports its failure.
+    if (existing) { await existing.catch(() => {}); return this.prepare(account); }
     const operation = (async () => {
       if (afterFirstSharing) {
         // Reserve this provider before letting timers run between the CLI
@@ -198,11 +297,51 @@ export class SharedWorkspace extends WorkspaceLinks {
     })().finally(() => this.pending.delete(key));
     this.pending.set(key, operation); return operation;
   }
+  // Gives every linked Claude account its own plugins folder, including accounts removed from the app.
+  async separatePlugins(accounts: () => Account[], only?: string) {
+    for (const [id, record] of Object.entries(this.readSnapshot().state.accounts)) {
+      if (!record.links.plugins || only && id !== only || !entryAt(record.directory)) continue;
+      // The account that started it reports its failure.
+      while (this.pending.has('claude')) await this.pending.get('claude')!.catch(() => {});
+      if (this.closed || this.detaching) return;
+      const operation = this.separateOrKeepPlugins(id, accounts()).finally(() => this.pending.delete('claude'));
+      this.pending.set('claude', operation);
+      await operation;
+    }
+  }
+  // Work can start with the shared folder. The next start tries again.
+  private async separateOrKeepPlugins(id: string, accounts: Account[]) {
+    try { await this.separatePluginFolder(id, accounts); }
+    catch (error) { if (!this.closed) await this.reportPlugins(id, pluginFolderKept, failureDetail(error), true); }
+  }
+  private async separatePluginFolder(id: string, accounts: Account[]) {
+    const { state } = this.readSnapshot(), record = state.accounts[id];
+    if (!record?.links.plugins) return;
+    const account = accounts.find(item => item.id === id) ?? this.workspaceProfile(id, record) as Account, accountRoot = this.detachVerify(account);
+    if (account.provider !== 'claude' || record.provider !== 'claude' || record.directory !== accountRoot.path || !state.roots.claude) throw changed();
+    const root = this.check(state.roots.claude), path = join(accountRoot.path, 'plugins'), stat = entryAt(path);
+    const shared = [root.path, state.detach?.providers.claude?.source.path].map(directory => directory && join(directory, 'plugins'));
+    // A folder of its own or a link the user made stays.
+    if (!stat || stat.isSymbolicLink() && shared.includes(resolve(accountRoot.path, readlinkSync(path)))) {
+      const { own, copied } = this.settings.ownMarketplaces(account, this.detachVerify);
+      const alone = Object.values(state.accounts).filter(item => item.provider === 'claude').length === 1;
+      const { left, failure } = await copySharedPlugins(accountRoot, entryAt(shared[0]!) ? directoryIdentity(shared[0]!) : null, alone ? undefined : own, this.entry, this.inspections);
+      // Claude adds a marketplace again when the account's settings still declare it.
+      const names = left.filter(name => !Object.hasOwn(own, name) && !copied.includes(name));
+      if (failure) await this.reportPlugins(id, emptyPluginFolder, failureDetail(failure), true);
+      else if (names.length) await this.reportPlugins(id, leftMarketplaces, names.join(', '), false);
+    }
+    await removeAbandonedCopies(accountRoot);
+    const current = this.read();
+    delete current.state.accounts[id]?.links.plugins;
+    this.save(current.state, current.bytes);
+  }
   private async connect(account: Account, choices: WorkspaceChoice[] = [], validatedDigest?: string | null) {
     this.assertConnected();
-    if (validatedDigest === undefined) this.settings.validate(account);
+    if (validatedDigest === undefined) { this.reclaimStorage(account); this.settings.validate(account); }
     this.reclaimDefault(account);
     const accountRoot = this.verify(account);
+    if (this.sharesPlugins(account)) await this.separateOrKeepPlugins(account.id, [account]);
     const snapshot = this.readSnapshot();
     this.assertConnected(snapshot.state);
     const folders = workspaceFolders[account.provider];
@@ -217,7 +356,7 @@ export class SharedWorkspace extends WorkspaceLinks {
     if (record && !state.roots[account.provider]) throw changed();
     // The new root, backup and initial plan are one verified publication. No
     // originals are moved or linked before the prepared record reaches disk.
-    const root = this.check(state.roots[account.provider] ??= this.createRoot(account.provider));
+    const root = this.check(state.roots[account.provider] ??= this.createRoot(account));
     const { id, provider, directory } = account;
     const guard = () => {
       if (this.closed) throw new Error('공통 작업 공간 준비를 취소했습니다. 원본을 보존했습니다.');
@@ -226,7 +365,7 @@ export class SharedWorkspace extends WorkspaceLinks {
     };
     guard();
     if (!record) {
-      const path = join(accountRoot.path, `.swapdesk-workspace-originals-${account.id}`);
+      const path = join(accountRoot.path, originalsFolder + account.id);
       if (!entryAt(path)) mkdirSync(path, { mode: 0o700 });
       const backup = this.identity(path);
       record = { provider: account.provider, directory: accountRoot.path, backup: { requested: backup.requested, path: backup.path, volume: backup.volume, ino: backup.ino }, links: {} };
@@ -254,7 +393,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       for (const folder of ['sessions', 'archived_sessions']) {
         const path = join(accountRoot.path, folder), stat = entryAt(path);
         if (stat && !stat.isDirectory() && !this.points(path, join(root.path, folder))) {
-          throw new Error(`별도로 연결한 ${folder} 폴더를 보존했습니다. 공통 작업 공간에 연결할 수 없습니다.`);
+          throw separatelyLinked(folder);
         }
       }
     }
@@ -305,7 +444,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       const targetPin = this.target(root, folder);
       if (saved && this.check(saved.target).path !== target) throw changed();
       const current = entryAt(from), retained = entryAt(original);
-      if (current && !current.isDirectory() && !this.points(from, target)) throw new Error(`별도로 연결한 ${folder} 폴더를 보존했습니다. 공통 작업 공간에 연결할 수 없습니다.`);
+      if (current && !current.isDirectory() && !this.points(from, target)) throw separatelyLinked(folder);
       if (current?.isDirectory() && retained) throw changed();
       const planned: typeof record.links = {
         [folder]: { target: targetPin, hadOriginal: !!saved?.hadOriginal || !!current?.isDirectory() || !!retained?.isDirectory(), phase: 'prepared' }
@@ -417,6 +556,9 @@ export class SharedWorkspace extends WorkspaceLinks {
   detachProfiles(): Pick<Account, 'id' | 'provider' | 'directory'>[] {
     return Object.entries(this.readSnapshot().state.accounts).map(([id, { provider, directory }]) => ({ id, provider, directory }));
   }
+  removedProfiles(accounts: Account[]) {
+    return Object.entries(this.readSnapshot().state.accounts).filter(([id]) => !accounts.some(account => account.id === id)).map(([id, record]) => this.workspaceProfile(id, record) as Account);
+  }
   // Removing an account leaves its CLI and its links intact. These profiles
   // may still own automations or recovery records for the shared conversations.
   retainedCodexWorkspace(accounts: Account[],
@@ -429,7 +571,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       .map(([id, record]) => this.workspaceProfile(id, record));
     if (!retained.length) return;
     this.assertConnected(state);
-    if (saved.path !== join(realpathSync(this.directory), 'workspaces', 'codex')) throw changed();
+    if (saved.path !== this.sharedPath('codex', saved)) throw changed();
     const root = this.check(saved);
     this.owner(root.path);
     const result: RetainedCodexWorkspace = { root: { ...root, volume: saved.volume }, profiles: new Map() };
@@ -510,7 +652,7 @@ export class SharedWorkspace extends WorkspaceLinks {
   private async assertNoExternalWorkspaceWriter(roots: DirectoryIdentity[]) {
     for (const root of roots) verifyDirectory(root);
     const paths = roots.map(root => root.path);
-    const unavailable = () => new Error(`macOS에서 이동할 공통 폴더의 열린 파일을 확인하지 못했습니다. 해당 폴더의 접근 권한과 열린 CLI·편집기를 확인한 뒤 다시 분리하세요: ${paths.join(', ')}`);
+    const unavailable = () => new Error(`macOS에서 이동할 공통 폴더의 열린 파일을 확인하지 못했습니다. 해당 폴더의 접근 권한과 열린 CLI·편집기를 확인한 뒤 다시 시도하세요: ${paths.join(', ')}`);
     const uid = process.getuid?.();
     if (uid === undefined) throw unavailable();
     let result;
@@ -525,7 +667,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       else if (value.startsWith('f')) numericFd = /^f\d+$/.test(value);
       else if (numericFd && pid > 0 && pid !== process.pid && value.startsWith('a') && value !== 'ar') {
         if (value !== 'aw' && value !== 'au') { unknownMode = true; continue; }
-        throw new Error(`다른 프로세스(PID ${pid})가 공통 폴더의 파일을 쓰기용으로 열었습니다. 해당 CLI 또는 편집기를 닫은 뒤 다시 분리하세요: ${paths.join(', ')}`);
+        throw new Error(`다른 프로세스(PID ${pid})가 공통 폴더의 파일을 쓰기용으로 열었습니다. 해당 CLI 또는 편집기를 닫은 뒤 다시 시도하세요: ${paths.join(', ')}`);
       }
     }
     // lsof also exits 1 when its selection contains no open files.
@@ -559,7 +701,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       }
       if (relocation && entryAt(destination)) observed.push(this.relocated(relocation));
       else {
-        if (entryAt(destination)) throw new Error('분리할 작업 공간의 저장 위치가 이미 사용 중입니다. 기존 폴더를 보존했습니다.');
+        if (destination !== saved.path && entryAt(destination)) throw new Error('분리할 작업 공간의 저장 위치가 이미 사용 중입니다. 기존 폴더를 보존했습니다.');
         observed.push(this.check(saved));
       }
       if (relocation && entryAt(relocation.source.path) && relocation.source.path !== destination) {
@@ -585,7 +727,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       if (record.provider === 'codex' && sharedHistory.length === 1) {
         if (!accounts.some(account => account.id === id)) {
           if (root.path === join(realpathSync(this.home), '.codex')) throw new Error('기본 Codex 계정의 대화 폴더가 일부만 연결되어 있습니다. 계정 추가에서 현재 기본 CLI 계정 연결을 선택하고 계정 상세에서 공통 파일 충돌을 확인한 뒤 연결을 완료하세요.');
-          throw new Error(`제거한 Codex 계정의 대화 폴더가 일부만 연결되어 있습니다. 같은 이름으로 추가해도 원래 폴더가 연결되지 않습니다. 앱을 종료하고 현재 앱 데이터와 계정 폴더를 모두 보존한 뒤 제거 전 등록 기록이 있는 백업을 확인하세요. 계정 폴더 ${root.path}`);
+          throw new Error(`제거한 Codex 계정의 대화 폴더가 일부만 연결되어 있습니다. 계정 추가의 ‘로그인 폴더’에서 이 폴더를 다시 연결하고 계정 상세에서 공통 파일 충돌을 확인한 뒤 연결을 완료하세요. 계정 폴더 ${root.path}`);
         }
         throw new Error(`Codex 대화 폴더가 일부만 연결되어 있습니다. 계정 상세에서 공통 파일 충돌을 확인하고 연결을 완료한 뒤 다시 분리하세요. 계정 폴더 ${root.path}, 연결된 폴더 ${sharedHistory[0]}, 계정 Goal ${join(root.path, 'goals_1.sqlite')}, 공통 Goal ${join(actualRoot.path, 'goals_1.sqlite')}`);
       }
@@ -627,17 +769,18 @@ export class SharedWorkspace extends WorkspaceLinks {
         guard();
         if (!entryAt(saved.destination)) {
           const source = this.check(saved.source), from = directoryIdentity(dirname(source.path));
-          if (from.path !== join(realpathSync(this.directory), 'workspaces') || source.path !== join(from.path, provider) || from.dev !== parent.dev) throw changed();
+          if (source.path !== join(from.path, basename(source.path)) || source.path !== this.sharedPath(provider, saved.source) || from.dev !== parent.dev) throw changed();
           guard();
-          moveWorkspaceEntry(from, parent, provider, lstatSync(source.path, { bigint: true }), this.entry, false, basename(saved.destination));
+          moveWorkspaceEntry(from, parent, basename(source.path), lstatSync(source.path, { bigint: true }), this.entry, false, basename(saved.destination));
         }
         const root = this.relocated(saved);
-        if (entryAt(saved.source.path)) throw changed();
+        if (saved.source.path !== root.path && entryAt(saved.source.path)) throw changed();
         guard(); ({ state, bytes } = this.read());
         const portable = { requested: root.requested, path: root.path, volume: root.volume, ino: root.ino };
         state.detach!.providers[provider]!.root = portable; state.roots[provider] = portable; this.save(state, bytes);
         for (const [id, record] of Object.entries(state.accounts).filter(([, record]) => record.provider === provider)) {
           const account = this.detachAccount(id, record, accounts);
+          await this.separatePluginFolder(id, accounts);
           for (const folder of workspaceFolders[provider]) {
             guard(); verifyDirectory(account); verifyDirectory(root);
             const { action } = this.detachFolder(account, record, folder, root, saved.source.path, root.path);
@@ -663,6 +806,96 @@ export class SharedWorkspace extends WorkspaceLinks {
       guard(); await finalize?.(); guard();
       ({ state, bytes } = this.read()); state.detach!.phase = 'complete'; this.save(state, bytes);
       return this.status();
+    } finally { this.detaching = false; }
+  }
+  // Separation in reverse. The folder returns to its earlier path, so saved conversation paths and usage
+  // sources stay valid. The journal says "separated" until the last step, and every step can run again.
+  async inspectReconnect(accounts: Account[]): Promise<WorkspaceReconnect> {
+    if (this.closed || this.pending.size || this.detaching) throw new Error('공통 작업 공간 작업이 진행 중입니다. 완료 후 다시 시도하세요.');
+    this.writer.assertRoot();
+    const { state, bytes } = this.read(), altered: AlteredFolder[] = [], observed: unknown[] = [];
+    const relocations = Object.entries(state.detach?.providers ?? {}) as [Provider, WorkspaceRelocation][];
+    for (const [provider, saved] of relocations) {
+      const { path } = saved.source, kept = entryAt(saved.destination);
+      if (!kept && !entryAt(path)) throw workspaceMissing(saved.destination);
+      if (kept && path !== saved.destination && entryAt(path)) throw new Error(`공통 작업 공간을 되돌릴 위치가 이미 사용 중입니다. 두 폴더를 보존했습니다: ${path}`);
+      if (kept && !filesystemIdentityMatches(this.identity(saved.destination), saved.source))
+        throw new Error(`분리할 때 보존한 폴더가 아니어서 다시 연결할 수 없습니다. 복사하거나 백업에서 복원한 폴더는 원래 폴더인지 확인할 수 없습니다: ${saved.destination}`);
+      const root = kept ? this.relocated(saved) : this.check(saved.source);
+      observed.push(provider, root);
+      if (kept && path !== saved.destination) await this.assertNoExternalWorkspaceWriter([root]);
+    }
+    for (const [id, record] of Object.entries(state.accounts)) {
+      const saved = state.detach?.providers[record.provider];
+      if (!saved || !entryAt(record.directory)) continue;
+      const { directory } = record;
+      try {
+        observed.push(this.detachAccount(id, record, accounts));
+        if (record.provider === 'codex' && this.settings.hasOwnStorage(this.workspaceProfile(id, record) as Account, saved.destination, account => this.detachAccount(account.id, record, accounts)))
+          altered.push({ directory: join(directory, 'config.toml'), reason: '공통 대화 저장소를 사용하려면 이 계정의 사용자 지정 sqlite_home 설정을 먼저 정리하세요. 기존 설정은 보존했습니다.' });
+      } catch (error) { altered.push({ directory, reason: (error as Error).message }); continue; }
+      for (const folder of workspaceFolders[record.provider]) {
+        const path = join(record.directory, folder), stat = entryAt(path);
+        observed.push([path, stat && [String(stat.dev), String(stat.ino)]]);
+        if (record.links[folder]?.phase === 'linked' && !this.linksInto(path, saved))
+          altered.push({ directory: path, reason: '분리한 뒤 이 폴더의 연결이 바뀌었습니다. 현재 파일을 보존하며 공통 작업 공간에 연결하지 않습니다.' });
+      }
+    }
+    for (const account of accounts) if (state.detach?.providers[account.provider] && !state.accounts[account.id] && entryAt(account.directory)) {
+      try { observed.push(this.detachVerify(account)); }
+      catch (error) { altered.push({ directory: account.directory, reason: (error as Error).message }); }
+    }
+    if (this.closed || this.pending.size || this.detaching || Buffer.compare(bytes ?? Buffer.alloc(0), this.read().bytes ?? Buffer.alloc(0))) throw changed();
+    return { ...this.status(), altered, revision: createHash('sha256').update(bytes ?? Buffer.alloc(0)).update(JSON.stringify([observed, altered])).digest('hex') };
+  }
+  private linksInto(path: string, saved: WorkspaceRelocation) {
+    if (!entryAt(path)?.isSymbolicLink()) return false;
+    const target = resolve(dirname(path), readlinkSync(path));
+    return [saved.source.path, saved.destination].some(root => target === join(root, basename(path)));
+  }
+  async reconnect(accounts: Account[], revision: string): Promise<void> {
+    const inspected = await this.inspectReconnect(accounts);
+    if (inspected.revision !== revision) throw new Error('확인 이후 연결이나 폴더가 변경되었습니다. 다시 연결할 데이터를 다시 확인하세요.');
+    this.detaching = true;
+    const guard = () => { if (this.closed) throw new Error('다시 연결을 중단했습니다. 앱을 다시 열어 이어서 진행하세요.'); this.writer.assertRoot(); };
+    try {
+      let { state, bytes } = this.read();
+      for (const provider of Object.keys(state.detach?.providers ?? {}) as Provider[]) {
+        const saved = state.detach!.providers[provider]!, { path } = saved.source;
+        const records = Object.entries(state.accounts).filter(([, record]) => record.provider === provider && entryAt(record.directory) && !inspected.altered.some(item => item.directory === record.directory));
+        const verify = (account: Account) => this.detachAccount(account.id, state.accounts[account.id], accounts);
+        for (const [id, record] of records) { guard(); this.reclaimStorage(this.workspaceProfile(id, record) as Account, verify); }
+        if (path !== saved.destination && entryAt(saved.destination)) {
+          const kept = this.relocated(saved), from = this.owner(dirname(kept.path)), parent = join(realpathSync(this.directory), 'workspaces');
+          if (path !== join(parent, provider)) throw changed();
+          if (!entryAt(parent)) mkdirSync(parent, { mode: 0o700 });
+          const to = this.owner(parent);
+          if (from.dev !== to.dev) throw changed();
+          guard();
+          moveWorkspaceEntry(from, to, basename(kept.path), lstatSync(kept.path, { bigint: true }), this.entry, false, provider);
+        }
+        const root = this.check(saved.source);
+        const relink = (owner: DirectoryIdentity, folder: string) => {
+          const link = join(owner.path, folder);
+          if (!this.linksInto(link, saved) || this.points(link, join(root.path, folder))) return;
+          guard(); retargetWorkspaceLink(owner, folder, readlinkSync(link), root, lstatSync(link, { bigint: true }), this.entry);
+          if (!this.points(link, join(root.path, folder))) throw changed();
+        };
+        for (const [id] of records) for (const folder of [...workspaceFolders[provider], 'skills']) relink(verify(this.workspaceProfile(id, state.accounts[id]) as Account), folder);
+        // An account that never shared conversations can still use the skills kept in this folder.
+        for (const account of accounts)
+          if (account.provider === provider && !state.accounts[account.id] && entryAt(account.directory) && !inspected.altered.some(item => item.directory === account.directory)) relink(this.detachVerify(account), 'skills');
+        relink(this.owner(dirname(saved.destination)), 'skills');
+        guard(); ({ state, bytes } = this.read());
+        state.roots[provider] = saved.source;
+        for (const record of Object.values(state.accounts)) if (record.provider === provider) for (const [folder, link] of Object.entries(record.links)) {
+          const path = join(root.path, folder);
+          link.target = { ...link.target, requested: path, path };
+        }
+        this.save(state, bytes); ({ state, bytes } = this.read());
+      }
+      guard();
+      if (state.detach) { delete state.detach; this.save(state, bytes); }
     } finally { this.detaching = false; }
   }
   async close() { this.closed = true; this.jobs.cancelAll(); await Promise.all([this.jobs.close(), this.inspections.shutdown()]); }

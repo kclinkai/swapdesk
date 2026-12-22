@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import { account, temporary } from './helpers';
+import { eventRows, retiredOrigins, storeAsLegacy } from './legacy-ledger';
 import { UsageLedger, usageKey } from '../electron/usage-ledger';
 import { collectUsage, type UsageSource } from '../electron/usage-collector';
 import { directoryIdentity } from '../electron/file-publication';
@@ -23,20 +24,17 @@ const claude=(native:string,id='request',at=1500)=>({type:'assistant',sessionId:
 const write=(path:string,rows:unknown[])=>writeFileSync(path,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
 function codexRows(native:string,short=false){const counter=(at:number,total:number,last:number)=>({type:'event_msg',timestamp:iso(at),payload:{type:'token_count',info:{total_token_usage:{input_tokens:total,cached_input_tokens:0,output_tokens:total/10},last_token_usage:{input_tokens:last,cached_input_tokens:0,output_tokens:last/10}}}});return [{type:'session_meta',payload:{id:native,cwd:'/owned/project'}},{type:'turn_context',payload:{model:'gpt-6.1-sol'}},...short?[counter(2500,300,200)]:[counter(1500,100,100),counter(2500,300,200)]];}
 
+const kept=(ledger:UsageLedger,kind:string)=>[...ledger.originals()].filter(row=>row.kind===kind);
+
 function migrationFixture(root:string) {
   const ledger=new UsageLedger(root);
   const local=event(ledger.origin),peer=event(randomUUID());
   ledger.event(local);ledger.event(peer,true);
-  // Only WAL shows the v4 schema. The main file still has the v6 header.
-  ledger.db.exec(`PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);
-    BEGIN IMMEDIATE;
-    CREATE TABLE legacy(id TEXT PRIMARY KEY,at INTEGER NOT NULL,provider TEXT NOT NULL,account TEXT,project TEXT NOT NULL,work TEXT,model TEXT,origin TEXT NOT NULL,data TEXT NOT NULL,remote INTEGER NOT NULL DEFAULT 0);
-    INSERT INTO legacy SELECT * FROM events;
-    DROP TABLE events; ALTER TABLE legacy RENAME TO events;
-    DROP TABLE peer_retired; CREATE TABLE peer_retired(id TEXT PRIMARY KEY);
-    INSERT INTO peer_retired SELECT id FROM events WHERE remote=1;
-    DROP TABLE source_changes; PRAGMA user_version=4; COMMIT;`);
-  const rows=()=>ledger.db.prepare('SELECT * FROM events ORDER BY id').all();
+  // Only WAL shows the v4 schema. The main file still has the current header.
+  ledger.db.exec('PRAGMA wal_autocheckpoint=0; PRAGMA wal_checkpoint(TRUNCATE);');
+  storeAsLegacy(ledger.db,4);
+  ledger.db.exec('INSERT INTO peer_retired SELECT id FROM events WHERE remote=1');
+  const rows=()=>eventRows(ledger.db);
   const version=()=>ledger.db.prepare('PRAGMA user_version').get()!.user_version;
   const service=()=>new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{});
   return {ledger,local,peer,rows,version,service};
@@ -52,7 +50,7 @@ test('a terminal can hand off a legacy WAL migration to the app without losing i
     assert.equal(UsageLedger.hasDeferredStarts(root),true);
     await app.collect();
     assert.equal(app.error,undefined);
-    assert.equal(version(),6);
+    assert.equal(version(),7);
     assert.equal(UsageLedger.hasDeferredStarts(root),false);
     const [execution]=ledger.executions();
     assert.equal(execution.accountId,owner.id);
@@ -74,7 +72,7 @@ test('a full terminal queue must not silently drop a launch on an older ledger',
     const full=JSON.stringify(Array.from({length:64},()=>({...record,id:randomUUID()})));
     writeFileSync(path,full);
     launch();
-    assert.equal(version(),6);
+    assert.equal(version(),7);
     assert.equal(ledger.executions().length,1);
     assert.equal(ledger.executions()[0].accountId,owner.id);
     assert.equal(readFileSync(path,'utf8'),full);
@@ -86,8 +84,7 @@ test('a populated v4 WAL reuses event pages while an existing reader keeps its s
   const {ledger,rows,version,peer}=migrationFixture(root);
   const pages=(db:DatabaseSync)=>Number(db.prepare('PRAGMA page_count').get()!.page_count);
   try{
-    ledger.db.exec(`CREATE INDEX events_time ON events(at); CREATE INDEX events_work ON events(work,at);
-      WITH RECURSIVE batch(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM batch WHERE i<2048)
+    ledger.db.exec(`WITH RECURSIVE batch(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM batch WHERE i<2048)
       INSERT INTO events SELECT printf('%064x',i),at+i,provider,account,project,work,model,origin,
         json_set(data,'$.id',printf('%064x',i),'$.at',at+i),remote FROM events CROSS JOIN batch WHERE remote=0;
       BEGIN;`);
@@ -102,8 +99,8 @@ test('a populated v4 WAL reuses event pages while an existing reader keeps its s
       assert.deepEqual(upgraded.db.prepare('PRAGMA database_list').all().map(row=>row.name).filter(name=>name!=='temp'),['main']);
       assert.deepEqual(upgraded.db.prepare('PRAGMA cache_size').get(),ledger.db.prepare('PRAGMA cache_size').get());
       ledger.db.exec('ROLLBACK');
-      assert.equal(version(),6);assert.deepEqual(rows(),before);
-      assert.equal(ledger.db.prepare('SELECT origin FROM peer_retired WHERE id=?').get(peer.id)!.origin,peer.origin);
+      assert.equal(version(),7);assert.deepEqual(rows(),before);
+      assert.deepEqual(retiredOrigins(ledger.db,peer.id),[peer.origin]);
     }finally{upgraded.close();}
   }finally{if(ledger.db.isTransaction)ledger.db.exec('ROLLBACK');ledger.close();}
 });
@@ -162,7 +159,7 @@ for(const empty of [false,true])test(`work preparation and an early report share
     const ledger=new UsageLedger(root,0,{deferMigration:true});
     try {
       assert.equal(ledger.db.prepare('PRAGMA page_size').get()!.page_size,8192);
-      assert.equal(ledger.db.prepare('PRAGMA user_version').get()!.user_version,6);
+      assert.equal(ledger.db.prepare('PRAGMA user_version').get()!.user_version,7);
       assert.equal(report.origin,ledger.origin);
       assert.equal(ledger.executions(id)[0].state,'stopped');
     } finally {ledger.close();}
@@ -318,19 +315,19 @@ test('a ledger conversion that outlasts any deadline commits instead of starting
     // rolls everything back, and the next request would start the same work again.
     t.mock.timers.tick(60*60*1000);
     await migration;
-    assert.equal(version(),6);assert.deepEqual(rows(),before);
+    assert.equal(version(),7);assert.deepEqual(rows(),before);
   }finally{t.mock.timers.reset();await app.close();ledger.close();}
 });
 
 test('startup and early analytics commands share a background WAL migration without blocking a snapshot',async t=>{
   const home=temporary(t),root=join(home,'.swapdesk');mkdirSync(root);
   const {ledger,rows,version,peer}=migrationFixture(root),before=rows();
-  assert.equal(readFileSync(ledger.file).readUInt32BE(60),6);assert.equal(version(),4);
+  assert.equal(readFileSync(ledger.file).readUInt32BE(60),7);assert.equal(version(),4);
   const c=new Controller(home,root,{openFolder:async()=>{},pickDirectory:async()=>null,setLaunchAtLogin(){},copyText:async()=>{},readText:async()=>'',
     saveUsageCsv:async(text,verify)=>{verify();assert.match(text,/claude-opus-4-6/);return null;}},()=>{});
   const exec=DatabaseSync.prototype.exec;let mainMigrations=0;
   t.mock.method(DatabaseSync.prototype,'exec',function(this:DatabaseSync,sql:string){
-    if(sql.includes('CREATE TABLE events_v5'))mainMigrations++;
+    if(sql.includes('CREATE TABLE event_scopes'))mainMigrations++;
     return exec.call(this,sql);
   });
   try{
@@ -345,8 +342,8 @@ test('startup and early analytics commands share a background WAL migration with
     ledger.db.exec('ROLLBACK');
     const [,result]=await Promise.all([prices,report,csv,collected]);
     assert.equal((result as AnalyticsReport).total.events,1);
-    assert.equal(mainMigrations,0);assert.equal(version(),6);assert.deepEqual(rows(),before);
-    assert.equal(ledger.db.prepare('SELECT origin FROM peer_retired WHERE id=?').get(peer.id)!.origin,peer.origin);
+    assert.equal(mainMigrations,0);assert.equal(version(),7);assert.deepEqual(rows(),before);
+    assert.deepEqual(retiredOrigins(ledger.db,peer.id),[peer.origin]);
   }finally{if(ledger.db.isTransaction)ledger.db.exec('ROLLBACK');await c.shutdown();ledger.close();}
 });
 
@@ -369,7 +366,7 @@ test('an early manual collection after migration closes abandoned work before ad
     await manual;
     controller.analytics.start();
     await controller.analytics.collect();
-    assert.equal(version(),6);
+    assert.equal(version(),7);
     const prior=ledger.executions(workId)[0],events=ledger.events(range);
     assert.equal(prior.state,'interrupted');
     assert.equal(ledger.executions(next.workId)[0].state,'running');
@@ -393,9 +390,9 @@ test('a sample arriving first shares the startup migration before its write dead
     const migration=first.prepareLedger('initialize');
     assert.ok(migration);
     assert.equal(first.prepareLedger(),migration);
-    const closing=first.close();
-    await Promise.all([migration,closing]);
-    assert.deepEqual(versions,[6]);
+    await migration;
+    await first.close();
+    assert.deepEqual(versions,[7]);
     assert.deepEqual(rows(),before);
     assert.equal(ledger.db.prepare('SELECT count(*) n FROM quota').get()!.n,1);
   }finally{await first.close();ledger.close();}
@@ -423,9 +420,10 @@ test('a writer blocking the initial schema read cannot discard a pending sample'
     first.sample(owner,'unknown');
     await Promise.resolve();
   }finally{writer.close();await first.close();}
-  const current=new UsageLedger(root,0,{deferMigration:true});
+  // Quitting does not convert the ledger, so the sample waits in the older one.
+  const current=new DatabaseSync(join(root,'usage.sqlite'));
   try{
-    assert.equal(current.db.prepare('SELECT count(*) n FROM quota').get()!.n,1);
+    assert.equal(current.prepare('SELECT count(*) n FROM quota').get()!.n,1);
   }finally{current.close();}
 });
 
@@ -460,7 +458,7 @@ test('an accepted sample survives a transient migration lock through shutdown an
     ledger.db.exec('ROLLBACK');
     await closing;
     await second.prepareLedger();
-    assert.equal(version(),6);assert.deepEqual(rows(),before);
+    assert.equal(version(),7);assert.deepEqual(rows(),before);
     const samples=ledger.samples({from:Date.now()-60000,to:Date.now()+60000}).rows;
     assert.deepEqual(samples.map(row=>[row.accountId,row.status]),[[owner.id,'unknown']]);
   }finally{if(ledger.db.isTransaction)ledger.db.exec('ROLLBACK');await first.close();await second.close();ledger.close();}
@@ -475,31 +473,35 @@ test('a late migration failure rolls back copied events and a second worker can 
     first.start();await first.collect();
     assert.match(first.error!,/기존 원장 파일을 보존/);
     assert.equal(version(),4);assert.deepEqual(rows(),before);
-    assert.equal(ledger.db.prepare("SELECT name FROM sqlite_schema WHERE name='events_v5'").get(),undefined);
+    assert.equal(ledger.db.prepare("SELECT name FROM sqlite_schema WHERE name='event_scopes'").get(),undefined);
     ledger.db.exec('DROP TRIGGER stop_upgrade');
-    assert.throws(()=>new WorkHistory(root).bind(randomUUID(),randomUUID()),/기존 원장 파일을 보존/);
+    // Work history opens the older ledger without converting it.
+    assert.throws(()=>new WorkHistory(root).bind(randomUUID(),randomUUID()),/연결할 실행 이력을 확인할 수 없습니다/);
     assert.equal(version(),4);
     await Promise.all([first.collect(),second.prepareLedger()]);
-    assert.equal(first.error,undefined);assert.equal(version(),6);assert.deepEqual(rows(),before);
+    assert.equal(first.error,undefined);assert.equal(version(),7);assert.deepEqual(rows(),before);
     assert.equal(ledger.db.prepare('PRAGMA integrity_check').get()!.integrity_check,'ok');
   }finally{await first.close();await second.close();ledger.close();}
 });
 
 test('closing an analytics worker waiting for a migration lock leaves a retryable ledger',async t=>{
   const root=temporary(t),{ledger,service,rows,version}=migrationFixture(root),before=rows();
-  const first=service(),second=service();
+  const first=service(),second=service(),third=service();
   try{
     ledger.db.exec('BEGIN IMMEDIATE');
     const report=assert.rejects(first.reportInWorker(range),/원장|종료/);
     await first.close();await report;
     assert.equal(version(),4);assert.deepEqual(rows(),before);
     ledger.db.exec('ROLLBACK');
-    const migrated=second.prepareLedger();
+    const abandoned=second.prepareLedger()!.catch(()=>{});
     second.sample(account(root),'unknown');
-    await second.close();await migrated;
-    assert.equal(version(),6);assert.deepEqual(rows(),before);
+    // Closing ends the conversion instead of waiting for it. The sample is already in the older ledger.
+    await second.close();await abandoned;
     assert.equal(ledger.db.prepare('SELECT count(*) AS n FROM quota').get()!.n,1);
-  }finally{if(ledger.db.isTransaction)ledger.db.exec('ROLLBACK');ledger.close();}
+    await third.prepareLedger();
+    assert.equal(version(),7);assert.deepEqual(rows(),before);
+    assert.equal(ledger.db.prepare('SELECT count(*) AS n FROM quota').get()!.n,1);
+  }finally{if(ledger.db.isTransaction)ledger.db.exec('ROLLBACK');await third.close();ledger.close();}
 });
 
 test('a newer WAL schema is left untouched by startup and analysis readers',async t=>{
@@ -584,9 +586,9 @@ test('v1 correction preserves before states and durable progress, reparses survi
   let ledger=new UsageLedger(root);const origin=ledger.origin,first=ledger.start({id:randomUUID(),provider:'claude',nativeId:native,cwd:root,startedAt:1000},a,0);ledger.start({id:randomUUID(),provider:'claude',nativeId:native,cwd:root,startedAt:1000},b,0);
   const wrong=event(origin,{nativeId:native,accountId:a.id,accountName:a.name,workId:first.workId,executionId:first.id,attribution:'confirmed'}),peer=event(randomUUID(),{accountId:randomUUID(),executionId:randomUUID(),attribution:'confirmed'});
   ledger.transaction(()=>{for(let i=0;i<23;i++)ledger.event({...wrong,id:usageKey(`legacy-${i}`),requestId:`legacy-${i}`});ledger.event(peer,true);ledger.saveSource(usageKey(`${codex.id}:${relative(codex.directory,path)}`),{dev:'old',ino:'old',offset:999999,state:{nativeId:codexNative,totals:[300,0,30,0],checkpointAt:2500},skip:false});ledger.setMetadata(`counter:${usageKey(codexNative)}`,JSON.stringify({totals:[300,0,30,0],checkpointAt:2500,partial:true}));});
-  ledger.db.exec('DROP TABLE correction_before; DROP TABLE reconcile_queue; DROP TABLE scan_files; DROP TABLE scan_directories; PRAGMA user_version=1;');ledger.close();
-  ledger=new UsageLedger(root);ledger.correctLegacy(7);const progress=ledger.metadata('correction-v2')!;assert.equal(JSON.parse(progress).processed,7);assert.equal(ledger.db.prepare("SELECT COUNT(*) AS count FROM correction_before WHERE kind='events'").get()!.count,7);ledger.close();
-  ledger=new UsageLedger(root);assert.equal(ledger.metadata('correction-v2'),progress);for(let i=0;i<20&&JSON.parse(ledger.metadata('correction-v2')!).phase!=='done';i++)ledger.correctLegacy(7);assert.equal(JSON.parse(ledger.metadata('correction-v2')!).phase,'done');assert.equal(ledger.origin,origin);assert.deepEqual(ledger.events({...range,allDevices:true}).find(value=>value.id===peer.id),peer);assert.ok(ledger.events(range).every(value=>value.attribution==='unknown'));assert.ok(ledger.revision()>0);assert.equal(ledger.db.prepare("SELECT COUNT(*) AS count FROM correction_before WHERE kind='events'").get()!.count,23);assert.equal(ledger.db.prepare("SELECT COUNT(*) AS count FROM correction_before WHERE kind='sources'").get()!.count,1);assert.equal(ledger.db.prepare("SELECT COUNT(*) AS count FROM correction_before WHERE kind='counters'").get()!.count,1);ledger.close();
+  storeAsLegacy(ledger.db,4);ledger.db.exec('DROP TABLE correction_before; DROP TABLE reconcile_queue; DROP TABLE scan_files; DROP TABLE scan_directories; PRAGMA user_version=1;');ledger.close();
+  ledger=new UsageLedger(root);ledger.correctLegacy(7);const progress=ledger.metadata('correction-v2')!;assert.equal(JSON.parse(progress).processed,7);assert.equal(kept(ledger,'events').length,7);ledger.close();
+  ledger=new UsageLedger(root);assert.equal(ledger.metadata('correction-v2'),progress);for(let i=0;i<20&&JSON.parse(ledger.metadata('correction-v2')!).phase!=='done';i++)ledger.correctLegacy(7);assert.equal(JSON.parse(ledger.metadata('correction-v2')!).phase,'done');assert.equal(ledger.origin,origin);assert.deepEqual(ledger.events({...range,allDevices:true}).find(value=>value.id===peer.id),peer);assert.ok(ledger.events(range).every(value=>value.attribution==='unknown'));assert.ok(ledger.revision()>0);assert.equal(kept(ledger,'events').length,23);assert.equal(kept(ledger,'sources').length,1);assert.equal(kept(ledger,'counters').length,1);ledger.close();
   collectUsage(root,[source(codex)]);ledger=new UsageLedger(root);assert.equal(ledger.events(range).filter(value=>value.provider==='codex').length,2);assert.equal(ledger.events(range).length,25);ledger.close();collectUsage(root,[source(codex)]);ledger=new UsageLedger(root);assert.equal(ledger.events(range).length,25);ledger.close();
 });
 
@@ -731,7 +733,7 @@ test('v2 attribution correction requires corroboration and preserves prior rows 
   const genuine=ledger.start(work,owner,0),other=ledger.start({...work,id:randomUUID(),nativeId:guessed},owner,0);
   const values=[genuine,other].map(execution=>ledger.resolve(event(ledger.origin,{nativeId:execution.nativeId!})));
   for(const value of values)ledger.event(value);
-  ledger.db.exec("ALTER TABLE executions DROP COLUMN verified; ALTER TABLE works DROP COLUMN verified; PRAGMA user_version=2;");
+  storeAsLegacy(ledger.db,4);ledger.db.exec("ALTER TABLE executions DROP COLUMN verified; ALTER TABLE works DROP COLUMN verified; PRAGMA user_version=2;");
   ledger.db.prepare('UPDATE events SET at=100 WHERE id=?').run(values[1].id);ledger.close();
   ledger=new UsageLedger(directory);
   ledger.backfillWorks([work],true);
@@ -743,7 +745,8 @@ test('v2 attribution correction requires corroboration and preserves prior rows 
   assert.equal(ledger.workFor('claude',guessed),undefined);
   const repaired=ledger.events({from:100,to:101})[0];
   assert.equal(repaired.at,100);assert.equal(repaired.attribution,'unknown');
-  assert.equal(ledger.db.prepare("SELECT data FROM correction_before WHERE kind='v3-events' AND id=?").get(values[1].id)?.data,JSON.stringify(values[1]));
+  assert.equal(kept(ledger,'v3-events').find(row=>row.id===values[1].id)?.data,JSON.stringify(values[1]));
+  assert.deepEqual(kept(ledger,'v3-event-time').map(row=>[row.id,row.data]),[[values[1].id,'100']]);
   assert.equal(ledger.metadata('work-backfill-v3-complete'),'true');
   ledger.close();
 });
@@ -767,9 +770,10 @@ function comparisonFixture(t:TestContext) {
   return {service,ledger};
 }
 
-test('comparison reuses one UTC day or one group and recomputes across UTC midnight within a local day',async t=>{
+test('comparison reuses one local day across UTC midnight or one group and recomputes across local midnight',async t=>{
   const {service,ledger}=comparisonFixture(t);
-  const q={from:Date.parse('2026-03-08T00:00:00-05:00'),to:Date.parse('2026-03-09T00:00:00-04:00'),calendarZone:'America/New_York'};
+  // The clocks move forward on the first of these two days.
+  const q={from:Date.parse('2026-03-08T00:00:00-05:00'),to:Date.parse('2026-03-10T00:00:00-04:00'),calendarZone:'America/New_York'};
   const models={...q,comparison:{group:'models' as const}};
   const zero=event(ledger.origin,{at:Date.parse('2026-03-08T06:59Z'),input:0,output:0,accountId:randomUUID(),attribution:'confirmed'});
   const unknown=event(ledger.origin,{at:Date.parse('2026-03-08T07:01Z'),model:null,provider:'codex',cacheWriteUnknown:7});
@@ -782,9 +786,13 @@ test('comparison reuses one UTC day or one group and recomputes across UTC midni
   assert.equal(first.total.unknownCostEvents,1);
   assert.equal(first.unknownAttributionEvents,2);
 
-  ledger.event(event(ledger.origin,{at:Date.parse('2026-03-09T02:00Z')}));
+  ledger.event(event(ledger.origin,{at:Date.parse('2026-03-09T03:59Z')}));
+  const evening=await service.reportInWorker(q);
+  assert.deepEqual(evening.days.map(day=>[day.key,day.events]),[['2026-03-08',4]]);
+  assert.deepEqual(await service.reportInWorker(models),service.report(models));
+  ledger.event(event(ledger.origin,{at:Date.parse('2026-03-09T04:00Z')}));
   const updated=await service.reportInWorker(q);
-  assert.equal(updated.days.length,2);
+  assert.deepEqual(updated.days.map(day=>[day.key,day.events]),[['2026-03-08',4],['2026-03-09',1]]);
   const split=await service.reportInWorker(models);
   assert.notEqual(split.total,updated.total);
   assert.deepEqual(split,service.report(models));
@@ -902,13 +910,13 @@ test('a transient work history warning stays out of cached usage reports',async 
     const read=()=>controller.invoke({type:'analytics.get',query:range}) as Promise<AnalyticsReport>;
     const first=await read();
     assert.equal(first.partial,false);
-    controller.sessions.workHistoryError='history unavailable';
+    const history=t.mock.getter(controller.sessions,'workHistoryError',()=>'history unavailable' as string|undefined);
     for(const type of ['analytics.get','analytics.collect']){
       const warned=await controller.invoke({type,query:range}) as AnalyticsReport;
       assert.equal(warned.error,'history unavailable');
       assert.equal(warned.partial,true);
     }
-    controller.sessions.workHistoryError=undefined;
+    history.mock.mockImplementation(()=>undefined);
     const recovered=await read();
     assert.equal(recovered.error,undefined);
     assert.equal(recovered.partial,false);

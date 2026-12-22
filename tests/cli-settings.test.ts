@@ -545,10 +545,13 @@ test('an unstarted native profile waits for its own first work even when another
   const view = await c.invoke({ type: 'cliSettings.get' }) as CliSettingsView;
   assert.equal(view.accounts.find(item => item.id === native.id)?.shared, false);
   assert.equal(readFileSync(join(native.directory, 'settings.json'), 'utf8'), original);
+  assert.throws(() => c.cliSettings.prepareShared(accounts, native, root), /\(model\)/);
+  assert.throws(() => c.workspace.settings.sync(accounts, native, root, directoryIdentity(workspace.directory)), /\(theme\)/);
+  assert.equal(readFileSync(join(native.directory, 'settings.json'), 'utf8'), original);
+  writeFileSync(join(native.directory, 'settings.json'), '{"language":"French"}');
   c.cliSettings.prepareShared(accounts, native, root);
-  assert.equal(read(native).model, 'managed');
   c.workspace.settings.sync(accounts, native, root, directoryIdentity(workspace.directory));
-  assert.equal(read(native).theme, 'shared');
+  assert.deepEqual(read(native), { language: 'French', model: 'managed', theme: 'shared' });
 });
 
 test('initial import rejects conflicts before registration and leaves existing service defaults untouched', async t => {

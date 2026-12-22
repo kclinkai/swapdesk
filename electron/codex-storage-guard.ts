@@ -4,11 +4,13 @@ import { isUuid } from './codex-binding';
 import { parseCodex, settingsTable } from './codex-config';
 import { physicalRolloutId } from './codex-rollout';
 import { recordSchema } from './conversation-job-records';
-import { matchesFileStat, readFileSnapshot, receiptSchema, rebindSchema, verifyDirectory, type DirectoryIdentity } from './file-publication';
+import { safeError } from './runtime';
+import { isFinderMetadata, matchesFileStat, readFileSnapshot, receiptSchema, rebindSchema, verifyDirectory, type DirectoryIdentity } from './file-publication';
 
 export type StorageProtection = 'recovery' | 'dependent' | 'duplicate' | 'incomplete' | 'changed';
 type Guard = (thread: string, relative: string) => StorageProtection | undefined;
 const incomplete = () => new Error('대화 보존 기록을 확인하지 못했습니다.');
+const untrusted = () => new Error('대화 보존 기록의 소유자, 권한 또는 파일 종류가 올바르지 않습니다.');
 const validPath = (path: string) => path.length <= 4096 && !path.includes('\0') && !path.split('/').some(part => !part || part === '.' || part === '..');
 const key = (path: string) => path.normalize('NFC').toLowerCase();
 
@@ -23,7 +25,9 @@ function referenceMatcher(thread: string, relative: string) {
 }
 
 function automationThreads(text: string, ids: Set<string>) {
-  const config = parseCodex(text);
+  let config: ReturnType<typeof parseCodex>;
+  // A TOML error quotes the line, which can be the prompt.
+  try { config = parseCodex(text); } catch { throw incomplete(); }
   if (!Object.keys(config).length) throw incomplete();
   let found = false;
   const add = (value: unknown) => {
@@ -44,7 +48,8 @@ function automationThreads(text: string, ids: Set<string>) {
 // Build once per scan or confirmation, never reuse a review for deletion.
 // Recovery readers can repair volume bindings. This index only reads their schemas.
 function protectionIndex(root: DirectoryIdentity) {
-  const blocked = (reason: StorageProtection) => ({ reason, current: () => true });
+  const blocked = (reason: StorageProtection, detail?: string) => ({ reason, detail, current: () => true });
+  let inspecting = root.path;
   const automated = new Set<string>(), recovery = new Set<string>(), damaged = new Set<string>();
   const jobs = new Set<string>(), payloads = new Set<string>(), markers = new Set<string>();
   const watched = new Map<string, BigIntStats>();
@@ -53,9 +58,10 @@ function protectionIndex(root: DirectoryIdentity) {
   let entries = 20_000, bytes = 16 * 1024 * 1024;
   const markerName = (name: string) => /^(?:automations$|\.swapdesk-)/i.test(name);
   const check = (path: string, directory: boolean) => {
+    inspecting = path;
     const stat = lstatSync(path, { bigint: true });
     if (stat.uid !== uid || (stat.mode & 0o022n) !== 0n ||
-        !(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n)) throw incomplete();
+        !(directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n)) throw untrusted();
     watched.set(path, stat);
     return stat;
   };
@@ -65,7 +71,7 @@ function protectionIndex(root: DirectoryIdentity) {
     try {
       for (let item; (item = dir.readSync());) {
         if (--entries < 0) throw incomplete();
-        if (item.name === '.DS_Store' && item.isFile()) continue;
+        if (isFinderMetadata(item.name, item)) continue;
         visit(item.name, item.isFile());
       }
     } finally { dir.closeSync(); }
@@ -143,7 +149,7 @@ function protectionIndex(root: DirectoryIdentity) {
       }
     });
     for (const id of payloads) if (!jobs.has(id)) throw incomplete();
-  } catch { return blocked('incomplete'); }
+  } catch (error) { return blocked('incomplete', `${safeError(error)} (${inspecting})`); }
   const current = (initial = false) => {
     try {
       const changed = (a: BigIntStats, b: BigIntStats) => a.ctimeNs !== b.ctimeNs || a.mtimeNs !== b.mtimeNs;
@@ -181,5 +187,6 @@ export function codexStorageGuard(roots: readonly DirectoryIdentity[]) {
       if (has(index.automated)) return 'dependent';
     }
   };
-  return Object.assign(lookup, { refresh });
+  const detail = () => indices.map(index => 'detail' in index ? index.detail : undefined).find(Boolean);
+  return Object.assign(lookup, { refresh, detail });
 }

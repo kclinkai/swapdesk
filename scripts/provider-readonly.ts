@@ -5,7 +5,6 @@ import { fileURLToPath } from 'node:url';
 import { Providers } from '../electron/providers';
 import { emptyState } from '../electron/store';
 import { blankUsage, schedulingWindow, resetWithGrace } from '../electron/domain';
-import { readClaudeCredential } from '../electron/claude-auth';
 import { ProfileRoots } from '../electron/profile-roots';
 import { directoryIdentity, verifyDirectory } from '../electron/file-publication';
 import { ChildScope, findCli, safeError } from '../electron/runtime';
@@ -24,7 +23,7 @@ export async function runReadonly(options: ReadonlyOptions = {}): Promise<number
   };
   try {
     temporary = mkdtempSync(join(options.temporaryRoot ?? tmpdir(), 'swapdesk-native-'));
-    const settings = { ...emptyState().settings, claudeUsageEnabled: options.claudeUsage === true };
+    const settings = { ...emptyState().settings };
     settings.claudePath = options.claudePath ?? findCli('claude', home, settings);
     settings.codexPath = options.codexPath ?? findCli('codex', home, settings);
     const entry = options.entry ?? join(process.cwd(), 'dist-electron/launcher.cjs');
@@ -36,8 +35,8 @@ export async function runReadonly(options: ReadonlyOptions = {}): Promise<number
       const root = existingRoots.get(account.provider);
       if (!root || account.owned || account.slug !== 'default' || resolve(account.directory) !== resolve(join(home, `.${account.provider}`))) throw new Error('Existing default profile identity changed');
       verifyDirectory(root); return root;
-    }, { scope: realScope, claudeAuthRenewal: 'disabled' });
-    const isolatedProviders = new Providers(temporary, () => settings, account => isolatedRoots.access(account, [account]), { scope: isolatedScope, claudeAuthRenewal: 'disabled' });
+    }, { scope: realScope });
+    const isolatedProviders = new Providers(temporary, () => settings, account => isolatedRoots.access(account, [account]), { scope: isolatedScope });
     function profile(provider: Provider, directory: string, owned: boolean): Account {
       return { id: provider === 'claude' ? '00000000-0000-4000-a000-000000000001' : '00000000-0000-4000-a000-000000000002', provider, name: 'read-only check', slug: owned ? 'empty' : 'default', directory, owned, email: null, identity: null, plan: null, auth: 'unknown', subscription: false, createdAt: 0, renewalAt: null, usage: blankUsage(), schedule: { enabled: false, state: 'off', model: '', nextRunAt: null, lastRunAt: null, lastWindow: null }, browserProfile: '', manualCredits: [] };
     }
@@ -72,16 +71,12 @@ export async function runReadonly(options: ReadonlyOptions = {}): Promise<number
         continue;
       }
       if (provider === 'claude') {
+        // Claude Code can renew its own login while it checks usage.
         if (!options.claudeUsage) { skip('usage', 'Claude usage was not requested'); continue; }
         try {
-          const credential = await readClaudeCredential(account, providers.verify, realScope);
-          if (credential.expiresAt !== null && credential.expiresAt <= Date.now() + 60000) skip('usage', 'Credential expired or near expiry: authentication renewal is disabled');
-          else {
-            const usage = await providers.usage(account);
-            log({ provider, check: 'usage', status: 'passed', windowKeys: usage.windows.map(window => window.key), fiveHourResetPresent: resetWithGrace(schedulingWindow({ ...account, usage })?.resetsAt ?? null) !== null });
-          }
+          const usage = await providers.usage(account);
+          log({ provider, check: 'usage', status: 'passed', windowKeys: usage.windows.map(window => window.key), fiveHourResetPresent: resetWithGrace(schedulingWindow({ ...account, usage })?.resetsAt ?? null) !== null });
         } catch (error) { failure(provider, 'usage', error); }
-
       } else {
         try {
           const usage = await providers.usage(account);

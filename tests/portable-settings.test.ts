@@ -1,6 +1,6 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -85,6 +85,16 @@ test('skill detach detects source changes and refuses a conflicting portable tar
   assert.equal(readFileSync(join(target, 'skills/common/SKILL.md'), 'utf8'), 'foreign');
 });
 
+test('skill detach ignores Finder window settings in the source and portable target', async t => {
+  const home = realpathSync(temporary(t)), directory = join(home, '.swapdesk'), a = account(home), source = join(home, '.claude/skills'), target = join(home, '.claude/portable');
+  write(join(source, 'common/SKILL.md'), 'same'); write(join(target, 'skills/common/SKILL.md'), 'same');
+  write(join(source, '.DS_Store'), 'window A'); write(join(target, 'skills/.DS_Store'), 'window B');
+  const manager = new SharedSkills(home, directory, p => directoryIdentity(p.directory)); t.after(() => manager.shutdown()); manager.sync([a], true);
+  const plan = manager.prepareDetach([a], { claude: target }, entry); write(join(source, '.DS_Store'), 'reopened in Finder'); plan.apply();
+  assert.equal(realpathSync(join(a.directory, 'skills')), join(target, 'skills'));
+  assert.equal(readFileSync(join(target, 'skills/.DS_Store'), 'utf8'), 'window B');
+});
+
 test('skill source relocation during workspace detach is verified by inode and content', async t => {
   const home = realpathSync(temporary(t)), directory = join(home, '.swapdesk'), a = account(home), shared = join(directory, 'workspaces/claude'), source = join(home, '.claude/skills'), target = join(home, '.claude/portable');
   write(join(shared, 'nested-skills/common/SKILL.md'), 'latest'); mkdirSync(dirname(source), { recursive: true }); symlinkSync(join(shared, 'nested-skills'), source);
@@ -151,4 +161,32 @@ test('a default-only direct skill link remains usable after relocation, includin
   assert.equal(readFileSync(join(source,'SKILL.md'), 'utf8'), 'current');
   assert.equal(lstatSync(join(source,'run')).mode & 0o777, 0o700);
   assert.equal(lstatSync(join(source,'SKILL.md')).mode & 0o777, 0o600);
+});
+
+test('skills added while separated join the default folder, and conflicting edits keep their link', async t => {
+  const home = realpathSync(temporary(t)), directory = join(home, '.swapdesk'), a = account(home), b = account(home), late = account(home), source = join(home, '.claude/skills'), root = join(home, '.claude/portable'), target = join(root, 'skills');
+  write(join(source, 'common/SKILL.md'), 'v1'); write(join(a.directory, 'skills/private/SKILL.md'), 'original-private');
+  const owns = (_provider: string, path: string) => path === root;
+  const create = () => { const skills = new SharedSkills(home, directory, p => directoryIdentity(p.directory), undefined, undefined, undefined, undefined, undefined, owns); t.after(() => skills.shutdown()); return skills; };
+  const manager = create(); manager.sync([a, b], true);
+  const plan = manager.prepareDetach([a, b], { claude: root }, entry); mkdirSync(root); plan.apply();
+  write(join(target, 'added/SKILL.md'), 'added while separated'); write(join(source, 'common/SKILL.md'), 'default edited');
+  const read = async (skills: SharedSkills, item: typeof a) => (await skills.refreshStatus([a, b, late])).find(link => link.accountId === item.id)!;
+
+  const again = create(); again.sync([a, b], true);
+  assert.match((await read(again, a)).error!, /common\/SKILL\.md/);
+  assert.equal(realpathSync(join(a.directory, 'skills')), target); assert.equal(readFileSync(join(source, 'common/SKILL.md'), 'utf8'), 'default edited');
+
+  write(join(target, 'common/SKILL.md'), 'default edited'); again.sync([a], true);
+  assert.equal((await read(again, a)).status, 'shared'); assert.equal(realpathSync(join(a.directory, 'skills')), source);
+  assert.equal(readFileSync(join(source, 'added/SKILL.md'), 'utf8'), 'added while separated');
+  assert.equal(realpathSync(join(b.directory, 'skills')), target, 'another account still uses the separated copy');
+  assert.equal(readFileSync(join(a.directory, `skills.swapdesk-backup-${a.id}/private/SKILL.md`), 'utf8'), 'original-private');
+
+  symlinkSync(target, join(late.directory, 'skills')); again.sync([a, b, late], true);
+  for (const item of [a, b, late]) assert.equal(realpathSync(join(item.directory, 'skills')), source);
+  assert.equal(existsSync(target), false); assert.equal(readdirSync(root).filter(name => name.startsWith('skills.swapdesk-backup-')).length, 1);
+  write(join(source, 'common/SKILL.md'), 'edited after reconnecting');
+  const next = again.prepareDetach([a, b, late], { claude: root }, entry); next.verify(); next.apply();
+  assert.equal(readFileSync(join(late.directory, 'skills/common/SKILL.md'), 'utf8'), 'edited after reconnecting');
 });

@@ -1,0 +1,7 @@
+{"type":"user","uuid":"r1","parentUuid":null,"isSidechain":false,"turnOrigin":"human","message":{"role":"user","content":"<command-message>fixture-command</command-message>\n<command-name>/fixture-command</command-name>\n<command-args>hello</command-args>"}}
+{"type":"user","uuid":"r2","parentUuid":"r1","isMeta":true,"isSidechain":false,"rowSource":"local","message":{"role":"user","content":[{"type":"text","text":"Say hello back.\n"}]}}
+{"type":"assistant","uuid":"r14","parentUuid":"r2","isSidechain":false,"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Offline fixture reply."}]}}
+{"type":"system","subtype":"turn_duration","uuid":"r16","parentUuid":"r14","isMeta":false,"isSidechain":false}
+{"type":"user","uuid":"r17","parentUuid":"r16","isSidechain":false,"turnOrigin":"human","promptSource":"typed","message":{"role":"user","content":"next question"}}
+{"type":"assistant","uuid":"r19","parentUuid":"r17","isSidechain":false,"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Offline fixture reply."}]}}
+{"type":"system","subtype":"turn_duration","uuid":"r20","parentUuid":"r19","isMeta":false,"isSidechain":false}

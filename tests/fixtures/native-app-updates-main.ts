@@ -19,7 +19,7 @@ class OwnedMacUpdater extends electronUpdater.MacUpdater {
   }
 }
 startApplication({ updatesFactory: async () => {
-  const transport = nativeUpdateTransport(new OwnedMacUpdater(), null);
+  const transport = nativeUpdateTransport(new OwnedMacUpdater());
   transport.install = () => { throw new Error('Owned SDK download check refuses native installation'); };
   return new AppUpdates(app.getVersion(), transport);
 } });

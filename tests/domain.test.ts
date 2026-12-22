@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeClaudeUsage, normalizeCodexUsage, slugify, assertNewCodexRedemption, mergeCodexAccess, mergeUsageReadback, codexAccessBlockReason, nextSchedule } from '../electron/domain';
+import { normalizeClaudeUsage, normalizeCodexUsage, slugify, assertNewCodexRedemption, mergeCodexAccess, mergeUsageReadback, sampledUsage, codexAccessBlockReason, nextSchedule } from '../electron/domain';
 import { resetCredits } from '../shared/reset-credits';
 import { accountEnv } from '../electron/runtime';
-import { account, temporary } from './helpers';
+import type { LimitSample } from '../electron/limit-samples';
+import type { Usage } from '../shared/types';
+import { account, claudeLimit, temporary } from './helpers';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -14,71 +16,46 @@ test('Codex authoritative credit count survives missing detail rows; timestamps 
   assert.equal(normalizeCodexUsage({ rateLimits: { primary: null, secondary: null }, metadata: 'allowed' }).resetCount, null);
 });
 test('Claude retains each independent window without inventing a missing Fable allowance', () => {
-  const result = normalizeClaudeUsage({ five_hour: { utilization: 7, resets_at: '2026-09-27T10:00:00Z' }, seven_day: { utilization: 82, resets_at: null }, seven_day_fable: null });
-  assert.equal(result.windows.length, 2); assert.equal(result.windows[1].resetsAt, null);
-  assert.equal(normalizeClaudeUsage({ seven_day_fable: { utilization: 50, resets_at: '2026-10-01T00:00:00Z' } }).windows[0].label, 'Fable');
-});
-test('Claude extra usage spend never becomes a subscription quota or invalidates independent windows', () => {
-  const five_hour = { utilization: 7, resets_at: '2026-10-01T00:00:00Z' };
-  for (const extra_usage of [
-    { is_enabled: false, monthly_limit: null, used_credits: null, utilization: null },
-    { is_enabled: true, monthly_limit: 50000, used_credits: 27140, utilization: 54, currency: 'USD' },
-  ]) {
-    const usage = normalizeClaudeUsage({ five_hour, extra_usage });
-    assert.deepEqual(usage.windows, [{ key: 'five_hour', label: '5시간', usedPercent: 7, resetsAt: Date.parse(five_hour.resets_at) }]);
-  }
-  assert.throws(() => normalizeClaudeUsage({ extra_usage: { is_enabled: true, monthly_limit: 50000, used_credits: 27140, utilization: 54 } }), /사용량 응답/);
+  const reset = Date.parse('2026-09-27T10:00:00Z');
+  const result = normalizeClaudeUsage([claudeLimit('session', 7, reset), claudeLimit('weekly_all', 82)]);
+  assert.deepEqual(result.windows, [{ key: 'five_hour', label: '5시간', usedPercent: 7, resetsAt: reset }, { key: 'seven_day', label: '주간', usedPercent: 82, resetsAt: null }]);
+  assert.equal(result.source, 'claude');
+  assert.equal(normalizeClaudeUsage([claudeLimit({ model: 'Fable' }, 50)]).windows[0].label, 'Fable');
+  assert.deepEqual(normalizeClaudeUsage([]).windows, []);
 });
 test('Claude named surface limits do not replace Claude Code subscription windows', () => {
-  const usage = normalizeClaudeUsage({ limits: [
+  const usage = normalizeClaudeUsage([
     { kind: 'session', group: 'session', percent: 12, resets_at: null, severity: 'normal', is_active: true, scope: null },
     { kind: 'weekly_scoped', group: 'weekly', percent: 100, resets_at: '2026-10-01T00:00:00Z', severity: 'critical', is_active: false, scope: { surface: { display_name: 'Cowork' } } },
     { kind: 'weekly_scoped', group: 'weekly', percent: 90, resets_at: null, severity: 'warning', is_active: false, scope: { model: { display_name: 'Fable' }, surface: { display_name: 'Cowork' } } },
     { kind: 'weekly_scoped', group: 'weekly', percent: 30, resets_at: null, severity: 'normal', is_active: false, scope: { model: { display_name: 'Fable' }, surface: null } },
-  ] });
+  ]);
   assert.deepEqual(usage.windows, [
     { key: 'five_hour', label: '5시간', usedPercent: 12, resetsAt: null },
     { key: 'seven_day_fable', label: 'Fable', usedPercent: 30, resetsAt: null },
   ]);
 });
-test('Claude nullable utilization is unavailable rather than a zero-percent allowance', () => {
-  const usage = normalizeClaudeUsage({
-    five_hour: { utilization: null, resets_at: null },
-    seven_day: { utilization: 82, resets_at: null },
-    seven_day_sonnet: { utilization: null, resets_at: '2026-10-01T00:00:00Z' },
-  });
-  assert.deepEqual(usage.windows, [{ key: 'seven_day', label: '주간', usedPercent: 82, resetsAt: null }]);
-  assert.deepEqual(normalizeClaudeUsage({ five_hour: { utilization: null, resets_at: null } }).windows, []);
-});
-test('Claude named limits override legacy windows and expose inactive model allowances with nullable resets', () => {
-  const usage = normalizeClaudeUsage({
-    five_hour: { utilization: 90, resets_at: '2026-09-01T00:00:00Z' },
-    seven_day: { utilization: 88, resets_at: '2026-09-01T00:00:00Z' },
-    nimbus_quill: { utilization: 0, resets_at: null },
-    limits: [
-      { kind: 'session', percent: 12, resets_at: null, scope: null },
-      { kind: 'weekly_all', percent: 44, resets_at: '2026-10-01T00:00:00Z', scope: null },
-      { kind: 'weekly_scoped', percent: 0, resets_at: null, is_active: false, scope: { model: { id: null, display_name: 'Fable' }, surface: null } },
-      { kind: 'weekly_scoped', percent: 100, scope: { model: { display_name: 'Fable' }, surface: 'cowork' } },
-      { kind: 'weekly_scoped', percent: 100, scope: { surface: 'cowork' } },
-      { kind: 'unknown_banner', message: 'future metadata', percent: 'future percentage', resets_at: 'future metadata' },
-    ],
-  });
-  assert.equal(usage.windows.filter(w => w.key === 'five_hour').length, 1);
-  assert.equal(usage.windows.find(w => w.key === 'five_hour')?.usedPercent, 12);
-  assert.equal(usage.windows.find(w => w.key === 'five_hour')?.resetsAt, null);
-  assert.equal(usage.windows.find(w => w.key === 'seven_day')?.usedPercent, 44);
-  assert.equal(usage.windows.find(w => w.key === 'seven_day')?.resetsAt, Date.parse('2026-10-01T00:00:00Z'));
-  assert.deepEqual(usage.windows.find(w => w.key === 'seven_day_fable'), { key: 'seven_day_fable', label: 'Fable', usedPercent: 0, resetsAt: null });
-  assert.ok(usage.windows.some(w => w.key === 'nimbus_quill'));
+test('Claude reports inactive model allowances with nullable resets and ignores rows of another kind', () => {
+  const usage = normalizeClaudeUsage([
+    { kind: 'session', percent: 12, resets_at: null, scope: null },
+    { kind: 'weekly_all', percent: 44, resets_at: '2026-10-01T00:00:00Z', scope: null },
+    { kind: 'weekly_scoped', percent: 0, resets_at: null, is_active: false, scope: { model: { id: null, display_name: 'Fable' }, surface: null } },
+    { kind: 'weekly_scoped', percent: 100, scope: { model: { display_name: 'Fable' }, surface: 'cowork' } },
+    { kind: 'weekly_scoped', percent: 100, scope: { surface: 'cowork' } },
+    { kind: 'unknown_banner', message: 'future metadata', percent: 'future percentage', resets_at: 'future metadata' },
+  ]);
+  assert.deepEqual(usage.windows, [
+    { key: 'five_hour', label: '5시간', usedPercent: 12, resetsAt: null },
+    { key: 'seven_day', label: '주간', usedPercent: 44, resetsAt: Date.parse('2026-10-01T00:00:00Z') },
+    { key: 'seven_day_fable', label: 'Fable', usedPercent: 0, resetsAt: null },
+  ]);
 });
 test('malformed raw usage never becomes a successful empty quota snapshot', () => {
   for (const raw of [null, [], {}, { rateLimits: null }, { rateLimits: {}, rateLimitsByLimitId: [] }, { rateLimits: { primary: { usedPercent: '100' } } }, { rateLimits: { primary: { usedPercent: 10, resetsAt: '0' } } }, { rateLimits: { primary: { usedPercent: 10, windowDurationMins: 1.5 } } }, { rateLimits: { credits: { hasCredits: 'yes', unlimited: false } } }, { rateLimits: {}, rateLimitResetCredits: { availableCount: 1, credits: [{ id: 'incomplete' }] } }]) assert.throws(() => normalizeCodexUsage(raw), /사용량 응답/);
-  for (const raw of [null, [], {}, { metadata: { value: 'future' } }, { five_hour: { utilization: '100' } }, { seven_day: {} }, { seven_day: { utilization: 100, resets_at: 'invalid' } }, { seven_day: { utilization: null, resets_at: 'invalid' } }, { limits: 'bad' }, { limits: [null] }, { limits: [{ kind: 'session', percent: '100' }] }, { limits: [{ kind: 'weekly_scoped', percent: 0, scope: { model: { display_name: 1 } } }] }, { limits: [{ kind: 'weekly_scoped', percent: 0, scope: { surface: { display_name: 1 } } }] }, { limits: [{ kind: 'weekly_scoped', percent: 0, scope: { surface: {} } }] }]) assert.throws(() => normalizeClaudeUsage(raw), /사용량 응답/);
-  assert.deepEqual(normalizeClaudeUsage({ five_hour: null, limits: null, metadata: { value: 'future' } }).windows, []);
+  for (const raw of [null, {}, 'bad', [null], [{ percent: 1 }], [{ kind: 'session', percent: '100' }], [{ kind: 'session', percent: null }], [{ kind: 'weekly_scoped', percent: 0, scope: { model: { display_name: 1 } } }], [{ kind: 'weekly_scoped', percent: 0, scope: { surface: { display_name: 1 } } }], [{ kind: 'weekly_scoped', percent: 0, scope: { surface: {} } }]]) assert.throws(() => normalizeClaudeUsage(raw), /사용량 응답/);
   assert.equal(normalizeCodexUsage({ rateLimits: { primary: { usedPercent: 100 }, unknown: 'future' }, rateLimitsByLimitId: null }).windows[0].usedPercent, 100);
-  for (const resets_at of ['0', '2026-02-30T00:00:00Z', '2026-01-01', '2026-01-01T00:00:00', '2026-01-01T00:00:00+24:00']) assert.throws(() => normalizeClaudeUsage({ five_hour: { utilization: 100, resets_at } }), /사용량 응답/);
-  assert.equal(normalizeClaudeUsage({ five_hour: { utilization: 100, resets_at: '2026-10-01T01:00:00.123456+01:00' } }).windows[0].resetsAt, Date.parse('2026-10-01T00:00:00.123Z'));
+  for (const resets_at of ['0', '2026-02-30T00:00:00Z', '2026-01-01', '2026-01-01T00:00:00', '2026-01-01T00:00:00+24:00']) assert.throws(() => normalizeClaudeUsage([{ kind: 'session', percent: 100, resets_at }]), /사용량 응답/);
+  assert.equal(normalizeClaudeUsage([{ kind: 'session', percent: 100, resets_at: '2026-10-01T01:00:00.123456+01:00' }]).windows[0].resetsAt, Date.parse('2026-10-01T00:00:00.123Z'));
 });
 test('Codex backend denial survives unavailable permission and reset times until explicit recovery', t => {
   const root = temporary(t), a = account(root, { provider: 'codex' });
@@ -205,7 +182,7 @@ test('Claude scoped limits preserve model IDs and match exact versions, aliases 
   const scoped = (id: string | null, display_name: string | null, percent = 100) => ({ kind: 'weekly_scoped', scope: { model: { id, display_name } }, percent });
   const first = scoped('claude-sonnet-4-5', 'Sonnet 4.5'), second = scoped('claude-sonnet-4-6', 'Sonnet 4.6', 5);
   for (const limits of [[first, second], [second, first]]) {
-    a.usage = normalizeClaudeUsage({ limits });
+    a.usage = normalizeClaudeUsage(limits);
     assert.equal(a.usage.windows.length, 2);
     a.schedule.model = 'claude-sonnet-4-5-20250929';
     assert.deepEqual(blockingWindows(a).map(w => w.label), ['Sonnet 4.5']);
@@ -213,10 +190,46 @@ test('Claude scoped limits preserve model IDs and match exact versions, aliases 
     a.schedule.model = 'sonnet'; assert.equal(blockingWindows(a).length, 1);
   }
   for (const [model, limit] of [['haiku', scoped(null, 'Haiku')], ['claude-sonnet-4-5', scoped(null, 'Claude Sonnet 4.5')], ['haiku', scoped('claude-haiku-4-5', null)], ['claude-3-5-haiku-20241022', scoped(null, 'Haiku')]] as const) {
-    a.usage = normalizeClaudeUsage({ limits: [limit] }); a.schedule.model = model;
+    a.usage = normalizeClaudeUsage([limit]); a.schedule.model = model;
     assert.equal(blockingWindows(a).length, 1);
     a.schedule.model = 'opus'; assert.equal(blockingWindows(a).length, 0);
   }
-  a.usage = normalizeClaudeUsage({ limits: [scoped('claude-fable-1', 'Fable', 5), scoped('claude-fable-2', 'Fable', 99)] });
+  a.usage = normalizeClaudeUsage([scoped('claude-fable-1', 'Fable', 5), scoped('claude-fable-2', 'Fable', 99)]);
   assert.equal(quotaWindow(a.provider, a.usage.windows, 'fable')?.usedPercent, 99);
+});
+
+test('limits from a response update only the limits they name, without looking like a new read', t => {
+  const reset = Date.parse('2035-06-15T12:30:00Z'), week = reset + 5 * 86400000, minute = 60000;
+  const fable = { key: 'seven_day_fable', label: 'Fable', usedPercent: 71, resetsAt: week };
+  const read = { ...normalizeClaudeUsage([claudeLimit('session', 40, reset + 700), claudeLimit('weekly_all', 60, week)]), updatedAt: 1000 };
+  read.windows.push(fable);
+  const a = account(temporary(t)), apply = (usage: Usage, sample: LimitSample) => sampledUsage({ ...a, usage }, sample);
+  const sample = (used: number, resetsAt = reset, at = 2000) => apply(read, { at, limits: { five_hour: { used, resetsAt } } });
+  const updated = sample(43);
+  assert.deepEqual(updated.windows, [{ ...read.windows[0], usedPercent: 43 }, read.windows[1], fable], 'the reset keeps its value because both name the same one');
+  assert.equal(updated.updatedAt, 1000);
+  assert.equal(sample(40), read); assert.equal(sample(39), read, 'another work answered earlier');
+  assert.equal(sample(43, reset, 1000), read, 'the read is newer'); assert.equal(sample(99, reset - 5 * 60 * minute), read, 'the previous window has ended');
+  assert.deepEqual(sample(2, reset + 300 * minute).windows[0], { ...read.windows[0], usedPercent: 2, resetsAt: reset + 300 * minute }, 'a new window starts low');
+  const idle = { ...read, windows: [{ ...read.windows[0], usedPercent: 0, resetsAt: null }, fable] };
+  assert.deepEqual(apply(idle, { at: 2000, limits: { five_hour: { used: 1, resetsAt: reset }, seven_day: { used: 60, resetsAt: week } } }).windows, [
+    { key: 'five_hour', label: '5시간', usedPercent: 1, resetsAt: reset }, { key: 'seven_day', label: '주간', usedPercent: 60, resetsAt: week }, fable,
+  ].sort((a, b) => ['seven_day', 'five_hour', 'seven_day_fable'].indexOf(a.key) - ['seven_day', 'five_hour', 'seven_day_fable'].indexOf(b.key)));
+  const blocked = { ...read, windows: [fable], unreportedExhausted: [{ ...read.windows[0], usedPercent: 100 }] };
+  assert.equal(apply(blocked, { at: 2000, limits: { five_hour: { used: 3, resetsAt: reset } } }).unreportedExhausted, undefined, 'a reported limit is no longer missing');
+});
+
+test('a response gives the two main limits while Claude Code has no current report', t => {
+  const at = 10_000_000, reset = at + 3600_000, week = at + 5 * 86400000, a = account(temporary(t));
+  const both = { at, limits: { five_hour: { used: 90, resetsAt: reset }, seven_day: { used: 20, resetsAt: week } } };
+  const windows = [{ key: 'five_hour', label: '5시간', usedPercent: 90, resetsAt: reset }, { key: 'seven_day', label: '주간', usedPercent: 20, resetsAt: week }];
+  const old = { ...normalizeClaudeUsage([claudeLimit('session', 95, reset), claudeLimit({ model: 'Fable' }, 71, week)]), updatedAt: at - 7 * 60_000 };
+  const failed = { ...old, updatedAt: at - 1000, error: 'offline' };
+  for (const usage of [a.usage, old, failed]) assert.deepEqual(sampledUsage({ ...a, usage }, both), { windows, updatedAt: at, source: 'claude-work', resetCount: null, credits: [] });
+  // A weekly limit alone cannot say when the 5-hour limit returns.
+  assert.equal(sampledUsage({ ...a, usage: old }, { at, limits: { seven_day: both.limits.seven_day } }), old);
+  assert.equal(sampledUsage({ ...a, usage: failed }, { ...both, at: failed.updatedAt }), failed);
+  const working = sampledUsage(a, both);
+  assert.deepEqual(sampledUsage({ ...a, usage: working }, { at: at + 60_000, limits: { five_hour: { used: 93, resetsAt: reset } } }), { ...working, updatedAt: at + 60_000, windows: [{ ...windows[0], usedPercent: 93 }, windows[1]] });
+  assert.equal(sampledUsage({ ...a, usage: working }, { at: at + 60_000, limits: { five_hour: { used: 90, resetsAt: reset } } }).updatedAt, at + 60_000, 'an unchanged value was still confirmed');
 });

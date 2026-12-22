@@ -2,13 +2,14 @@ import { spawn, spawnSync, type ChildProcess, type SpawnOptionsWithoutStdio } fr
 import { readdirSync, readFileSync, realpathSync, accessSync, statSync, lstatSync, constants, openSync, fstatSync, closeSync, readSync, type BigIntStats } from 'node:fs';
 import { dirname, delimiter, join, isAbsolute, resolve } from 'node:path';
 import { homedir } from 'node:os';
+import { createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { setMaxListeners } from 'node:events';
 import type { Account, Settings, Provider } from '../shared/types';
 import { isCmuxClaudeLauncher, isCmuxCodexLauncher } from './cmux';
+import { errorMessage } from './system-error';
 
 const MANAGED_LAUNCHER_MARKER = '# SwapDesk managed CLI launcher';
-const nativeRealpathSync = realpathSync;
 const managedBinCache = new Map<string, { stamp: string; path: string | null; dev?: bigint; ino?: bigint }>();
 function managedBinIdentity(home: string) {
   const parent = join(home, '.swapdesk'), directory = join(parent, 'bin');
@@ -29,12 +30,9 @@ function managedBinIdentity(home: string) {
   managedBinCache.set(home, resolved);
   return resolved;
 }
-export function isManagedLauncherDirectory(path: string, home: string) {
+function isManagedLauncherDirectory(path: string, home: string) {
   const directory = join(home, '.swapdesk/bin');
   if (resolve(path) === resolve(directory)) return true;
-  if (realpathSync !== nativeRealpathSync) {
-    try { return realpathSync(path) === realpathSync(directory); } catch { return false; }
-  }
   const managed = managedBinIdentity(home);
   if (!managed.path) return false;
   if (resolve(path) === managed.path) return true;
@@ -191,7 +189,6 @@ function subdirectories(root: string, include?: RegExp) {
     return selected.sort((a, b) => b.localeCompare(a, undefined, { numeric: true })).map(name => join(root, name));
   } catch { return []; }
 }
-const nativeReaddirSync = readdirSync;
 const searchDirectoryCache = new Map<string, { stamp: string; expiresAt: number; directories: readonly string[] }>();
 function directoryStamp(roots: readonly string[]) {
   return roots.map(root => {
@@ -207,14 +204,10 @@ function searchDirectories(home: string, env: NodeJS.ProcessEnv = process.env): 
   const nvmRoot = join(nvm, 'versions/node');
   const fnmRoots = fnm.map(root => join(root, 'node-versions'));
   const homebrewRoots = ['/opt/homebrew/opt', '/usr/local/opt'];
-  const canCache = readdirSync === nativeReaddirSync;
-  const key = canCache ? JSON.stringify([home, env.PATH, env.NVM_DIR, env.NVM_BIN, env.FNM_DIR, env.VOLTA_HOME, env.ASDF_DATA_DIR, env.MISE_DATA_DIR]) : '';
-  const stamp = canCache ? directoryStamp([nvmRoot, ...fnmRoots, ...homebrewRoots]) : '';
-  const now = canCache ? Date.now() : 0;
-  if (canCache) {
-    const cached = searchDirectoryCache.get(key);
-    if (cached && cached.expiresAt > now && cached.stamp === stamp) return cached.directories;
-  }
+  const key = JSON.stringify([home, env.PATH, env.NVM_DIR, env.NVM_BIN, env.FNM_DIR, env.VOLTA_HOME, env.ASDF_DATA_DIR, env.MISE_DATA_DIR]);
+  const stamp = directoryStamp([nvmRoot, ...fnmRoots, ...homebrewRoots]), now = Date.now();
+  const cached = searchDirectoryCache.get(key);
+  if (cached && cached.expiresAt > now && cached.stamp === stamp) return cached.directories;
   const directories = [...new Set([
     ...(env.PATH ?? '').split(delimiter),
     env.NVM_BIN ?? '', join(home, '.local/bin'), join(home, '.npm-global/bin'),
@@ -227,10 +220,8 @@ function searchDirectories(home: string, env: NodeJS.ProcessEnv = process.env): 
     ...homebrewRoots.flatMap(root => subdirectories(root, /^node(?:@\d+)?$/).map(path => join(path, 'bin'))),
     '/usr/bin', '/bin', '/usr/sbin', '/sbin',
   ].filter(path => isAbsolute(path)))];
-  if (canCache) {
-    if (searchDirectoryCache.size >= 16) searchDirectoryCache.clear();
-    searchDirectoryCache.set(key, { stamp, expiresAt: now + 5_000, directories });
-  }
+  if (searchDirectoryCache.size >= 16) searchDirectoryCache.clear();
+  searchDirectoryCache.set(key, { stamp, expiresAt: now + 5_000, directories });
   return directories;
 }
 function linkedRuntimeDirectories(cli: string) {
@@ -379,25 +370,27 @@ function hasCachedCodexCapability(home: string, entry: string, big: BigIntStats,
   return false;
 }
 // Used by independent command-line processes that select a binary synchronously.
-function codexInstallWorks(cli: string, home: string, sourceEnv: NodeJS.ProcessEnv = process.env) {
-  const metadata = codexNpmMetadata(cli); if (metadata === undefined) return true;
+function codexInstallFailure(cli: string, home: string, sourceEnv: NodeJS.ProcessEnv = process.env): string | undefined {
+  const metadata = codexNpmMetadata(cli); if (metadata === undefined) return;
   const entry = realpathSync(cli);
   const env = cliEnv(cli, home, sourceEnv), stat = statSync(entry, { bigint: true });
   const payloadStamp = codexNpmNativePayloadStamp(entry);
   const now = Date.now();
   const key = JSON.stringify([entry, String(stat.mtimeNs), String(stat.size), metadata, payloadStamp ?? '', env.PATH]);
-  if ((codexInstallChecks.get(key) ?? 0) > now) return true;
+  if ((codexInstallChecks.get(key) ?? 0) > now) return;
   if (hasCachedCodexCapability(home, entry, stat, metadata, payloadStamp, now)) {
     if (codexInstallChecks.size >= 32) codexInstallChecks.clear();
     codexInstallChecks.set(key, now + (payloadStamp !== undefined ? 60_000 : 10_000));
-    return true;
+    return;
   }
   // The npm entry can exist after its native payload has been removed.
   const result = spawnSync(cli, ['--version'], { env, cwd: home, timeout: 3000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 64000 });
-  if (result.status !== 0 || result.error) return false;
+  if (result.status !== 0 || result.error) {
+    const reason = (result.error as NodeJS.ErrnoException | undefined)?.code ?? result.signal ?? `exit ${result.status}`;
+    return `Codex CLI 실행을 확인하지 못했습니다 (${reason}). 실행 파일: ${cli}. CLI를 다시 설치하거나 설정에서 원본 실행 파일을 지정하세요.`;
+  }
   if (codexInstallChecks.size >= 32) codexInstallChecks.clear();
   codexInstallChecks.set(key, now + 10000);
-  return true;
 }
 export function* cliCandidates(provider: Provider, home: string, settings: Settings, skip: (path: string) => boolean = () => false, options: { includeCmux?: boolean; env?: NodeJS.ProcessEnv } = {}) {
   const override = settings[`${provider}Path`];
@@ -414,13 +407,34 @@ export function* cliCandidates(provider: Provider, home: string, settings: Setti
     yield path;
   }
 }
-export function findCli(provider: Provider, home: string, settings: Settings, skip: (path: string) => boolean = () => false, options: { includeCmux?: boolean; env?: NodeJS.ProcessEnv } = {}) {
-  for (const path of cliCandidates(provider, home, settings, skip, options)) if (provider !== 'codex' || codexInstallWorks(path, home, options.env)) return path;
+/** Says why no candidate was found: a chosen path that is gone, a file that cannot run, or no file at all. */
+export function missingCliReason(provider: Provider, home: string, settings: Settings, env?: NodeJS.ProcessEnv) {
+  const override = settings[`${provider}Path`];
+  for (const path of override ? [override] : searchDirectories(home, env).map(directory => join(directory, provider))) {
+    let file: boolean;
+    try { file = statSync(path).isFile(); } catch (error) {
+      if (override && ['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) return `지정한 위치에 CLI 실행 파일이 없습니다. 실행 파일을 다시 선택하거나 경로를 비우고 저장하세요. 경로: ${path}`;
+      continue;
+    }
+    if (file && !executable(path)) return `CLI 파일에 실행 권한이 없습니다. 파일 권한을 확인하거나 CLI를 다시 설치하세요. 경로: ${path}`;
+  }
+  return override ? 'CLI 실행 파일을 읽을 수 없습니다. 실행 경로를 다시 확인하세요.' : 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.';
+}
+export function findCli(provider: Provider, home: string, settings: Settings, skip: (path: string) => boolean = () => false, options: { includeCmux?: boolean; env?: NodeJS.ProcessEnv; failures?: string[] } = {}) {
+  for (const path of cliCandidates(provider, home, settings, skip, options)) {
+    const failure = provider === 'codex' ? codexInstallFailure(path, home, options.env) : undefined;
+    if (!failure) return path;
+    options.failures?.push(failure);
+  }
   return '';
 }
 // Claude changes the Keychain namespace whenever CLAUDE_CONFIG_DIR is present,
 // even when its value equals ~/.claude. The imported default must remain implicit.
 export function usesDefaultClaudeProfile(account: Pick<Account, 'provider' | 'directory'>) { return account.provider === 'claude' && resolve(account.directory) === join(homedir(), '.claude'); }
+export function claudeKeychainService(account: Pick<Account, 'provider' | 'directory'>): string {
+  const suffix = usesDefaultClaudeProfile(account) ? '' : `-${createHash('sha256').update(resolve(account.directory).normalize('NFC')).digest('hex').slice(0, 8)}`;
+  return `Claude Code-credentials${suffix}`;
+}
 export function accountEnv(account: Account, cli: string, home = homedir(), sourceEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env = cliEnv(cli, home, sourceEnv);
   if (!usesDefaultClaudeProfile(account)) env[account.provider === 'claude' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME'] = account.directory;
@@ -489,11 +503,13 @@ export function run(command: string, args: string[], env: NodeJS.ProcessEnv, opt
     else child.stdin.end(options.input);
   });
 }
-export function safeError(error: unknown) {
-  const message = error instanceof Error ? error.message : String(error);
+export function safeError(error: unknown) { return redacted(errorMessage(error)); }
+/** The original text, for activity details. Screens use safeError. */
+export function originalError(error: unknown) { return redacted(error instanceof Error ? error.message : String(error)); }
+function redacted(message: string) {
   return message
-    .replace(/("(?:access_token|refresh_token|id_token|api_key|authorization)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi, '$1[숨김]$3')
-    .replace(/(\\"(?:access_token|refresh_token|id_token|api_key|authorization)\\"\s*:\s*\\")((?:[^\\"]|\\[^"])*)(\\")/gi, '$1[숨김]$3')
+    .replace(/("(?:access_?token|refresh_?token|id_?token|api_?key|authorization)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)(")/gi, '$1[숨김]$3')
+    .replace(/(\\"(?:access_?token|refresh_?token|id_?token|api_?key|authorization)\\"\s*:\s*\\")((?:[^\\"]|\\[^"])*)(\\")/gi, '$1[숨김]$3')
     .replace(/\b(?:sk-|sk-ant-|eyJ)[A-Za-z0-9._-]{16,}/g, '[숨김]')
     .replace(/(Bearer\s+)\S+/gi, '$1[숨김]')
     .slice(0, 1000);

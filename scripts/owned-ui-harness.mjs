@@ -11,7 +11,7 @@ export function ownedNetworkOptions(options = {}) {
   return { undiciPath: process.env.SWAPDESK_TEST_UNDICI_PATH || ownedRequire.resolve('undici'), ...options };
 }
 
-export async function installOwnedNetworkInMain(_, { undiciPath, allowLoopback = false, fixtures = [] }) {
+export async function installOwnedNetworkInMain(_, { undiciPath, allowLoopback = false }) {
   // Inspector evaluation can interrupt fs stat conversion; run fixture I/O on the normal event loop.
   await new Promise(resolve => setImmediate(resolve));
   const fs = process.getBuiltinModule('fs'), root = process.env.SWAPDESK_TEST_ROOT;
@@ -21,17 +21,10 @@ export async function installOwnedNetworkInMain(_, { undiciPath, allowLoopback =
   const previous = globalThis.__swapdeskOwnedNetwork;
   const agent = new MockAgent(); agent.disableNetConnect();
   if (allowLoopback) agent.enableNetConnect(host => /^127\.0\.0\.1:\d+$/.test(host));
-  const state = { agent, fixtureReads: 0 };
-  for (const fixture of fixtures) {
-    const url = new URL(fixture.url);
-    if (url.protocol !== 'https:' || url.username || url.password) throw new Error('Owned network fixture requires an HTTPS endpoint');
-    agent.get(url.origin).intercept({ path: url.pathname + url.search, method: fixture.method ?? 'GET', ...(fixture.headers ? { headers: fixture.headers } : {}) })
-      .reply(fixture.statusCode ?? 200, () => { state.fixtureReads++; return JSON.stringify(fixture.data); }, { headers: { 'content-type': 'application/json' } }).persist();
-  }
-  setGlobalDispatcher(agent); globalThis.__swapdeskOwnedNetwork = state;
+  setGlobalDispatcher(agent); globalThis.__swapdeskOwnedNetwork = { agent };
   if (getGlobalDispatcher() !== agent || globalThis[Symbol.for('undici.globalDispatcher.1')] !== agent || globalThis[Symbol.for('undici.globalDispatcher.2')] !== agent) throw new Error('Owned Undici dispatcher was not installed');
   await previous?.agent.close();
-  return { isolated: true, allowLoopback, fixtures: fixtures.length };
+  return { isolated: true, allowLoopback };
 }
 
 export const hiddenUI = process.env.SWAPDESK_TEST_HIDDEN === '1';
@@ -82,11 +75,14 @@ export async function installOwnedNetwork(app, options) {
   return receipt;
 }
 
+/** Launch arguments that give one process another Mac language. */
+export const macLanguage = tag => ['-AppleLanguages', `(${tag})`];
+
 export function ownedUIEnvironment(root, extra = {}, language = 'ko') {
   if (!root) throw new Error('Electron fixture requires an owned test root');
   const hidden = hiddenUIEnvironment(root);
   // Existing functional fixtures explicitly use Korean. Fresh-install locale
-  // checks pass null and exercise the production English default.
+  // checks pass null and name the language of the Mac with macLanguage.
   const file = join(root, '.swapdesk', 'state.json');
   if (language && !existsSync(file)) {
     mkdirSync(join(root, '.swapdesk'), {recursive:true, mode:0o700});
@@ -112,7 +108,9 @@ export function observeOwnedCommandsInMain({ ipcMain }) {
   ipcMain.removeHandler('relay:command');
   ipcMain.handle('relay:command', async function (...args) {
     const command = args[1];
-    const record = { sequence: records.length, type: command?.type, settled: false };
+    // The terminal reports focus on its own when the CLI asks for it, so that is not typed input.
+    const type = command?.type === 'session.input' && /^\x1b\[[IO]$/.test(command.data) ? 'session.focus-report' : command?.type;
+    const record = { sequence: records.length, type, settled: false };
     if (command?.type === 'session.restart') record.sessionId = command.id;
     records.push(record);
     const started = performance.now();

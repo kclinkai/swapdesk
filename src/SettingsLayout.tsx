@@ -167,7 +167,7 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
         ['cli-paths', t("CLI 연결"), 'terminal'],
         ['cli-display', t("CLI 표시와 스킬"), 'sliders'],
         ['launch', t("실행과 연결"), 'play'],
-        ['claude-usage', t("Claude 사용량 자동 조회"), 'activity'],
+        ['alerts', t("알림"), 'bell'],
       ],
     },
     {
@@ -197,7 +197,7 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
             if (menu.current) menu.current.open = false;
             if (target === 'devices') { openDevices(); return; }
             const section = stack.current?.querySelector<HTMLElement>(`[data-focus="${target}"]`);
-            section?.scrollIntoView({ block: target === 'claude-usage' ? 'center' : 'start' });
+            section?.scrollIntoView({ block: 'start' });
             section?.focus({ preventScroll: true });
           }}><Icon name={icon}/><span>{label}</span>{(dirtySections?.[target] || (target === 'cli-paths' && generalDirty)) && <span className="settings-index-dirty" role="img" aria-label={t("저장되지 않은 변경")} title={t("저장되지 않은 변경")}/>}</button>
       )),

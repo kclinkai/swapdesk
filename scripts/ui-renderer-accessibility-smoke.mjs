@@ -90,7 +90,7 @@ for (const id of selected) {
   async function restart() { await app.close(); app = null; await launch(); }
   try {
     mkdirSync(join(root, '.swapdesk'), { recursive: true });
-    writeFileSync(join(root, '.swapdesk/state.json'), JSON.stringify({ version: 1, accounts: [], sessions: [], active: {}, activities: [], settings: { claudePath: fixture, codexPath: fixture, sharedSkills: false, unifiedStatusline: false, accountBanner: false, claudeUsageEnabled: false, closeToTray: false, automaticUpdateChecks: false, autoDownloadUpdates: false } }), { mode: 0o600 });
+    writeFileSync(join(root, '.swapdesk/state.json'), JSON.stringify({ version: 1, accounts: [], sessions: [], active: {}, activities: [], settings: { claudePath: fixture, codexPath: fixture, sharedSkills: false, unifiedStatusline: false, accountBanner: false, closeToTray: false, automaticUpdateChecks: false, autoDownloadUpdates: false } }), { mode: 0o600 });
     if (id === 'cli-settings-scope' && process.env.SWAPDESK_STRICTMODE_UI === '1') {
       if (process.env.SWAPDESK_APP) throw new Error('Development StrictMode requires the source Electron application');
       const { createServer } = await import('vite');
@@ -127,7 +127,7 @@ for (const id of selected) {
       assert.deepEqual(disk().accounts.map(account => account.name), ['First registered', 'Failed preserved draft']);
       const first = (await snapshot()).accounts[0]; writeFileSync(join(first.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: first.id });
       const firstGate = await gate('account.add'); await add('Busy first'); await entered(); await page.getByRole('button', { name: '취소', exact: true }).click();
-      await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click(); await page.locator('header').getByRole('button', { name: '새 세션', exact: true }).click();
+      await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click(); await page.locator('header').getByRole('button', { name: '새 작업', exact: true }).click();
       await app.evaluate(({ dialog }, root) => { dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [root] }); }, root);
       await gate('directory.pick', 'before'); await page.getByRole('button', { name: '선택', exact: true }).click(); await entered();
       await release(firstGate); await finished(firstGate);
@@ -265,7 +265,7 @@ for (const id of selected) {
       const cdp = await page.context().newCDPSession(page), initialTree = await cdp.send('Accessibility.getFullAXTree');
       assert.ok(initialTree.nodes.some(node => node.name?.value?.includes('TEST TERMINAL') && !node.ignored));
       writeFileSync(join(output, 'terminal-screen-reader-initial-accessibility.json'), JSON.stringify(initialTree, null, 2));
-      await expect.poll(async () => (await invoke({ type: 'session.buffer', id: work.id })).data.includes('\x1b]0;Ready\x07')).toBe(true);
+      await expect.poll(async () => (await invoke({ type: 'session.buffer', id: work.id })).data).toMatch(/\x1b\]0;Ready[^\x07]*\x07/);
       await sendOwnedInput(invoke, work.id, '/status\r'.repeat(80));
       const sizes = join(account.directory, '.fixture-session-sizes.jsonl'), sizeRows = () => existsSync(sizes) ? readFileSync(sizes, 'utf8').trim().split('\n').filter(Boolean) : [];
       await expect.poll(() => sizeRows().length).toBe(80);
@@ -469,7 +469,7 @@ for (const id of selected) {
       await page.getByRole('group',{name:'공통 설정 서비스',exact:true}).getByRole('button',{name:'Codex',exact:true}).click();
       await expect(scopes.locator('option').filter({hasText:'Picker account'})).toHaveCount(1);
       await page.locator('nav').getByRole('button',{name:/^작업 세션/}).click();
-      await page.locator('header').getByRole('button',{name:'새 세션',exact:true}).click();
+      await page.locator('header').getByRole('button',{name:'새 작업',exact:true}).click();
       const project=join(root,'Owned picker directory');mkdirSync(project);
       await app.evaluate(({dialog},path)=>{dialog.showOpenDialog=async()=>({canceled:false,filePaths:[path]});},project);
       await page.getByRole('dialog').getByRole('button',{name:'선택',exact:true}).click();
@@ -497,10 +497,10 @@ for (const id of selected) {
       saved.sessions=sessions; writeFileSync(file,JSON.stringify(saved)); await launch();
       await page.locator('nav').getByRole('button',{name:/^계정 /}).click();
       const card=page.locator('.account-card').filter({has:page.getByRole('heading',{name:target.name,exact:true})});
-      await card.getByRole('button',{name:'앱 세션 전환',exact:true}).click();
+      await card.getByRole('button',{name:'작업 가져오기',exact:true}).click();
       const boxes=page.getByRole('dialog').getByRole('checkbox');
       await expect(boxes).toHaveCount(0);
-      await expect(page.getByRole('dialog')).toContainText('이 서비스에서 전환할 앱 작업이 없습니다.');
+      await expect(page.getByRole('dialog')).toContainText('다른 Codex 계정에서 실행 중인 작업이 없습니다.');
       await app.evaluate(() => globalThis.rendererSnapshot(true));
       await expect(boxes).toHaveCount(65);
       for(let i=0;i<64;i++) await boxes.nth(i).check();
@@ -650,7 +650,8 @@ for (const id of selected) {
       await expect.poll(async () => (await snapshot()).accounts.find(a => a.id === account.id)?.auth).toBe('connected');
       await expect(page.getByRole('heading', { name: '활동 기록.', exact: true })).toBeVisible();
       await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
-      await page.locator('header').getByRole('button', { name: '새 세션', exact: true }).click();
+      await page.locator('header').getByRole('button', { name: '새 작업', exact: true }).click();
+      await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
       await page.getByRole('dialog').getByRole('button', { name: '세션 시작', exact: true }).click();
       await expect(page.locator('.xterm-rows:visible')).toContainText('TEST TERMINAL');
       const paste = value => page.locator('.xterm-helper-textarea:visible').evaluate((element, text) => {
@@ -687,11 +688,12 @@ for (const id of selected) {
         writeFileSync(join(item.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: item.id });
       }
       await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
-      await page.locator('header').getByRole('button', { name: '새 세션', exact: true }).click();
+      await page.locator('header').getByRole('button', { name: '새 작업', exact: true }).click();
       const choice = page.getByRole('dialog').getByLabel('계정', { exact: true });
       await expect(choice).toHaveValue(account.id);
       await choice.selectOption(other.id);
       const starting = await gate('session.start');
+      await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
       await page.getByRole('dialog').getByRole('button', { name: '세션 시작', exact: true }).click(); await entered();
       await expect(choice).toBeDisabled();
       await expect(page.getByLabel('세션 이름', { exact: true })).toBeDisabled();
@@ -699,7 +701,7 @@ for (const id of selected) {
       await expect(page.getByRole('dialog').locator('button[type="submit"]')).toBeDisabled();
       assert.equal(disk().sessions.find(s => s.kind === 'work')?.accountId, other.id);
       await page.keyboard.press('Escape');
-      await page.locator('header').getByRole('button', { name: '새 세션', exact: true }).click();
+      await page.locator('header').getByRole('button', { name: '새 작업', exact: true }).click();
       await choice.selectOption(other.id);
       await page.getByRole('dialog').getByRole('textbox', { name: '세션 이름', exact: true }).fill('Newer launch draft');
       await release(starting); await finished(starting);
@@ -738,7 +740,11 @@ for (const id of selected) {
       assert.ok(disk().settingsApplication?.pending.launchAtLogin);
       const updatesBeforeRetry = await commands('settings.update');
       keepLoginFailure = false;
-      await app.evaluate(({ app }) => { app.setLoginItemSettings = () => {}; });
+      await app.evaluate(({ app }) => {
+        let openAtLogin = false;
+        app.setLoginItemSettings = settings => { openAtLogin = settings.openAtLogin; };
+        app.getLoginItemSettings = () => ({ openAtLogin, status: openAtLogin ? 'enabled' : 'not-registered' });
+      });
       await general.getByRole('button', { name: '저장한 설정 다시 적용', exact: true }).click();
       await expect(general.getByRole('button', { name: '저장한 설정 다시 적용', exact: true })).toHaveCount(0);
       assert.equal(disk().settings.launchAtLogin, true);

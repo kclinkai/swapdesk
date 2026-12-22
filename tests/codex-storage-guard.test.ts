@@ -131,6 +131,14 @@ test('unassignable recovery state, missing heartbeat targets and overlong files 
   }
 });
 
+test('a damaged automation names its file without the prompt it holds', t => {
+  const { put, guard } = fixture(t), thread = randomUUID();
+  const file = put('automations/a/automation.toml', 'kind = "cron"\nprompt = "ask owner@example.test a private question\n');
+  const protect = guard();
+  assert.equal(protect(thread, rollout(thread)), 'incomplete');
+  assert.equal(protect.detail(), `대화 보존 기록을 확인하지 못했습니다. (${file})`);
+});
+
 test('automation links and unsafe file permissions prevent cleanup', t => {
   const { root, guard, put } = fixture(t), id = randomUUID();
   const file = put('automations/task/automation.toml', 'kind = "cron"'), other = join(root.path, 'other');

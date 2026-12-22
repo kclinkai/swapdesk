@@ -4,20 +4,22 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CREDIT_REMINDER_WINDOW, resetCredits } from '../shared/reset-credits';
 import { USAGE_MAX_AGE } from '../shared/usage-status';
+import { serverUnreachable } from '../shared/operation-error';
+import { groupNotifications } from '../src/notification-groups';
+import { refreshReview, settleReview } from '../src/RefreshResults';
 
-test('the account clock stops without deadlines and wakes at expiry, retry, stale and reminder boundaries', t => {
+test('the account clock stops without deadlines and wakes at expiry, stale and reminder boundaries', t => {
   const a = account(temporary(t), { provider: 'codex' }), now = Date.now();
   a.schedule.enabled = false;
   a.usage.updatedAt = null;
   assert.equal(nextAccountUpdate([a], now), Infinity);
   a.usage.updatedAt = now - USAGE_MAX_AGE + 1_000;
-  a.usage.retryAt = now + 750;
   a.usage.windows = [{ key: 'codex:primary:60', label: '1시간', usedPercent: 1, resetsAt: now + 300 }];
   a.manualCredits = [{ id: 'm', source: 'manual', status: 'available', title: '', expiresAt: now + CREDIT_REMINDER_WINDOW + 500 }];
   a.usage.credits = [{ id: 's', source: 'server', resetType: 'codexRateLimits', status: 'available', title: '', expiresAt: now + 900 }];
   a.schedule.enabled = true;
   a.schedule.nextRunAt = now + 1234;
-  const boundaries = [0, 300, 500, 750, 900, 1001, 1234];
+  const boundaries = [0, 300, 500, 900, 1001, 1234];
   for (const [index, start] of boundaries.entries()) {
     const time = now + start;
     assert.equal(nextAccountUpdate([a], time), now + (boundaries[index + 1] ?? CREDIT_REMINDER_WINDOW + 500));
@@ -33,37 +35,53 @@ function creditCounts(a: Parameters<typeof resetCredits>[0], now: number) {
   return { manualCount, serverCount };
 }
 
-test('automation shortcuts use the dashboard schedule order and keep paused or uncertain accounts in review', t => {
+test('automation shortcuts use the dashboard schedule order and keep uncertain accounts in review', t => {
   const root = temporary(t);
-  const [paused, later, uncertain, retry, off] = Array.from({ length: 5 }, (_, i) => account(root, { provider: i ? 'codex' : 'claude' }));
-  paused.schedule.nextRunAt = 100;
+  const [first, later, uncertain, retry, off] = Array.from({ length: 5 }, (_, i) => account(root, { provider: i ? 'codex' : 'claude' }));
+  first.schedule.nextRunAt = 100;
   later.schedule.nextRunAt = 300;
   Object.assign(uncertain.schedule, { state: 'uncertain', enabled: false, nextRunAt: null });
   Object.assign(retry.schedule, { error: 'Retry after cooldown', nextRunAt: 200 });
   Object.assign(off.schedule, { state: 'off', enabled: false, nextRunAt: null });
-  const all = [later, paused, uncertain, retry, off];
-  assert.deepEqual(upcomingStarts(all, false), [retry, later]);
-  assert.deepEqual(upcomingStarts(all, true), [paused, retry, later]);
-  assert.deepEqual(all.filter(a => scheduleNeedsReview(a, false)), [paused, uncertain, retry]);
-  assert.deepEqual(all.filter(a => scheduleNeedsReview(a, true)), [uncertain, retry]);
-  assert.deepEqual(all, [later, paused, uncertain, retry, off]);
+  const all = [later, first, uncertain, retry, off];
+  assert.deepEqual(upcomingStarts(all), [first, retry, later]);
+  assert.deepEqual(all.filter(a => scheduleNeedsReview(a)), [uncertain, retry]);
+  assert.deepEqual(all, [later, first, uncertain, retry, off]);
 });
 
-test('local reset summaries exclude stale, failed, limited and invalid server counts while retaining manual credits', t => {
+test('a scheduled start that needs a sign-in says so instead of promising its time', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), at = Date.now() + 4 * 86_400_000;
+  const [ready, left, unsubscribed] = ['Ready', 'Left', 'Unsubscribed'].map(name => { const a = account(root, { provider: 'codex', name }); a.schedule.nextRunAt = at; return a; });
+  left.auth = 'signed-out'; unsubscribed.subscription = false;
+  const all = [ready, left, unsubscribed];
+  assert.deepEqual(upcomingStarts(all), [ready]);
+  assert.deepEqual(all.filter(a => scheduleNeedsReview(a)), [left, unsubscribed]);
+  const label = (a: typeof ready) => startSummary(a, Date.now())!;
+  assert.equal(label(ready).label, '4일 후'); assert.equal(label(ready).warning, false);
+  assert.equal(label(left).label, '로그인 필요'); assert.equal(label(left).warning, true);
+  assert.match(label(left).hint!, /전에 로그인하면 예약대로 실행합니다\. 로그인하지 않으면 자동 개시가 꺼집니다\.$/);
+  assert.equal(label(unsubscribed).label, '구독 확인');
+  const state = { ...new Store(root).state, accounts: all, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
+  const rows = renderToStaticMarkup(createElement(DashboardUpdates, { state, now: Date.now(), automation() {}, activity() {} })).split('class="list-row"').slice(1);
+  assert.deepEqual(rows.map(row => /right-label"[^>]*>([^<]*)/.exec(row)![1]), ['4일 후', '로그인 필요', '구독 확인']);
+  left.schedule.enabled = false;
+  assert.equal(startSummary(left, Date.now()), undefined);
+});
+
+test('local reset summaries exclude stale, failed and invalid server counts while retaining manual credits', t => {
   const a = account(temporary(t), { provider: 'codex' }), now = Date.now();
   a.usage.resetCount = 3; a.usage.updatedAt = now - 7 * 60_000;
   a.manualCredits = [{ id: 'manual', source: 'manual', title: 'manual', status: 'available', expiresAt: null }];
   assert.deepEqual(creditCounts(a, now), { manualCount: 1, serverCount: null });
   a.usage.updatedAt = now; a.usage.error = 'failed';
   assert.deepEqual(creditCounts(a, now), { manualCount: 1, serverCount: null });
-  delete a.usage.error; a.usage.retryAt = now + 10000;
-  assert.equal(creditCounts(a, now).serverCount, null);
-  delete a.usage.retryAt;
+  delete a.usage.error;
   for (const value of [-1, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) { a.usage.resetCount = value; assert.equal(creditCounts(a, now).serverCount, null); }
   a.usage.resetCount = null; a.usage.credits = [{ id: 'detail', source: 'server', title: '', status: 'available', expiresAt: null }];
   assert.deepEqual(creditCounts(a, now), { manualCount: 1, serverCount: null });
 });
-import { account, temporary } from './helpers';
+import { account, localDeviceData, temporary } from './helpers';
 test('work overview preserves the pending profile and separates sign-in, CLI and provider restrictions', t => {
   const root = temporary(t);
   const cli = { claude: { available: true, path: 'claude' }, codex: { available: true, path: 'codex' } };
@@ -87,25 +105,28 @@ test('work overview preserves the pending profile and separates sign-in, CLI and
   assert.equal(data().blocked?.kind, 'cli');
   assert.equal(data().ready, 1);
   assert.equal(data().first, first);
+  assert.equal(data().blocked?.same, 2);
+  cli.codex.available = true; first.auth = 'signed-out';
+  assert.deepEqual([data().blocked?.account.id, data().blocked?.kind, data().blocked?.same], [first.id, 'login', 2]);
 });
 import { dashboardGroups, defaultFilters, terminalAccountSelection } from '../src/dashboard-model';
-import type { TerminalIntegrationStatus } from '../shared/types';
+import type { Snapshot, TerminalIntegrationStatus } from '../shared/types';
 import { visibleUsageWindows, usageStatus } from '../shared/usage-status';
 import { groupDeviceAccounts } from '../shared/device-usage';
 import type { DeviceView } from '../shared/devices';
-import { localDeviceData } from '../electron/device-local';
 import { Store } from '../electron/store';
 import { randomUUID } from 'node:crypto';
 import { deviceCreditSummary, deviceDashboardGroups, deviceProfileGroups, localDeviceAccount } from '../src/device-dashboard-model';
 import { normalizeCodexUsage, nextSchedule } from '../electron/domain';
 import { quotaWindow, quotaWindows } from '../shared/usage-windows';
-import { accountQuotas, Meter, quotaLevel } from '../src/AccountUsage';
+import { accountQuotas, Meter, quotaLevel, startSummary } from '../src/AccountUsage';
 import { DashboardAccounts, Quota, sortGroupsByShort } from '../src/DashboardAccounts';
-import { cachedCollator, cachedDateFormat, setLocale } from '../src/i18n';
+import { DashboardUpdates } from '../src/DashboardOverview';
+import { cachedCollator, cachedDateFormat, setLocale, t } from '../src/i18n';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { codexAccessBlockReason } from '../shared/codex-access';
-const context = (now: number) => ({ now, claudeUsageEnabled: true });
+const context = (now: number) => ({ now });
 
 test('saved terminal account choices are applied only for their managed provider', () => {
   const claude = { id: 'claude-account', provider: 'claude' as const }, codex = { id: 'codex-account', provider: 'codex' as const };
@@ -150,19 +171,16 @@ test('disabled Claude readback agrees with quota filters and ordering without er
     { key: 'seven_day_fable', label: 'Fable', usedPercent: 90, resetsAt: now + 1000 },
   ];
   b.usage.updatedAt = now; b.usage.windows = [{ key: 'codex:secondary:10080', label: '주간', usedPercent: 50, resetsAt: now + 5000 }];
-  const off = { now, claudeUsageEnabled: false }, on = { now, claudeUsageEnabled: true }, before = JSON.stringify([a, b]);
-  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, off).length, 0);
-  assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'unknown' }, off).length, 1);
-  for (const sort of ['reset', 'weekly']) assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, sort }, off).map(g => g.key), ['b', 'a']);
-  for (const kind of ['short', 'weekly', 'fable'] as const) assert.equal(accountQuotas(a, off)[kind], undefined);
+  const on = { now }, before = JSON.stringify([a, b]);
   assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, on).length, 1);
-  assert.equal(accountQuotas(a, on).weekly?.usedPercent, 90);
-  assert.equal(accountQuotas(a, { ...on, now: now + 1001 }).weekly, undefined);
-  a.usage.error = 'HTTP 429'; assert.equal(accountQuotas(a, on).weekly, undefined); delete a.usage.error;
+  assert.equal(accountQuotas(a, now).weekly?.usedPercent, 90);
+  assert.equal(accountQuotas(a, now + 1001).weekly, undefined);
+  a.usage.error = 'HTTP 429'; assert.equal(accountQuotas(a, now).weekly, undefined); delete a.usage.error;
   assert.equal(JSON.stringify([a, b]), before);
+  a.usage.windows = [];
   b.name = 'a'; b.usage.windows[0].usedPercent = 90;
-  assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, usage: 'low' }, off)[0].accounts.map(a => a.id), [b.id]);
-  assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, usage: 'unknown' }, off)[0].accounts.map(a => a.id), [a.id]);
+  assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, usage: 'low' }, on)[0].accounts.map(a => a.id), [b.id]);
+  assert.deepEqual(dashboardGroups([a, b], { ...defaultFilters, usage: 'unknown' }, on)[0].accounts.map(a => a.id), [a.id]);
 });
 
 test('mixed bucket readback keeps the same basic quotas locally and over device transport', t => {
@@ -171,7 +189,7 @@ test('mixed bucket readback keeps the same basic quotas locally and over device 
   for (const order of [true, false]) {
     const review = { primary: rate(99, 300), secondary: rate(98, 10080) }, codex = { primary: rate(12, 300), secondary: rate(34, 10080) };
     a.usage = normalizeCodexUsage({ rateLimits: codex, rateLimitsByLimitId: order ? { review, codex } : { codex, review } }); store.state.accounts = [a];
-    assert.equal(accountQuotas(a, context(now)).short?.usedPercent, 12); assert.equal(accountQuotas(a, context(now)).weekly?.usedPercent, 34);
+    assert.equal(accountQuotas(a, now).short?.usedPercent, 12); assert.equal(accountQuotas(a, now).weekly?.usedPercent, 34);
     const data = localDeviceData(store.state, [], randomUUID(), 'Owned');
     const device = { id: data.id, name: data.name, online: true, local: true, fetchedAt: now, data };
     const group = groupDeviceAccounts([device], now)[0];
@@ -180,7 +198,7 @@ test('mixed bucket readback keeps the same basic quotas locally and over device 
     assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, context(now)).length, 0);
   }
   a.usage.windows = a.usage.windows.filter(w => !w.key.startsWith('codex:'));
-  assert.equal(accountQuotas(a, context(now)).short, undefined); assert.equal(accountQuotas(a, context(now)).weekly, undefined);
+  assert.equal(accountQuotas(a, now).short, undefined); assert.equal(accountQuotas(a, now).weekly, undefined);
   assert.equal(quotaWindow('codex', [{ key: 'seven_day_fable', label: '', usedPercent: 100, resetsAt: null }], 'fable'), undefined);
 });
 
@@ -193,7 +211,7 @@ test('Codex provider-defined periods remain visible locally and over devices wit
   } });
   const now = Date.now(); store.state.accounts = [a];
   assert.equal(usageStatus(a, now), 'ready');
-  assert.deepEqual((['short', 'weekly'] as const).map(kind => accountQuotas(a, context(now))[kind]?.label), ['1시간', '24시간']);
+  assert.deepEqual((['short', 'weekly'] as const).map(kind => accountQuotas(a, now)[kind]?.label), ['1시간', '24시간']);
   assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'unknown' }, context(now)).length, 0);
   assert.equal(dashboardGroups([a], { ...defaultFilters, usage: 'low' }, context(now)).length, 1);
   const data = localDeviceData(store.state, [], randomUUID(), 'Owned');
@@ -413,6 +431,28 @@ test('usage read failures and stale/reset-past snapshots are unknown to the dash
   assert.equal(visibleUsageWindows(a, now + 7 * 60_000).length, 0);
   a.usage.windows[0].resetsAt = now; assert.equal(visibleUsageWindows(a, now).length, 0);
 });
+test('recent activity says why an operation failed', context => {
+  const root = temporary(context), store = new Store(root), a = account(root);
+  store.commit({ accounts: [a] });
+  store.log('설정을 저장했습니다.', 'success', a.id, 'saved detail');
+  store.log('작업을 완료하지 못했습니다.', 'error', a.id, 'CLI 실행 파일을 찾지 못했습니다.');
+  const state = { ...store.state, cliSeparation: { status: 'connected' } } as Snapshot;
+  const html = renderToStaticMarkup(createElement(DashboardUpdates, { state, now: Date.now(), automation() {}, activity() {} }));
+  assert.match(html, /Could not complete the operation\.<\/strong><p>CLI executable not found\.<\/p>/);
+  assert.doesNotMatch(html, /saved detail/);
+});
+test('an account without a login asks for one instead of reporting a failed read', context => {
+  const now = Date.now(), a = account(temporary(context), { provider: 'codex' });
+  a.usage.updatedAt = now; a.usage.windows = [{ key: 'codex:10080', label: '주간', usedPercent: 10, resetsAt: now + 86400000 }];
+  const quotas = () => accountQuotas(a, now);
+  Object.assign(a, { auth: 'signed-out', authError: '로그인이 필요합니다.' }); a.usage.error = '로그인이 필요합니다.';
+  assert.equal(usageStatus(a, now), 'signed-out');
+  assert.deepEqual([quotas().absent.weekly, quotas().status, quotas().weekly], [t('로그인 필요'), 'unknown', undefined]);
+  delete a.usage.error; delete a.authError; a.auth = 'unknown';
+  assert.equal(usageStatus(a, now), 'signed-out');
+  a.authError = 'Codex를 시작하지 못했습니다.'; assert.equal(usageStatus(a, now), 'failed');
+  a.auth = 'error'; assert.equal(usageStatus(a, now), 'failed');
+});
 test('dashboard separates manual credits from server counts and hides unconfirmed balances', t => {
   const a = account(temporary(t)), now = 1000;
   a.manualCredits = [
@@ -457,7 +497,7 @@ test('resume follows latest start per account across restarts, ignores archived 
   assert.equal(recentAccountWork([first, { ...second, startedAt: first.startedAt }]).get('a')?.id, 'two');
 });
 
-test('5-hour sorting orders remaining short quota while leaving missing and disabled readings last', t => {
+test('5-hour sorting orders remaining short quota while leaving missing readings last', t => {
   const root = temporary(t), now = Date.now();
   const make = (name: string, used: number | null, provider: 'claude' | 'codex' = 'codex') => {
     const a = account(root, { name, identity: name, provider });
@@ -473,19 +513,14 @@ test('5-hour sorting orders remaining short quota while leaving missing and disa
     return a;
   };
   const missing = make('A', null), low = make('B', 90), mid = make('C', 50), high = make('D', 10), claude = make('E', 5, 'claude');
-  const base = dashboardGroups([missing, low, mid, high, claude], defaultFilters, { now, claudeUsageEnabled: true });
+  const base = dashboardGroups([missing, low, mid, high, claude], defaultFilters, { now });
   assert.deepEqual(
-    sortGroupsByShort(base, 'short-most', { now, claudeUsageEnabled: true }).flatMap(g => g.accounts.map(a => a.id)),
+    sortGroupsByShort(base, 'short-most', now).flatMap(g => g.accounts.map(a => a.id)),
     [claude, high, mid, low, missing].map(a => a.id),
   );
   assert.deepEqual(
-    sortGroupsByShort(base, 'short', { now, claudeUsageEnabled: true }).flatMap(g => g.accounts.map(a => a.id)),
+    sortGroupsByShort(base, 'short', now).flatMap(g => g.accounts.map(a => a.id)),
     [low, mid, high, claude, missing].map(a => a.id),
-  );
-  // Disabled Claude readback falls to the end like missing readings.
-  assert.deepEqual(
-    sortGroupsByShort(base, 'short-most', { now, claudeUsageEnabled: false }).flatMap(g => g.accounts.map(a => a.id)),
-    [high, mid, low, missing, claude].map(a => a.id),
   );
 });
 
@@ -499,7 +534,7 @@ test('dashboard quota cells surface failure reasons and reset urgency icons whil
   soon.usage.updatedAt = now;
   soon.usage.windows = [{ key: 'codex:primary:300', label: '5시간', usedPercent: 30, resetsAt: now + 20 * 60_000 }];
   const table = renderToStaticMarkup(createElement(DashboardAccounts, {
-    accounts: [failed, soon], active: {}, now, busy: false, claudeUsageEnabled: true, sessions: [],
+    accounts: [failed, soon], active: {}, now, busy: false, sessions: [],
     select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {},
   }));
   assert.match(table, /5시간 열 정렬/);
@@ -551,7 +586,7 @@ test('dashboard puts timezone outside summary, explains Fable, uses urgency icon
   const runningSession: ManagedSession = { id: 'run-1', kind: 'work', name: 'Live', accountId: runningAccount.id, provider: 'claude', state: 'idle', startedAt: now, cwd: root, nativeId: null, transcript: null };
   const stoppedSession: ManagedSession = { id: 'stop-1', kind: 'work', name: 'Old', accountId: stoppedAccount.id, provider: 'codex', state: 'stopped', startedAt: now, cwd: root, nativeId: null, transcript: null };
   const html = renderToStaticMarkup(createElement(DashboardAccounts, {
-    accounts: [runningAccount, stoppedAccount], active: {}, now, busy: false, claudeUsageEnabled: true,
+    accounts: [runningAccount, stoppedAccount], active: {}, now, busy: false,
     sessions: [runningSession, stoppedSession],
     select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {},
   }));
@@ -563,4 +598,34 @@ test('dashboard puts timezone outside summary, explains Fable, uses urgency icon
   assert.equal(rows.length, 2);
   assert.ok(rows[0].indexOf('이어가기') < rows[0].indexOf('새 작업'), 'running session should place 이어가기 before 새 작업');
   assert.ok(rows[1].indexOf('새 작업') < rows[1].indexOf('이어가기'), 'stopped session should keep 새 작업 before 이어가기');
+});
+
+test('one lost connection or missing CLI is one alert, and each login keeps its own', t => {
+  const root = temporary(t);
+  const accounts = [account(root, { provider: 'claude' }), account(root, { provider: 'claude' }), account(root, { provider: 'codex' }), account(root, { provider: 'codex' })];
+  const missing = 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.', signedOut = '로그인이 필요합니다.';
+  const alerts = (messages: string[]) => accounts.map((a, i) => ({ id: `alert-${i}`, accountId: a.id, kind: 'usage' as const, message: messages[i], at: 1000 - i, read: false, dismissed: false }));
+  const found = { available: true, path: '/cli' }, cli = { claude: found, codex: found };
+  const summary = (messages: string[], status: Parameters<typeof groupNotifications>[1]['cli'] = cli) =>
+    groupNotifications(alerts(messages), { accounts, cli: status }).map(group => [group.cause, group.items.map(item => item.id)]);
+  assert.deepEqual(summary(accounts.map(() => serverUnreachable)), [['connection', ['alert-0', 'alert-1', 'alert-2', 'alert-3']]]);
+  assert.deepEqual(summary([signedOut, signedOut, serverUnreachable, serverUnreachable]), [[undefined, ['alert-0']], [undefined, ['alert-1']], ['connection', ['alert-2', 'alert-3']]]);
+  const lost = { available: false, path: '', reason: missing };
+  assert.deepEqual(summary([missing, missing, missing, signedOut], { claude: lost, codex: lost }), [['cli', ['alert-0', 'alert-1']], ['cli', ['alert-2']], [undefined, ['alert-3']]]);
+});
+
+test('the refresh result drops a failure when a later check clears it', t => {
+  const root = temporary(t), accounts = Array.from({ length: 4 }, () => account(root, { provider: 'codex' })), [first, second, unsaved, skipped] = accounts;
+  const show = (review: ReturnType<typeof refreshReview>) => review && [review.failed, review.updated, review.rows.map(row => row.id)];
+  let review = refreshReview({ results: [first, second, unsaved].map(a => ({ accountId: a.id, status: 'error' as const, error: serverUnreachable })).concat({ accountId: skipped.id, status: 'skipped', reason: 'busy' } as never) }, accounts);
+  // The reply can arrive before the accounts show the failure.
+  assert.equal(settleReview(review!, accounts), review);
+  first.usage.error = second.usage.error = serverUnreachable;
+  review = settleReview(review!, accounts); assert.deepEqual(show(review), [3, 0, accounts.map(a => a.id)]);
+  delete first.usage.error; second.authError = '로그인이 필요합니다.';
+  review = settleReview(review!, accounts); assert.deepEqual(show(review), [2, 1, [second.id, unsaved.id, skipped.id]]);
+  assert.equal(settleReview(review!, accounts), review);
+  const only = settleReview(refreshReview({ results: [{ accountId: second.id, status: 'error', error: serverUnreachable }] }, accounts)!, accounts)!;
+  delete second.usage.error; delete second.authError;
+  assert.equal(settleReview(only, accounts), undefined);
 });

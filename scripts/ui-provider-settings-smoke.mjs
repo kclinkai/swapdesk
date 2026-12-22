@@ -27,20 +27,18 @@ const card = name => page.locator('.account-card').filter({ has: page.getByRole(
 async function launch() {
   app = await electron.launch({ executablePath: process.env.SWAPDESK_APP, args: process.env.SWAPDESK_APP ? [] : [resolve('.')], env, timeout: 30000 });
   await installOwnedClipboard(app); await observeOwnedCommands(app);
-  const resets_at = new Date(Date.now() + 3600000).toISOString();
-  await installOwnedNetwork(app, { allowLoopback: true, fixtures: [{ url: 'https://api.anthropic.com/api/oauth/usage', data: {
-    five_hour: { utilization: 90, resets_at }, seven_day: { utilization: 90, resets_at }, seven_day_fable: { utilization: 95, resets_at },
-    seven_day_sonnet: { utilization: null, resets_at: null },
-    extra_usage: { is_enabled: false, monthly_limit: null, used_credits: null, utilization: null },
-    limits: [{ kind: 'weekly_scoped', percent: 100, resets_at, scope: { surface: { display_name: 'Cowork' } } }],
-  } }] });
+  await installOwnedNetwork(app, { allowLoopback: true });
   page = await app.firstWindow(); page.setDefaultTimeout(12000); page.on('pageerror', error => errors.push(error.message));
   await expect(page.getByRole('heading', { name: '대시보드.' })).toBeVisible();
 }
-async function setClaudeUsage(enabled) {
-  await settingsPage(); await page.getByRole('checkbox', { name: 'Claude 사용량 자동 조회', exact: false }).setChecked(enabled);
-  await page.getByRole('button', { name: '설정 저장', exact: true }).click();
-  await expect.poll(async () => (await snapshot()).settings.claudeUsageEnabled).toBe(enabled);
+// The report that the test CLI returns for `/usage`. Without limits, Claude Code could not read them.
+async function claudeReports(account, answered) {
+  const resets_at = new Date(Date.now() + 3600000).toISOString(), limit = (kind, percent, scope = null) => ({ kind, group: 'weekly', percent, resets_at, scope });
+  writeFileSync(join(account.directory, '.fixture-usage.json'), JSON.stringify({ extra_usage: null, limits: answered ? [
+    limit('session', 90), limit('weekly_all', 90), limit('weekly_scoped', 95, { model: { id: null, display_name: 'Fable' }, surface: null }),
+    limit('weekly_scoped', 100, { model: null, surface: { display_name: 'Cowork' } }),
+  ] : null }));
+  await invoke({ type: 'account.refresh', id: account.id });
 }
 try {
   mkdirSync(join(root, '.claude')); mkdirSync(join(root, '.codex'));
@@ -134,15 +132,17 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   }
   await invoke({ type: 'appearance.update', appearance: { mode, density, reduceMotion } });
   await app.evaluate(({ BrowserWindow }, bounds) => BrowserWindow.getAllWindows()[0].setBounds(bounds), originalBounds);
-  const autoHint = page.getByRole('row', { name: 'Claude Cache Claude', exact: true }).getByRole('group', { name: '자동 개시 · 안내', exact: true });
+  const targetAuth = join(target.directory, '.fixture-auth.json'); rmSync(targetAuth); await invoke({ type: 'account.refresh', id: target.id });
+  const autoHint = page.getByRole('row', { name: 'Codex Target Codex', exact: true }).getByRole('group', { name: '자동 개시 · 안내', exact: true });
   const autoInlineGeometry = await autoHint.evaluate(hint => {
     const action = hint.querySelector('button').getBoundingClientRect(), warning = hint.querySelector('.blocked-action-mark').getBoundingClientRect(), cell = hint.closest('td').getBoundingClientRect();
     return { actionCenterY: action.top + action.height / 2, warningCenterY: warning.top + warning.height / 2, actionRight: action.right, warningLeft: warning.left, warningRight: warning.right, cellRight: cell.right };
   });
   assert.equal(autoInlineGeometry.actionCenterY, autoInlineGeometry.warningCenterY);
   assert.ok(autoInlineGeometry.warningLeft >= autoInlineGeometry.actionRight && autoInlineGeometry.warningRight <= autoInlineGeometry.cellRight);
-  await autoHint.focus(); await expect(page.locator(`#auto-reason-${claude.id}`)).toBeVisible(); await page.keyboard.press('Escape'); await page.keyboard.press('Tab');
+  await autoHint.focus(); await expect(page.locator(`#auto-reason-${target.id}`)).toBeVisible(); await page.keyboard.press('Escape'); await page.keyboard.press('Tab');
   await page.screenshot({ animations: 'disabled', path: join(output, 'codex-readable-usage.png') });
+  writeFileSync(targetAuth, '{}'); await invoke({ type: 'account.refresh', id: target.id });
   await accountPage(); await expect(card('Codex Source').getByRole('progressbar', { name: '1시간 남은 사용량', exact: true })).toHaveAttribute('aria-valuenow', '58');
   await expect(card('Codex Source').getByRole('progressbar', { name: '24시간 남은 사용량', exact: true })).toHaveAttribute('aria-valuenow', '15');
   assert.match(await rejected({ type: 'session.start', id: source.id, cwd: root, name: 'Unsupported interactive fixture' }), /지원하지/);
@@ -177,7 +177,7 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   assert.equal((await current(source.id)).usage.error, undefined);
   assert.equal(statSync(stateFile).mode & 0o777, 0o600);
 
-  await accountPage(); await card('Codex Source').getByRole('button', { name: '새 세션', exact: true }).click();
+  await accountPage(); await card('Codex Source').getByRole('button', { name: '새 작업', exact: true }).click();
   await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root); await page.getByRole('button', { name: '세션 시작', exact: true }).click();
   await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea')).toBeAttached();
   await page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea').focus(); await page.keyboard.type('synthetic completed turn'); await page.keyboard.press('Enter');
@@ -186,7 +186,7 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   const targetSessions = join(target.directory, 'sessions');
   assert.equal(existsSync(targetSessions), false);
   const draft = 'unsubmitted fixture draft'; await page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea').focus(); await page.keyboard.type(draft);
-  await accountPage(); await card('Codex Target').getByRole('button', { name: '앱 세션 전환', exact: true }).click();
+  await accountPage(); await card('Codex Target').getByRole('button', { name: '작업 가져오기', exact: true }).click();
   const blockedPreview = await previewOwnedSwitch(page);
   await expect(blockedPreview).toContainText('아직 전송하지 않은 입력');
   await expect(blockedPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true })).toBeDisabled();
@@ -195,11 +195,14 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   assert.equal(existsSync(targetSessions), false); assert.equal(readFileSync(stateFile, 'utf8').includes(draft), false);
   await page.locator('nav').getByRole('button', { name: /작업 세션/ }).click(); await page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea').focus();
   for (const _ of draft) await page.keyboard.press('Backspace');
-  await accountPage(); await card('Codex Target').getByRole('button', { name: '앱 세션 전환', exact: true }).click();
+  await accountPage(); await card('Codex Target').getByRole('button', { name: '작업 가져오기', exact: true }).click();
   const transferPreview = await previewOwnedSwitch(page);
   const previousOperations = new Set(((await snapshot()).switchOperations ?? []).map(operation => operation.id));
   await transferPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true }).click();
-  await expect(page.getByRole('dialog').last().getByRole('status')).toHaveText('작업 전환 결과를 아래에서 확인하세요.');
+  // A finished switch closes the dialog and returns to the work's terminal.
+  await expect(page.locator('.toast')).toContainText('전환 완료 · Codex Target');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-identity')).toContainText('Codex Target');
   const switched = await snapshot();
   const operation = switched.switchOperations?.find(item => !previousOperations.has(item.id) && item.targetId === target.id && item.entries.some(entry => entry.sessionId === work.id));
   assert.equal(operation?.status, 'complete');
@@ -207,12 +210,11 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   const transferred = switched.sessions.find(session => session.id === work.id);
   assert.equal(transferred.accountId, target.id);
   assert.equal(transferred.nativeId, work.nativeId);
-  await page.getByRole('dialog').getByRole('button', { name: '닫기', exact: true }).last().click();
   assert.equal(realpathSync(targetSessions), realpathSync(join(source.directory, 'sessions')));
   assert.equal((await snapshot()).sessions.find(s => s.id === work.id).nativeId, work.nativeId); await invoke({ type: 'session.stop', id: work.id });
 
   writeFileSync(join(root, '.zshrc'), '# owned user setting\n');
-  await page.locator('header').getByRole('button', { name: '터미널 연동', exact: true }).click(); await page.getByLabel('연동할 셸', { exact: true }).selectOption('zsh');
+  await accountPage(); await page.locator('header').getByRole('button', { name: '터미널 연동', exact: true }).click(); await page.getByLabel('연동할 셸', { exact: true }).selectOption('zsh');
   const installed = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000 });
   console.log(`terminal.install settled (${installed.status}) after ${installed.elapsedMs}ms`);
   assert.equal(installed.status, 'fulfilled', installed.message);
@@ -226,8 +228,8 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   await expect.poll(async () => (await snapshot()).terminalIntegration.installed).toBe(false); assert.match(readFileSync(rc, 'utf8'), /concurrent user setting/);
   await page.getByRole('button', { name: '닫기', exact: true }).click();
 
-  writeFileSync(join(claude.directory, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-only', expiresAt: Date.now() + 3600000 } }), { mode: 0o600 });
-  await setClaudeUsage(true); await invoke({ type: 'account.refresh', id: claude.id });
+  writeFileSync(join(claude.directory, '.credentials.json'), 'fixture-only', { mode: 0o600 });
+  await claudeReports(claude, true);
   await overview(); await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true })).toContainText('10%');
   const unavailableIdentity = join(claude.directory, '.fixture-identity-response.json');
   writeFileSync(unavailableIdentity, JSON.stringify({ code: 1, stdout: JSON.stringify({ loggedIn: false, authMethod: 'none', configDirectory: claude.directory }) }));
@@ -237,7 +239,7 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true }).getByRole('button', { name: '새 작업', exact: true })).toBeVisible();
   await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true })).toContainText('조회 실패');
   const credentialFile = join(claude.directory, '.credentials.json'), credentialBytes = readFileSync(credentialFile);
-  writeFileSync(credentialFile, JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 0 } }));
+  writeFileSync(credentialFile, '{}');
   await invoke({ type: 'account.refresh', id: claude.id });
   await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true })).toContainText('로그인 필요');
   assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).accounts.find(a => a.id === claude.id).auth, 'signed-out');
@@ -251,19 +253,17 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   let cache = (await current(claude.id)).usage.windows;
   await openOwnedDetails(page, '필터 및 정렬');
   await page.getByLabel('잔여량 필터', { exact: true }).selectOption('low'); await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true })).toBeVisible();
-  await setClaudeUsage(false); await overview();
-  const claudeRow = page.getByRole('row', { name: 'Claude Cache Claude', exact: true }); await expect(claudeRow).not.toContainText('10%');
+  await claudeReports(claude, false);
+  const claudeRow = page.getByRole('row', { name: 'Claude Cache Claude', exact: true }); await expect(claudeRow).toHaveCount(0);
   await openOwnedDetails(page, '필터 및 정렬');
-  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('low'); await expect(claudeRow).toHaveCount(0);
-  await openOwnedDetails(page, '필터 및 정렬');
-  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('unknown'); await expect(claudeRow).toBeVisible();
+  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('unknown'); await expect(claudeRow).toBeVisible(); await expect(claudeRow).not.toContainText('10%');
   await openOwnedDetails(page, '필터 및 정렬');
   await page.getByLabel('잔여량 필터', { exact: true }).selectOption('all'); await page.getByLabel('계정 정렬', { exact: true }).selectOption('weekly');
   const rows = await page.locator('tbody tr').all(); assert.equal(await rows.at(-1).getAttribute('aria-label'), 'Claude Cache Claude');
   await page.getByRole('button', { name: 'Claude Cache Claude 설정', exact: true }).click(); await expect(page.getByRole('dialog').getByRole('progressbar')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: '사용량 조회 켜기', exact: true })).toBeVisible(); await page.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(page.getByRole('dialog')).toContainText(/에 확인한 값: .*10%/); await page.getByRole('button', { name: '닫기', exact: true }).click();
   assert.deepEqual((await current(claude.id)).usage.windows, cache);
-  await setClaudeUsage(true); await overview(); await expect(claudeRow).toContainText('10%');
+  await claudeReports(claude, true); await expect(claudeRow).toContainText('10%');
   await app.close(); app = null;
   const rootsFile = join(root, '.swapdesk/profile-roots.json'), roots = JSON.parse(readFileSync(rootsFile, 'utf8'));
   const savedRoot = roots.roots[claude.id]; assert.match(savedRoot.volume, /^[a-f0-9-]{36}$/);
@@ -307,14 +307,14 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   await expect.poll(async () => (await current(claude.id)).usage.updatedAt).toBeGreaterThan(beforeReconnectRestartUsage);
   assert.equal((await current(claude.id)).authError, undefined); assert.equal((await current(claude.id)).auth, 'connected');
   cache = (await current(claude.id)).usage.windows;
-  await setClaudeUsage(false); await invoke({ type: 'devices.configure', enabled: true, name: 'Owned Mac', address: '127.0.0.1', port: await freePort() });
+  await claudeReports(claude, false); await invoke({ type: 'devices.configure', enabled: true, name: 'Owned Mac', address: '127.0.0.1', port: await freePort() });
   assert.deepEqual((await snapshot()).devices.devices.find(d => d.local).data.accounts.find(a => a.id === claude.id).windows, []);
   await invoke({ type: 'devices.configure', enabled: false, name: 'Owned Mac', address: '127.0.0.1', port: (await snapshot()).devices.port });
   const devicesFile = join(root, '.swapdesk/devices.json'), goodDevices = readFileSync(devicesFile), deviceId = (await snapshot()).devices.id;
   await app.close(); app = null;
   const corrupt = '{"version":999,"ownedFixture":"preserve-original"}'; writeFileSync(devicesFile, corrupt, { mode: 0o600 });
   await launch(); await expect.poll(async () => (await snapshot()).devices.configStatus).toBe('invalid');
-  assert.deepEqual((await current(claude.id)).usage.windows, cache); assert.equal((await snapshot()).settings.claudeUsageEnabled, false);
+  assert.deepEqual((await current(claude.id)).usage.windows, cache);
   await settingsPage(); await page.locator('.device-settings summary').click();
   await expect(page.getByRole('button', { name: '기기 설정 저장', exact: true })).toBeDisabled(); await expect(page.getByLabel('이 기기 이름', { exact: true })).toBeDisabled();
   const notice = page.locator('#device-config-status'); await expect(notice).toContainText(/백업.*복원.*다시 시작/);

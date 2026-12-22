@@ -145,7 +145,8 @@ try {
     await page.locator('.account-card').filter({ has: page.getByRole('heading', { name, exact: true }) }).getByRole('button', { name: '로그인 연결', exact: true }).click();
     if (name === 'Claude Personal') {
       await expect(page.getByRole('heading', { name: '로그인 연결을 확인하지 못했습니다.', exact: true })).toBeVisible();
-      await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-screen')).not.toBeVisible();
+      // A failed sign-in opens its log, where the CLI gives the reason.
+      await expect(page.locator('.login-details[open] .xterm-screen')).toBeVisible();
       await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-login-failed.png' });
       writeFileSync(claudeMode, 'pending');
       await page.getByRole('button', { name: '다시 로그인', exact: true }).click();
@@ -213,7 +214,9 @@ try {
   for (const label of ['공통 상태줄 사용', '시작할 때 계정 표시', '기본 폴더의 스킬 공유']) await page.getByRole('checkbox', { name: new RegExp(label) }).check();
   await page.getByRole('button', { name: '설정 저장', exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).skillLinks.find(link => link.accountId === skillAccount.id).status).toBe('conflict');
-  await expect(page.locator('form.settings-panel').getByRole('alert').filter({ hasText: 'fixture-shared' })).toBeVisible();
+  // The alert names the account, and the skill list gives the reason once.
+  await expect(page.locator('form.settings-panel').getByRole('alert').filter({ hasText: skillAccount.name })).toBeVisible();
+  await expect(page.locator('form.settings-panel').getByText(/fixture-shared/)).toHaveCount(1);
   assert.equal(readFileSync(localSkill, 'utf8'), 'personal'); assert.equal(readFileSync(commonSkill, 'utf8'), 'common');
   writeFileSync(localSkill, 'common');
   await page.getByRole('button', { name: '공유 스킬 다시 확인', exact: true }).click();
@@ -227,6 +230,8 @@ try {
   const preparingAccount = await page.evaluate(() => window.relay.invoke({ type: 'account.add', provider: 'claude', name: 'Preparation fixture' }));
   const preparingLogin = await page.evaluate(id => window.relay.invoke({ type: 'account.login', id }), preparingAccount.id);
   await expect.poll(async () => (await snapshot(page)).sessions.find(s => s.id === preparingLogin.id)?.loginState).toBe('complete');
+  // The first limit check follows the login, and work starts after it.
+  await expect.poll(async () => { const state = await snapshot(page); return state.accounts.find(item => item.id === preparingAccount.id).usage.updatedAt !== null && !state.refreshingAccountIds.includes(preparingAccount.id); }).toBe(true);
   const preparationConfig = join(preparingAccount.directory, '.claude.json'), preparationValue = JSON.parse(readFileSync(preparationConfig, 'utf8'));
   delete preparationValue.hasCompletedOnboarding; writeFileSync(preparationConfig, JSON.stringify(preparationValue));
   writeFileSync(join(preparingAccount.directory, '.fixture-identity-wait'), 'hold');
@@ -248,14 +253,14 @@ try {
   await page.getByLabel('활동 계정', { exact: true }).selectOption('removed');
   await page.getByLabel('활동 서비스', { exact: true }).selectOption('claude');
   const removedRegistration = page.locator('.activity-row').filter({ hasText: preparingAccount.directory.replace(root, '~') }).filter({ hasText: '계정을 등록했습니다.' });
-  await expect(removedRegistration).toContainText('제거된 계정 (Claude)');
+  await expect(removedRegistration).toContainText(`${preparingAccount.name} · 제거된 계정 (Claude)`);
   await expect(removedRegistration.locator('p')).toHaveAttribute('title', preparingAccount.directory);
   await page.getByLabel('활동 서비스', { exact: true }).selectOption('codex');
   await expect(removedRegistration).toHaveCount(0);
   await expect(page.locator('nav').getByRole('button', { name: '계정 3', exact: true })).toBeVisible();
   await page.locator('nav').getByRole('button', { name: '계정 3', exact: true }).click();
   writeFileSync(join(skillAccount.directory, '.fixture-session-mode'), 'long');
-  await personal.getByRole('button', { name: '새 세션', exact: true }).click();
+  await personal.getByRole('button', { name: '새 작업', exact: true }).click();
   await page.getByLabel('세션 이름', { exact: true }).fill('UI 검증 작업');
   await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
   await page.getByRole('button', { name: '세션 시작', exact: true }).click();
@@ -274,7 +279,7 @@ try {
   assert.ok(Buffer.byteLength(readFileSync(originalTranscript, 'utf8').split('\n')[0]) > 64000);
   const startedBuffer = await page.evaluate(id => window.relay.invoke({ type: 'session.buffer', id }), work.id); assert.match(startedBuffer.data, /SwapDesk · Codex · Personal/);
   await page.locator('nav').getByRole('button', { name: '계정 3', exact: true }).click();
-  await personal.getByRole('button', { name: '새 세션', exact: true }).click();
+  await personal.getByRole('button', { name: '새 작업', exact: true }).click();
   await page.getByLabel('세션 이름', { exact: true }).fill('두 번째 작업');
   await page.getByLabel('프로젝트 폴더', { exact: true }).fill(root);
   await page.getByRole('button', { name: '세션 시작', exact: true }).click();
@@ -295,7 +300,7 @@ try {
   await page.locator('nav').getByRole('button', { name: '계정 3', exact: true }).click();
   const switchDefault = (await snapshot(page)).active.codex;
   const beforeBlockedSwitch = (await snapshot(page)).sessions.filter(s => s.kind === 'work').map(s => [s.id, s.accountId, s.nativeId]);
-  await page.locator('.account-card').filter({ has: page.getByRole('heading', { name: 'Studio', exact: true }) }).getByRole('button', { name: '앱 세션 전환', exact: true }).click();
+  await page.locator('.account-card').filter({ has: page.getByRole('heading', { name: 'Studio', exact: true }) }).getByRole('button', { name: '작업 가져오기', exact: true }).click();
   const blockedPreview = await previewOwnedSwitch(page);
   await expect(blockedPreview).toContainText(/응답 또는 도구 실행|작업 완료|진행 중/);
   await expect(blockedPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true })).toBeDisabled();
@@ -304,7 +309,7 @@ try {
   writeFileSync(join(skillAccount.directory, '.fixture-start-turn'), 'go'); writeFileSync(join(skillAccount.directory, '.fixture-complete-turn'), 'go');
   await expect.poll(async () => (await snapshot(page)).sessions.filter(s => s.kind === 'work' && s.state === 'idle').length, { timeout: 12000 }).toBe(2);
   writeFileSync(join(skillAccount.directory, '.fixture-session-mode'), 'long');
-  await page.locator('.account-card').filter({ has: page.getByRole('heading', { name: 'Studio', exact: true }) }).getByRole('button', { name: '앱 세션 전환', exact: true }).click();
+  await page.locator('.account-card').filter({ has: page.getByRole('heading', { name: 'Studio', exact: true }) }).getByRole('button', { name: '작업 가져오기', exact: true }).click();
   const switchPreview = await previewOwnedSwitch(page);
   const beforeSwitchExecute = await app.evaluate(() => globalThis.__swapdeskOwnedCommands.length);
   await switchPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true }).click();
@@ -319,12 +324,17 @@ try {
   assert.equal((await snapshot(page)).active.codex, switchDefault, 'App work transfer must preserve the next CLI default');
   state = await snapshot(page); const switched = state.sessions.find(s => s.id === work.id);
   assert.equal(state.sessions.filter(s => s.kind === 'work' && s.accountId === state.accounts.find(a => a.name === 'Studio').id).length, 2);
-  await page.getByRole('dialog').getByRole('button', { name: '닫기', exact: true }).last().click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('.toast')).toContainText('전환 완료 · Studio');
   assert.equal(switched.nativeId, originalNativeId); assert.ok(readFileSync(switched.transcript, 'utf8').includes('keep this conversation')); assert.ok(existsSync(originalTranscript));
   await expect.poll(async () => (await snapshot(page)).sessions.find(s => s.id === work.id)?.state).toBe('idle');
   await page.getByRole('button', { name: '대시보드', exact: true }).click();
   const studioToggle = page.getByRole('switch', { name: 'Studio Codex 자동 개시', exact: true });
-  await studioToggle.focus(); await page.keyboard.press('Space'); await expect(studioToggle).toBeChecked();
+  const firstSchedule = page.getByRole('dialog', { name: '자동 개시를 켤까요?', exact: true });
+  await studioToggle.focus(); await page.keyboard.press('Space');
+  await expect(firstSchedule).toContainText('주간 한도가 리셋될 때마다 Studio 계정에서 짧은 메시지를 자동으로 보냅니다. 보낼 때마다 구독 사용량을 씁니다.');
+  assert.equal((await snapshot(page)).accounts.find(a => a.name === 'Studio').schedule.enabled, false);
+  await firstSchedule.getByRole('button', { name: '확인', exact: true }).click(); await expect(firstSchedule).toHaveCount(0); await expect(studioToggle).toBeChecked();
   assert.equal((await snapshot(page)).accounts.find(a => a.name === 'Studio').schedule.enabled, true);
   await studioToggle.click(); await expect(studioToggle).not.toBeChecked();
   assert.equal((await snapshot(page)).accounts.find(a => a.name === 'Studio').schedule.enabled, false);
@@ -333,10 +343,11 @@ try {
   await page.getByRole('button', { name: '지금 한 번 개시', exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).accounts.find(a => a.name === 'Studio').schedule.lastRunAt).not.toBeNull();
   await page.getByRole('button', { name: '닫기', exact: true }).click();
-  await expect(page.getByRole('switch', { name: 'Claude Personal Claude 자동 개시', exact: true })).toBeDisabled();
+  await expect(page.getByRole('switch', { name: 'Claude Personal Claude 자동 개시', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Claude Personal Claude 설정', exact: true }).click();
-  await page.getByRole('button', { name: '사용량 조회 켜기', exact: true }).click();
-  await expect(page.getByRole('heading', { name: '설정.', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '사용량 새로고침', exact: true }).click();
+  await expect(page.getByRole('dialog')).toContainText('88%'); await expect(page.getByRole('dialog')).toContainText('조회할 때 메시지는 보내지 않습니다.');
+  await page.getByRole('button', { name: '닫기', exact: true }).click();
   await page.getByRole('button', { name: '대시보드', exact: true }).click();
   const serviceFilter = page.getByRole('group', { name: '서비스 필터', exact: true });
   await expect(serviceFilter).toBeVisible();
@@ -360,7 +371,11 @@ try {
   await expect(page.getByRole('row', { name: 'Studio Codex', exact: true })).toBeVisible();
   await openOwnedDetails(page, '필터 및 정렬');
   await page.getByLabel('잔여량 필터', { exact: true }).selectOption('unknown');
+  await expect(page.getByText('조건에 맞는 계정이 없습니다.', { exact: true })).toBeVisible();
+  const claudeAccount = (await snapshot(page)).accounts.find(a => a.provider === 'claude'), unreported = join(claudeAccount.directory, '.fixture-usage.json');
+  writeFileSync(unreported, 'null'); await page.evaluate(id => window.relay.invoke({ type: 'account.refresh', id }), claudeAccount.id);
   await expect(page.getByRole('row', { name: 'Claude Personal Claude', exact: true })).toBeVisible();
+  rmSync(unreported); await page.evaluate(id => window.relay.invoke({ type: 'account.refresh', id }), claudeAccount.id);
   await openOwnedDetails(page, '필터 및 정렬');
   await page.getByLabel('대시보드 계정 검색', { exact: true }).fill('not an account');
   await expect(page.getByText('조건에 맞는 계정이 없습니다.', { exact: true })).toBeVisible();
@@ -498,8 +513,8 @@ try {
   // Preserve compatibility with a completed login saved by the previous app version.
   const stateFile = join(root, '.swapdesk/state.json'), stored = JSON.parse(readFileSync(stateFile, 'utf8'));
   const limitedClaude = stored.accounts.find(a => a.provider === 'claude');
-  Object.assign(limitedClaude.usage, { updatedAt: Date.now(), windows: [{ key: 'five_hour', label: '5시간', usedPercent: 10, resetsAt: Date.now() + 3600000 }], retryAt: Date.now() + 1200000, rateLimitCount: 1, error: 'HTTP 429' });
-  writeFileSync(join(limitedClaude.directory, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-access', expiresAt: Date.now() + 3600000 } }), { mode: 0o600 });
+  Object.assign(limitedClaude.usage, { updatedAt: Date.now(), windows: [{ key: 'five_hour', label: '5시간', usedPercent: 10, resetsAt: Date.now() + 3600000 }], source: 'claude-oauth', retryAt: Date.now() + 1200000, rateLimitCount: 1, error: 'HTTP 429' });
+  writeFileSync(join(limitedClaude.directory, '.fixture-usage.json'), 'null');
   stored.settings.claudeUsageEnabled = true;
   const legacyLogin = stored.sessions.find(s => s.kind === 'login' && s.accountId === stored.accounts.find(a => a.name === 'Personal').id);
   const legacyWork = { ...stored.sessions.find(s => s.id === work.id), id: randomUUID(), name: '이전 버전 대화', codexBinding: undefined };
@@ -576,15 +591,16 @@ try {
   assert.equal(state.accounts.find(a => a.provider === 'claude').manualCredits.length, 1);
   assert.equal(state.accounts.find(a => a.provider === 'claude').manualCredits[0].status, 'used');
   assert.ok(state.sessions.filter(s => s.kind === 'login' && s.id !== legacyLogin.id).every(s => s.loginState === 'complete'));
-  const waiting = state.accounts.find(a => a.id === limitedClaude.id);
-  assert.equal(waiting.usage.retryAt, limitedClaude.usage.retryAt); assert.equal(waiting.auth, 'connected');
-  await expect(page.getByRole('row', { name: 'Personal Claude', exact: true }).getByText('조회 제한', { exact: true }).first()).toBeVisible();
+  // Limits and a cooldown from the previous app version are not shown as current ones.
+  const upgraded = state.accounts.find(a => a.id === limitedClaude.id);
+  assert.deepEqual(upgraded.usage.windows, []); assert.equal(upgraded.usage.updatedAt, null); assert.equal(upgraded.auth, 'connected');
+  await expect(page.getByRole('row', { name: 'Personal Claude', exact: true }).getByText('조회 실패', { exact: true }).first()).toBeVisible();
   await page.getByRole('button', { name: 'Personal Claude 설정', exact: true }).click();
-  await expect(page.getByRole('button', { name: '사용량 새로고침', exact: true })).toBeDisabled();
-  await expect(page.getByRole('dialog').getByText(/Claude 사용량 조회 제한\(429\).*이후 자동으로/)).toBeVisible();
+  await expect(page.getByRole('button', { name: '사용량 새로고침', exact: true })).toBeEnabled();
+  await expect(page.getByRole('dialog').getByText(/사용 한도를 알려 주지 않았습니다/).first()).toBeVisible();
   await expect(page.getByRole('dialog').getByRole('progressbar')).toHaveCount(0);
   await page.getByRole('button', { name: '사용량 새로고침', exact: true }).scrollIntoViewIfNeeded();
-  await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-usage-cooldown.png' });
+  await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-usage-unavailable.png' });
   await page.getByRole('button', { name: '닫기', exact: true }).click();
   await page.getByRole('button', { name: '리셋권', exact: true }).click();
   await expect(page.locator('.reset-summary strong')).toHaveText(['0', '0', '2']);
@@ -768,7 +784,7 @@ try {
   console.log('PASS: CLI presentation toggles and persistence, shared skills conflict/readback/recovery, account banner, real Electron + PTY flow, code submission, failed/cancelled login and retry, completion navigation, dashboard combined filters and grouping, persisted schedule on/off and manual kickoff from account details, resume transfer, reset cards with count-only and detailed credits, persisted manual usage marking and pending redemption retry IDs, appearance persistence, external shell integration install/select/copy/uninstall and app-off execution, minimum window, rejected input.');
   console.log('PASS: owned memory clipboard login URL copy, code paste/copy, format roundtrip, terminal and recovery copy; OS clipboard calls 0.', await assertOwnedClipboard(app));
   console.log('Provider credentials, model inference, and redemption were simulated; no real provider action was taken.');
-  console.log('PASS: persisted Claude 429 wait remains visible after restart, disables manual refresh and hides previous quota.');
+  console.log('PASS: Claude limits and a wait saved by 0.3.31 are dropped on open, and a check without a report offers another one.');
   console.log('PASS: long owned Codex headers, external rollout rejection, same-ID restart and legacy refusal with visible native-picker recovery.');
   if (process.env.SWAPDESK_UI_BROKEN_CODEX === '1') console.log('PASS: automatic discovery skips an npm Codex entry with a missing native payload; GUI login and provider reads use the healthy nvm fixture.');
   else if (process.env.SWAPDESK_UI_MINIMAL_PATH === '1') console.log('PASS: minimal GUI PATH with ~/.local/bin/claude and nvm Node/Codex; version probes, PTY login, account/usage readback and external launchers.');

@@ -2,7 +2,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs, { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, symlinkSync, realpathSync, renameSync, appendFileSync, chmodSync, createReadStream, statSync, openSync, writeSync, closeSync, truncateSync, fstatSync, lstatSync } from 'node:fs';
-import { syncBuiltinESMExports } from 'node:module';
+import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -135,6 +135,26 @@ test('installed Claude launcher opens a default-profile transcript without copyi
   assert.equal(readFileSync(join(original, '.credentials.json'), 'utf8'), 'original-auth'); assert.equal(readFileSync(join(a.directory, '.credentials.json'), 'utf8'), 'selected-auth');
 });
 
+test('installed Claude launcher skips the account dialog only for a conversation command copied from the app', async t => {
+  const home = temporary(t), a = account(home), b = account(home), id = randomUUID(); transcript(a.directory, id);
+  const store = new Store(join(home, '.swapdesk')); store.state.accounts = [a, b]; store.state.active.claude = b.id;
+  const fixture = join(home, 'claude-fixture');
+  writeFileSync(fixture, identityCliFixture([a, b], `console.log(JSON.stringify([process.env.CLAUDE_CONFIG_DIR, process.env.CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG ?? null]));`), { mode: 0o700 });
+  store.state.settings.claudePath = fixture; store.save();
+  const integration = new TerminalIntegration(home, store.directory, process.execPath, resolve('dist-electron/launcher.cjs')); await integration.install('zsh', { claude: fixture });
+  const run = (command: string) => {
+    const result = spawnSync('/bin/sh', ['-c', command], { cwd: home, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout);
+  };
+  const copied = await integration.command(b, { claude: fixture }, true, { sourceId: a.id, nativeId: id });
+  assert.deepEqual(run(copied), [b.directory, '1']);
+  assert.deepEqual(run(`${copied} -p 'next question'`), [b.directory, '1']);
+  const accountOnly = await integration.command(b, { claude: fixture }), picker = await integration.command(b, { claude: fixture }, true);
+  const typed = join(integration.bin, 'claude');
+  for (const command of [typed, `${typed} --resume ${id}`, `${typed} --resume`, `${typed} --continue`, accountOnly, `${accountOnly} --resume ${id}`, picker])
+    assert.deepEqual(run(command), [b.directory, null], command);
+});
+
 test('installed Claude launcher refuses an unsafe registered source before spawning or excluding it from resume history', async t => {
   const home = temporary(t), a = account(home), b = account(home), id = randomUUID(), target = transcript(a.directory, id), source = transcript(b.directory, id, '{"type":"system"}\n');
   const targetBytes = readFileSync(target), sourceBytes = readFileSync(source), spawns = join(home, 'owned-spawns.jsonl'), fixture = join(home, 'claude-fixture');
@@ -185,9 +205,11 @@ console.log(JSON.stringify({id:${JSON.stringify(id)},file,profile:process.env.CL
 `;
   writeFileSync(fixture, identityCliFixture([a], nativeBody), { mode: 0o700 });
   store.state.settings.claudePath = fixture; store.save();
-  integration = new TerminalIntegration(home, store.directory, process.execPath, resolve('dist-electron/launcher.cjs'));
+  const boundedRuntime = join(home, 'bounded-runtime');
+  writeFileSync(boundedRuntime, `#!/bin/sh\nexec '${process.execPath}' --max-old-space-size=64 "$@"\n`, { mode: 0o700 });
+  integration = new TerminalIntegration(home, store.directory, boundedRuntime, resolve('dist-electron/launcher.cjs'));
   await integration.install('zsh', { claude: fixture });
-  const invoke = () => spawnSync(join(integration.bin, 'claude'), ['--resume', id], { cwd: home, encoding: 'utf8', timeout: 90000, env: { ...process.env, NODE_OPTIONS: '--max-old-space-size=64' } });
+  const invoke = () => spawnSync(join(integration.bin, 'claude'), ['--resume', id], { cwd: home, encoding: 'utf8', timeout: 90000 });
   let sharedInode = 0;
   for (let iteration = 1; iteration <= 2; iteration++) {
     const result = invoke();
@@ -268,6 +290,16 @@ if(step<2){
   assert.ok(readFileSync(source).subarray(0, bytes.length).equals(bytes)); assert.equal(readFileSync(source, 'utf8').split('\n').filter(line => line.includes('fixtureStep')).length, 2); assert.equal(readFileSync(settingsFile, 'utf8'), originalSettings);
   assert.ok(lstatSync(join(a.directory, 'projects')).isSymbolicLink());
   assert.equal(existsSync(join(b.directory, 'projects')), false);
+});
+
+test('Claude self-relaunch hands the user NODE_OPTIONS back to the CLI when the app runtime refuses the value', t => {
+  const home = temporary(t), a = account(home), id = randomUUID(), path = transcript(a.directory, id), cli = join(home, 'claude'), options = '--openssl-legacy-provider';
+  writeFileSync(cli, '#!/bin/sh\nprintf "%s|" "$@" "$NODE_OPTIONS" "$SWAPDESK_NODE_OPTIONS" "$ELECTRON_RUN_AS_NODE"\n', { mode: 0o700 });
+  const env = { CLAUDE_CONFIG_DIR: a.directory }, electron = createRequire(import.meta.url)('electron') as string;
+  const args = claudeRelaunchArgs(['--resume', path], { id, path }, a.directory, env, electron, resolve('dist-electron'), directoryIdentity(a.directory));
+  const [command, ...prefix] = JSON.parse(JSON.parse(args[args.indexOf('--settings') + 1]).processWrapper) as string[];
+  const result = spawnSync(command, [...prefix, cli, '--resume', id], { cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin', ...env, NODE_OPTIONS: options }, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr); assert.equal(result.stdout, `--resume|${path}|${options}|||`);
 });
 
 test('Claude relaunch refuses changed accounts or damaged source and leaves unrelated child commands untouched', t => {

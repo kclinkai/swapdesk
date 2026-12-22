@@ -1,11 +1,12 @@
+import type { PriceOverride } from './pricing';
 import type { Provider } from './types';
 import { DEFAULT_CLAUDE_AUTOMATION_MODEL, DEFAULT_CODEX_AUTOMATION_MODEL } from './provider-defaults';
 
-export const PRICE_VERSION = 'standard-usd-2026-12-16';
+export const PRICE_VERSION = 'standard-usd-2026-12-22';
 
 export const PRICE_SOURCES = [
-  { version: PRICE_VERSION, provider: 'claude' as const, source: 'https://platform.claude.com/docs/en/about-claude/pricing', effectiveAt: Date.UTC(2026, 11, 16) },
-  { version: PRICE_VERSION, provider: 'codex' as const, source: 'https://developers.openai.com/api/docs/pricing', effectiveAt: Date.UTC(2026, 11, 16) },
+  { version: PRICE_VERSION, provider: 'claude' as const, source: 'https://platform.claude.com/docs/en/about-claude/pricing', effectiveAt: Date.UTC(2026, 11, 22) },
+  { version: PRICE_VERSION, provider: 'codex' as const, source: 'https://developers.openai.com/api/docs/pricing', effectiveAt: Date.UTC(2026, 11, 22) },
 ];
 
 export type Rate = {
@@ -55,6 +56,8 @@ export const OFFICIAL_RATES: Record<string, Rate> = {
   'claude-mythos-5-2': claude(8, 40, 0.2),
   'claude-fable-5-1': claude(10, 50, 0.25),
   'claude-mythos-5-1': claude(10, 50, 0.25),
+  'claude-opus-5-6': claude(4, 20, 0.2),
+  'claude-sonnet-5-6': claude(2, 10, 0.1),
   'claude-opus-5-5': claude(4, 20, 0.2),
   'claude-sonnet-5-5': claude(2, 10, 0.1),
   'claude-haiku-5-5': { ...claude(0.1, 0.5, 0.01), threshold: 100000, long: claude(0.5, 2.5, 0.05) },
@@ -73,6 +76,12 @@ export const OFFICIAL_RATES: Record<string, Rate> = {
   'claude-sonnet-4': { ...claude(3, 15), contextLimit: 200000 },
   'claude-haiku-4-5': claude(1, 5),
   'claude-haiku-3-5': claude(0.8, 4),
+  // The collector adds ":fast" to requests that Claude answered in fast mode.
+  'claude-fable-5-2:fast': claude(16, 80, 0.4),
+  'claude-mythos-5-2:fast': claude(16, 80, 0.4),
+  'claude-opus-5-6:fast': claude(8, 40, 0.4),
+  'claude-opus-5-5:fast': claude(8, 40, 0.4),
+  'claude-opus-5:fast': claude(10, 50),
   'gpt-6.3-astra': codex(8, 40, 0.4, true),
   'gpt-6.2-astra': codex(8, 40, 0.4, true),
   'gpt-6.2-sol': codex(2, 10, 0.1, true),
@@ -87,7 +96,25 @@ export const OFFICIAL_RATES: Record<string, Rate> = {
   'gpt-5.3-codex': { ...codex(1.75, 14, 0.175), writeUnknown: true },
 };
 
-export const OFFICIAL_RATE_ROWS: readonly OfficialRateRow[] = Object.entries(OFFICIAL_RATES).map(([model, rate]) => {
+// Dated native model IDs use the price of their undated name.
+export const undatedModel = (model: string) => model.replace(/-\d{8}(?=:fast$|$)/, '');
+
+// The official list confirms how much more fast mode costs for a model. Without that, its price stays unknown.
+export function fastPrice(value: PriceOverride): PriceOverride | undefined {
+  const model = undatedModel(value.model), standard = OFFICIAL_RATES[model], fast = OFFICIAL_RATES[`${model}:fast`];
+  if (value.provider !== 'claude' || !standard || !fast) return;
+  return {
+    provider: value.provider,
+    model: `${value.model}:fast`,
+    input: value.input * (fast.input / standard.input),
+    output: value.output * (fast.output / standard.output),
+    cacheRead: value.cacheRead * (fast.read / standard.read),
+    cacheWrite5m: value.cacheWrite5m * (fast.write5m / standard.write5m),
+    cacheWrite1h: value.cacheWrite1h * (fast.write1h / standard.write1h),
+  };
+}
+
+export const rateRows = (rates: Record<string, Rate>): OfficialRateRow[] => Object.entries(rates).map(([model, rate]) => {
   const provider: Provider = model.startsWith('claude-') ? 'claude' : 'codex';
   return {
     provider,
@@ -103,12 +130,14 @@ export const OFFICIAL_RATE_ROWS: readonly OfficialRateRow[] = Object.entries(OFF
   };
 });
 
+export const OFFICIAL_RATE_ROWS: readonly OfficialRateRow[] = rateRows(OFFICIAL_RATES);
+
 export const SUGGESTED_MODELS: Readonly<Record<Provider, readonly string[]>> = {
   claude: [
     DEFAULT_CLAUDE_AUTOMATION_MODEL,
     'claude-haiku-5-5',
-    'claude-sonnet-5-5',
-    'claude-opus-5-5',
+    'claude-sonnet-5-6',
+    'claude-opus-5-6',
     'claude-fable-5-2',
     'claude-haiku-4-5',
     'claude-sonnet-4-6',

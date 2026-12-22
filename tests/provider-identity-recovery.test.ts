@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { basename, join, resolve } from 'node:path';
-import { mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import type { TestContext } from 'node:test';
 import { Controller } from '../electron/controller';
 import { blankUsage, identityCompatible } from '../electron/domain';
-import { Providers } from '../electron/providers';
 import { CodexRequestError, CodexRpc, CodexTransportError } from '../electron/rpc';
-import { readClaudeCredential } from '../electron/claude-auth';
-import { account, temporary, readStoredState, removeAccount } from './helpers';
+import { operationError } from '../electron/operation-error';
+import type { Account } from '../shared/types';
+import { account, claudeLimit, temporary, readStoredState, removeAccount } from './helpers';
 
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' };
 const signedOutResponse = { code: 1, stdout: JSON.stringify({ loggedIn: false, authMethod: null, email: null, accountUuid: null, subscriptionType: null }) };
@@ -24,19 +24,11 @@ function useCombinedReadMock(controller: Controller) {
 function claudeRecovery(t: TestContext, initiallySignedOut = false) {
   const home = mkdtempSync(join(tmpdir(), 'swapdesk-identity-test-')), data = join(home, '.swapdesk'), controllers: Controller[] = [];
   const a = account(home, { email: 'owned@example.test', identity: 'owned-claude', plan: 'max', ...(initiallySignedOut ? { auth: 'signed-out', subscription: false } : {}) });
-  a.usage = { ...blankUsage(), source: 'claude-oauth', updatedAt: 12345, windows: [{ key: 'five_hour', label: '5시간', usedPercent: 35, resetsAt: Date.now() + 60000 }] };
-  const file = join(a.directory, '.credentials.json');
-  writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-owned-access', refreshToken: 'fixture-owned-refresh', expiresAt: Date.now() + 3600000 } }), { mode: 0o600 });
-  const credentialReader: typeof readClaudeCredential = (current, verify, scope) => readClaudeCredential(current, verify, scope, async (_binary, args) => {
-    if (args[0] === 'list-keychains' || args[0] === 'default-keychain') return { stdout: `${JSON.stringify(join(home, 'login.keychain-db'))}\n`, stderr: '', code: 0 };
-    return { stdout: '', stderr: '', code: 44 };
-  });
+  a.usage = { ...blankUsage(), source: 'claude', updatedAt: 12345, windows: [{ key: 'five_hour', label: '5시간', usedPercent: 35, resetsAt: Date.now() + 60000 }] };
+  const file = join(a.directory, '.credentials.json'); writeFileSync(file, 'fixture-owned-login', { mode: 0o600 });
   const create = () => {
     const c = new Controller(home, data, host, () => {}); controllers.push(c);
-    t.mock.method(c.providers, 'usageFetch', async () => { throw new Error('Owned identity fixture refuses provider traffic'); });
-    const providers = new Providers(home, () => c.store.state.settings, c.providers.verify, { scope: c.providers.scope, claudeCredentialReader: credentialReader, usageFetch: (url, options) => controllers[0].providers.usageFetch(url, options) });
-    t.mock.method(c.providers, 'identity', providers.identity.bind(providers));
-    t.mock.method(c.providers, 'usage', providers.usage.bind(providers));
+    Object.assign(c.providers, { keychainStamp: () => 'missing' });
     return c;
   };
   t.after(async () => {
@@ -44,105 +36,69 @@ function claudeRecovery(t: TestContext, initiallySignedOut = false) {
     rmSync(home, { recursive: true, force: true });
   });
   const c = create();
-  c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs'); c.store.state.settings.claudeUsageEnabled = true;
+  c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs');
   c.store.state.accounts.push(a); c.store.save();
-  const sequence = (...responses: { code: number; stdout: string }[]) => writeFileSync(join(a.directory, '.fixture-identity-sequence.json'), JSON.stringify(responses));
-  const requests = () => readFileSync(join(a.directory, '.fixture-identity-requests.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  return { c, a, file, create, sequence, requests };
+  const lines = (name: string) => existsSync(join(a.directory, name)) ? readFileSync(join(a.directory, name), 'utf8').trim().split('\n').map(line => JSON.parse(line)) : [];
+  const sequence = (...responses: { code: number; stdout: string }[]) => {
+    writeFileSync(join(a.directory, '.fixture-identity-sequence.json'), JSON.stringify(responses)); writeFileSync(join(a.directory, '.fixture-identity-sequence-index'), '0');
+  };
+  return { c, a, file, create, sequence, requests: () => lines('.fixture-identity-requests.jsonl'), usageReads: () => lines('.fixture-usage-reads.jsonl').length };
+}
+const signedInResponse = (a: Account) => ({ code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: a.email, accountUuid: a.identity, subscriptionType: a.plan }) });
+function assertKeptDetails(cached: Account, before: Account) {
+  assert.equal(cached.identity, before.identity); assert.equal(cached.email, before.email);
+  assert.deepEqual(cached.usage.windows, before.usage.windows); assert.equal(cached.usage.updatedAt, before.usage.updatedAt); assert.ok(cached.authError);
 }
 
-for (const credentialState of ['present', 'unavailable'] as const) test(`Claude false readback with ${credentialState} credentials preserves the connected account through public refresh and restart`, async t => {
-  const { c, a, file, sequence, requests } = claudeRecovery(t), before = structuredClone(a);
-  if (credentialState === 'unavailable') writeFileSync(file, 'invalid fixture credential JSON');
-  const preservedCredential = readFileSync(file);
-  sequence(signedOutResponse, signedOutResponse);
-  let usageReads = 0;
-  t.mock.method(c.providers, 'usageFetch', async () => { usageReads++; return new Response('{}'); });
-  await c.invoke({ type: 'account.refresh', id: a.id });
+test('a Claude login that worked and did not change stays connected when Claude Code cannot read it', async t => {
+  const { c, a, file, sequence, requests, usageReads } = claudeRecovery(t);
+  sequence(signedInResponse(a)); await c.invoke({ type: 'account.refresh', id: a.id });
+  assert.equal(a.usage.error, undefined);
+  const before = structuredClone(a), seen = requests().length, reads = usageReads();
+  sequence(signedOutResponse); await c.invoke({ type: 'account.refresh', id: a.id });
   for (const cached of [a, readStoredState(c.store.directory).accounts[0]]) {
-    assert.equal(cached.auth, 'connected'); assert.equal(cached.subscription, true);
-    assert.equal(cached.identity, before.identity); assert.equal(cached.email, before.email); assert.equal(cached.plan, before.plan);
-    assert.deepEqual(cached.usage.windows, before.usage.windows); assert.equal(cached.usage.updatedAt, before.usage.updatedAt);
-    assert.ok(cached.authError); assert.ok(cached.usage.error);
+    assertKeptDetails(cached, before); assert.ok(cached.usage.error);
+    assert.equal(cached.auth, 'connected'); assert.equal(cached.subscription, true); assert.equal(cached.plan, before.plan);
   }
-  assert.equal(usageReads, 0); assert.equal(requests().length, 2);
-  assert.deepEqual(readFileSync(file), preservedCredential);
-  assert.ok(!readFileSync(c.store.file, 'utf8').includes('fixture-owned-access'));
+  assert.equal(usageReads(), reads); assert.equal(requests().length, seen + 2);
+  assert.equal(readFileSync(file, 'utf8'), 'fixture-owned-login'); assert.ok(!readFileSync(c.store.file, 'utf8').includes('fixture-owned-login'));
 });
 
 test('Claude retries a false readback once and restores verified identity and quota through public refresh and restart', async t => {
-  const { c, a, create, sequence, requests } = claudeRecovery(t, true);
-  sequence(signedOutResponse, { code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: a.email, accountUuid: a.identity, subscriptionType: a.plan }) });
-  let usageReads = 0;
-  t.mock.method(c.providers, 'usageFetch', async (_url: string, options: RequestInit) => {
-    usageReads++;
-    assert.equal((options.headers as Record<string, string>).Authorization, 'Bearer fixture-owned-access');
-    return new Response('{"five_hour":{"utilization":17,"resets_at":null},"extra_usage":{"is_enabled":false,"monthly_limit":null,"used_credits":null,"utilization":null}}');
-  });
+  const { c, a, create, sequence, requests, usageReads } = claudeRecovery(t, true);
+  writeFileSync(join(a.directory, '.fixture-usage.json'), JSON.stringify({ limits: [claudeLimit('session', 17)], extra_usage: null }));
+  sequence(signedOutResponse, signedInResponse(a));
   await c.invoke({ type: 'account.refresh', id: a.id });
   assert.equal(a.auth, 'connected'); assert.equal(a.subscription, true); assert.equal(a.authError, undefined); assert.equal(a.usage.error, undefined);
-  assert.equal(usageReads, 1); assert.equal(requests().length, 3);
+  assert.equal(usageReads(), 1); assert.equal(requests().length, 3);
   for (const read of requests()) assert.deepEqual(read, { profile: a.directory, cwd: realpathSync(a.directory), args: ['auth', 'status', '--json'] });
   await c.shutdown();
   const restarted = create(), recovered = restarted.account(a.id);
   assert.equal(recovered.auth, 'connected'); assert.equal(recovered.identity, 'owned-claude'); assert.equal(recovered.usage.windows[0].usedPercent, 17);
   await restarted.invoke({ type: 'account.refresh', id: a.id });
-  assert.equal(usageReads, 2); assert.equal(requests().length, 5); assert.equal(recovered.auth, 'connected'); assert.equal(recovered.authError, undefined);
+  assert.equal(usageReads(), 2); assert.equal(requests().length, 5); assert.equal(recovered.auth, 'connected'); assert.equal(recovered.authError, undefined);
   assert.equal(readStoredState(c.store.directory).accounts[0].usage.windows[0].usedPercent, 17);
 });
 
-test('Claude genuine missing authentication signs out after two false readbacks and persists cached identity', async t => {
-  const { c, a, file, sequence, requests } = claudeRecovery(t), before = structuredClone(a);
-  unlinkSync(file); sequence(signedOutResponse, signedOutResponse);
-  let usageReads = 0;
-  t.mock.method(c.providers, 'usageFetch', async () => { usageReads++; return new Response('{}'); });
-  await c.invoke({ type: 'account.refresh', id: a.id });
-  for (const cached of [a, readStoredState(c.store.directory).accounts[0]]) {
-    assert.equal(cached.auth, 'signed-out'); assert.equal(cached.subscription, false);
-    assert.equal(cached.identity, before.identity); assert.equal(cached.email, before.email); assert.equal(cached.plan, before.plan);
-    assert.deepEqual(cached.usage.windows, before.usage.windows); assert.ok(cached.authError);
-  }
-  assert.equal(usageReads, 0); assert.equal(requests().length, 2);
-});
-
-test('Claude cleared OAuth credentials sign out through refresh and restart without discarding account history', async t => {
-  const { c, a, file, create, sequence } = claudeRecovery(t), before = structuredClone(a);
-  const bytes = JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 0, refreshTokenExpiresAt: Date.now() - 60000 } });
-  writeFileSync(file, bytes); sequence(signedOutResponse, signedOutResponse);
-  let usageReads = 0; t.mock.method(c.providers, 'usageFetch', async () => { usageReads++; return new Response('{}'); });
-  await c.invoke({ type: 'account.refresh', id: a.id });
+for (const change of ['removed', 'cleared', 'not checked in this run'] as const) test(`two false Claude readbacks sign out when the stored login was ${change}`, async t => {
+  const { c, a, file, create, sequence, requests, usageReads } = claudeRecovery(t);
+  if (change !== 'not checked in this run') { sequence(signedInResponse(a)); await c.invoke({ type: 'account.refresh', id: a.id }); }
+  const before = structuredClone(a), seen = requests().length, reads = usageReads();
+  if (change === 'removed') unlinkSync(file);
+  if (change === 'cleared') writeFileSync(file, '{}');
+  sequence(signedOutResponse); await c.invoke({ type: 'account.refresh', id: a.id });
+  assert.equal(usageReads(), reads); assert.equal(requests().length, seen + 2);
   await c.shutdown();
-  for (const saved of [a, create().account(a.id)]) {
-    assert.equal(saved.auth, 'signed-out'); assert.equal(saved.subscription, false);
-    assert.equal(saved.identity, before.identity); assert.equal(saved.email, before.email);
-    assert.deepEqual(saved.usage.windows, before.usage.windows); assert.ok(saved.authError);
+  for (const cached of [a, create().account(a.id)]) {
+    assertKeptDetails(cached, before); assert.equal(cached.auth, 'signed-out'); assert.equal(cached.subscription, false);
   }
-  assert.equal(usageReads, 0); assert.equal(readFileSync(file, 'utf8'), bytes);
-});
-
-for (const credentialState of ['present', 'unavailable'] as const) test(`Claude ${credentialState} credentials and false readbacks leave a previously signed-out account requiring verification`, async t => {
-  const { c, a, file, sequence, requests } = claudeRecovery(t, true), before = structuredClone(a);
-  if (credentialState === 'unavailable') writeFileSync(file, 'invalid fixture credential JSON');
-  const preservedCredential = readFileSync(file);
-  sequence(signedOutResponse, signedOutResponse);
-  let usageReads = 0;
-  t.mock.method(c.providers, 'usageFetch', async () => { usageReads++; return new Response('{}'); });
-  await c.invoke({ type: 'account.refresh', id: a.id });
-  for (const cached of [a, readStoredState(c.store.directory).accounts[0]]) {
-    assert.equal(cached.auth, 'error'); assert.equal(cached.subscription, false);
-    assert.equal(cached.identity, before.identity); assert.equal(cached.email, before.email); assert.equal(cached.plan, before.plan);
-    assert.deepEqual(cached.usage.windows, before.usage.windows); assert.ok(cached.authError); assert.ok(cached.usage.error);
-  }
-  assert.equal(usageReads, 0); assert.equal(requests().length, 2);
-  assert.deepEqual(readFileSync(file), preservedCredential);
 });
 
 for (const provider of ['claude', 'codex'] as const) test(`${provider} transient identity failures preserve linked account and recover without relogin`, async t => {
   t.after(() => c.shutdown());
   const home = temporary(t), c = new Controller(home, join(home, '.swapdesk'), host, () => {});
   const a = account(home, { provider, email: 'owned@example.test', identity: 'stable-account', plan: 'plus' });
-  a.usage = { ...blankUsage(), source: provider === 'codex' ? 'codex' : 'claude-oauth', updatedAt: Date.now(), windows: [{ key: 'codex:primary:300', label: '5시간', usedPercent: 35, resetsAt: Date.now() + 60000 }] };
-  c.store.state.settings.claudeUsageEnabled = true;
+  a.usage = { ...blankUsage(), source: provider === 'codex' ? 'codex' : 'claude', updatedAt: Date.now(), windows: [{ key: 'codex:primary:300', label: '5시간', usedPercent: 35, resetsAt: Date.now() + 60000 }] };
   c.store.state.accounts.push(a); c.store.save(); let usageReads = 0;
   c.providers.identity = async () => { throw new Error('temporary provider connection failure'); };
   c.providers.usage = async () => { usageReads++; return blankUsage(); };
@@ -189,40 +145,30 @@ test('manual Codex kickoff retains the registered account owner while validating
   assert.equal(readFileSync(join(a.directory, '.fixture-kickoff-starts.jsonl'), 'utf8').trim().split('\n').length, 1);
 });
 
-for (const drift of ['login', 'credential'] as const) test(`Claude public refresh preserves A's last quota when its ${drift} changes while receiving B's quota`, async t => {
-  const { c, a, file, sequence } = claudeRecovery(t);
-  const before = structuredClone(a.usage);
-  const login = (id: string) => ({ code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', accountUuid: id, email: a.email }) });
-  sequence(login(a.identity!), login(drift === 'login' ? 'new-principal' : a.identity!));
+test("Claude public refresh preserves A's last quota when its login changes while Claude Code reports B's quota", async t => {
+  const { c, a, sequence, usageReads } = claudeRecovery(t), before = structuredClone(a.usage);
+  sequence(signedInResponse(a), signedInResponse({ ...a, identity: 'new-principal' }));
   const states: string[] = [];
   t.mock.method(c.analytics, 'sample', (_current: unknown, state: string) => { states.push(state); });
-  t.mock.method(c.providers, 'usageFetch', async () => {
-    if (drift === 'credential') writeFileSync(file, JSON.stringify({ claudeAiOauth: { accessToken: 'fixture-replacement-secret', expiresAt: Date.now() + 60000 } }));
-    return new Response(JSON.stringify({ five_hour: { utilization: 99, resets_at: null } }));
-  });
   await c.invoke({ type: 'account.refresh', id: a.id });
   const saved = readStoredState(c.store.directory).accounts[0];
+  assert.equal(usageReads(), 1);
   assert.deepEqual(saved.usage.windows, before.windows); assert.equal(saved.usage.updatedAt, before.updatedAt); assert.ok(saved.usage.error);
   assert.deepEqual(states, ['failed']);
-  assert.doesNotMatch(readFileSync(c.store.file, 'utf8'), /fixture-replacement-secret|fixture-owned-access/);
 });
 
-test('a Claude reservation retries a lost response body and stops on malformed JSON, with no model send in either case', async t => {
-  for (const fault of ['disconnect', 'json']) {
+test('a Claude reservation retries a missing report and stops on a malformed one, with no model send in either case', async t => {
+  for (const fault of ['missing', 'malformed']) {
     const { c, a, sequence } = claudeRecovery(t);
-    sequence({ code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: a.email, accountUuid: a.identity }) });
+    sequence(signedInResponse(a));
+    writeFileSync(join(a.directory, '.fixture-usage.json'), fault === 'missing' ? 'null' : JSON.stringify({ limits: [{ kind: 'session', percent: 'private-fixture' }] }));
     const now = Date.now();
     a.usage.windows[0].resetsAt = now - 5000; a.schedule.nextRunAt = now - 1000; c.store.save();
-    let sends = 0;
-    t.mock.method(c.providers, 'kickoff', async () => { sends++; });
-    t.mock.method(c.providers, 'usageFetch', async () => fault === 'disconnect' ? new Response(new ReadableStream({
-      pull(stream) { stream.error(new Error('private-fixture-stream')); },
-    })) : new Response('invalid-private-fixture'));
     await c.scheduler.tick(now);
     const saved = readStoredState(c.store.directory).accounts[0];
-    assert.equal(sends, 0); assert.equal(saved.schedule.lastWindow, null);
-    assert.equal(saved.schedule.state, fault === 'disconnect' ? 'scheduled' : 'error');
-    assert.equal(saved.schedule.enabled, fault === 'disconnect'); if (fault === 'disconnect') assert.ok(saved.schedule.nextRunAt! >= now + 5000 && saved.schedule.nextRunAt! <= Date.now() + 5000);
+    assert.equal(existsSync(join(a.directory, '.fixture-kickoff-starts.jsonl')), false); assert.equal(saved.schedule.lastWindow, null);
+    assert.equal(saved.schedule.state, fault === 'missing' ? 'scheduled' : 'error');
+    assert.equal(saved.schedule.enabled, fault === 'missing'); if (fault === 'missing') assert.ok(saved.schedule.nextRunAt! >= now + 5000 && saved.schedule.nextRunAt! <= Date.now() + 5000);
     else assert.equal(saved.schedule.nextRunAt, null);
     assert.equal(saved.usage.windows[0].usedPercent, 35); assert.doesNotMatch(JSON.stringify(saved), /private-fixture/);
   }
@@ -247,7 +193,6 @@ test('public Codex refresh refuses another workspace quota with the same email a
 });
 
 async function codexResetFixture(t: TestContext) {
-  const { existsSync } = await import('node:fs');
   const home = mkdtempSync(join(tmpdir(), 'swapdesk-reset-')), data = join(home, '.swapdesk');
   const open = () => {
     const controller = new Controller(home, data, host, () => {});
@@ -280,6 +225,29 @@ async function pendingCodexReset(t: TestContext, workspace: string | null) {
   const retry = () => f.controller().invoke({ type: 'reset.use', id: f.id, expectedKey });
   return { ...f, retry, expectedKey };
 }
+
+test('a reset whose answer was lost behind the official CLI stays unconfirmed and replays the same request', async t => {
+  const consume = 'https://chatgpt.com/backend-api/wham/rate-limit-reset-credits/consume';
+  for (const [failure, code] of [
+    [`error sending request for url (${consume})`, 'uncertain'], ['error decoding response body', 'uncertain'],
+    [`POST ${consume} failed: 502 Bad Gateway; content-type=text/html; body=`, 'uncertain'],
+    [`Decode error for ${consume}: missing field \`code\` at line 1 column 2; content-type=application/json; body={}`, 'uncertain'],
+    [`POST ${consume} failed: 403 Forbidden; content-type=application/json; body={}`, 'failed'],
+  ]) {
+    const f = await codexResetFixture(t);
+    f.wire('id-a', 'workspace-a');
+    await f.controller().refresh(f.account(), true);
+    f.write('rpc-errors.json', { 'account/rateLimitResetCredit/consume': { code: -32603, message: `failed to consume rate limit reset: ${failure}` } });
+    await assert.rejects(f.controller().invoke({ type: 'reset.use', id: f.id }), error => operationError(error).code === code, failure);
+    const expectedKey = f.account().pendingRedemption!.idempotencyKey;
+    await f.restart();
+    unlinkSync(f.path('rpc-errors.json'));
+    await assert.rejects(f.controller().invoke({ type: 'reset.use', id: f.id }), { code: 'uncertain' });
+    await f.controller().invoke({ type: 'reset.use', id: f.id, expectedKey });
+    assert.deepEqual(f.attempts(), Array(2).fill({ idempotencyKey: expectedKey }));
+    assert.equal(f.account().pendingRedemption, undefined);
+  }
+});
 
 test('an email-only pending reset cannot be promoted or replayed under a newly supplied workspace', async t => {
   const f = await pendingCodexReset(t, null);

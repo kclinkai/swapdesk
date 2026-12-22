@@ -31,6 +31,15 @@ test('one notification per check separates manual notes from confirmed credits, 
   assert.equal(received.length, 2);
 });
 
+test('a reminder the system refused to show is delivered at a later check', t => {
+  const a = account(temporary(t), { provider: 'codex', manualCredits: [{ ...manual }] });
+  const reminders = new CreditReminders(); let shown = 0, refuse = () => {};
+  const check = () => reminders.check([a], now, (_notice, undelivered) => { shown++; refuse = undelivered; });
+  check(); refuse(); check();
+  assert.equal(shown, 2);
+  check(); assert.equal(shown, 2);
+});
+
 test('uncertain, stale, unsupported, expired and inconsistent entries do not generate misleading reminders', t => {
   const a = account(temporary(t), { provider: 'codex' });
   const reminders = new CreditReminders(), received: CreditReminder[] = [];

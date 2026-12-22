@@ -21,10 +21,11 @@ test('modified managed blocks retain registered status so users can restore and 
 import { Store } from '../electron/store';
 import { findCli } from '../electron/runtime';
 import { account, readStoredState, temporary, writeFileWithMode } from './helpers';
+import { prepareAccountRemoval } from '../shared/account-removal';
 import { identityCliFixture } from './fixtures/identity-cli';
 import { editIntegrationFiles, TerminalFileNative } from '../electron/integration-files';
 import { exclusiveStagingLock } from '../electron/staging-files';
-import { terminalRoutingSelection } from '../electron/terminal-routing';
+import { TerminalRouting, terminalRoutingSelection } from '../electron/terminal-routing';
 import type { StateFileOperations } from '../electron/state-file';
 import type { Snapshot } from '../shared/types';
 
@@ -149,6 +150,43 @@ for (const provider of ['claude', 'codex'] as const) test(`public ${provider} ac
   const native = spawnSync(join(directory, 'bin', provider), ['--relay-fixture-profile'], { cwd: home, env, encoding: 'utf8', timeout: 5000 });
   assert.equal(native.status, 0, native.stderr); assert.equal(JSON.parse(native.stdout).profile, nativeDefault);
   assert.deepEqual(readFileSync(rc), installedRc);
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`removing the default ${provider} account never leaves its terminal command without an account`, async t => {
+  let controller: Controller;
+  const home = temporary(t, () => controller.shutdown()), directory = join(home, '.swapdesk'), nativeDefault = join(home, 'native-default'); mkdirSync(nativeDefault); writeFileSync(join(home, '.zshrc'), '');
+  const otherProvider = provider === 'codex' ? 'claude' : 'codex';
+  const [first, next, last] = ['first', 'next', 'last'].map(name => account(home, { provider, identity: `owned-${name}`, name })), other = account(home, { provider: otherProvider, identity: 'owned-other', name: 'Other provider' });
+  const binary = join(home, 'owned-cli.cjs');
+  writeFileSync(binary, identityCliFixture([first, next, last, other], 'console.log(JSON.stringify({ profile: process.env.CODEX_HOME || process.env.CLAUDE_CONFIG_DIR }));'), { mode: 0o700 });
+  controller = new Controller(home, directory, selectionHost, () => {});
+  controller.store.commit({ accounts: [first, next, last, other], active: { [provider]: first.id, [otherProvider]: other.id }, settings: { ...controller.store.state.settings, claudePath: binary, codexPath: binary, accountBanner: false, unifiedStatusline: false } });
+  await controller.invoke({ type: 'terminal.install', shell: 'zsh' });
+  // A failed route must not fall back to a CLI that this Mac has installed.
+  const tools = join(home, 'tools'); mkdirSync(tools); symlinkSync(process.execPath, join(tools, 'node'));
+  const profile = (name = provider as string) => {
+    const result = spawnSync(join(directory, 'bin', name), ['--relay-fixture-profile'], { cwd: home, env: { ...process.env, PATH: `${tools}:/usr/bin:/bin`, HOME: home, CODEX_HOME: nativeDefault, CLAUDE_CONFIG_DIR: nativeDefault }, encoding: 'utf8', timeout: 15000 });
+    assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout).profile;
+  };
+  const remove = async (id: string, nextDefault?: string) => controller.invoke({ ...(await prepareAccountRemoval(controller.store.state, id)).command, ...(nextDefault && { nextDefault }) });
+  assert.equal(profile(), first.directory);
+
+  await assert.rejects(remove(first.id, other.id), /같은 서비스/); await assert.rejects(remove(first.id, first.id), /같은 서비스/);
+  controller.store.commitAccount(next, { ...next, auth: 'signed-out' });
+  await assert.rejects(remove(first.id, next.id)); assert.ok(controller.store.state.accounts.some(item => item.id === first.id)); assert.equal(profile(), first.directory);
+  controller.store.commitAccount(controller.store.state.accounts[1], { ...next, auth: 'connected' });
+  await remove(first.id, next.id); assert.equal(controller.store.state.active[provider], next.id); assert.equal(profile(), next.directory);
+
+  // Without a choice, no other account takes over. Only this service returns to its original CLI.
+  await remove(next.id); assert.equal(controller.store.state.active[provider], undefined); assert.equal(profile(), nativeDefault);
+  assert.equal(profile(otherProvider), other.directory); assert.equal(terminalRoutingSelection(directory, otherProvider), 'managed');
+  await controller.invoke({ type: 'terminal.select', id: last.id }); await remove(last.id); assert.equal(profile(), nativeDefault);
+
+  // An earlier version kept the route of a removed default account.
+  new TerminalRouting(directory).setMode('managed', [provider]); assert.equal(terminalRoutingSelection(directory, provider), 'managed');
+  await controller.shutdown();
+  controller = new Controller(home, directory, selectionHost, () => {}); await controller.init();
+  assert.equal(profile(), nativeDefault); assert.equal(profile(otherProvider), other.directory);
 });
 
 test('public account selection without terminal installation only persists the selected account', async t => {

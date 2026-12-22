@@ -1,23 +1,20 @@
 import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { AppState } from '../shared/types';
-import { parseDeviceExport, type DeviceAccount, type DeviceWork, type DeviceWire, type DeviceObservation } from '../shared/devices';
+import { type DeviceAccount, type DeviceWork, type DeviceWire, type DeviceObservation } from '../shared/devices';
 import { currentWindows } from '../shared/usage-status';
+import { loginWorkspace } from '../shared/account-label';
 import { resetCredits } from '../shared/reset-credits';
-
-export function localDeviceData(state: AppState, external: DeviceWork[], id: string, name: string, observation: DeviceObservation = 'complete'): DeviceWire {
-  return parseDeviceExport(localDevicePayload(state, external, id, name, observation));
-}
 
 // DeviceService validates this projection at export. Never spread accounts, settings, sessions, or errors onto the wire.
 export function localDevicePayload(state: Pick<AppState, 'accounts' | 'active' | 'settings' | 'sessions'>, external: DeviceWork[], id: string, name: string, observation: DeviceObservation = 'complete'): DeviceWire {
   const now = Date.now();
   const accounts: DeviceAccount[] = state.accounts.map(a => {
     const {serverCount,manualCount,status:readback}=resetCredits(a,now);
-    const status=a.provider==='claude'&&!state.settings.claudeUsageEnabled?'unknown':readback;
-    const workspace=a.provider==='codex'?a.usage.codexAccess?.accountId:null;
+    const status=readback==='signed-out'?'unknown':readback;
+    const workspace=loginWorkspace(a);
     return { id:a.id, provider:a.provider, name:a.name, email:a.email, identity:a.identity, auth:a.auth,
-      ...(workspace?{workspaceKey:createHash('sha256').update('codex-workspace:'+workspace).digest('hex')}:{}),
+      ...(workspace?{workspaceKey:createHash('sha256').update(`${a.provider}-workspace:${workspace}`).digest('hex')}:{}),
       selected:state.active[a.provider]===a.id, usageAt:a.usage.updatedAt,usageStatus:status,
       windows:status==='ready'?currentWindows(a.usage.windows,now).map(w=>({key:w.key,label:w.label,usedPercent:Math.max(0,Math.min(100,w.usedPercent)),resetsAt:w.resetsAt})):[],
       resetCredits:{serverCount,manualCount},

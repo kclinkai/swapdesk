@@ -1,4 +1,4 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, writeFileSync, appendFileSync, readFileSync, statSync, renameSync, symlinkSync } from 'node:fs';
@@ -6,10 +6,11 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { build } from 'esbuild';
 import { temporary, account } from './helpers';
+import { eventRows } from './legacy-ledger';
 import { UsageLedger, usageKey } from '../electron/usage-ledger';
 import { collectUsage, type UsageSource } from '../electron/usage-collector';
 import { parseUsage, type ParserState } from '../electron/usage-parser';
-import { equivalentCost } from '../electron/usage-pricing';
+import { equivalentCost, OFFICIAL_RATES } from '../electron/usage-pricing';
 import { AnalyticsService } from '../electron/analytics-service';
 import { directoryIdentity } from '../electron/file-publication';
 import { commandSchema } from '../electron/controller';
@@ -28,6 +29,9 @@ test('calendar limits agree in the analytics view and all three command paths', 
     [{ ...year, to: year.to + 86_400_000 }, false],
     [{ ...year, calendarZone: 'Invalid/Zone' }, false],
     [{ from: year.from, to: year.to + 1 }, false],
+    [{ ...year, from: year.from + 1, rolling: true }, true],
+    [{ ...year, to: year.to + 1, rolling: true }, false],
+    [{ ...year, rolling: true, calendarZone: 'Invalid/Zone' }, false],
   ] as const) {
     assert.equal(analyticsQuerySchema.safeParse(range).success, valid);
     for (const type of ['analytics.get', 'analytics.collect', 'analytics.export']) {
@@ -122,8 +126,71 @@ test('price overrides create immutable versions and stale writes cannot change e
   service.updatePrices([{...values,input:3}],first.revision);assert.equal(service.report({...query,priceVersion:first.activeVersion}).total.costUsd,cost);assert.throws(()=>service.updatePrices([],first.revision),/변경/);assert.match(service.csv({...query,priceVersion:first.activeVersion}),new RegExp(first.activeVersion));assert.equal(service.prices().versions.length,3);assert.deepEqual(service.report(query).customModels,['claude:claude-opus-4-6']);
   const fresh=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{});assert.equal(fresh.report({...query,priceVersion:first.activeVersion}).total.costUsd,cost);assert.equal(fresh.prices().revision,2);
 });
+test('fast mode requests use the fast mode price and stay separate from standard requests',t=>{
+  const root=temporary(t),a=account(root),folder=join(a.directory,'projects','p'),native=randomUUID();mkdirSync(folder,{recursive:true});
+  const row=(id:string,at:number,speed?:string,model='claude-opus-5-6')=>({type:'assistant',sessionId:native,cwd:'/owned/project',timestamp:iso(at),message:{id,model,usage:{input_tokens:1_000_000,output_tokens:0,cache_read_input_tokens:1_000_000,cache_creation_input_tokens:0,...(speed?{speed}:{})}}});
+  const write=(name:string,rows:unknown[])=>writeFileSync(join(folder,name),rows.map(row=>JSON.stringify(row)).join('\n')+'\n'),collect=()=>collectUsage(root,[{id:a.id,name:a.name,provider:'claude',root:directoryIdentity(a.directory)}]);
+  const costs=()=>{const report=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{}).report(query);return Object.fromEntries(report.models.map(row=>[row.label,row.costUsd]));};
+  write(`${native}.jsonl`,[row('msg_1',1000,'standard'),row('msg_2',2000,'fast'),row('msg_3',3000,'fast','claude-fable-5-2-20261201')]);collect();
+  assert.deepEqual(costs(),{'claude-opus-5-6':4.2,'claude-opus-5-6:fast':8.4,'claude-fable-5-2-20261201:fast':16.4});
+  // Earlier releases stored fast requests without their speed.
+  const ledger=new UsageLedger(root);ledger.db.exec("UPDATE event_scopes SET model='claude-opus-5-6' WHERE model='claude-opus-5-6:fast'");ledger.close();
+  assert.equal(costs()['claude-opus-5-6'],8.4);
+  write('copy.jsonl',[row('msg_2',2000,'fast')]);collect();
+  assert.deepEqual(costs(),{'claude-opus-5-6':4.2,'claude-opus-5-6:fast':8.4,'claude-fable-5-2-20261201:fast':16.4});
+});
+test('a price saved under the suggested model name applies to the dated model that Claude Code records',t=>{
+  const root=temporary(t),ledger=new UsageLedger(root);
+  ledger.event(event({origin:ledger.origin,model:'claude-haiku-4-5-20251001',input:1_000_000,output:0,cacheRead:0,cacheWrite5m:0,cacheWrite1h:0,contextTokens:1_000_000}));ledger.close();
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{}),values={provider:'claude' as const,output:7,cacheRead:7,cacheWrite5m:7,cacheWrite1h:7};
+  const undated=service.updatePrices([{...values,model:'claude-haiku-4-5',input:7}],0),report=service.report(query);
+  assert.equal(report.total.costUsd,7);assert.equal(report.customPricedEvents,1);
+  service.updatePrices([{...values,model:'claude-haiku-4-5',input:7},{...values,model:'claude-haiku-4-5-20251001',input:9}],undated.revision);
+  assert.equal(service.report(query).total.costUsd,9);
+});
+const modelCosts=(service:AnalyticsService)=>Object.fromEntries(service.report(query).models.map(row=>[row.label,row.costUsd]));
+function pricedModels(t:TestContext,...models:string[]){
+  const root=temporary(t),ledger=new UsageLedger(root);
+  for(const model of models)ledger.event(event({id:usageKey(model),requestId:model,origin:ledger.origin,model,input:1_000_000,output:0,cacheRead:0,cacheWrite5m:0,cacheWrite1h:0,contextTokens:1_000_000}));
+  return {ledger,service:new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{})};
+}
+test('a price saved by an earlier release keeps its rates and prices the models listed since then',t=>{
+  const {ledger,service}=pricedModels(t,'claude-opus-5-5','claude-opus-5-5:fast','claude-opus-5-6','claude-opus-4-8');
+  // 0.3.31 saved its whole official list with the user price, before these names were listed.
+  const {'claude-opus-5-6':_model,'claude-opus-5-5:fast':_fast,...earlier}=OFFICIAL_RATES,version='user-usd-1-aaaaaaaaaaaa';
+  const overrides=[{provider:'codex',model:'gpt-6.1-sol',input:1,output:1,cacheRead:1,cacheWrite5m:1,cacheWrite1h:1}],kept={...earlier['claude-opus-4-8'],input:7};
+  ledger.setMetadata(`price-book:${version}`,JSON.stringify({version,createdAt:1,revision:1,rates:{...earlier,'claude-opus-4-8':kept},overrides}));
+  ledger.setMetadata('price-active',version);ledger.setMetadata('price-revision','1');ledger.close();
+  assert.deepEqual(modelCosts(service),{'claude-opus-5-5':4,'claude-opus-5-5:fast':8,'claude-opus-5-6':4,'claude-opus-4-8':7});
+  // The price screen marks the one rate that differs from the current official list.
+  assert.deepEqual(service.prices().savedRates,{'claude-opus-4-8':kept});
+  const restored=service.updatePrices([],1);
+  assert.deepEqual(restored.savedRates,{});
+  assert.deepEqual(modelCosts(service),{'claude-opus-5-5':4,'claude-opus-5-5:fast':8,'claude-opus-5-6':4,'claude-opus-4-8':5});
+});
+test('a saved price applies to fast mode only by the multiple that the official list confirms',t=>{
+  const {ledger,service}=pricedModels(t,'claude-opus-5-5','claude-opus-5-5-20261001:fast','claude-opus-4-8','claude-opus-4-8:fast');ledger.close();
+  const price=(model:string,input:number)=>({provider:'claude' as const,model,input,output:3,cacheRead:3,cacheWrite5m:3,cacheWrite1h:3}),saved=[price('claude-opus-5-5',3),price('claude-opus-4-8',3)];
+  const {revision}=service.updatePrices(saved,0);
+  // Official Opus 5.5 fast mode costs twice its standard price. Opus 4.8 has no official fast mode price.
+  assert.deepEqual(modelCosts(service),{'claude-opus-5-5':3,'claude-opus-5-5-20261001:fast':6,'claude-opus-4-8':3,'claude-opus-4-8:fast':null});
+  assert.equal(service.report(query).customPricedEvents,3);
+  service.updatePrices([...saved,price('claude-opus-5-5:fast',5)],revision);
+  assert.equal(modelCosts(service)['claude-opus-5-5-20261001:fast'],5);
+});
 test('multiple model requests in one Codex turn retain separate cumulative checkpoints',()=>{const state:ParserState={nativeId:randomUUID(),model:'gpt-6.1-sol'},row=(at:number,total:number)=>({type:'event_msg',timestamp:iso(at),payload:{type:'token_count',turn_id:'one-agent-turn',info:{total_token_usage:{input_tokens:total,cached_input_tokens:0,output_tokens:total/10},last_token_usage:{input_tokens:100,cached_input_tokens:0,output_tokens:10}}}}),first=parseUsage('codex',row(1000,100),state)!,second=parseUsage('codex',row(1100,200),state)!;assert.notEqual(first.requestId,second.requestId);assert.equal(first.input+second.input,200);});
 test('Codex cache writes use their own recorded counter without charging them again as ordinary input',()=>{const state:ParserState={nativeId:randomUUID(),model:'gpt-6.1-sol'},usage={input_tokens:1200,cached_input_tokens:200,cache_write_input_tokens:300,output_tokens:100},value=parseUsage('codex',{type:'event_msg',timestamp:iso(1500),payload:{type:'token_count',info:{total_token_usage:usage,last_token_usage:usage}}},state)!;assert.equal(value.input,700);assert.equal(value.cacheRead,200);assert.equal(value.cacheWrite,300);assert.equal(value.contextTokens,1200);assert.equal(equivalentCost(event({...value,provider:'codex',cacheWrite5m:0,cacheWrite1h:0})),.00317);});
+test('a period with more than 100,000 requests keeps its most recent usage in every total',t=>{
+  const root=temporary(t),ledger=new UsageLedger(root),rows=100_500,day=86400000,last=event({origin:ledger.origin,at:day+1,input:1_000_000,output:0,cacheRead:0,cacheWrite5m:0,cacheWrite1h:0,contextTokens:1_000_000});
+  ledger.event(last);
+  ledger.db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?)
+    INSERT INTO events(id,at,scope,request,input,output,cache_read,cache_write,cache_write_5m,cache_write_1h,cache_write_unknown)
+    SELECT unhex(printf('%064x',i)),1,scope,request,1,output,cache_read,cache_write,cache_write_5m,cache_write_1h,cache_write_unknown FROM events,n WHERE events.n=1`).run(rows);
+  ledger.close();
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{}),report=service.report({from:0,to:2*day});
+  assert.equal(report.total.events,rows+1);assert.equal(report.total.input,1_000_000+rows);
+  assert.deepEqual(report.days.map(row=>row.events),[rows,1]);
+});
 test('invalid optional cache counters are missing evidence, never a silent zero',()=>{const state:ParserState={},row=claudeRow(randomUUID());row.message.usage.cache_read_input_tokens=-1;assert.equal(parseUsage('claude',row,state),null);assert.equal(state.partial,true);const codex:ParserState={nativeId:randomUUID()},usage={input_tokens:100,cached_input_tokens:-1,output_tokens:10};assert.equal(parseUsage('codex',{type:'event_msg',timestamp:iso(1500),payload:{type:'token_count',info:{total_token_usage:usage,last_token_usage:usage}}},codex),null);assert.equal(codex.partial,true);});
 test('Codex truncated and copied rollouts use the persisted checkpoint instead of recounting lifetime usage',t=>{
   const root=temporary(t),a=account(root,{provider:'codex'}),b=account(root,{provider:'codex'}),native=randomUUID(),folder=join(a.directory,'sessions');mkdirSync(folder);const path=join(folder,`rollout-${native}.jsonl`),source=(a:ReturnType<typeof account>):UsageSource=>({id:a.id,name:a.name,provider:a.provider,root:directoryIdentity(a.directory)}),meta={type:'session_meta',timestamp:iso(0),payload:{id:native,cwd:root}},context={type:'turn_context',timestamp:iso(0),payload:{model:'gpt-6.1-sol',cwd:root}};
@@ -134,19 +201,105 @@ test('Claude and Codex subagent requests follow recorded parent conversations wi
   const root=temporary(t),claude=account(root),parent=randomUUID(),child=randomUUID(),work=randomUUID(),ledger=new UsageLedger(root);ledger.start({id:work,provider:'claude',nativeId:parent,cwd:root,startedAt:1000},claude,0);const subagents=join(claude.directory,'projects','p',parent,'subagents');mkdirSync(subagents,{recursive:true});const row=claudeRow(child);writeFileSync(join(subagents,'agent-a.jsonl'),JSON.stringify(row)+'\n');ledger.close();collectUsage(root,[{id:claude.id,name:claude.name,provider:'claude',root:directoryIdentity(claude.directory)}]);let fresh=new UsageLedger(root);assert.equal(fresh.events(query)[0].workId,work);assert.equal(fresh.events(query)[0].nativeId,child);assert.equal(fresh.events(query)[0].parentNativeId,parent);fresh.close();
   const state:ParserState={},rootId=randomUUID();parseUsage('codex',{type:'session_meta',timestamp:iso(1000),payload:{id:child,session_id:rootId,parent_thread_id:parent,cwd:root,source:{subagent:{thread_spawn:{parent_thread_id:parent}}},subagent_history_start_ordinal:12}},state);parseUsage('codex',{type:'turn_context',payload:{model:'gpt-6.1-sol'}},state);const usage={input_tokens:100,cached_input_tokens:0,output_tokens:10},inherited={type:'event_msg',timestamp:iso(500),payload:{type:'token_count',info:{total_token_usage:usage,last_token_usage:usage}}};assert.equal(parseUsage('codex',inherited,state),null);const own=parseUsage('codex',{...inherited,timestamp:iso(1500),payload:{...inherited.payload,info:{total_token_usage:{input_tokens:200,cached_input_tokens:0,output_tokens:20},last_token_usage:usage}}},state)!;assert.equal(own.parentNativeId,rootId);assert.equal(own.input,100);
 });
-test('oversized transcript content advances in bounded chunks while later usage stays readable and private',t=>{const root=temporary(t),a=account(root),native=randomUUID(),folder=join(a.directory,'projects','p');mkdirSync(folder,{recursive:true});writeFileSync(join(folder,`${native}.jsonl`),JSON.stringify({type:'user',content:'private-large-tool-body'.repeat(150000)})+'\n'+JSON.stringify(claudeRow(native))+'\n');const source:UsageSource={id:a.id,name:a.name,provider:'claude',root:directoryIdentity(a.directory)};for(let i=0;i<3;i++)assert.ok(collectUsage(root,[source]).bytes<=8*1024*1024);const ledger=new UsageLedger(root);assert.equal(ledger.events(query).length,1);assert.equal(readFileSync(ledger.file).includes(Buffer.from('private-large-tool-body')),false);assert.equal(ledger.metadata('partial'),'true');ledger.close();});
+// Claude Code 2.1.354 copies message IDs, UUIDs and timestamps into a fork and changes only the session ID.
+const claudeResponse=(native:string,id:string,at:number,extra={})=>[0,120,240].map(delay=>({type:'assistant',sessionId:native,cwd:'/owned/project',timestamp:iso(at+delay),...extra,message:{id,model:'claude-opus-4-6',usage:{input_tokens:100,output_tokens:10,cache_read_input_tokens:0,cache_creation_input_tokens:0}}}));
+for(const first of ['source','fork'])test(`a forked Claude conversation charges each response once when the ${first} is read first`,t=>{
+  const root=temporary(t),a=account(root),folder=join(a.directory,'projects','p'),original=randomUUID(),fork=randomUUID(),work=randomUUID();mkdirSync(folder,{recursive:true});
+  const ledger=new UsageLedger(root);ledger.start({id:work,provider:'claude',nativeId:original,cwd:'/owned/project',startedAt:500},a,0);ledger.close();
+  // The last copied response crosses the 1,024-row commit boundary.
+  const history=(native:string,extra={})=>Array.from({length:342},(_,i)=>claudeResponse(native,`msg_${i}`,1000+i*1000,extra)).flat();
+  const files={source:[original,history(original)],fork:[fork,[...history(fork,{forkedFrom:{sessionId:original}}),...claudeResponse(fork,'msg_own',900_000)]]} as const;
+  const source:UsageSource={id:a.id,name:a.name,provider:'claude',root:directoryIdentity(a.directory)};
+  for(const name of first==='source'?['source','fork'] as const:['fork','source'] as const){
+    const [id,rows]=files[name];writeFileSync(join(folder,`${id}.jsonl`),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');collectUsage(root,[source]);
+  }
+  const fresh=new UsageLedger(root),events=fresh.events(query);fresh.close();
+  assert.equal(events.length,343);
+  assert.equal(events.reduce((sum,e)=>sum+e.input,0),34_300);
+  // The copies stay with the conversation and account that paid for them.
+  assert.equal(events.filter(e=>e.nativeId===original&&e.workId===work&&e.accountId===a.id).length,342);
+});
+test('Claude limit and interruption notices are not counted as requests',t=>{
+  const root=temporary(t),a=account(root),folder=join(a.directory,'projects','p'),native=randomUUID(),usage={input_tokens:0,output_tokens:0,cache_creation_input_tokens:0,cache_read_input_tokens:0,cache_creation:{ephemeral_1h_input_tokens:0,ephemeral_5m_input_tokens:0}};mkdirSync(folder,{recursive:true});
+  const notice={type:'assistant',sessionId:native,cwd:'/owned/project',timestamp:iso(2000),error:'rate_limit',isApiErrorMessage:true,message:{id:randomUUID(),model:'<synthetic>',role:'assistant',stop_reason:'stop_sequence',usage}};
+  writeFileSync(join(folder,`${native}.jsonl`),[...claudeResponse(native,'msg_1',1000),notice].map(row=>JSON.stringify(row)).join('\n')+'\n');
+  collectUsage(root,[{id:a.id,name:a.name,provider:'claude',root:directoryIdentity(a.directory)}]);
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{}),report=service.report(query);
+  assert.equal(report.total.events,1);assert.equal(report.total.unknownCostEvents,0);assert.equal(report.partial,false);
+});
+// Row shapes and order follow rollouts written by Codex 0.169.0, 0.177.3 and 0.179.0.
+const v7=(at:number)=>{const hex=(1_797_900_000_000+at).toString(16).padStart(12,'0');return `${hex.slice(0,8)}-${hex.slice(8)}-7${randomUUID().slice(15)}`;};
+const codexUsage=(input:number)=>({input_tokens:input,cached_input_tokens:0,output_tokens:input/10,reasoning_output_tokens:0,total_tokens:input+input/10});
+const codexMeta=(id:string,at:number,extra={})=>({type:'session_meta',timestamp:iso(at),payload:{id,timestamp:iso(at),cwd:'/owned/project',...extra}});
+const codexCount=(at:number,total:number,last:number)=>({type:'event_msg',timestamp:iso(at),payload:{type:'token_count',info:{total_token_usage:codexUsage(total),last_token_usage:codexUsage(last)}}});
+const codexTurn=(at:number,turn=v7(at))=>[{type:'event_msg',timestamp:iso(at),payload:{type:'task_started',turn_id:turn}},{type:'turn_context',timestamp:iso(at),payload:{turn_id:turn,model:'gpt-6.1-sol'}}];
+const codexRequest=(thread:string,at:number,total:number,last:number,turn=v7(at))=>[...codexTurn(at,turn),{type:'token_usage_record',timestamp:iso(at),payload:{thread_id:thread,turn_id:turn,usage:codexUsage(last)}},codexCount(at,total,last)];
+function codexTotals(t:Parameters<typeof temporary>[0],files:Record<string,unknown[]>) {
+  const root=temporary(t),a=account(root,{provider:'codex'}),folder=join(a.directory,'sessions');mkdirSync(folder);
+  for(const [id,rows] of Object.entries(files))writeFileSync(join(folder,`rollout-${id}.jsonl`),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+  const collect=()=>{collectUsage(root,[{id:a.id,name:a.name,provider:a.provider,root:directoryIdentity(a.directory)}]);const ledger=new UsageLedger(root),events=ledger.events(query),partial=ledger.metadata('partial');ledger.close();return {partial,input:Object.fromEntries(Object.keys(files).map(id=>[id,events.filter(e=>e.nativeId===id).map(e=>e.input)]))};};
+  return {collect,folder};
+}
+test('a Codex fork that continues its source counters is charged for each of its own requests',t=>{
+  const parent=v7(1000),child=v7(5000),failed=v7(6000),fork=(id:string,at:number)=>codexMeta(id,at,{forked_from_id:parent,forked_from_ordinal_exclusive:27,history_base:{thread_id:parent,end_ordinal_exclusive:27,end_byte_offset:900}});
+  const {collect}=codexTotals(t,{
+    [parent]:[codexMeta(parent,1000),...codexRequest(parent,1100,1000,1000),...codexRequest(parent,2000,3000,2000),...codexRequest(parent,8000,6000,3000)],
+    [child]:[fork(child,5000),...codexRequest(child,5100,3500,500),...codexRequest(child,7000,4200,700)],
+    // The first request failed, so Codex only repeated the source's counters.
+    [failed]:[fork(failed,6000),...codexTurn(6100),codexCount(6200,3000,2000),...codexRequest(failed,6300,3040,40)],
+  });
+  assert.deepEqual(collect(),{partial:'false',input:{[parent]:[1000,2000,3000],[child]:[500,700],[failed]:[40]}});
+});
+test('Codex forks and subagents do not charge again for the source rows they copied',t=>{
+  const parent=v7(1000),turns=[v7(1100),v7(2000)],child=v7(5000),agent=v7(5500),header=codexMeta(parent,1000);
+  const {collect}=codexTotals(t,{
+    [parent]:[header,...codexRequest(parent,1100,1000,1000,turns[0]),...codexRequest(parent,2000,3000,2000,turns[1])],
+    // Codex writes the copies with new timestamps, later than the fork itself.
+    [child]:[codexMeta(child,5000,{forked_from_id:parent}),{...header,timestamp:iso(5030)},...codexRequest(parent,5040,1000,1000,turns[0]),...codexRequest(parent,5050,3000,2000,turns[1]),...codexRequest(child,5100,3500,500)],
+    [agent]:[codexMeta(agent,5500,{forked_from_id:parent,parent_thread_id:parent}),{...header,timestamp:iso(5510)},...codexTurn(5520,turns[0]),codexCount(5530,1000,1000),...codexRequest(agent,5600,3000,2000)],
+  });
+  assert.deepEqual(collect(),{partial:'false',input:{[parent]:[1000,2000],[child]:[500],[agent]:[2000]}});
+});
+test('Codex requests after a context overflow are charged once even when the file is read again',t=>{
+  const native=v7(1000),rows=[codexMeta(native,1000),...codexRequest(native,1100,1000,1000),...codexRequest(native,2000,3000,2000),...codexTurn(3000),codexCount(3100,3000,2000),codexCount(3200,0,0),codexCount(3300,0,0),...codexRequest(native,4000,400,400),...codexRequest(native,5000,900,500)];
+  const {collect,folder}=codexTotals(t,{[native]:rows}),expected={partial:'false',input:{[native]:[1000,2000,400,500]}};
+  assert.deepEqual(collect(),expected);
+  const path=join(folder,`rollout-${native}.jsonl`);renameSync(path,path+'.retained');writeFileSync(path,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+  assert.deepEqual(collect().input,expected.input);
+});
+test('oversized transcript content advances in bounded chunks while later usage stays readable and private',t=>{const root=temporary(t),a=account(root),native=randomUUID(),folder=join(a.directory,'projects','p');mkdirSync(folder,{recursive:true});writeFileSync(join(folder,`${native}.jsonl`),JSON.stringify({type:'user',content:'private-large-tool-body'.repeat(150000)})+'\n'+JSON.stringify(claudeRow(native))+'\n');const source:UsageSource={id:a.id,name:a.name,provider:'claude',root:directoryIdentity(a.directory)};for(let i=0;i<3;i++)assert.ok(collectUsage(root,[source]).bytes<=8*1024*1024);const ledger=new UsageLedger(root);assert.equal(ledger.events(query).length,1);assert.equal(readFileSync(ledger.file).includes(Buffer.from('private-large-tool-body')),false);assert.equal(ledger.metadata('partial'),'false');ledger.close();});
+test('a row over 1 MiB reports missing usage only when it could hold usage or a model',t=>{
+  // Field order follows rows written by Claude Code 2.1.354 and Codex 0.179.0.
+  const image='A'.repeat(1_200_000),claude=(native:string,type:string)=>({parentUuid:null,isSidechain:false,promptId:randomUUID(),type,message:{role:type,content:[{type:'image',source:{type:'base64',data:image}},{type:'text',text:'"type":"assistant"'}]},sessionId:native});
+  const codex=(type:string,payload:object)=>({timestamp:iso(1500),ordinal:11,type,payload:{...payload,image}});
+  const run=(provider:'claude'|'codex',large:(native:string)=>object)=>{
+    const root=temporary(t),a=account(root,{provider}),native=randomUUID(),folder=join(a.directory,provider==='claude'?'projects/p':'sessions');mkdirSync(folder,{recursive:true});
+    const rows=provider==='claude'?[...claudeResponse(native,'msg_1',1000),large(native),...claudeResponse(native,'msg_2',2000)]
+      :[codexMeta(native,500),...codexTurn(600),codexCount(1000,1000,1000),large(native),codexCount(2000,3000,2000)];
+    writeFileSync(join(folder,`${native}.jsonl`),rows.map(row=>JSON.stringify(row)).join('\n')+'\n');
+    for(let i=0;i<3;i++)collectUsage(root,[{id:a.id,name:a.name,provider,root:directoryIdentity(a.directory)}]);
+    const ledger=new UsageLedger(root),result=[ledger.metadata('collection-loss'),...ledger.events(query).map(value=>value.model)];ledger.close();return result;
+  };
+  const opus='claude-opus-4-6',sol='gpt-6.1-sol';
+  assert.deepEqual(run('claude',native=>claude(native,'user')),['false',opus,opus]);
+  assert.deepEqual(run('claude',native=>claude(native,'assistant')),['true',opus,opus]);
+  assert.deepEqual(run('codex',()=>codex('response_item',{type:'message'})),['false',sol,sol]);
+  assert.deepEqual(run('codex',()=>codex('event_msg',{type:'item_completed'})),['false',sol,sol]);
+  assert.deepEqual(run('codex',()=>codex('event_msg',{type:'model_reroute'})),['true',sol,null]);
+  assert.deepEqual(run('codex',()=>codex('turn_context',{turn_id:'x'})),['true',sol,null]);
+});
 test('cached-write breakdown can become known without retaining an extra unknown cost or double tokens',t=>{const ledger=new UsageLedger(temporary(t)),value=event({cacheWriteUnknown:700,cacheWrite5m:0,cacheWrite1h:0});ledger.event(value);ledger.event({...value,cacheWriteUnknown:0,cacheWrite5m:300,cacheWrite1h:400});assert.equal(ledger.events(query)[0].cacheWriteUnknown,0);assert.equal(ledger.events(query)[0].cacheWrite1h,400);ledger.close();});
 test('remote imports preserve local request rows and reject the local origin at the ledger owner',t=>{
   const root=temporary(t),ledger=new UsageLedger(root),local=event({origin:ledger.origin}),confirmed=event({...local,id:usageKey('confirmed-local'),attribution:'confirmed',accountId:randomUUID(),executionId:randomUUID()}),origin=randomUUID(),peer=randomUUID();
   try{
-    ledger.event(local);ledger.event(confirmed);const before=ledger.db.prepare('SELECT data,remote FROM events ORDER BY id').all(),revision=ledger.metadata('ledger-revision');
+    ledger.event(local);ledger.event(confirmed);const before=eventRows(ledger.db),revision=ledger.metadata('ledger-revision');
     assert.throws(()=>ledger.event({...local,input:999999},true),/원격/);
     assert.throws(()=>ledger.importRemote([],ledger.origin,0,2,peer),/원격/);
     assert.throws(()=>ledger.importRemote([{...local,input:999999}],ledger.origin,0,2,peer),/원격/);
-    assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events ORDER BY id').all(),before);assert.equal(ledger.metadata('ledger-revision'),revision);
+    assert.deepEqual(eventRows(ledger.db),before);assert.equal(ledger.metadata('ledger-revision'),revision);
     const remote={...local,id:usageKey('remote-only'),origin},collisions:UsageEvent[]=[local,confirmed].map(value=>({...value,origin,input:999999,accountId:randomUUID(),executionId:randomUUID(),attribution:'confirmed'}));
     assert.equal(ledger.importRemote([...collisions,remote],origin,0,2,peer),true);
-    assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events WHERE remote=0 ORDER BY id').all(),before);assert.equal(ledger.events(query).length,2);assert.equal(ledger.events({...query,allDevices:true}).length,3);
+    assert.deepEqual(eventRows(ledger.db).filter(row=>!row.remote),before);assert.equal(ledger.events(query).length,2);assert.equal(ledger.events({...query,allDevices:true}).length,3);
     ledger.importRemote([remote],origin,0,2,peer);assert.equal(ledger.events({...query,allDevices:true}).length,3);
     const fresh=new UsageLedger(root);try{assert.deepEqual(fresh.events(query),ledger.events(query));assert.equal(fresh.events({...query,allDevices:true}).length,3);}finally{fresh.close();}
   }finally{ledger.close();}
@@ -162,7 +315,7 @@ test('local transcript collection replaces a peer request preclaim without inher
     try{
       const local=ledger.events({...query,from:1000,to:2000,provider:'claude'});assert.equal(local.length,1,`${attribution} peer preclaim must not hide the locally recorded request`);
       assert.equal(local[0].origin,origin);assert.equal(local[0].id,id);assert.equal(local[0].input,1000);assert.equal(local[0].output,100);assert.equal(local[0].cacheRead,200);assert.equal(local[0].cacheWrite5m,300);assert.equal(local[0].cacheWrite1h,400);assert.equal(local[0].attribution,localAttribution);
-      assert.equal(ledger.events({...query,allDevices:true}).length,1);assert.equal(ledger.db.prepare('SELECT remote FROM events WHERE id=? AND remote=0').get(id)!.remote,0);
+      assert.equal(ledger.events({...query,allDevices:true}).length,1);assert.ok(eventRows(ledger.db).some(row=>row.id===id&&!row.remote));
     }finally{ledger.close();}
   }
 });
@@ -179,7 +332,10 @@ test('a remote page publishes one revision for changed rows and preserves identi
     const page = [...rows, revised];
     const writes = () => ledger.db.prepare('SELECT COUNT(*) AS n FROM event_writes').get()!.n;
     const revision = () => Number(ledger.metadata('ledger-revision'));
-    const read = (value: UsageEvent) => JSON.parse(String(ledger.db.prepare('SELECT data FROM events WHERE id=? AND origin=?').get(value.id,value.origin)!.data));
+    const read = (value: UsageEvent) => {
+      const { remote, ...stored } = eventRows(ledger.db).find(row => row.id === value.id && row.origin === value.origin)!;
+      return stored;
+    };
     const before = revision();
     ledger.db.exec(`CREATE TEMP TRIGGER reject_late BEFORE INSERT ON events WHEN (SELECT COUNT(*) FROM event_writes)=150
       BEGIN SELECT RAISE(ABORT, 'late row rejected'); END;`);
@@ -214,9 +370,9 @@ test('a remote page publishes one revision for changed rows and preserves identi
 test('remote origin ownership survives reset and an invalid page cannot partially commit',t=>{
   const root=temporary(t),origin=randomUUID(),reset=randomUUID(),peer=randomUUID(),other=randomUUID(),value=event({origin,attribution:'confirmed',accountId:randomUUID(),executionId:randomUUID()});let ledger=new UsageLedger(root);
   try{
-    ledger.importRemote([value],origin,3,2,peer);const before=ledger.db.prepare('SELECT data,remote FROM events').all(),revision=ledger.metadata('ledger-revision');
-    assert.throws(()=>ledger.importRemote([{...value,input:999999}],origin,4,2,other),/다른 기기/);assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events').all(),before);assert.equal(ledger.metadata('ledger-revision'),revision);
-    assert.throws(()=>ledger.importRemote([{...value,id:usageKey('valid-first'),origin:reset},{...value,id:usageKey('invalid-last')}],reset,0,2,peer),/원본/);assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events').all(),before);assert.equal(ledger.metadata(`peer-revision:${reset}`),null);assert.equal(ledger.metadata('ledger-revision'),revision);
+    ledger.importRemote([value],origin,3,2,peer);const before=eventRows(ledger.db),revision=ledger.metadata('ledger-revision');
+    assert.throws(()=>ledger.importRemote([{...value,input:999999}],origin,4,2,other),/다른 기기/);assert.deepEqual(eventRows(ledger.db),before);assert.equal(ledger.metadata('ledger-revision'),revision);
+    assert.throws(()=>ledger.importRemote([{...value,id:usageKey('valid-first'),origin:reset},{...value,id:usageKey('invalid-last')}],reset,0,2,peer),/원본/);assert.deepEqual(eventRows(ledger.db),before);assert.equal(ledger.metadata(`peer-revision:${reset}`),null);assert.equal(ledger.metadata('ledger-revision'),revision);
     ledger.importRemote([{...value,id:usageKey('reset-event'),origin:reset}],reset,0,2,peer);ledger.close();ledger=new UsageLedger(root);
     assert.throws(()=>ledger.importRemote([{...value,input:999999}],origin,4,2,other),/다른 기기/);assert.equal(ledger.importRemote([{...value,accountId:null,executionId:null,attribution:'unknown'}],origin,4,2,peer),true);assert.equal(ledger.events({...query,allDevices:true}).find(row=>row.id===value.id)!.attribution,'unknown');assert.equal(ledger.importRemote([value],origin,3,2,peer),false);assert.equal(ledger.importRemote([value],origin,4,1,peer),false);assert.equal(ledger.events({...query,allDevices:true}).length,2);
   }finally{ledger.close();}
@@ -224,11 +380,11 @@ test('remote origin ownership survives reset and an invalid page cannot partiall
 test('legacy cached origins require an attributable peer and preserve ambiguous or orphaned history',t=>{
   const ledger=new UsageLedger(temporary(t)),origin=randomUUID(),peer=randomUUID(),other=randomUUID(),value=event({origin});
   try{
-    ledger.event(value,true);ledger.setMetadata(`peer-revision:${origin}`,'2');ledger.setMetadata(`peer-version:${origin}`,'2');const before=ledger.db.prepare('SELECT data,remote FROM events').all();
-    assert.throws(()=>ledger.importRemote([{...value,input:999999}],origin,3,2,peer),/소유 기기/);assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events').all(),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),null);assert.equal(ledger.metadata(`peer-revision:${origin}`),'2');
-    assert.throws(()=>ledger.importRemote([{...value,input:999999}],origin,3,2,peer,[{id:peer,origin},{id:other,origin}]),/다른 기기/);assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events').all(),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),null);
-    const unrelated=event({id:usageKey('unrelated-peer'),origin:randomUUID()});assert.equal(ledger.importRemote([unrelated],unrelated.origin,0,2,randomUUID(),[{id:peer,origin},{id:other,origin},{id:other,origin:ledger.origin}]),true);assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events WHERE id=?').all(value.id),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),null);assert.equal(ledger.metadata(`peer-owner:${ledger.origin}`),null);
-    assert.equal(ledger.importRemote([value],origin,3,2,peer,[{id:peer,origin}]),true);assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events WHERE id=?').all(value.id),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),peer);
+    ledger.event(value,true);ledger.setMetadata(`peer-revision:${origin}`,'2');ledger.setMetadata(`peer-version:${origin}`,'2');const before=eventRows(ledger.db);
+    assert.throws(()=>ledger.importRemote([{...value,input:999999}],origin,3,2,peer),/소유 기기/);assert.deepEqual(eventRows(ledger.db),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),null);assert.equal(ledger.metadata(`peer-revision:${origin}`),'2');
+    assert.throws(()=>ledger.importRemote([{...value,input:999999}],origin,3,2,peer,[{id:peer,origin},{id:other,origin}]),/다른 기기/);assert.deepEqual(eventRows(ledger.db),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),null);
+    const unrelated=event({id:usageKey('unrelated-peer'),origin:randomUUID()});assert.equal(ledger.importRemote([unrelated],unrelated.origin,0,2,randomUUID(),[{id:peer,origin},{id:other,origin},{id:other,origin:ledger.origin}]),true);assert.deepEqual(eventRows(ledger.db).filter(row=>row.id===value.id),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),null);assert.equal(ledger.metadata(`peer-owner:${ledger.origin}`),null);
+    assert.equal(ledger.importRemote([value],origin,3,2,peer,[{id:peer,origin}]),true);assert.deepEqual(eventRows(ledger.db).filter(row=>row.id===value.id),before);assert.equal(ledger.metadata(`peer-owner:${origin}`),peer);
   }finally{ledger.close();}
 });
 test('analysis filters, incomplete prices, quota history and CSV preserve removed accounts and reject extra IPC fields',t=>{
@@ -256,8 +412,8 @@ test('reconciliation visits unknown events once and revisits a window only after
   ledger.reconcile();assert.equal(Number(ledger.metadata('reconcile-from')),1501);
   const execution=ledger.start({id:randomUUID(),provider:'claude',nativeId:native,cwd:root,startedAt:1200},a,1,true);
   assert.equal(Number(ledger.metadata('reconcile-from')),1200);
-  ledger.reconcile();const row=ledger.db.prepare('SELECT account,data FROM events').get() as {account:string;data:string};
-  assert.equal(row.account,a.id);assert.equal(JSON.parse(row.data).executionId,execution.id);assert.equal(Number(ledger.metadata('reconcile-from')),1501);
+  ledger.reconcile();const [row]=eventRows(ledger.db);
+  assert.equal(row.accountId,a.id);assert.equal(row.executionId,execution.id);assert.equal(Number(ledger.metadata('reconcile-from')),1501);
 });
 test('restart closes legacy terminal launches and keeps process-identified launches for liveness checks',t=>{
   const root=temporary(t),a=account(root),ledger=new UsageLedger(root);t.after(()=>ledger.close());

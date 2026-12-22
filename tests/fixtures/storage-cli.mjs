@@ -36,7 +36,9 @@ else if (args[0] === 'app-server' && args[1] === 'generate-json-schema') {
       const path = join(root, name);
       assert.equal(realpathSync(path), path);
       const { payload } = JSON.parse(readFileSync(path, 'utf8').split('\n')[0]);
-      const { id, cwd, parent_thread_id: parentThreadId } = payload;
+      const { id, parent_thread_id: parentThreadId } = payload;
+      // Codex lists the folder of the latest turn. The file keeps the first one.
+      const cwd = mode().startsWith('moved:') ? mode().slice(6) : payload.cwd;
       assert.equal(payload.originator, 'swapdesk-offline-test');
       return {
         id, sessionId: id, cwd, path, cliVersion: 'fixture', source: 'cli', projectId: null, modelProvider: 'openai',

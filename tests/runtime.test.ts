@@ -20,6 +20,8 @@ test('recovery journal paths remain readable while actual credential-shaped valu
   const path = '/owned/.swapdesk-conversation-jobs/record.json', token = 'sk-' + 'x'.repeat(32);
   const message = safeError(new Error(`${path} ${token} Bearer owned-secret`));
   assert.ok(message.includes(path)); assert.ok(!message.includes(token)); assert.ok(!message.includes('owned-secret'));
+  const saved = JSON.stringify({ claudeAiOauth: { accessToken: 'owned-access', refreshToken: 'owned-refresh', expiresAt: 1 } });
+  for (const text of [saved, JSON.stringify(saved)]) assert.doesNotMatch(safeError(new Error(`unreadable ${text}`)), /owned-(?:access|refresh)/);
 });
 
 test('CLI handoff preserves PID, arguments and account environment and reports exec failures without aborting or running a shell', async t => {
@@ -161,6 +163,32 @@ test('owned scope keeps a live child registered after a process operation error'
   await scope.shutdown(); assert.equal(scope.size, 0); assert.ok(child.signalCode !== null);
 });
 
+for (const store of ['file', 'keyring'] as const) test(`a launch refuses a Codex login replaced during preparation when credentials are kept in a ${store}`, async t => {
+  const home = temporary(t), a = account(home, { provider: 'codex', email: 'owner@example.test', identity: 'owner-id' }), state = new Store(join(home, '.swapdesk'));
+  // The keyring variant keeps the login outside the profile, where SwapDesk cannot observe it.
+  const login = store === 'file' ? join(a.directory, 'auth.json') : join(home, 'system-keyring.json');
+  const signIn = (identity: string) => writeFileSync(login, JSON.stringify({ identity }), { mode: 0o600 });
+  if (store === 'keyring') writeFileSync(join(a.directory, 'config.toml'), 'cli_auth_credentials_store = "keyring"\n', { mode: 0o600 });
+  const binary = join(home, 'owned-codex'), other = join(home, 'replace-login');
+  writeFileSync(binary, identityCliFixture([a], `console.log('STARTED AS ' + JSON.parse(require('node:fs').readFileSync(${JSON.stringify(login)}, 'utf8')).identity);`)
+    .replace('accountId: fixtureIdentity.identity', 'accountId: observeLogin()')
+    .replace('const fixtureArgs =', `function observeLogin() {
+  const fs = require('node:fs'), { identity } = JSON.parse(fs.readFileSync(${JSON.stringify(login)}, 'utf8'));
+  if (fs.existsSync(${JSON.stringify(other)})) fs.writeFileSync(${JSON.stringify(login)}, JSON.stringify({ identity: 'other-id' }));
+  return identity;
+}
+const fixtureArgs =`), { mode: 0o700 });
+  state.commit({ accounts: [a], active: { codex: a.id }, settings: { ...state.state.settings, language: 'ko', codexPath: binary, sharedSkills: false } });
+  const integration = new TerminalIntegration(home, state.directory, process.execPath, resolve('dist-electron/launcher.cjs'));
+  await integration.install('zsh', { codex: binary });
+  const launch = () => spawnSync(join(integration.bin, 'codex'), ['exec', 'hello'], { cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, encoding: 'utf8', timeout: 30_000 });
+  signIn('owner-id');
+  const first = launch(); assert.equal(first.status, 0, first.stderr); assert.match(first.stdout, /STARTED AS owner-id/);
+  writeFileSync(other, '');
+  const replaced = launch();
+  assert.doesNotMatch(replaced.stdout, /STARTED/); assert.notEqual(replaced.status, 0); assert.match(replaced.stderr, /이메일\(owner@example\.test\)은 같지만 계정 ID나 작업 공간이 등록한 계정과 다릅니다/);
+});
+
 test('standalone launcher refuses a replaced registered profile before exec', async t => {
   const home = temporary(t), a = account(home, { provider: 'codex' }), store = new Store(join(home, '.swapdesk')); store.state.settings.language = 'ko';
   const marker = join(home, 'spawned'), binary = join(home, 'codex-fixture');
@@ -184,24 +212,36 @@ function finderEnvironment(t: TestContext) {
   process.env.PATH = '/usr/bin:/bin';
 }
 
-test('CLI lookup sorts only Homebrew Node formulas and observes version changes on each lookup', t => {
+test('CLI lookup sorts only Homebrew Node formulas', t => {
   finderEnvironment(t);
   const home = temporary(t), arm = '/opt/homebrew/opt', intel = '/usr/local/opt';
-  const formulas = ['node@8', 'unrelated', 'node', 'node@20', 'node@22.3', 'node@x', 'nodejs'];
   const names = t.mock.method(fs, 'readdirSync', (path: unknown) =>
-    path === arm ? [...formulas] : path === intel ? ['node@9', 'node@24'] : []);
-  const paths = t.mock.method(fs, 'realpathSync', (path: unknown) => String(path));
+    path === arm ? ['node@8', 'unrelated', 'node', 'node@20', 'node@22.3', 'node@x', 'nodejs'] : path === intel ? ['node@9', 'node@24'] : []);
   const order = t.mock.method(String.prototype, 'localeCompare');
   syncBuiltinESMExports();
   try {
-    const bins = () => cliEnv(join(home, 'fixture'), home).PATH!.split(':')
-      .filter(path => path.startsWith(arm + '/') || path.startsWith(intel + '/'));
-    assert.deepEqual(bins(), [arm + '/node@20/bin', arm + '/node@8/bin', arm + '/node/bin',
-      intel + '/node@24/bin', intel + '/node@9/bin']);
-    formulas.splice(0, 4, 'node@25');
-    assert.deepEqual(bins(), [arm + '/node@25/bin', intel + '/node@24/bin', intel + '/node@9/bin']);
+    assert.deepEqual(cliEnv(join(home, 'fixture'), home).PATH!.split(':').filter(path => path.startsWith(arm + '/') || path.startsWith(intel + '/')),
+      [arm + '/node@20/bin', arm + '/node@8/bin', arm + '/node/bin', intel + '/node@24/bin', intel + '/node@9/bin']);
     assert.ok(order.mock.calls.every(call => call.this !== 'unrelated' && call.arguments[0] !== 'unrelated'));
-  } finally { order.mock.restore(); paths.mock.restore(); names.mock.restore(); syncBuiltinESMExports(); }
+  } finally { order.mock.restore(); names.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('CLI lookup reuses unchanged Node installations and observes an added or removed version immediately', t => {
+  finderEnvironment(t);
+  const home = temporary(t), root = join(home, '.nvm/versions/node'), bin = (version: string) => join(root, version, 'bin');
+  for (const version of ['v8.17.0', 'v20.1.0']) mkdirSync(bin(version), { recursive: true });
+  const read = fs.readdirSync; let listings = 0;
+  const names = t.mock.method(fs, 'readdirSync', (...args: any[]) => { if (args[0] === root) listings++; return (read as any)(...args); });
+  syncBuiltinESMExports();
+  try {
+    const bins = () => cliEnv(join(home, 'fixture'), home).PATH!.split(':').filter(path => path.startsWith(root + '/'));
+    assert.deepEqual(bins(), [bin('v20.1.0'), bin('v8.17.0')]);
+    assert.deepEqual(bins(), [bin('v20.1.0'), bin('v8.17.0')]); assert.equal(listings, 1);
+    mkdirSync(bin('v24.0.0'), { recursive: true });
+    assert.deepEqual(bins(), [bin('v24.0.0'), bin('v20.1.0'), bin('v8.17.0')]);
+    rmSync(join(root, 'v20.1.0'), { recursive: true });
+    assert.deepEqual(bins(), [bin('v24.0.0'), bin('v8.17.0')]); assert.equal(listings, 3);
+  } finally { names.mock.restore(); syncBuiltinESMExports(); }
 });
 
 test('CLI discovery keeps candidate order, avoids duplicate launchers and never falls back from a skipped explicit path', t => {
@@ -291,6 +331,9 @@ test('login skips an incomplete npm Codex install and preserves an explicit exec
   assert.deepEqual(JSON.parse(sessions.buffers.get(session.id)!.trim()), { args: ['login'], profile: a.directory });
   store.state.settings.codexPath = broken;
   assert.equal(findCli('codex', home, store.state.settings), '');
+  assert.throws(() => providers!.binary(a), error => (error as Error).message.startsWith('Codex CLI 실행을 확인하지 못했습니다 (exit 1)') && (error as Error).message.includes(broken));
+  const installed = readFileSync(entry, 'utf8'); writeFileSync(entry, '#!/usr/bin/env node\nsetTimeout(() => {}, 30_000);\n');
+  assert.throws(() => providers!.binary(a), /실행을 확인하지 못했습니다 \(ETIMEDOUT\)/); writeFileSync(entry, installed);
   store.state.settings.codexPath = healthy;
   assert.equal(providers.binary(a), healthy);
   assert.match(readFileSync(entry, 'utf8'), /vendor\/aarch64-apple-darwin\/codex\/codex/);

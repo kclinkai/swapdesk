@@ -1,12 +1,15 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { Account, Command, Snapshot } from '../shared/types';
 import { accountLabels } from '../shared/account-label';
-import { workStartReason } from '../shared/work-availability';
+import { displayEmail } from '../shared/email-display';
+import { workStartBlock, workStartReason } from '../shared/work-availability';
 import { Button } from './Button';
 import { accountPageSize } from './AccountPages';
+import { chooseCli } from './choose-cli';
+import { defaultLoginCommand } from './default-login';
 import { LaunchAccounts, LaunchQuota, LaunchTarget, launchAlternatives, remainingLimits, useAccountChoiceFocus } from './LaunchAccounts';
-import type { UsageDisplayContext } from '../shared/usage-status';
 import { displayPath, projectChoices } from './display-path';
+import { folderAccount } from './folder-account';
 import { displayMessage, t } from './i18n';
 import { Icon, ProviderMark } from './icons';
 import { Modal } from './Modal';
@@ -15,36 +18,60 @@ import { estimateTerminalSize, loadTerminal } from './TerminalLoader';
 type Props = {
   accounts: Account[];
   initial: string;
+  /** The app proposed `initial`. The user did not open this window from an account. */
+  suggested?: boolean;
   initialFolder?: string;
   home: string;
   close: () => void;
   busyAccount: (id: string) => boolean;
   act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>;
   recentProjects: NonNullable<Snapshot['recentProjects']>;
+  folderAccounts: NonNullable<Snapshot['folderAccounts']>;
   cli: Snapshot['cli'];
-  context: UsageDisplayContext;
-  settings: () => void;
+  now: number;
+  settings: Snapshot['settings'];
+  terminalIntegration: Snapshot['terminalIntegration'];
 };
 
 const preloadTerminal = () => { void loadTerminal(); };
 
-function resolveLaunchCwd(raw: string, home: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return '';
-  if (trimmed === '~') return home;
-  if (trimmed.startsWith('~/')) return home.replace(/\/+$/, '') + trimmed.slice(1);
-  return trimmed;
+function typedFolder(raw: string, home: string) {
+  const path = raw.trimStart();
+  if (path.trimEnd() === '~') return { cwd: home };
+  const cwd = path.startsWith('~/') ? home.replace(/\/+$/, '') + path.slice(1) : path;
+  return cwd === cwd.trimEnd() ? { cwd } : { cwd, typedCwd: true as const };
 }
 
 type Comparison = 'compare' | 'alternatives';
 type Step = Comparison | { focus: Comparison; changed: boolean; pickedFolder?: boolean };
 
-export function LaunchSession({ accounts, initial, initialFolder, home, close, busyAccount, act, recentProjects, cli, settings, context }: Props) {
-  const [id, setId] = useState(initial);
+export function LaunchSession({ accounts, initial, suggested, initialFolder, home, close, busyAccount, act, recentProjects, folderAccounts, cli, settings, terminalIntegration, now }: Props) {
+  const [chosen, setChosen] = useState(suggested ? undefined : initial);
   const [step, setStep] = useState<Step>();
-  const [cwd, setCwd] = useState(initialFolder ?? recentProjects[0]?.cwd ?? home);
+  const [cwd, setCwd] = useState(initialFolder ?? recentProjects[0]?.cwd ?? '');
   const [name, setName] = useState('');
   const [picking, setPicking] = useState(false), [starting, setStarting] = useState(false);
+  // A picked folder is used exactly as it is. Its name can end in a space.
+  const [typed, setTyped] = useState(false);
+  const chooseCwd = (path: string) => { setTyped(false); setCwd(path); };
+  const project = useMemo(() => typed ? typedFolder(cwd, home) : { cwd }, [typed, cwd, home]);
+  // A link or another spelling can lead to a folder with its own account.
+  const lookup = useRef<Promise<string | null>>(undefined);
+  const [folder, setFolder] = useState<{ project: typeof project; path: string | null }>();
+  useEffect(() => {
+    if (!project.cwd) return;
+    let current = true;
+    // The typed path is still compared as written.
+    lookup.current = window.relay.invoke({ type: 'folder.resolve', ...project }).catch(() => null);
+    void lookup.current.then(path => { if (current) setFolder({ project, path }); });
+    return () => { current = false; };
+  }, [project]);
+  const resolved = folder?.project === project;
+  const assignedTo = (path?: string | null) => folderAccount(folderAccounts, path ?? project.cwd);
+  const assigned = assignedTo(resolved ? folder.path : undefined);
+  const id = chosen ?? assigned?.accountId ?? initial;
+  const folderDefault = useRef<HTMLDivElement>(null);
+  const rememberDefault = useAccountChoiceFocus(() => folderDefault.current?.querySelector('button') ?? null);
   const submitting = useRef(false), alive = useRef(true);
   const lastControl = useRef<HTMLElement | null>(null);
   const startStatus = useRef<HTMLParagraphElement>(null);
@@ -57,10 +84,12 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
   const selected = accounts.find(account => account.id === id);
   const selectedCli = selected && cli[selected.provider];
   const startReason = workStartReason(selected, cli);
-  const { now, claudeUsageEnabled } = context;
+  const loginBlocked = !!selected && workStartBlock(selected, cli)?.kind === 'login';
+  const loginCommand = loginBlocked && !selected.owned ? defaultLoginCommand(selected.provider, { terminalIntegration }) : undefined;
+  const run = (command: Command, success?: string) => void act(command, success).catch(() => { /* act shows the failure. */ });
   const alternatives = useMemo(() => selected && accounts.length > 1
-    ? launchAlternatives(selected, accounts, { now, claudeUsageEnabled }, cli, busyAccount) : undefined,
-    [selected, accounts, now, claudeUsageEnabled, cli, busyAccount]);
+    ? launchAlternatives(selected, accounts, now, cli, busyAccount) : undefined,
+    [selected, accounts, now, cli, busyAccount]);
   useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
   useLayoutEffect(() => {
     const control = lastControl.current;
@@ -77,23 +106,25 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
 
   async function start(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    const resolvedCwd = resolveLaunchCwd(cwd, home);
-    if (!resolvedCwd) {
+    if (!project.cwd) {
       document.getElementById('launch-cwd')?.focus();
       return;
     }
     if (startReason || busy || picking || submitting.current) return;
     submitting.current = true;
     setStarting(true);
-    try { await act({ type: 'session.start', id, cwd: resolvedCwd, name: name.trim() || t("새 작업"), ...estimateTerminalSize() }); }
-    catch { /* The app displays the error inside the current dialog. */ }
+    try {
+      // Show the account of a folder that is still being read before anything runs with another one.
+      if (!resolved && !chosen && (assignedTo(await lookup.current)?.accountId ?? initial) !== id) return;
+      await act({ type: 'session.start', id, ...project, name: name.trim() || t("새 작업"), ...estimateTerminalSize() });
+    } catch { /* The app displays the error inside the current dialog. */ }
     finally { submitting.current = false; if (alive.current) setStarting(false); }
   }
   async function chooseFolder() {
     setPicking(true);
     try {
       const path = await act({ type: 'directory.pick' });
-      if (path && alive.current) setCwd(String(path));
+      if (path && alive.current) chooseCwd(String(path));
     } catch { /* Keep the previous path. */ }
     finally { if (alive.current) setPicking(false); }
   }
@@ -116,23 +147,27 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
     (neighbor?.querySelector<HTMLElement>('.recent-path') ?? document.getElementById('launch-cwd'))?.focus();
     void act({ type: 'project.recent.remove', cwd }).catch(() => {});
   }
+  function saveDefault(command: Extract<Command, { type: 'folder.account.set' | 'folder.account.clear' }>) {
+    void act(command).catch(() => {}); // The app displays the error inside this dialog.
+  }
   function choose(next: string) {
-    setId(next);
+    setChosen(next);
     setStep({ focus: 'compare', changed: next !== id });
   }
   if (typeof step === 'string') return <LaunchAccounts
     accounts={step === 'compare' ? accounts : alternatives?.peers ?? []}
     alternatives={step === 'alternatives' ? { selected, limits: alternatives?.current } : undefined}
-    labels={labels} cli={cli} context={context} current={id} home={home}
+    labels={labels} cli={cli} now={now} current={id} home={home}
     cancel={() => setStep({ focus: step, changed: false })} choose={choose}/>;
   const many = accounts.length > accountPageSize;
   if (step?.changed && !selected) setStep({ ...step, changed: false });
-  const changed = step?.changed && !!selected;
+  const folderChoice = assigned?.accountId === id;
+  const changed = step?.changed && !!selected && !folderChoice;
   const description = changed ? `${scope} ${hint}` : selected ? hint : undefined;
   const returnToAlternatives = step?.focus === 'alternatives' && !!alternatives;
   const returnToCompare = !!step && !returnToAlternatives && accounts.length > 1;
   const selectedLabel = labels.get(id) ?? t("제거된 계정");
-  return <Modal title={t("새 작업 세션")} description={<>
+  return <Modal title={t("새 작업")} description={<>
     <span className="launch-intro">{t("실제 CLI를 앱 안의 터미널에서 실행합니다.")}</span>
     <LaunchTarget label={selectedLabel} account={selected} accounts={accounts}/>
   </>} close={close}>
@@ -148,6 +183,7 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
             <div className="launch-choose heading-actions">
               <label className="row-controls" htmlFor={accountInput}>{t("계정")}
                 {changed && <span id={scope} className="tag accent"><Icon name="check"/>{t("이번 작업만")}</span>}
+                {folderChoice && <span className="tag accent"><Icon name="folder"/>{t("폴더 기본 계정")}</span>}
               </label>
               {!many && accounts.length > 1 && <button type="button" className="text-button" aria-haspopup="dialog"
                 aria-describedby={changed ? `${scope} ${accountInput}` : undefined}
@@ -175,11 +211,11 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
           </div>
           {selected && <div className="launch-identity" id={hint}>
             <ProviderMark key={id} decorative provider={selected.provider}/>
-            <span>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'}{selected.email && ` · ${selected.email}`}
+            <span>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'}{selected.email && ` · ${displayEmail(selected.email)}`}
               <code title={selected.directory}>{displayPath(selected.directory, home)}</code>
             </span>
           </div>}
-          {selected && !startReason && <LaunchQuota account={selected} context={context}/>}
+          {selected && !startReason && <LaunchQuota account={selected} now={now}/>}
           {selected && alternatives && <button type="button" className="text-button launch-alternatives" aria-haspopup="dialog"
             onFocus={rememberChoice} data-initial-focus={returnToAlternatives || undefined} disabled={locked}
             aria-description={t("선택한 계정 · {0}", [remainingLimits(alternatives.current)])}
@@ -187,17 +223,41 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
             <strong>{t("다른 {0} 계정 비교", [selected.provider === 'claude' ? 'Claude Code' : 'Codex'])}</strong>
             <span>{t("첫 후보 · {0}", [remainingLimits(alternatives.best)])}</span><Icon name="arrow-right"/>
           </button>}
-          {selectedCli && !selectedCli.available && <MissingCli key={id} cli={selectedCli} reasonId={reasonId} busy={busy} act={act} settings={settings}/>}
-          {startReason && selectedCli?.available !== false && <p id={reasonId} className="form-help" role="status">{displayMessage(startReason)}</p>}
+          {selectedCli && !selectedCli.available && <div className="field"><MissingCli key={id} provider={selected.provider} cli={selectedCli} reasonId={reasonId} busy={busy} act={act} settings={settings}/></div>}
+          {startReason && selectedCli?.available !== false && <div className="field"><div>
+            <p id={reasonId} className="form-help" role="status">{displayMessage(startReason)}</p>
+            {loginCommand && <p className="form-help">{t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 아래 명령으로 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.")}<br/><code>{loginCommand}</code></p>}
+            {loginBlocked && <div className="row-controls" style={{ flexWrap: 'wrap', marginTop: 'var(--dos-space-4)' }}>
+              {loginCommand && <Button type="button" small icon="copy" onClick={() => run({ type: 'clipboard.copy', text: loginCommand }, t("로그인 명령을 복사했습니다. 터미널에 붙여넣으세요."))}>{t("로그인 명령 복사")}</Button>}
+              <Button type="button" small icon="link" disabled={locked || busy}
+                onClick={() => run({ type: selected.owned ? 'account.login' : 'account.refresh', id })}>
+                {selected.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}</Button>
+            </div>}
+          </div></div>}
           <label className="field">{t("세션 이름")}
             <input data-initial-focus={!returnToCompare && !returnToAlternatives || undefined} disabled={locked} maxLength={80} placeholder={t("예: 웹사이트 작업")} value={name} onChange={event => setName(event.target.value)}/>
           </label>
           <div className="field"><label htmlFor="launch-cwd">{t("프로젝트 폴더")}</label>
             <div className="input-action">
-              <input id="launch-cwd" className="input-mono" required maxLength={4096} disabled={locked} aria-label={t("프로젝트 폴더")} aria-invalid={!cwd.trim() || undefined} aria-describedby={!cwd.trim() ? cwdHintId : undefined} title={cwd} value={cwd} onChange={event => setCwd(event.target.value)}/>
+              <input id="launch-cwd" className="input-mono" required maxLength={4096} disabled={locked} aria-label={t("프로젝트 폴더")} aria-invalid={!cwd.trim() || undefined} aria-describedby={!cwd.trim() ? cwdHintId : undefined} title={cwd} value={cwd} onChange={event => { setTyped(true); setCwd(event.target.value); }}/>
               <Button type="button" icon="folder" disabled={locked} onClick={chooseFolder}>{t("선택")}</Button>
             </div>
             {!cwd.trim() && <small id={cwdHintId} role="status">{t("프로젝트 폴더를 먼저 선택하거나 입력하세요.")}</small>}
+            {project.cwd && <div ref={folderDefault} className="folder-default" onFocus={rememberDefault}>
+              <div className="row-controls">
+                {assigned && <span className="launch-reading" role="status">{assigned.cwd === (resolved && folder.path || project.cwd)
+                  ? t("이 폴더의 기본 계정 · {0}", [labels.get(assigned.accountId)])
+                  : t("상위 폴더 {0}의 기본 계정 · {1}", [displayPath(assigned.cwd, home), labels.get(assigned.accountId)])}</span>}
+                {assigned && <button type="button" className="text-button" disabled={locked}
+                  aria-label={t("{0} 기본 계정 지정 해제", [displayPath(assigned.cwd, home)])}
+                  onClick={event => { if (event.detail <= 1) saveDefault({ type: 'folder.account.clear', cwd: assigned.cwd }); }}>
+                  <Icon name="close"/>{t("지정 해제")}</button>}
+                {selected && assigned?.accountId !== id && <button type="button" className="text-button" disabled={locked}
+                  onClick={event => { if (event.detail <= 1) saveDefault({ type: 'folder.account.set', id, ...project }); }}>
+                  <Icon name="folder"/>{t("선택한 계정을 이 폴더의 기본으로 지정")}</button>}
+              </div>
+              <small>{t("하위 폴더의 새 작업에도 적용됩니다. 터미널 명령의 기본 계정은 바뀌지 않습니다.")}</small>
+            </div>}
           </div>
         </div>
         {recentProjects.length > 0 && <div className="recent-projects">
@@ -207,7 +267,7 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
               <button type="button" className="recent-path" title={project.cwd} aria-pressed={cwd === project.cwd} disabled={locked}
                 onClick={() => {
                   if (step && !step.pickedFolder && cwd !== project.cwd) setStep({ ...step, pickedFolder: true });
-                  setCwd(project.cwd);
+                  chooseCwd(project.cwd);
                 }}>
                 <Icon name={cwd === project.cwd ? 'check' : 'folder'}/>
                 <span>
@@ -238,25 +298,25 @@ export function LaunchSession({ accounts, initial, initialFolder, home, close, b
   </Modal>;
 }
 
-function MissingCli({ cli, reasonId, busy, act, settings }: Pick<Props, 'act' | 'settings'> & {
-  cli: Snapshot['cli'][Account['provider']]; reasonId: string; busy: boolean;
+function MissingCli({ provider, cli, reasonId, busy, act, settings }: Pick<Props, 'act' | 'settings'> & {
+  provider: Account['provider']; cli: Snapshot['cli'][Account['provider']]; reasonId: string; busy: boolean;
 }) {
-  const [checking, setChecking] = useState(false);
+  const [pending, setPending] = useState<'choose' | 'find'>();
   const [error, setError] = useState('');
-  async function refresh() {
-    setChecking(true);
+  async function find(choose?: boolean) {
+    setPending(choose ? 'choose' : 'find');
     setError('');
-    try { await act({ type: 'cli.refresh' }, undefined, true); }
-    catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
-    finally { setChecking(false); }
+    try {
+      if (!choose || await chooseCli(act, provider, settings)) await act({ type: 'cli.refresh' }, undefined, true);
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)); }
+    finally { setPending(undefined); }
   }
   return <div id={reasonId} className="inline-error" role="status">
-    <p>{displayMessage(cli.reason) || t("CLI 실행 파일을 찾지 못했습니다.")} {cli.unsupported
-      ? t("CLI를 업데이트하거나 지원하는 실행 파일을 선택하세요.") : t("CLI를 설치하거나 실행 파일을 선택하세요.")}</p>
+    <p>{displayMessage(cli.reason) || `${t("CLI 실행 파일을 찾지 못했습니다.")} ${t("CLI를 설치하거나 실행 파일을 선택하세요.")}`}</p>
     {error && <p role="alert">{displayMessage(error)}</p>}
     <div className="row-controls" style={{ flexWrap: 'wrap', marginTop: 'var(--dos-space-4)' }}>
-      <Button type="button" small disabled={busy} busy={checking} onClick={() => void refresh()}>{t("CLI 다시 찾기")}</Button>
-      <Button type="button" small onClick={settings}>{t("CLI 연결 설정")}</Button>
+      <Button type="button" small disabled={busy || pending === 'choose'} busy={pending === 'find'} onClick={() => void find()}>{t("CLI 다시 찾기")}</Button>
+      <Button type="button" small icon="folder" disabled={busy || pending === 'find'} busy={pending === 'choose'} onClick={() => void find(true)}>{t("실행 파일 선택")}</Button>
     </div>
   </div>;
 }

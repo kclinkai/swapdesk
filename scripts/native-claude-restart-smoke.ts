@@ -33,6 +33,77 @@ const selectedNative = selectNativeExecutable(requested ?? findCli('claude', hom
 const nativeInput = () => { const path = realpathSync(binary), stat = statSync(path); return { path, dev: stat.dev, ino: stat.ino, bytes: stat.size, sha256: createHash('sha256').update(readFileSync(path)).digest('hex') }; };
 const nativeBefore = nativeInput();
 
+/** Move a conversation between two owned accounts with Claude's account dialog switched on. */
+async function switchAccounts(home: string, launcher: string, version: string) {
+  const project = join(home, 'project'), id = randomUUID(), marker = 'Conversation started by the first account', dialog = 'belongstoanotheraccount';
+  mkdirSync(project, { recursive: true });
+  // These server flags enable the dialog. The CLI ignores them when telemetry or nonessential traffic is disabled,
+  // so a sandbox blocks every remote connection and the system keychain instead.
+  const flags = { tengu_serene_hammock: true, tengu_gleaming_frog: true }, now = Date.now();
+  const isolation = `(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(allow network-outbound (remote ip "localhost:*"))(deny process-exec (literal "/usr/bin/security") (literal "/usr/bin/open"))(deny file-read* file-write* (subpath ${JSON.stringify(join(homedir(), 'Library/Keychains'))}))`;
+  const accounts = ['first', 'second'].map((label): Account => {
+    const directory = join(home, `.claude-${label}`), email = `${label}@example.test`, accountUuid = randomUUID(), organizationUuid = randomUUID();
+    mkdirSync(directory);
+    writeFileSync(join(directory, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, lastOnboardingVersion: version.split(' ')[0], theme: 'dark', oauthAccount: { accountUuid, emailAddress: email, organizationUuid }, projects: { [project]: { hasTrustDialogAccepted: true, hasCompletedProjectOnboarding: true } }, cachedFeatureFlags: flags, cachedFeatureFlagsAt: now, cachedGrowthBookFeatures: flags, cachedGrowthBookFeaturesAt: now }));
+    writeFileSync(join(directory, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'offline-fixture-not-a-credential', refreshToken: 'offline-fixture-not-a-credential', expiresAt: now + 3600000, scopes: ['user:inference', 'user:profile'], subscriptionType: 'max', rateLimitTier: 'default_claude_max_5x', accountUuid, organizationUuid } }), { mode: 0o600 });
+    writeFileSync(join(directory, 'settings.json'), JSON.stringify({ disableAllHooks: true, tui: 'default' }));
+    return { id: randomUUID(), provider: 'claude', name: label, slug: label, directory, owned: true, email, identity: accountUuid, plan: 'max', auth: 'connected', subscription: true, createdAt: now, renewalAt: null, manualCredits: [], usage: blankUsage(), schedule: { enabled: false, model: 'haiku', nextRunAt: null, lastRunAt: null, lastWindow: null, state: 'off' } };
+  });
+  const [first, second] = accounts, owner = JSON.parse(readFileSync(join(first.directory, '.claude.json'), 'utf8')).oauthAccount;
+  const folder = join(first.directory, 'projects', project.replace(/[^a-zA-Z0-9]/g, '-')), userId = randomUUID(); mkdirSync(folder, { recursive: true });
+  const common = { sessionId: id, cwd: project, isSidechain: false, userType: 'external', version: version.split(' ')[0], timestamp: new Date().toISOString() };
+  writeFileSync(join(folder, `${id}.jsonl`), [
+    { type: 'session-owner', accountUuid: owner.accountUuid, organizationUuid: owner.organizationUuid, via: 'login', sessionId: id },
+    { ...common, type: 'user', uuid: userId, parentUuid: null, message: { role: 'user', content: 'Synthetic previous question' } },
+    { ...common, type: 'assistant', uuid: randomUUID(), parentUuid: userId, message: { id: 'fixture-message', type: 'message', role: 'assistant', model: 'claude-haiku-4-5', content: [{ type: 'text', text: marker }], stop_reason: 'end_turn', stop_sequence: null, usage: { input_tokens: 1, output_tokens: 1 } } },
+  ].map(row => JSON.stringify(row)).join('\n') + '\n');
+  const store = new Store(join(home, 'app')), session: ManagedSession = { id: randomUUID(), kind: 'work', provider: 'claude', accountId: first.id, name: 'Moved conversation', cwd: project, nativeId: id, transcript: null, hasInput: true, state: 'stopped', startedAt: now };
+  Object.assign(store.state.settings, { claudePath: nativeIdentityWrapper(home, selectedNative, accounts), unifiedStatusline: false, accountBanner: false });
+  store.state.accounts.push(...accounts); store.state.sessions.push(session); store.save();
+  const roots = new ProfileRoots(home, store.directory, launcher), access = (account: Account) => roots.access(account, store.state.accounts);
+  let screen = '';
+  const shown = () => stripVTControlCharacters(screen).replace(/\s/g, '');
+  const open: typeof pty.spawn = (command, args, options) => {
+    screen = '';
+    const { DISABLE_TELEMETRY: _, ...inherited } = options.env!;
+    const env = { ...inherited, HTTPS_PROXY: 'http://127.0.0.1:1', HTTP_PROXY: 'http://127.0.0.1:1', ALL_PROXY: 'http://127.0.0.1:1', NO_PROXY: '', DISABLE_AUTOUPDATER: '1' };
+    return pty.spawn('/usr/bin/sandbox-exec', ['-p', isolation, command, ...args as string[], '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}'], { ...options, env });
+  };
+  const until = async (check: () => boolean, message: string) => {
+    for (const deadline = Date.now() + 30000; !check(); await delay(100)) if (Date.now() >= deadline) throw new Error(`${message}\n${stripVTControlCharacters(screen).slice(-4000)}`);
+  };
+  const conversation = async (label: string) => {
+    await until(() => shown().includes(dialog) || shown().includes('forshortcuts'), `${label} did not reach the Claude prompt`);
+    await delay(500);
+    assert.ok(!shown().includes(dialog), `${label} stopped at the Claude account dialog`);
+    assert.ok(shown().includes(marker.replace(/\s/g, '')), `${label} did not show the original conversation`);
+    assert.equal(session.nativeId, id);
+  };
+  const sessions = new Sessions(store, new Providers(home, () => store.state.settings, access), event => {
+    if (event.type === 'terminal') { screen += event.data; if (event.data.includes('\x1b[6n')) sessions.input(event.id, '\x1b[1;1R'); }
+  }, () => {}, () => {}, undefined, open, undefined, new SharedWorkspace(home, store.directory, launcher, access));
+  try {
+    await sessions.restart(session.id); await conversation('The first account');
+    let reason: string | undefined, preview!: Awaited<ReturnType<typeof sessions.switchPreview>>;
+    for (const deadline = Date.now() + 10000; ; await delay(250)) {
+      await sessions.poll(); preview = await sessions.switchPreview(second, [session.id]); reason = preview.sessions[0].reason;
+      if (!reason) break;
+      if (Date.now() >= deadline) throw new Error(`The conversation could not be switched: ${reason}`);
+    }
+    assert.equal((await sessions.switchExecute(preview.id, preview.revision))?.status, 'complete');
+    await conversation('The switched account');
+    await sessions.stop(session.id); await sessions.restart(session.id); await conversation('Reconnecting the switched account');
+    await sessions.stop(session.id);
+    // The same resume without SwapDesk's approval must still ask, or the checks above prove nothing.
+    const typed = open(binary, ['--resume', session.transcript!], { name: 'xterm-256color', cols: 120, rows: 32, cwd: project, env: accountEnv(second, binary, home) });
+    const exited = new Promise<void>(done => typed.onExit(() => done()));
+    typed.onData(data => { screen += data; if (data.includes('\x1b[6n')) typed.write('\x1b[1;1R'); });
+    try { await until(() => shown().includes(dialog), 'Claude did not show its account dialog for a resume typed by the user. Check the server flag names for this version.'); }
+    finally { typed.kill('SIGTERM'); await exited; }
+  } finally { await sessions.shutdown(); }
+  return { sameIdAfterSwitch: true, sameIdAfterReconnect: true, typedResumeStillAsks: true };
+}
+
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-native-claude-'))), profile = join(root, '.claude-native-offline'), project = join(root, 'project');
 mkdirSync(profile); mkdirSync(project);
 try {
@@ -104,8 +175,9 @@ try {
   renameSync(profile, profile + '-original'); const foreign = join(root, 'owned-foreign'); mkdirSync(foreign); writeFileSync(join(foreign, 'sentinel'), 'preserve'); symlinkSync(foreign, profile);
   try { await assert.rejects(sessions.restart(session.id), /폴더|변경|등록/); assert.equal(sessions.terminals.size, 0); assert.equal(readFileSync(join(foreign, 'sentinel'), 'utf8'), 'preserve'); assert.equal(existsSync(join(foreign, 'auth.json')), false); }
   finally { unlinkSync(profile); renameSync(profile + '-original', profile); }
+  const accountSwitch = await switchAccounts(join(root, 'account-switch'), target.launcher, version);
   const nativeAfter = nativeInput(); assert.deepEqual(nativeAfter, nativeBefore);
-  const result = { scope: 'source Sessions + actual native CLI + selected source worker/native inventory', sharedWorkspace: shared, nativeStatuslineRendered: shared, target, version, selectedNative, nativeBefore, nativeAfter, nativeInputUnchanged: true, nativeHookRuns, pickerCallerHookPreserved: true, replacedRootRefused: true, sameIdResume: true, originalPathRecovered: true, syntheticConversationDisplayed: true, missingOriginalSpawns: 0, authPreserved: true, realProviderTurns: 0, identityMetadata: 'owned synthetic response; native work executable unchanged' };
+  const result = { scope: 'source Sessions + actual native CLI + selected source worker/native inventory', sharedWorkspace: shared, nativeStatuslineRendered: shared, target, version, selectedNative, nativeBefore, nativeAfter, nativeInputUnchanged: true, nativeHookRuns, pickerCallerHookPreserved: true, replacedRootRefused: true, sameIdResume: true, originalPathRecovered: true, syntheticConversationDisplayed: true, missingOriginalSpawns: 0, authPreserved: true, accountSwitch, realProviderTurns: 0, identityMetadata: 'owned synthetic response; native work executable unchanged' };
   const evidence = argument(invocation, '--evidence-root');
   if (evidence) { if (!isAbsolute(evidence)) throw new Error('--evidence-root must be absolute'); mkdirSync(evidence, { recursive: true }); writeFileSync(join(evidence, 'source-claude-restart-result.json'), JSON.stringify(result, null, 2) + '\n'); }
   console.log(JSON.stringify(result));

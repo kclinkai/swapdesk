@@ -24,6 +24,7 @@ export class ClaudeJsonlScanner {
   private rowSessionId: string | null | undefined;
   private ended = true;
   private found = false;
+  private messages = false;
   private blankNonJsonWhitespace = false;
   private lastByte: number | undefined;
   private failure: Error | undefined;
@@ -83,7 +84,7 @@ export class ClaudeJsonlScanner {
         if (this.contexts.length || this.root !== 'done' && this.root !== 'value') throw malformed();
         if (this.root === 'done') {
           if (this.rowSessionId !== undefined && (this.rowSessionId === null || this.rowSessionId.toLowerCase() !== this.id)) throw new Error('Claude 대화 파일과 세션 ID가 일치하지 않습니다.');
-          if (this.rowSessionId !== undefined && (this.rowType === 'user' || this.rowType === 'assistant')) this.found = true;
+          if (this.rowType === 'user' || this.rowType === 'assistant') { this.messages = true; if (this.rowSessionId !== undefined) this.found = true; }
         }
         this.root = 'value'; this.rowType = this.rowSessionId = undefined; this.blankNonJsonWhitespace = false; this.ended = true; continue;
       }
@@ -124,7 +125,9 @@ export class ClaudeJsonlScanner {
     try { this.decoder.decode(); }
     catch { throw new Error('Claude 대화 기록의 UTF-8 인코딩이 올바르지 않습니다. 원본은 변경하지 않았습니다.'); }
     if (!this.ended || this.token || this.contexts.length || this.root !== 'value') throw incomplete();
-    if (this.requireConversation && !this.found) throw new Error('Claude 대화 기록에서 해당 세션을 확인하지 못했습니다.');
+    if (!this.requireConversation || this.found) return;
+    throw new Error(this.messages ? 'Claude 대화 기록에서 해당 세션을 확인하지 못했습니다.'
+      : '아직 메시지를 보내지 않아 이어갈 대화가 없습니다. 첫 메시지를 보낸 뒤 다시 시도하거나 새 작업에서 계정을 골라 시작하세요.');
   }
 
   private startString(field: Field, capture: boolean) { this.token = 'string'; this.field = field; this.string.start(capture); }

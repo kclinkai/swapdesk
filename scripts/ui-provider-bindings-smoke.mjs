@@ -81,7 +81,7 @@ function goalReadback(a, id) {
 try {
   mkdirSync(output, { recursive: true }); mkdirSync(data, { recursive: true }); symlinkSync(process.execPath, join(root, 'node'));
   writeFileSync(fixture, readFileSync(resolve('tests/fixtures/fake-cli.mjs')), { mode: 0o700 });
-  writeFileSync(join(data, 'state.json'), JSON.stringify({ version: 1, accounts: [], sessions: [], active: {}, activities: [], settings: { automaticUpdateChecks: false, autoDownloadUpdates: false, unifiedStatusline: true, accountBanner: true, sharedSkills: false, claudePath: fixture, codexPath: fixture, launchAtLogin: false, claudeUsageEnabled: false, closeToTray: true } }), { mode: 0o600 });
+  writeFileSync(join(data, 'state.json'), JSON.stringify({ version: 1, accounts: [], sessions: [], active: {}, activities: [], settings: { automaticUpdateChecks: false, autoDownloadUpdates: false, unifiedStatusline: true, accountBanner: true, sharedSkills: false, claudePath: fixture, codexPath: fixture, launchAtLogin: false, closeToTray: true } }), { mode: 0o600 });
   app = await electron.launch({ executablePath: process.env.SWAPDESK_APP, args: process.env.SWAPDESK_APP ? [] : [resolve('.')], env, timeout: 30000 });
   Object.assign(owned, { pid: app.process().pid, executable: app.process().spawnfile }); writeFileSync(join(output, 'owned-app.json'), JSON.stringify(owned, null, 2));
   await installOwnedClipboard(app); await observeOwnedCommands(app);

@@ -41,8 +41,8 @@ test('Claude JSONL uses final duplicate root metadata values like JSON.parse', (
     const parsed = JSON.parse(row); assert.ok(['user', 'assistant'].includes(parsed.type)); assert.equal(parsed.sessionId.toLowerCase(), id);
     accepts(row + '\n');
   }
-  rejects('{"type":"user","type":"system","sessionId":"' + id + '"}\n', /확인하지 못/);
-  rejects('{"type":"user","type":null,"sessionId":"' + id + '"}\n', /확인하지 못/);
+  rejects('{"type":"user","type":"system","sessionId":"' + id + '"}\n', /아직 메시지를 보내지 않아/);
+  rejects('{"type":"user","type":null,"sessionId":"' + id + '"}\n', /아직 메시지를 보내지 않아/);
   for (const value of ['"other"', 'null', 'false', '123', '[]', '{}']) {
     rejects('{"type":"user","sessionId":"' + id + '","sessionId":' + value + '}\n', /세션 ID/);
   }
@@ -71,7 +71,8 @@ test('Claude JSONL rejects malformed UTF-8 in ignored content even when sequence
 
 test('Claude JSONL requires complete newline-terminated history and a matching conversation record', () => {
   for (const text of ['', conversation.trimEnd(), conversation + ' ', conversation + '{"value":', conversation + '{broken']) rejects(text, /작성 중|완전하지/);
-  for (const text of ['\n \t\r\n', '{}\n', '{"type":"system","sessionId":"' + id + '"}\n', '{"type":"user","message":{"sessionId":"' + id + '"}}\n']) rejects(text, /확인하지 못/);
+  for (const text of ['\n \t\r\n', '{}\n', '{"type":"system","sessionId":"' + id + '"}\n']) rejects(text, /아직 메시지를 보내지 않아/);
+  rejects('{"type":"user","message":{"sessionId":"' + id + '"}}\n', /해당 세션을 확인하지 못/);
   rejects(conversation + '{"sessionId":"other"}\n', /세션 ID/);
   for (const size of chunkSizes) assert.doesNotThrow(() => scan(Buffer.from('{"type":"system","sessionId":"' + id + '"}\n'), size, false));
 });

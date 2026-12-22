@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { parseClaudeArguments } from '../electron/claude-arguments';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync, statSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, statSync } from 'node:fs';
+import { basename, dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { stripVTControlCharacters } from 'node:util';
 import * as pty from 'node-pty';
-import { changesLogin, commandKind, formatStatusline, interactiveCommand, presentation } from '../electron/cli-presentation';
+import { changesLogin, commandKind, formatStatusline, presentation } from '../electron/cli-presentation';
 import { TerminalIntegration } from '../electron/terminal-integration';
+import { readLimitSample } from '../electron/limit-samples';
 import { Store } from '../electron/store';
 import { account, temporary, writeFileWithMode } from './helpers';
 import { statuslineTheme } from '../electron/terminal-colors';
@@ -97,11 +98,10 @@ test('presentation preserves machine commands, explicit configuration and origin
   const root = temporary(t), a = account(root), s = new Store(join(root, '.swapdesk')).state.settings;
   const config = join(a.directory, 'settings.json'), original = '{"statusLine":{"command":"my-line"},"permissions":{"allow":[]}}\n'; writeFileSync(config, original);
   for (const [provider, args] of [['claude', ['auth', 'login']], ['claude', ['-p', 'hello']], ['claude', ['--safe-mode']], ['codex', ['-m', 'gpt', 'exec', 'hi']], ['codex', ['login']], ['codex', ['app-server']], ['codex', ['--version']]] as const) {
-    assert.equal(interactiveCommand(provider, [...args], true), false);
+    assert.notEqual(commandKind(provider, [...args]), 'interactive-work');
     assert.deepEqual(presentation({ ...a, provider }, s, [...args], false, process.execPath, resolve('dist-electron')).args, args);
   }
-  assert.equal(interactiveCommand('codex', ['-p', 'work', 'resume', 'id'], true), true);
-  assert.equal(interactiveCommand('claude', ['hello'], false), false);
+  assert.equal(commandKind('codex', ['-p', 'work', 'resume', 'id']), 'interactive-work');
   for (const provider of ['claude', 'codex'] as const) {
     const args = provider === 'claude' ? ['--settings', '{"statusLine":{"type":"command","command":"my-statusline"}}'] : ['-c', 'tui.status_line=["model-name"]'];
     assert.deepEqual(presentation({ ...a, provider }, s, args, true, process.execPath, resolve('dist-electron')).args, args);
@@ -139,12 +139,12 @@ test('Claude hook settings retain their fields while the selected account footer
 
 test('Claude management arguments and option values share one interactive classification', () => {
   for (const command of ['auto-mode', 'daemon', 'logs', 'auth', 'remote-control', 'rc', 'self-hosted-runner', 'agents', 'mcp', 'plugin']) {
-    assert.equal(interactiveCommand('claude', [command, 'defaults'], true), false);
-    assert.equal(interactiveCommand('claude', ['--model', 'auto-mode', command], true), false);
-    assert.equal(interactiveCommand('claude', ['--plugin-dir', '/owned/plugin', command], true), false);
+    assert.notEqual(commandKind('claude', [command, 'defaults']), 'interactive-work');
+    assert.notEqual(commandKind('claude', ['--model', 'auto-mode', command]), 'interactive-work');
+    assert.notEqual(commandKind('claude', ['--plugin-dir', '/owned/plugin', command]), 'interactive-work');
   }
-  for (const args of [['--model', 'auto-mode'], ['--system-prompt', '--print'], ['--settings', 'auth'], ['--resume', 'auto-mode'], ['--', 'auto-mode'], ['Describe', 'auth'], ['--debug', 'auth'], ['--worktree', 'mcp'], ['--from-pr', '--settings', '{}'], ['--plugin-url', 'auth'], ['--remote-control-session-name-prefix', 'auto-mode'], ['--system-prompt-snapshot', 'auth'], ['--prompt-suggestions', 'auth'], ['--mcp-config={}', 'auth'], ['--tools=Read', 'auto-mode']]) assert.equal(interactiveCommand('claude', args, true), true);
-  for (const args of [['--print', 'hello'], ['-phello'], ['--output-format=json'], ['--sdk-url', 'http://localhost'], ['--bg'], ['--desktop'], ['--environment', 'owned'], ['--init-only'], ['--exec', 'auth'], ['--permission-prompts', 'auth'], ['--permission-prompt-tool', 'auth'], ['--include-hook-events']]) assert.equal(interactiveCommand('claude', args, true), false);
+  for (const args of [['--model', 'auto-mode'], ['--system-prompt', '--print'], ['--settings', 'auth'], ['--resume', 'auto-mode'], ['--', 'auto-mode'], ['Describe', 'auth'], ['--debug', 'auth'], ['--worktree', 'mcp'], ['--from-pr', '--settings', '{}'], ['--plugin-url', 'auth'], ['--remote-control-session-name-prefix', 'auto-mode'], ['--system-prompt-snapshot', 'auth'], ['--prompt-suggestions', 'auth'], ['--mcp-config={}', 'auth'], ['--tools=Read', 'auto-mode']]) assert.equal(commandKind('claude', args), 'interactive-work');
+  for (const args of [['--print', 'hello'], ['-phello'], ['--output-format=json'], ['--sdk-url', 'http://localhost'], ['--bg'], ['--desktop'], ['--environment', 'owned'], ['--init-only'], ['--exec', 'auth'], ['--permission-prompts', 'auth'], ['--permission-prompt-tool', 'auth'], ['--include-hook-events']]) assert.notEqual(commandKind('claude', args), 'interactive-work');
 });
 
 test('Codex presentation interprets quoted configuration keys and consumes only parsed command tokens', t => {
@@ -156,8 +156,8 @@ test('Codex presentation interprets quoted configuration keys and consumes only 
     const end = actual.indexOf('--'), inserted = actual.findIndex(arg => arg.startsWith('tui.status_line='));
     assert.ok(inserted >= 0); if (end >= 0) assert.ok(inserted < end);
   }
-  for (const args of [['--model', '--json'], ['--model=login'], ['-mexec'], ['--profile', 'login'], ['-pexec'], ['--image', 'login'], ['--', 'exec'], ['--', '--json']]) assert.equal(interactiveCommand('codex', args, true), true);
-  for (const args of [['--model=owned', 'exec', 'prompt'], ['-mowned', 'login'], ['--json'], ['--json=true'], ['--help']]) assert.equal(interactiveCommand('codex', args, true), false);
+  for (const args of [['--model', '--json'], ['--model=login'], ['-mexec'], ['--profile', 'login'], ['-pexec'], ['--image', 'login'], ['--', 'exec'], ['--', '--json']]) assert.equal(commandKind('codex', args), 'interactive-work');
+  for (const args of [['--model=owned', 'exec', 'prompt'], ['-mowned', 'login'], ['--json'], ['--json=true'], ['--help']]) assert.notEqual(commandKind('codex', args), 'interactive-work');
 });
 
 test('work classification covers inline print, Codex aliases, literal prompts and administrative option values', () => {
@@ -247,7 +247,8 @@ test('real external PTY shows the pinned account, applies native footer options,
     const reads = fs.existsSync(file) ? Number(fs.readFileSync(file, 'utf8')) + 1 : 1;
     fs.writeFileSync(file, String(reads));
     if (reads > 1) fixtureIdentity.identity = 'different-account';`), { mode: 0o700 });
-  // Steady-state non-interactive work avoids a redundant second identity probe when prepareWork makes no changes.
+  // Steady-state non-interactive work avoids a redundant second identity probe when prepareWork and the saved login are unchanged.
+  writeFileSync(join(a.directory, '.credentials.json'), '{}', { mode: 0o600 });
   assert.match(await invoke('claude', ['--swapdesk-account', a.id, '-phello']), /MUST NOT EXECUTE/);
   assert.equal(readFileSync(reads, 'utf8'), '1'); assert.equal(executions(), before + 5);
   // When prepareWork updates settings, launcher rechecks live identity and refuses execution on drift.
@@ -501,4 +502,24 @@ test('native C --swapdesk-statusline streaming .claude.json theme scanner matche
   runBoth('{"theme":"light", "broken": }');
   // Non-object root falls back to COLORFGBG.
   runBoth('["theme", "light"]');
+});
+
+test('the native status line leaves new limits for the app and keeps the file for repeated values', t => {
+  const root = temporary(t), file = join(root, "limits 'a'.json"), a = account(root, { provider: 'claude' });
+  const { args } = presentation(a, { unifiedStatusline: true, accountBanner: false }, [], true, process.execPath, resolve('dist-electron'), undefined, file);
+  const command = JSON.parse(args[args.indexOf('--settings') + 1]).statusLine.command;
+  const draw = (rate_limits?: unknown) => {
+    const result = spawnSync('/bin/sh', ['-c', command], { input: JSON.stringify({ rate_limits }), env: { HOME: root, PATH: '/usr/bin:/bin' }, encoding: 'utf8' });
+    assert.equal(result.status, 0); assert.match(result.stdout, /5hr .*Weekly /); return result.stderr;
+  };
+  assert.equal(draw(), ''); assert.equal(draw({ five_hour: { used_percentage: 12 }, seven_day: null }), ''); assert.equal(readLimitSample(file), undefined);
+  const limits = { five_hour: { used_percentage: 12.5, resets_at: 2065523400 }, seven_day: { used_percentage: 60, resets_at: 2065955400 }, spend_limit: { used_percentage: 1, resets_at: 1 } };
+  assert.equal(draw(limits), ''); const first = readLimitSample(file)!;
+  assert.deepEqual(first.limits, { five_hour: { used: 12.5, resetsAt: 2065523400000 }, seven_day: { used: 60, resetsAt: 2065955400000 } });
+  assert.equal(statSync(file).mode & 0o777, 0o600);
+  draw(limits); assert.equal(readLimitSample(file, first.at), undefined, 'a redraw is not a new response');
+  draw({ seven_day: { used_percentage: 61, resets_at: 2065955400 } }); assert.deepEqual(readLimitSample(file, first.at)?.limits, { seven_day: { used: 61, resetsAt: 2065955400000 } });
+  assert.deepEqual(readdirSync(root).filter(name => name.startsWith('limits')), [basename(file)]);
+  rmSync(file); chmodSync(root, 0o500);
+  try { assert.match(draw(limits), /could not save limits: Permission denied/, 'the line still appears'); } finally { chmodSync(root, 0o700); }
 });

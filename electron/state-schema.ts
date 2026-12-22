@@ -5,7 +5,7 @@ import type { AppState, Provider, Settings, Usage } from '../shared/types';
 import { quotaWindowsSchema } from '../shared/analytics';
 import { localeSchema } from '../shared/locale';
 
-export const defaultSettings: Settings = { automaticUpdateChecks: true, autoDownloadUpdates: true, language: 'en', unifiedStatusline: true, accountBanner: true, sharedSkills: true, claudePath: '', codexPath: '', launchAtLogin: false, claudeUsageEnabled: false, closeToTray: true, terminalScreenReaderMode: 'auto' };
+export const defaultSettings: Settings = { automaticUpdateChecks: true, autoDownloadUpdates: true, language: 'en', unifiedStatusline: true, accountBanner: true, sharedSkills: true, claudePath: '', codexPath: '', launchAtLogin: false, closeToTray: true, quotaAlerts: true, trayQuota: false, workAlerts: true, hideEmails: false, terminalScreenReaderMode: 'auto' };
 const text = z.string();
 const id = z.string().uuid();
 const provider = z.enum(['claude', 'codex']);
@@ -15,11 +15,12 @@ const nullableTime = time.nullable();
 const credit = z.object({ id: text, title: text, expiresAt: nullableTime, status: text, resetType: z.enum(['codexRateLimits', 'unknown']).optional(), source: z.enum(['server', 'manual']) }).strict();
 const usage = z.object({
   windows: quotaWindowsSchema,
-  updatedAt: nullableTime, error: text.optional(), retryAt: time.optional(), rateLimitCount: z.number().finite().optional(), rateLimitTokenExpiresAt: time.optional(),
-  source: z.enum(['codex', 'claude-oauth', 'manual', 'none']), resetCount: z.number().finite().nullable(), credits: z.array(credit), resetCreditDetailsProvided: z.boolean().optional(),
+  updatedAt: nullableTime, error: text.optional(),
+  source: z.enum(['codex', 'claude', 'claude-work', 'manual', 'none']), resetCount: z.number().finite().nullable(), credits: z.array(credit), resetCreditDetailsProvided: z.boolean().optional(),
   codexAccess: z.object({ accountId: text.nullable(), ordinaryUsageAllowed: z.boolean().nullable(), spendControlReached: z.boolean().nullable(), rateLimitReachedType: z.enum(['rate_limit_reached', 'workspace_owner_credits_depleted', 'workspace_member_credits_depleted', 'workspace_owner_usage_limit_reached', 'workspace_member_usage_limit_reached']).nullable() }).strict().optional(),
 }).strict();
-const providerIdentity = z.object({ connected: z.boolean(), subscription: z.boolean(), email: text.nullable(), identity: text.nullable(), plan: text.nullable() }).strict();
+const organization = z.object({ id: text.min(1), name: text.nullable() }).strict().optional();
+const providerIdentity = z.object({ connected: z.boolean(), subscription: z.boolean(), email: text.nullable(), identity: text.nullable(), organization, plan: text.nullable() }).strict();
 
 export function parseProviderIdentity(value: unknown) {
   const result = providerIdentity.safeParse(value);
@@ -33,7 +34,7 @@ export function parseProviderUsage(value: unknown): Usage {
 }
 const schedule = z.object({ enabled: z.boolean(), model: text, nextRunAt: nullableTime, lastRunAt: nullableTime, lastWindow: text.nullable(), state: z.enum(['off', 'scheduled', 'running', 'waiting', 'error', 'uncertain']), error: text.optional() }).strict();
 const account = z.object({
-  id, provider, name: text, slug: text, directory: text, owned: z.boolean(), email: text.nullable(), identity: text.nullable(), plan: text.nullable(),
+  id, provider, name: text, slug: text, directory: text, owned: z.boolean(), email: text.nullable(), identity: text.nullable(), organization, plan: text.nullable(),
   auth: z.enum(['unknown', 'connected', 'signed-out', 'error']), authError: text.optional(), subscription: z.boolean(), createdAt: time, renewalAt: nullableTime,
   usage: usage.extend({ unreportedExhausted: quotaWindowsSchema.refine(windows => windows.every(w => w.usedPercent >= 100)).optional() }),
   schedule, browserProfile: text.optional(), manualCredits: z.array(credit),
@@ -43,7 +44,7 @@ const session = z.object({
   id, kind: z.enum(['work', 'login']), accountId: id, provider, name: text, cwd: text, nativeId: text.nullable(), transcript: text.nullable(),
   state: z.enum(['starting', 'idle', 'busy', 'stopped', 'error', 'switching']), startedAt: time, hasInput: z.boolean().optional(),
   // Legacy binding bytes stay quarantined; validBinding gates every managed Codex restart.
-  codexBinding: z.unknown().optional(), error: text.optional(), archivedAt: time.optional(), loginState: z.enum(['waiting', 'checking', 'complete', 'cancelled', 'error']).optional(),
+  codexBinding: z.unknown().optional(), error: text.optional(), archivedAt: time.optional(), switched: z.literal(true).optional(), usedAt: time.optional(), autoName: z.boolean().optional(), loginState: z.enum(['waiting', 'checking', 'complete', 'cancelled', 'error']).optional(),
 }).strict();
 const resumeDescriptor = z.object({ accountId: id, nativeId: text.max(128).nullable(), transcript: text.max(4096).nullable(), codexBinding: z.object({ version: z.literal(1), executionId: id, originator: text.max(128), status: z.enum(['pending', 'verified', 'blocked']), invalid: z.literal(true).optional(), error: text.max(1000).optional() }).strict().optional() }).strict();
 const switchOperation = z.object({
@@ -51,7 +52,7 @@ const switchOperation = z.object({
   status: z.enum(['running', 'complete', 'partial', 'recovery-required']),
   entries: z.array(z.object({ sessionId: id, name: text.max(80), source: resumeDescriptor, target: resumeDescriptor.optional(), phase: z.enum(['planned', 'source-stopped', 'prepared', 'target-starting', 'completed', 'failed', 'not-attempted', 'recovery-required', 'source-restored']), error: text.max(1000).optional() }).strict()).min(1).max(64),
 }).strict();
-const settings = z.object({ automaticUpdateChecks: z.boolean(), autoDownloadUpdates: z.boolean(), language: localeSchema, unifiedStatusline: z.boolean(), accountBanner: z.boolean(), sharedSkills: z.boolean(), claudePath: text, codexPath: text, launchAtLogin: z.boolean(), claudeUsageEnabled: z.boolean(), closeToTray: z.boolean(), terminalScreenReaderMode: z.enum(['auto', 'on', 'off']) }).partial().strict();
+const settings = z.object({ automaticUpdateChecks: z.boolean(), autoDownloadUpdates: z.boolean(), language: localeSchema, unifiedStatusline: z.boolean(), accountBanner: z.boolean(), sharedSkills: z.boolean(), claudePath: text, codexPath: text, launchAtLogin: z.boolean(), closeToTray: z.boolean(), quotaAlerts: z.boolean(), trayQuota: z.boolean(), workAlerts: z.boolean(), hideEmails: z.boolean(), terminalScreenReaderMode: z.enum(['auto', 'on', 'off']) }).partial().strict();
 const state = z.object({
   version: z.union([z.literal(1), z.literal(2)]), accounts: z.array(account), sessions: z.array(session), active: z.object({ claude: id.optional(), codex: id.optional() }).strict(),
   activities: z.array(z.object({ id, at: time, accountId: id.optional(), provider: provider.optional(), level: z.enum(['info', 'success', 'error']), title: text, detail: text.optional() }).strict()), settings,
@@ -60,6 +61,8 @@ const state = z.object({
   notifications: z.array(z.object({ id, accountId: id, kind: z.enum(['access', 'auth', 'usage', 'schedule']), message: text.min(1), at: time, read: z.boolean(), dismissed: z.boolean() }).strict()).optional(),
   switchOperations: z.array(switchOperation).max(100).optional(),
   recentProjects: z.array(z.object({ cwd: text.min(1).max(4096), lastUsedAt: time }).strict()).max(12).optional(),
+  folderAccounts: z.array(z.object({ cwd: text.startsWith('/').max(4096), accountId: id }).strict()).optional(),
+  scheduleUsed: z.literal(true).optional(),
 }).strict();
 
 // Writes with a validated provider index can defer UUID checks to indexSessions.
@@ -97,12 +100,31 @@ function indexSessions(rows: z.infer<typeof session>[], invalid: (path: string) 
   return { providers: matched ?? providers, accounts };
 }
 
+const record = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value);
+/** 0.3.31 and earlier could read Claude limits with the stored login. The setting and those values end here. */
+function withoutStoredLoginReads(value: unknown): unknown {
+  if (!record(value) || !record(value.settings) || !Array.isArray(value.accounts)) return value;
+  if (!Object.hasOwn(value.settings, 'claudeUsageEnabled') && !value.accounts.some(account => record(account) && record(account.usage) && account.usage.source === 'claude-oauth')) return value;
+  const { claudeUsageEnabled, ...settings } = value.settings, application = value.settingsApplication;
+  const accounts = value.accounts.map(account => {
+    if (!record(account) || account.provider !== 'claude' || !record(account.usage)) return account;
+    const usage: Usage = { windows: [], updatedAt: null, source: 'none', resetCount: null, credits: [] };
+    // Turning the setting off paused these starts. They must not send again without a new decision.
+    const paused = claudeUsageEnabled !== true && record(account.schedule) && account.schedule.enabled === true && account.schedule.state !== 'running';
+    return { ...account, usage, ...(paused ? { schedule: { ...account.schedule as object, enabled: false, state: 'error', nextRunAt: null, error: '일시 정지된 자동 개시를 껐습니다. 이제 공식 Claude Code로 한도를 확인합니다. 계속 쓰려면 다시 켜세요.' } } : {}) };
+  });
+  const { settingsApplication: _, ...rest } = value;
+  if (!record(application) || !record(application.pending)) return { ...value, settings, accounts };
+  const { claudeUsageEnabled: __, ...pending } = application.pending;
+  return { ...rest, settings, accounts, ...(Object.keys(pending).length ? { settingsApplication: { ...application, pending } } : {}) };
+}
+
 export function parseStoredState(value: unknown, operation: 'read' | 'write' = 'read'): AppState {
   return validate(value, operation).data;
 }
 
 function validate(value: unknown, operation: 'read' | 'write', history?: { providers?: SessionIndex['providers']; serialized?: SessionIndex }) {
-  const result = (history?.providers ? indexedState : state).safeParse(value);
+  const result = (history?.providers ? indexedState : state).safeParse(operation === 'read' ? withoutStoredLoginReads(value) : value);
   const invalid = (path: string): never => {
     throw new StateValidationError(operation === 'read'
       ? `저장된 데이터 형식을 읽을 수 없습니다 (${path}). state.json을 보존한 상태로 앱을 종료합니다.`
@@ -119,7 +141,7 @@ function validate(value: unknown, operation: 'read' | 'write', history?: { provi
   for (const n of parsed.notifications ?? []) if (!accounts.has(n.accountId)) invalid('notifications.accountId');
   for (const [accountId, provider] of sessions.accounts) if (accounts.get(accountId)?.provider !== provider) invalid('sessions.accountId');
   for (const p of ['claude', 'codex'] as const) if (parsed.active[p] && accounts.get(parsed.active[p]!)?.provider !== p) invalid(`active.${p}`);
-  if (parsed.version === 1 && (parsed.switchOperations !== undefined || parsed.recentProjects !== undefined || parsed.sessions.some(row => row.archivedAt !== undefined))) invalid('version');
+  if (parsed.version === 1 && (parsed.switchOperations !== undefined || parsed.recentProjects !== undefined || parsed.folderAccounts !== undefined || parsed.scheduleUsed !== undefined || parsed.sessions.some(row => row.archivedAt !== undefined))) invalid('version');
   if (new Set(parsed.switchOperations?.map(item => item.id)).size !== (parsed.switchOperations?.length ?? 0)) invalid('switchOperations.id');
   if (new Set(parsed.switchOperations?.map(item => item.previewId)).size !== (parsed.switchOperations?.length ?? 0)) invalid('switchOperations.previewId');
   for (const item of parsed.switchOperations ?? []) {
@@ -130,6 +152,8 @@ function validate(value: unknown, operation: 'read' | 'write', history?: { provi
     if (item.status === 'complete' && item.entries.some(entry => !['completed', 'source-restored'].includes(entry.phase))) invalid('switchOperations.status');
   }
   if (new Set(parsed.recentProjects?.map(item => item.cwd)).size !== (parsed.recentProjects?.length ?? 0)) invalid('recentProjects.cwd');
+  if (new Set(parsed.folderAccounts?.map(item => item.cwd)).size !== (parsed.folderAccounts?.length ?? 0)) invalid('folderAccounts.cwd');
+  for (const item of parsed.folderAccounts ?? []) if (!accounts.has(item.accountId)) invalid('folderAccounts.accountId');
   const data = { ...parsed, settings: { ...defaultSettings, ...parsed.settings, language: parsed.settings.language ?? 'ko' } } as AppState;
   return { data, sessions };
 }

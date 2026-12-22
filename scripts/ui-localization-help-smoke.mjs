@@ -4,13 +4,22 @@ import { tsImport } from 'tsx/esm/api';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { installOwnedNetwork, ownedUIEnvironment, captureOwnedUIFailure } from './owned-ui-harness.mjs';
+import { installOwnedNetwork, macLanguage, ownedUIEnvironment, captureOwnedUIFailure } from './owned-ui-harness.mjs';
 import { cleanupOwnedResources } from './owned-clipboard.mjs';
 const root=mkdtempSync(join(tmpdir(),'swapdesk-language-help-')), output=resolve('artifacts/ui/localization-help');
 mkdirSync(output,{recursive:true});let app,page,failure;const errors=[];
 const invoke=command=>page.evaluate(command=>window.relay.invoke(command),command);
-async function launch(){app=await electron.launch({executablePath:process.env.SWAPDESK_APP,args:process.env.SWAPDESK_APP?[]:[resolve('.')],env:ownedUIEnvironment(root,{},process.env.SWAPDESK_APP?'en':null),timeout:30000});await installOwnedNetwork(app); page=await app.firstWindow();page.setDefaultTimeout(12000);page.on('pageerror',error=>errors.push(error.message));}
+async function launch(){app=await electron.launch({executablePath:process.env.SWAPDESK_APP,args:process.env.SWAPDESK_APP?[]:[resolve('.'),...macLanguage('en-US')],env:ownedUIEnvironment(root,{},process.env.SWAPDESK_APP?'en':null),timeout:30000});await installOwnedNetwork(app); page=await app.firstWindow();page.setDefaultTimeout(12000);page.on('pageerror',error=>errors.push(error.message));}
+async function firstLanguage(tag,language,heading){
+  const home=mkdtempSync(join(tmpdir(),'swapdesk-first-language-')),first=await electron.launch({args:[resolve('.'),...macLanguage(tag)],env:ownedUIEnvironment(home,{},null),timeout:30000});
+  try{
+    await installOwnedNetwork(first);const shown=await first.firstWindow();
+    await expect(shown.getByRole('heading',{name:heading,exact:true})).toBeVisible();await expect(shown.locator('html')).toHaveAttribute('lang',language);
+    assert.equal(JSON.parse(readFileSync(join(home,'.swapdesk/state.json'),'utf8')).settings.language,language);
+  }finally{await first.close();rmSync(home,{recursive:true,force:true});}
+}
 try {
+  if(!process.env.SWAPDESK_APP)for(const first of [['ko-KR','ko','대시보드.'],['zh-Hans-CN','zh-CN','仪表盘.'],['ja-JP','en','Dashboard.']])await firstLanguage(...first);
   await launch();
   await expect(page.getByRole('heading',{name:'Dashboard.',exact:true})).toBeVisible();
   const choose=()=>page.getByLabel('Language / 语言 / 언어',{exact:true});
@@ -69,6 +78,6 @@ try {
   await page.keyboard.press('Escape');
   const state=JSON.parse(readFileSync(join(root,'.swapdesk/state.json'),'utf8'));assert.equal(state.settings.language,'en');assert.deepEqual(state.accounts,[]);
   assert.equal(existsSync(join(root,'.claude')),false);assert.equal(existsSync(join(root,'.codex/auth.json')),false);assert.deepEqual(errors,[]);
-  console.log(`PASS: ${process.env.SWAPDESK_APP ? 'packaged English fixture' : 'fresh English default'}, three saved languages, restart, eight page help buttons, offline global/glossary multilingual search, empty recovery, page navigation, focus and minimum-window layout; owned home, no provider traffic.`);
+  console.log(`PASS: ${process.env.SWAPDESK_APP ? 'packaged English fixture' : 'first language of the Mac or English'}, three saved languages, restart, eight page help buttons, offline global/glossary multilingual search, empty recovery, page navigation, focus and minimum-window layout; owned home, no provider traffic.`);
 } catch(error){failure=error;await captureOwnedUIFailure({app,page,root,output,error,rendererErrors:errors});throw error;}
 finally{await cleanupOwnedResources([()=>app?.close()],()=>rmSync(root,{recursive:true,force:true}),failure);}

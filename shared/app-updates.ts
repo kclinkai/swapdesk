@@ -12,8 +12,8 @@ export {
   type UpdateUnavailableReason,
 } from './app-updates-copy';
 
-export const updateBlockerSchema: z.ZodType<UpdateBlocker> = z.enum(['sessions', 'operations', 'recovery', 'recovery-checking', 'storage']);
-export const updateUnavailableSchema: z.ZodType<UpdateUnavailableReason> = z.enum(['development', 'unconfigured', 'unsigned', 'unsupported', 'invalid-config', 'verification-failed']);
+const updateBlockerSchema: z.ZodType<UpdateBlocker> = z.enum(['sessions', 'operations', 'recovery', 'recovery-checking', 'storage']);
+const updateUnavailableSchema: z.ZodType<UpdateUnavailableReason> = z.enum(['development', 'unconfigured', 'unsigned', 'unsupported', 'invalid-config', 'verification-failed', 'verification-incomplete']);
 export const appUpdateSchema: z.ZodType<AppUpdateView> = z.object({
   enabled: z.boolean(),
   unavailableReason: updateUnavailableSchema.nullable(),

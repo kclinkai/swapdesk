@@ -2,13 +2,14 @@ import { createHash } from 'node:crypto';
 import { existsSync, realpathSync, lstatSync, statSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import * as z from 'zod';
-import type { Account } from '../shared/types';
+import type { Account, Provider } from '../shared/types';
 import { pendingResetFolderMismatch } from '../shared/reset-credits';
 import { authenticateProfileRegistryPublicationHistory, directoryIdentity, prepareFilePublication, readFileSnapshot, rebindLegacyProfilePublications, rebindProfileRegistryPublicationHistory, unchangedSnapshot, verifyDirectory, type DirectoryIdentity, type FileSnapshot } from './file-publication';
 import { inspectLegacyProfileVolumeRecovery, terminalFilesBinary } from './integration-files';
 import { directoryVolumeIdentity, filesystemIdentityMatches, stableDirectoryIdentity, volumeIdentitySchema, type StableDirectoryIdentity } from './volume-identity';
-import { identityCompatible, sameResetEmail } from './domain';
-import { claudeKeychainQuery } from './claude-auth';
+import { identityCompatible, organizationChanged, sameResetEmail } from './domain';
+import { claudeKeychainService } from './runtime';
+import { errorMessage } from './system-error';
 
 const bindingFields = { provider: z.enum(['claude', 'codex']), slug: z.string(), requested: z.string(), path: z.string(), ino: z.string().regex(/^\d+$/) };
 const binding = z.union([
@@ -22,7 +23,7 @@ function parseRegistry(snapshot: FileSnapshot) {
 }
 type ProfileLocation = Pick<Account, 'id' | 'provider' | 'slug' | 'directory' | 'owned'>;
 function changedProfile(account: Account, saved: z.infer<typeof binding>, root: DirectoryIdentity) {
-  if (account.provider === 'codex' && account.pendingRedemption && (account.identity?.trim() || account.email?.trim()) &&
+  if ((account.identity?.trim() || account.email?.trim()) &&
       saved.provider === account.provider && saved.slug === account.slug && saved.requested === root.requested)
     return new Error('등록한 프로필 폴더가 변경되었습니다. 원본을 보존하세요. 직접 복원한 폴더라면 계정 상세에서 ‘로그인 폴더 다시 연결’을 열어 확인하세요.');
   return new Error('등록한 프로필 폴더가 변경되었습니다. 보존 원본을 확인하고 새 프로필을 사용하세요.');
@@ -37,7 +38,8 @@ function profileDirectoryIdentity(account: ProfileLocation) {
   }
 }
 export type ProfileGuard = (account: Account) => DirectoryIdentity;
-type RebindIdentity = { connected: boolean; identity: string | null; email: string | null; workspaceId?: string | null; subscription?: boolean };
+export type ProfileRebind = { account: Account; revision: string; identity: RebindIdentity; confirmedFolder?: boolean };
+type RebindIdentity = { connected: boolean; identity: string | null; email: string | null; organization?: Account['organization']; workspaceId?: string | null; subscription?: boolean };
 function pendingDomainMatch(account: Account, current: RebindIdentity) {
   if (account.provider !== 'codex' || !account.pendingRedemption || !current.subscription || !current.identity?.trim()) return false;
   const workspace = account.usage.codexAccess?.accountId;
@@ -48,13 +50,15 @@ function pendingDomainMatch(account: Account, current: RebindIdentity) {
       (current.identity !== current.email || !sameResetEmail(account.identity, account.email))) return false;
   return sameResetEmail(account.email, current.email);
 }
-export function rebindRevision(revision: string, account: Account, current: RebindIdentity) {
+// A signed-out folder holds no other login. The caller may confirm it by the links and records kept for this account.
+export function rebindRevision(revision: string, account: Account, current: RebindIdentity, confirmedFolder = false) {
+  if (confirmedFolder && !current.connected && !account.pendingRedemption) return revision;
   const workspace = account.usage.codexAccess?.accountId;
   const exact = account.identity ? current.identity === account.identity : current.email === account.email;
   // A pending reset must not use the general login comparison to fold the email's local part.
   const promotion = account.provider === 'codex' && account.identity?.trim() && current.subscription && workspace?.trim() &&
     workspace === current.workspaceId && (!account.pendingRedemption || account.email === current.email) && identityCompatible(account, current);
-  if (!current.connected || (!exact && !promotion && !pendingDomainMatch(account, current)))
+  if (!current.connected || organizationChanged(account, current) || (!exact && !promotion && !pendingDomainMatch(account, current)))
     throw new Error(account.provider === 'codex' && account.pendingRedemption
       ? pendingResetFolderMismatch : '폴더의 로그인 계정이 원래 등록된 계정과 일치하지 않습니다. 기존 등록 기록을 보존했습니다.');
   // An email match alone does not pin the login ID reviewed for a pending reset.
@@ -164,7 +168,7 @@ export class ProfileRoots {
       const roots: DirectoryIdentity[] = [];
       for (const { account } of members) {
         try { roots.push(this.readCurrentAccess(account, accounts, index, bindings)); }
-        catch (error) { return { account, error: (error as Error).message }; }
+        catch (error) { return { account, error: errorMessage(error) }; }
       }
       if (accounts.length !== members.length) return 'changed';
       for (const [i, member] of members.entries()) {
@@ -194,6 +198,16 @@ export class ProfileRoots {
       checked?.set(account.id, binding);
       return root;
     };
+  }
+  // Removing an account keeps its folder and this registration. Only that same, unchanged folder can be connected again.
+  removedProfiles(provider: Provider, accounts: ProfileLocation[]): (ProfileLocation & { root: DirectoryIdentity })[] {
+    if (!existsSync(join(this.directory, 'profile-roots.json'))) return [];
+    return Object.entries(this.readCurrentRegistry().roots).flatMap(([id, saved]) => {
+      if (saved.provider !== provider || accounts.some(account => account.id === id)) return [];
+      const profile = { id, provider, slug: saved.slug, directory: saved.requested, owned: true };
+      try { return [{ ...profile, root: this.registeredAccessBatch([...accounts, profile])(profile) }]; }
+      catch { return []; } // A folder that is gone, replaced, linked or unreadable is not offered. The window then shows the numbered name of the new one.
+    });
   }
   private verifyBinding(account: ProfileLocation, root: DirectoryIdentity, saved?: z.infer<typeof binding>) {
     if (!saved || saved.provider !== account.provider || saved.slug !== account.slug || saved.requested !== root.requested || saved.path !== root.path || saved.ino !== root.ino)
@@ -243,7 +257,14 @@ export class ProfileRoots {
     this.assertRegistry();
     return !!(snapshot && registry.parse(JSON.parse(snapshot.bytes.toString('utf8'))).roots[account.id]);
   }
-  inspectRebind(account: Account, accounts: Account[]): { revision: string; root: StableDirectoryIdentity } {
+  // True only for a folder at its registered path whose recorded identity no longer matches.
+  moved(account: ProfileLocation) {
+    if (!account.owned || !lstatSync(account.directory, { throwIfNoEntry: false })?.isDirectory() || !existsSync(join(this.directory, 'profile-roots.json'))) return false;
+    const root = directoryIdentity(account.directory), saved = this.readCurrentRegistry().roots[account.id];
+    return !!saved && saved.requested === root.requested &&
+      !filesystemIdentityMatches('volume' in saved ? { ...root, volume: directoryVolumeIdentity(root, this.volumeBinary) } : root, saved);
+  }
+  inspectRebind(account: Account, accounts: Account[], confirmedFolder = false): { revision: string; root: StableDirectoryIdentity } {
     this.validate(account);
     this.assertCredentialNamespace(account, accounts);
     const root = stableDirectoryIdentity(account.directory, this.volumeBinary);
@@ -255,27 +276,29 @@ export class ProfileRoots {
     catch { throw new Error('프로필 폴더 등록 기록이 손상되었습니다. 기록을 보존하세요.'); }
     const saved = value.roots[account.id];
     if (!saved || saved.provider !== account.provider || saved.slug !== account.slug || saved.requested !== root.requested) throw new Error('원래 등록된 계정 폴더를 확인할 수 없습니다. 기록을 보존하세요.');
-    if (!account.identity && !account.email) throw new Error('저장된 로그인 식별자가 없어 같은 계정인지 확인할 수 없습니다. 원본 폴더를 복원하세요.');
+    if (!confirmedFolder && !account.identity && !account.email) throw new Error('저장된 로그인 식별자가 없어 같은 계정인지 확인할 수 없습니다. 원본 폴더를 복원하세요.');
     verifyDirectory(root); this.assertRegistry();
     const revision = createHash('sha256').update(snapshot.bytes).update(JSON.stringify({ root, accountId: account.id, identity: account.identity, email: account.email })).digest('hex');
     return { revision, root };
   }
-  rebind(account: Account, accounts: Account[], revision: string, identity: RebindIdentity): DirectoryIdentity {
-    const preview = this.inspectRebind(account, accounts);
-    if (rebindRevision(preview.revision, account, identity) !== revision) throw new Error('프로필 연결 확인 이후 폴더나 등록 정보가 변경됐습니다. 다시 확인하세요.');
+  // One publication binds every approved profile, so an interruption leaves all or none of them connected.
+  rebind(profiles: ProfileRebind[], accounts: Account[]) {
     const path = join(this.directory, 'profile-roots.json'), snapshot = readFileSnapshot(this.directory, path)!;
-    const currentRevision = createHash('sha256').update(snapshot.bytes).update(JSON.stringify({ root: preview.root, accountId: account.id, identity: account.identity, email: account.email })).digest('hex');
-    if (currentRevision !== preview.revision) throw new Error('프로필 등록 정보가 변경됐습니다. 다시 확인하세요.');
-    const value = registry.parse(JSON.parse(snapshot.bytes.toString('utf8')));
-    verifyDirectory(preview.root); this.assertRegistry();
+    const value = parseRegistry(snapshot);
+    const bound = profiles.map(({ account, revision, identity, confirmedFolder }) => {
+      const preview = this.inspectRebind(account, accounts, confirmedFolder);
+      if (rebindRevision(preview.revision, account, identity, confirmedFolder) !== revision) throw new Error('프로필 연결 확인 이후 폴더나 등록 정보가 변경됐습니다. 다시 확인하세요.');
+      value.roots[account.id] = this.stableBinding(account, preview.root);
+      return { account, root: preview.root };
+    });
+    const guard = () => { for (const { root } of bound) verifyDirectory(root); this.assertRegistry(); };
+    if (!unchangedSnapshot(snapshot)) throw new Error('프로필 등록 정보가 변경됐습니다. 다시 확인하세요.');
+    guard();
     rebindProfileRegistryPublicationHistory(snapshot, this.entry);
-    verifyDirectory(preview.root); this.assertRegistry();
-    value.roots[account.id] = this.stableBinding(account, preview.root);
+    guard();
     const publication = prepareFilePublication(this.directory, path, Buffer.from(JSON.stringify(value) + '\n'), snapshot, [], this.entry, 'config');
-    verifyDirectory(preview.root); this.assertRegistry(); publication.publish();
-    verifyDirectory(preview.root); this.assertRegistry();
-    this.remember(account, preview.root);
-    return preview.root;
+    guard(); publication.publish(); guard();
+    for (const { account, root } of bound) this.remember(account, root);
   }
   private stableBinding(account: Account, root: StableDirectoryIdentity) {
     return { provider: account.provider, slug: account.slug, requested: root.requested, path: root.path, volume: root.volume, ino: root.ino };
@@ -284,7 +307,7 @@ export class ProfileRoots {
     // Only the deterministic service name for an absolute, non-default path is reusable.
     const previous = this.namespaces.get(account);
     if (previous?.path === account.directory) return previous;
-    const namespace = { path: resolve(account.directory), service: claudeKeychainQuery(account)[4] };
+    const namespace = { path: resolve(account.directory), service: claudeKeychainService(account) };
     if (namespace.path === account.directory && basename(namespace.path) !== '.claude') this.namespaces.set(account, namespace);
     return namespace;
   }

@@ -10,6 +10,7 @@ import * as pty from 'node-pty';
 import { prepareCodexResume } from '../electron/codex-resume';
 import { prepareCodexGoal, prepareCodexGoals, CodexGoalConflict } from '../electron/codex-goals';
 import { CodexHistoryConflict } from '../electron/codex-history';
+import { conflictAccount } from '../shared/conflict-account';
 import { Store } from '../electron/store';
 import { TerminalIntegration } from '../electron/terminal-integration';
 import { Controller } from '../electron/controller';
@@ -149,6 +150,12 @@ test('Codex Goal dry-run retains conflict and native continuation compatibility 
     assert.throws(() => prepareCodexResume(home, b, [a, b], ['resume', id], true), problem === 'conflicting Goal' ? /Goal.*다르게/ : /자동 재개 상태/);
     assert.deepEqual(inventory(home), before); assert.equal(existsSync(join(home, '.swapdesk', 'codex-goals.sqlite')), false);
   }
+});
+
+test('a damaged Codex config stops the resume without repeating a line of it', t => {
+  const home = temporary(t), { a, b, id } = fixture(home); goal(a.directory, id);
+  writeFileSync(join(b.directory, 'config.toml'), 'experimental_bearer_token = "private-value\n');
+  assert.throws(() => prepareCodexResume(home, b, [a, b], ['resume', id]), { message: '프로필 설정을 읽을 수 없습니다. 기존 설정 파일을 확인하세요.' });
 });
 
 test('Codex refusal recognizes every config spelling before creating history or Goal state', t => {
@@ -540,7 +547,7 @@ test('account workspace inspection resolves a new Goal, preserves both source DB
   const workspace = new SharedWorkspace(home, directory, resolve('dist-electron/launcher.cjs'), profileGuard(home, directory, () => [a, b]));
   t.after(() => workspace.close());
   const shared = (await workspace.prepare(a)).directory;
-  await assert.rejects(workspace.prepare(b), CodexGoalConflict);
+  await assert.rejects(workspace.prepare(b), (error: Error) => error instanceof CodexGoalConflict && error.id === id && conflictAccount(error.message, [a, b], b.id) === b);
   const inspection = await workspace.inspect(b);
   assert.deepEqual(inspection.conflicts.map(item => item.path), [`Goal/${id}`]);
   assert.match(inspection.conflicts[0].original, /paused/);

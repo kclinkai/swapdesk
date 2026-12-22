@@ -6,11 +6,13 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { setEnvironmentData } from 'node:worker_threads';
 import { setTimeout as delay } from 'node:timers/promises';
-import { temporary } from './helpers';
+import { localDeviceData, temporary } from './helpers';
+import { eventRows, storeAsLegacy } from './legacy-ledger';
+import { restore } from './stored-usage';
 import { Store } from '../electron/store';
-import { localDeviceData } from '../electron/device-local';
 import { DeviceService } from '../electron/device-service';
 import { AnalyticsService } from '../electron/analytics-service';
+import { collectUsage } from '../electron/usage-collector';
 import { UsageLedger, usageKey } from '../electron/usage-ledger';
 import type { AnalyticsPageRequest, UsageEvent } from '../shared/analytics';
 const query={from:0,to:86400000,allDevices:true};
@@ -42,10 +44,10 @@ test('authenticated analytics cannot claim the local origin or overwrite local r
   try{
     const localOrigin=seed(a.root,2),remoteOrigin=seed(b.root),localLedger=new UsageLedger(a.root),locals=localLedger.events(query),unknown:UsageEvent={...locals[0],accountId:null,accountName:'계정 미확인',workId:null,executionId:null,attribution:'unknown'};
     localLedger.event(unknown,false,true);localLedger.close();locals[0]=unknown;
-    const stored=()=>{const ledger=new UsageLedger(a.root);try{return ledger.db.prepare('SELECT data,remote FROM events ORDER BY id').all();}finally{ledger.close();}},before=stored();
+    const stored=()=>{const ledger=new UsageLedger(a.root);try{return eventRows(ledger.db);}finally{ledger.close();}},before=stored();
     await pair(a,b);
     b.service.setAnalyticsExporter((request,id,name)=>({...b.analytics.page(request,id,name),origin:localOrigin,events:locals.map(value=>({...value,input:999999})).sort((x,y)=>x.id.localeCompare(y.id)),next:null}));
-    await a.analytics.collectRemote(query,true);assert.deepEqual(stored(),before);assert.equal(a.analytics.report({...query,allDevices:false}).total.events,2);assert.equal(a.analytics.report(query).remote[0].status,'offline');
+    await a.analytics.collectRemote(query,true);assert.deepEqual(stored(),before);assert.equal(a.analytics.report({...query,allDevices:false}).total.events,2);const rejected=a.analytics.report(query);assert.equal(rejected.remote[0].status,'partial');assert.match(rejected.error!,/^B .*응답 형식/);
     let ledger=new UsageLedger(a.root);try{const remotes=JSON.parse(ledger.metadata('remote-devices')!),remote=remotes[0];assert.equal(remote.origin,null);assert.equal(remote.cursor,null);assert.equal(remote.revision,0);ledger.setMetadata('remote-devices',JSON.stringify([...remotes,{...remote,id:randomUUID(),origin:localOrigin,status:'revoked'}]));}finally{ledger.close();}
     b.service.setAnalyticsExporter((request,id,name)=>{const page=b.analytics.page(request,id,name);return {...page,events:[...page.events,...locals.map(value=>({...value,origin:remoteOrigin,input:999999,accountId:randomUUID(),executionId:randomUUID(),attribution:'confirmed' as const}))].sort((x,y)=>x.id.localeCompare(y.id)),next:null};});
     await a.analytics.collectRemote(query,true);assert.deepEqual(stored().filter(value=>value.remote===0),before);assert.equal(a.analytics.report(query).total.events,3);assert.equal(a.analytics.report({...query,allDevices:false}).total.events,2);assert.equal(a.analytics.report(query).remote[0].status,'ready');
@@ -60,12 +62,12 @@ test('authenticated peer origin ownership persists across ledger resets and refu
     try{previousRemote=ledger.events(query).find(value=>value.origin===previousOrigin)!;assert.ok(previousRemote);const remotes=JSON.parse(ledger.metadata('remote-devices')!),remote=remotes.find((value:{id:string})=>value.id===bId);assert.equal(remote.status,'partial');ledger.db.exec("DELETE FROM metadata WHERE key LIKE 'peer-owner:%'");const ambiguous=randomUUID();ledger.setMetadata('remote-devices',JSON.stringify([...remotes,{...remote,id:randomUUID(),origin:ambiguous,status:'revoked'},{...remote,id:randomUUID(),origin:ambiguous,status:'revoked'}]));ledger.setMetadata(`peer-revision:${ambiguous}`,'0');}finally{ledger.close();}
     renameSync(join(b.root,'usage.sqlite'),join(b.root,'usage.sqlite.before-reset'));const resetOrigin=seed(b.root);await a.analytics.collectRemote(query,true);assert.equal(a.analytics.report(query).total.events,2);assert.equal(a.analytics.report(query).remote.find(value=>value.id===bId)!.status,'ready');
     ledger=new UsageLedger(a.root);let before:unknown[];
-    try{assert.equal(ledger.metadata(`peer-owner:${previousOrigin}`),bId);assert.equal(ledger.events(query).filter(value=>value.origin===previousOrigin).length,300);before=ledger.db.prepare('SELECT data,remote FROM events ORDER BY id').all();}finally{ledger.close();}
+    try{assert.equal(ledger.metadata(`peer-owner:${previousOrigin}`),bId);assert.equal(ledger.events(query).filter(value=>value.origin===previousOrigin).length,300);before=eventRows(ledger.db);}finally{ledger.close();}
     c.service.setAnalyticsExporter((request,id,name)=>({...c.analytics.page(request,id,name),origin:previousOrigin,events:[{...previousRemote,input:999999}],next:null,...(request.version===2?{revision:999,restart:false}:{})}));
-    await a.analytics.collectRemote(query,true);ledger=new UsageLedger(a.root);try{assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events ORDER BY id').all(),before);const remote=JSON.parse(ledger.metadata('remote-devices')!).find((value:{id:string})=>value.id===cId);assert.equal(remote.origin,cOrigin);assert.equal(remote.revision,1);assert.equal(remote.cursor,null);assert.equal(remote.status,'offline');}finally{ledger.close();}
+    await a.analytics.collectRemote(query,true);ledger=new UsageLedger(a.root);try{assert.deepEqual(eventRows(ledger.db),before);const remote=JSON.parse(ledger.metadata('remote-devices')!).find((value:{id:string})=>value.id===cId);assert.equal(remote.origin,cOrigin);assert.equal(remote.revision,1);assert.equal(remote.cursor,null);assert.equal(remote.status,'partial');}finally{ledger.close();}assert.match(a.analytics.report(query).error!,/^C .*\(/);
     b.service.setAnalyticsExporter((request,id,name)=>({...b.analytics.page(request,id,name),origin:cOrigin,events:[],next:null,...(request.version===2?{revision:999,restart:false}:{})}));
-    await a.analytics.collectRemote(query,true);ledger=new UsageLedger(a.root);try{assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events ORDER BY id').all(),before);const remote=JSON.parse(ledger.metadata('remote-devices')!).find((value:{id:string})=>value.id===bId);assert.equal(remote.origin,resetOrigin);assert.equal(remote.revision,1);assert.equal(remote.cursor,null);}finally{ledger.close();}
-    a.service.revoke(bId);await a.analytics.collectRemote(query,true);assert.equal(a.analytics.report(query).total.events,1);ledger=new UsageLedger(a.root);try{assert.deepEqual(ledger.db.prepare('SELECT data,remote FROM events ORDER BY id').all(),before);assert.equal(ledger.metadata(`peer-owner:${previousOrigin}`),bId);}finally{ledger.close();}
+    await a.analytics.collectRemote(query,true);ledger=new UsageLedger(a.root);try{assert.deepEqual(eventRows(ledger.db),before);const remote=JSON.parse(ledger.metadata('remote-devices')!).find((value:{id:string})=>value.id===bId);assert.equal(remote.origin,resetOrigin);assert.equal(remote.revision,1);assert.equal(remote.cursor,null);}finally{ledger.close();}
+    a.service.revoke(bId);await a.analytics.collectRemote(query,true);assert.equal(a.analytics.report(query).total.events,1);ledger=new UsageLedger(a.root);try{assert.deepEqual(eventRows(ledger.db),before);assert.equal(ledger.metadata(`peer-owner:${previousOrigin}`),bId);}finally{ledger.close();}
   }finally{await close(a,b,c);}
 });
 test('a relay cannot replace a pinned direct device or correct its analytics under that device identity', async t => {
@@ -132,8 +134,10 @@ test('completed v3 ranges check for changes without replay and publish current s
     seed(peer,1);problems.length=0;
     await local.collectRemote(query,true);
     seed(peer,1);
+    // The pass under way goes on, then a new one reads the changes it could have missed.
+    await local.collectRemote(query,true);assert.ok(counts.at(-1)!<300);
     await local.collectRemote(query,true);await local.collectRemote(query,true);
-    assert.deepEqual(counts.slice(-3),[300,300,5]);assert.equal(local.report(query).total.events,305);
+    assert.deepEqual(counts.slice(-2),[300,5]);assert.equal(local.report(query).total.events,305);
   }finally{await local.close();await remote.close();}
 });
 
@@ -151,9 +155,25 @@ test('a finished revision withdraws moved requests from the old range and restor
     ledger=new UsageLedger(peer);ledger.event({...late,at:500},false,true);ledger.close();
     await receiver.collectRemote(later,true);
     assert.equal(receiver.report(later).total.events,0);
-    const retained=new UsageLedger(viewer);assert.ok(retained.db.prepare('SELECT id FROM events WHERE id=?').get(late.id));retained.close();
+    const retained=new UsageLedger(viewer);assert.ok(eventRows(retained.db).some(row=>row.id===late.id));retained.close();
     await receiver.collectRemote(query,true);assert.equal(receiver.report(query).total.events,2);
     assert.equal(receiver.report(later).total.events,0);
+  }finally{await receiver.close();await source.close();}
+});
+
+test('a peer drops the requests its source corrected, even while the source has an unreadable record',async t=>{
+  const root=temporary(t),viewer=join(root,'viewer'),id=randomUUID();mkdirSync(viewer);
+  const {ledger:peer,source:profile}=restore(root,'a Claude fork repeats the responses of its source');
+  writeFileSync(join(root,'profile','projects','project','broken.jsonl'),'{"type":"assistant",\n');
+  let ledger=new UsageLedger(peer);ledger.setMetadata('collected-at','2000');ledger.setMetadata('collection-loss','true');ledger.close();
+  const source=new AnalyticsService(peer,'',()=>[],()=>[],()=>{}),receiver=new AnalyticsService(viewer,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{});
+  receiver.attachDevices({targets:()=>[{id,name:'Peer',online:true}],fetch:async(_id,q)=>source.page(q,id,'Peer')});
+  try{
+    await receiver.collectRemote(query,true);assert.equal(receiver.report(query).total.events,7);
+    ledger=new UsageLedger(peer);
+    try{while(collectUsage(ledger,[profile()]).pending);assert.equal(ledger.metadata('collection-loss'),'true');}finally{ledger.close();}
+    await receiver.collectRemote(query,true);
+    assert.equal(receiver.report(query).total.events,4);assert.equal(receiver.report(query).remote[0].status,'partial');
   }finally{await receiver.close();await source.close();}
 });
 
@@ -257,7 +277,7 @@ test('revoking a paired device during an actual remote event write hides both ca
             }
             return 0;
           });
-          exec.call(this, 'CREATE TEMP TRIGGER hold_owned_import AFTER INSERT ON events WHEN NEW.remote = 1 BEGIN SELECT pause_owned_import(); END');
+          exec.call(this, 'CREATE TEMP TRIGGER hold_owned_import AFTER INSERT ON events WHEN (SELECT remote FROM event_scopes WHERE id = NEW.scope) = 1 BEGIN SELECT pause_owned_import(); END');
         }
         return exec.call(this, sql);
       };
@@ -278,7 +298,7 @@ test('revoking a paired device during an actual remote event write hides both ca
     const ledger = new UsageLedger(viewer.root);
     try {
       return {
-        rows: ledger.db.prepare('SELECT count(*) AS count FROM events WHERE remote=1 AND origin=?').get(origin)?.count,
+        rows: eventRows(ledger.db).filter(row => row.remote && row.origin === origin).length,
         revision: ledger.metadata(`peer-revision:${origin}`),
       };
     } finally { ledger.close(); }
@@ -349,8 +369,8 @@ test('a rebuilt source can send the same IDs and withdraw them without hiding an
     assert.equal(receiver.report(query).total.events,3);
     ledger=new UsageLedger(viewer);
     try{
-      ledger.transaction(()=>ledger.recordPeerPage(id,origin,query.from,query.to,4,null,[],null,true));
-      ledger.transaction(()=>ledger.recordPeerPage(other,otherOrigin,query.from,query.to,1,null,[originals[0]],null,true));
+      ledger.transaction(()=>ledger.recordPeerPage(id,origin,query.from,query.to,4,null,[],null));
+      ledger.transaction(()=>ledger.recordPeerPage(other,otherOrigin,query.from,query.to,1,null,[originals[0]],null));
       assert.equal(ledger.events(query,10,[origin]).length,0);
       assert.equal(ledger.events(query,10,[otherOrigin])[0].input,125);
     }finally{ledger.close();}
@@ -358,7 +378,30 @@ test('a rebuilt source can send the same IDs and withdraw them without hiding an
   }finally{await source.close();await receiver.close();}
 });
 
-test('page reader finishes an older range through unrelated writes and restarts on a relevant correction',async t=>{
+test('a peer that keeps working is read to the end and its changes follow in the next pass',async t=>{
+  const root=temporary(t),id=randomUUID(),peer=join(root,'peer'),viewer=join(root,'viewer');mkdirSync(peer);mkdirSync(viewer);
+  const entry=join(process.cwd(),'dist-electron/launcher.cjs'),sizes:number[]=[];
+  const source=new AnalyticsService(peer,entry,()=>[],()=>[],()=>{}),receiver=new AnalyticsService(viewer,entry,()=>[],()=>[],()=>{});
+  receiver.attachDevices({targets:()=>[{id,name:'Peer',online:true}],fetch:async(_id,request)=>{const page=source.page(request,id,'Peer');sizes.push(page.events.length);return page;}});
+  const collect=async(work?:()=>void)=>{await receiver.collectRemote(query,true);work?.();const report=receiver.report(query);return [report.total.events,report.remote[0].status];};
+  const remove=()=>{const ledger=new UsageLedger(peer);ledger.transaction(()=>{ledger.db.exec('DELETE FROM events WHERE id=(SELECT MAX(id) FROM events)');ledger.setMetadata('origin-revision',String(ledger.revision()+1));});ledger.close();};
+  seed(peer,850);
+  try{
+    // Every round finds that the peer recorded another request since the last page.
+    await collect(()=>seed(peer));await collect(()=>seed(peer));
+    const [events,status]=await collect(()=>seed(peer));
+    assert.ok(Number(events)>=850);assert.equal(status,'ready');
+    for(let i=0;i<4;i++)await collect();
+    assert.deepEqual(await collect(),[853,'ready']);
+    assert.equal(sizes.at(-1),0);
+    // A row that disappears before the pass reaches it is no longer counted.
+    seed(peer);await collect(remove);
+    for(let i=0;i<3;i++)await collect();
+    assert.deepEqual(await collect(),[853,'ready']);
+  }finally{await receiver.close();await source.close();}
+});
+
+test('page reader keeps its place through unrelated writes and relevant corrections',async t=>{
   const root=temporary(t),id=randomUUID(),source=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{});
   const origin=seed(root,601),ledger=new UsageLedger(root);
   const sample=ledger.events(query,1)[0],range={from:500,to:2000};
@@ -376,8 +419,10 @@ test('page reader finishes an older range through unrelated writes and restarts 
     const quiet=await source.pageInWorker({version:3,...range,cursor,revision,knownOrigin:origin,completed:true},id,'Peer');
     assert.ok(quiet.version===3&&quiet.unchanged);
     ledger.event({...sample,at:100},false,true);
-    const restart=await source.pageInWorker({version:3,...range,cursor:sample.id,revision,knownOrigin:origin},id,'Peer');
-    assert.ok(restart.version===3&&restart.restart&&restart.revision!==revision);
+    const later=await source.pageInWorker({version:3,...range,cursor:sample.id,revision,knownOrigin:origin},id,'Peer');
+    assert.ok(later.version===3&&!later.restart&&later.revision!==revision&&later.events.every(value=>value.id>sample.id));
+    const replaced=await source.pageInWorker({version:3,...range,cursor:sample.id,revision,knownOrigin:randomUUID()},id,'Peer');
+    assert.ok(replaced.version===3&&replaced.restart);
   }finally{ledger.close();await source.close();}
 });
 
@@ -453,21 +498,14 @@ test('an interrupted tail loses ready status and leads the next collection round
   }finally{await service.close();}
 });
 
-test('v4 migration preserves rows and only retires the owning origin, with a seekable sender index',t=>{
+test('v4 migration preserves rows and only retires the owning origin',t=>{
   const root=temporary(t),id=randomUUID(),origin=randomUUID();
   seed(root);
   let ledger=new UsageLedger(root);
   const local=ledger.events(query)[0],remote={...local,id:usageKey('peer'),origin};
   ledger.importRemote([remote],origin,1,3,id);
-  ledger.db.exec(`CREATE TABLE legacy(id TEXT PRIMARY KEY,at INTEGER NOT NULL,provider TEXT NOT NULL,account TEXT,project TEXT NOT NULL,work TEXT,model TEXT,origin TEXT NOT NULL,data TEXT NOT NULL,remote INTEGER NOT NULL DEFAULT 0);
-    INSERT INTO legacy SELECT * FROM events;
-    DROP TABLE events;
-    ALTER TABLE legacy RENAME TO events;
-    DROP TABLE peer_retired;
-    CREATE TABLE peer_retired(id TEXT PRIMARY KEY);
-    INSERT INTO peer_retired SELECT id FROM events WHERE remote=1;
-    DROP TABLE source_changes;
-    PRAGMA user_version=4;`);
+  storeAsLegacy(ledger.db,4);
+  ledger.db.exec('INSERT INTO peer_retired SELECT id FROM events WHERE remote=1');
   ledger.close();
   ledger=new UsageLedger(root);
   try{
@@ -477,10 +515,6 @@ test('v4 migration preserves rows and only retires the owning origin, with a see
     assert.deepEqual(ledger.events(query,20,[origin]),[local]);
     assert.equal(ledger.events(query,20,[newer.origin]).find(event=>event.id===remote.id)?.input,123);
     assert.equal(ledger.db.prepare('SELECT count(*) AS n FROM events').get()?.n,3);
-    const plan=ledger.db.prepare('EXPLAIN QUERY PLAN SELECT data FROM events INDEXED BY events_page WHERE remote=0 AND id>? AND at>=? AND at<? ORDER BY id LIMIT 301')
-      .all('',0,86400000).map(row=>row.detail).join(' ');
-    assert.match(plan,/SEARCH events USING INDEX events_page/);
-    assert.doesNotMatch(plan,/TEMP B-TREE/);
   }finally{ledger.close();}
 });
 
@@ -526,4 +560,89 @@ test('alternating fresh relay status does not reset a healthy analytics route',a
     viewer.service.remove(b.service.snapshot().id);
     assert.equal(viewer.analytics.report(query).total.events,0);
   }finally{await close(viewer,a,b,source);}
+});
+
+/** Receives one event of a device over the second of two relays. Then the first relay and the device go offline. */
+async function receivedOverSecondRelay(root:string){
+  const viewer=await device(join(root,'viewer'),'Viewer'),source=await device(join(root,'source'),'Source'),id=(value:typeof viewer)=>value.service.snapshot().id;
+  const [first,second]=[await device(join(root,'a'),'A'),await device(join(root,'b'),'B')].sort((a,b)=>id(a)<id(b)?-1:1);
+  seed(source.root);
+  for(const [left,right] of [[viewer,first],[viewer,second],[first,source],[second,source]])await pair(left,right);
+  const poll=async()=>{for(const value of [first,second,viewer])await value.service.poll();};
+  const events=()=>viewer.analytics.report(query).total.events,status=()=>viewer.analytics.report(query).remote.find(peer=>peer.id===id(source))?.status;
+  await poll();await viewer.analytics.collectRemote(query,true);
+  first.service.close();await viewer.service.poll();await viewer.analytics.collectRemote(query,true);
+  assert.deepEqual([events(),status()],[1,'ready']);
+  source.service.close();await poll();
+  return {viewer,source,first,second,id,poll,events,status};
+}
+
+test('usage received from a device behind two relays stays in the total when every route is offline',async t=>{
+  const {viewer,source,first,second,events,status}=await receivedOverSecondRelay(temporary(t));
+  try{
+    second.service.close();await viewer.service.poll();
+    for(let round=0;round<2;round++){
+      await viewer.analytics.collectRemote(query,true);
+      assert.deepEqual([events(),status()],[1,'offline']);
+    }
+    assert.equal((await viewer.analytics.reportInWorker(query)).total.events,1);
+    assert.match(await viewer.analytics.csvInWorker(query),/Remote project/);
+  }finally{await close(viewer,source,first,second);}
+});
+
+for(const revoked of ['the relay is removed','the relay no longer shares the device','the relay is paired again'])test(`usage received over a relay leaves the total when ${revoked}, even with another route left`,async t=>{
+  const {viewer,source,first,second,id,poll,events,status}=await receivedOverSecondRelay(temporary(t));
+  try{
+    assert.equal(events(),1);
+    if(revoked==='the relay no longer shares the device')second.service.remove(id(source));
+    else viewer.service.remove(id(second));
+    if(revoked==='the relay is paired again')await pair(viewer,second);
+    await poll();
+    const target=viewer.service.analyticsTargets().find(peer=>peer.id===id(source));
+    assert.equal(target?.online,false);
+    for(let round=0;round<2;round++){
+      assert.deepEqual([events(),status()],[0,'partial']);
+      assert.equal((await viewer.analytics.reportInWorker(query)).total.events,0);
+      assert.doesNotMatch(await viewer.analytics.csvInWorker(query),/Remote project/);
+      await viewer.analytics.collectRemote(query,true);
+    }
+  }finally{await close(viewer,source,first,second);}
+});
+
+test('a relay passes on a failing device without making the requester try older formats',async t=>{
+  const root=temporary(t),a=await device(join(root,'a'),'A'),b=await device(join(root,'b'),'B'),c=await device(join(root,'c'),'C');
+  try{
+    seed(c.root);await pair(a,b);await pair(b,c);await b.service.poll();await a.service.poll();
+    const versions:number[]=[],target=c.service.snapshot().id;
+    c.service.setAnalyticsExporter(async request=>{versions.push(request.version);throw new Error('fixture ledger is locked');});
+    await assert.rejects(a.service.fetchAnalytics(target,{version:3,from:0,to:86400000,cursor:null}),(error:unknown)=>(error as {status?:number}).status===503);
+    assert.deepEqual(versions,[3]);
+    // The device that owns the records learns that it is not providing them.
+    assert.match(c.service.snapshot().error!,/^다른 기기에 분석 기록을 제공하지 못했습니다\. \(fixture ledger is locked\)$/);
+    c.service.setAnalyticsExporter((request,id,name)=>c.analytics.page(request,id,name));
+    assert.equal((await a.service.fetchAnalytics(target,{version:3,from:0,to:86400000,cursor:null})).events.length,1);
+    assert.equal(c.service.snapshot().error,undefined);
+  }finally{await close(a,b,c);}
+});
+
+for(const relay of ['current','0.3.31'])test(`a device behind a ${relay} relay is offline when switched off and reports its own failure when it answers`,async t=>{
+  const root=temporary(t),a=await device(join(root,'a'),'A'),b=await device(join(root,'b'),'B'),c=await device(join(root,'c'),'C');
+  try{
+    // 0.3.31 answers 400 whenever it could not pass on the page, whether or not the device answered.
+    if(relay==='0.3.31'){
+      const service=b.service as any,reply=service.reply;
+      t.mock.method(service,'reply',(res:unknown,status:number,...rest:unknown[])=>reply.call(service,res,status===503||status===504?400:status,...rest));
+    }
+    seed(c.root);await pair(a,b);await pair(b,c);await b.service.poll();await a.service.poll();
+    const id=c.service.snapshot().id,collect=async()=>{
+      await b.service.poll();await a.service.poll();await a.analytics.collectRemote(query,true);
+      const report=a.analytics.report(query);return {status:report.remote.find(value=>value.id===id)?.status,error:report.error};
+    };
+    assert.deepEqual(await collect(),{status:'ready',error:undefined});
+    c.service.setAnalyticsExporter(async()=>{throw new Error('fixture ledger is locked');});
+    const failed=await collect();
+    assert.equal(failed.status,'partial');assert.match(failed.error!,/^C 기기의 분석 기록을 확인하지 못했습니다\./);
+    c.service.close();await c.service.drain();
+    assert.deepEqual(await collect(),{status:'offline',error:undefined});
+  }finally{await close(a,b,c);}
 });

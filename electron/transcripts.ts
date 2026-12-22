@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { join, relative, dirname, isAbsolute, resolve } from 'node:path';
 import type { Account, ManagedSession } from '../shared/types';
 import { assertPublicationHistory, assertResumeFiles, fileReferenceExtends, prepareFilePublication, readFileReference, type FileReference } from './file-publication';
+import { DivergedTransfer } from './claude-resume';
 import { assertConversationJobs } from './conversation-job-records';
 import { readCodexRolloutReference, validateCodexTransfer } from './codex-rollout';
 
@@ -29,7 +30,8 @@ export function copyTranscript(session: Pick<ManagedSession, 'transcript'> & Par
   const previous = same ? sourceFile : readFileReference(target.directory, destination, true);
   const guards = [sourceFile, ...(rollout ? validateCodexTransfer(rollout, target, destination, previous) : []), ...(validate?.(sourceFile, destination, previous) ?? [])];
   if (same) { assertResumeFiles(guards); return destination; }
-  if (previous && !fileReferenceExtends(sourceFile, previous)) throw new Error('대상 계정에 다른 내용의 같은 세션이 있습니다. 기존 기록을 보존하기 위해 전환을 중단했습니다.');
+  if (previous && !fileReferenceExtends(sourceFile, previous)) throw new DivergedTransfer('대상 계정에 다른 내용의 같은 세션이 있습니다. 기존 기록을 보존하기 위해 전환을 중단했습니다.',
+    [{ profile: source.directory, path: session.transcript }, { profile: target.directory, path: destination }]);
   const plan = prepareFilePublication(target.directory, destination, sourceFile, previous, guards, entry);
   if (!dryRun) plan.publish();
   return destination;

@@ -9,7 +9,7 @@ export function reconcileNotifications(state: AppState): AccountNotification[] {
     const messages: Partial<Record<AccountNotification['kind'], string>> = {
       access: codexAccessBlockReason(account),
       auth: account.authError,
-      usage: account.provider === 'claude' && !state.settings.claudeUsageEnabled ? undefined : account.usage.error,
+      usage: account.usage.error,
       schedule: account.schedule.error,
     };
     const seen = new Set<string>();

@@ -511,6 +511,9 @@ dialog[open]:has(.refresh-results), .modal-body:has(> .refresh-results), .refres
 .launch-quotas .meter-time { overflow-wrap: break-word; }
 .launch-form > :is(.launch-reading, .launch-quotas) { margin-bottom: var(--dos-space-6); }
 .launch-form > .field:last-child { margin-bottom: 0; }
+.folder-default .row-controls { flex-wrap: wrap; gap: var(--dos-space-0) var(--dos-space-6); }
+.folder-default .launch-reading { min-width: 0; }
+.folder-default .text-button { padding-inline: var(--dos-space-0); }
 .launch-form > .launch-quotas:has(+ .launch-alternatives) { margin-bottom: var(--dos-space-2); }
 .launch-alternatives { max-width: 100%; margin-bottom: var(--dos-space-4); padding-inline: var(--dos-space-0); text-align: left; }
 .launch-alternatives strong, .launch-alternatives .icon { color: var(--dos-accent-text); }
@@ -586,6 +589,8 @@ dialog:has(.launch-layout) { container: launch / inline-size; }
   .modal-body .modal-heading p { margin-top: var(--dos-space-1); }
   .launch-intro { display: none; }
   .modal-heading .launch-target { display: flex; color: var(--dos-accent-text); }
+  /* The heading is as wide as its text, so a share of it would cut a name that fits. */
+  .modal-heading .launch-target > :is(span:first-child, .launch-name-tail) { max-width: none; }
   .modal-heading .launch-folder { color: var(--dos-text-secondary); }
   .launch-form input[data-initial-focus] { scroll-margin-block-end: var(--dos-space-9); }
 }
@@ -728,10 +733,13 @@ input::placeholder { color: var(--dos-text-muted); }
 .session-item:not(.selected) .work-id { color: var(--dos-text-secondary); }
 .session-item strong { display: block; font-size: var(--dos-text-sm); font-weight: var(--dos-weight-medium); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session-item small { display: block; color: var(--dos-text-muted); font-size: var(--dos-text-xs); }
+.session-item .session-state { display: flex; white-space: pre; }
+.session-item .session-state span { overflow: hidden; text-overflow: ellipsis; }
 .session-item small:last-child { font-family: var(--dos-font-mono); }
 .session-dot { width: var(--dos-space-3); height: var(--dos-space-3); background: var(--dos-text-muted); border-radius: var(--dos-radius-full); margin-left: auto; flex-shrink: 0; }
 .session-dot.idle { background: var(--dos-status-success-solid); }
 .session-dot.busy { background: var(--dos-status-warning-border); }
+.session-dot.waiting { background: var(--dos-status-warning-text); }
 .session-dot.error { background: var(--dos-status-danger-solid); }
 .terminal-panel { min-width: 0; background: var(--dos-fill-0); }
 .terminal-panel > .quiet-empty { min-height: min(var(--relay-terminal-height), 52vh); }
@@ -910,6 +918,7 @@ dialog:has(.modal-sticky-foot) { scroll-padding-block-end: var(--dos-space-13); 
 .modal-heading h2 { font-family: var(--dos-font-display); font-size: var(--dos-text-xl); letter-spacing: var(--dos-tracking-display); }
 .removal-impact { padding: var(--dos-space-6); background: var(--dos-fill-2); border: 1px solid var(--dos-border-hairline); border-radius: var(--dos-radius-sm); font-size: var(--dos-text-sm); }
 .removal-impact ul { padding-left: var(--dos-space-7); color: var(--dos-text-secondary); }
+.removal-impact ul:last-child { margin-bottom: var(--dos-space-0); }
 .removal-impact p { display: flex; align-items: center; gap: var(--dos-space-4); color: var(--dos-accent-text); }
 .removal-impact code { display: block; margin-top: var(--dos-space-4); }
 .page-heading h1:focus { outline: none; }
@@ -1448,7 +1457,7 @@ button.analytics-bar:active { background: var(--dos-fill-3); }
 .dashboard-accounts .quota-table .work-column { width: clamp(10.5em, 17cqi, calc(var(--dos-space-14) * 2)); }
 .dashboard-accounts .quota-table .cli-column { width: clamp(max(6em, var(--dos-space-13) - var(--dos-space-2)), 10.2cqi, var(--dos-space-15)); }
 .dashboard-accounts .quota-table .credits-column { width: clamp(max(4.6em, var(--dos-space-11)), 7.2cqi, var(--dos-space-14)); }
-.dashboard-accounts .quota-table .auto-column { width: clamp(4.8em, 8cqi, var(--dos-space-14)); }
+.dashboard-accounts .quota-table .auto-column { width: clamp(5.1em, 8cqi, var(--dos-space-14)); }
 .dashboard-accounts .quota-table .quota-column { width: clamp(max(8.5em, calc(var(--dos-space-13) + var(--dos-space-6))), calc(35cqi / 2), calc(var(--dos-space-14) * 2)); }
 .dashboard-accounts .quota-table:has(col:nth-child(8)) .quota-column { width: clamp(max(7.6em, calc(var(--dos-space-13) + var(--dos-space-3))), calc(38.4cqi / 3), calc(var(--dos-space-14) * 2)); }
 @container (width < 60.5em) {
@@ -1473,6 +1482,8 @@ button.analytics-bar:active { background: var(--dos-fill-3); }
 }
 .dashboard-accounts .quota-table thead th { white-space: normal; line-height: var(--dos-leading-ui); overflow-wrap: break-word; }
 .dashboard-accounts .quota-table thead th:is(:nth-child(2), :nth-child(3), :nth-child(4), :nth-child(5)) { text-align: center; }
+/* The whole column width keeps the longest English word on one line. */
+.dashboard-accounts .quota-table thead th:nth-child(5) { padding-inline: var(--dos-space-0); }
 .dashboard-accounts .quota-table tbody + tbody tr:first-child > * { border-top-color: var(--dos-border-hairline); }
 .dashboard-accounts .quota-table tbody tr:focus-within:not(.weekly-exhausted) { background: var(--dos-fill-2); }
 .dashboard-accounts .quota-table .table-work { text-align: center; }

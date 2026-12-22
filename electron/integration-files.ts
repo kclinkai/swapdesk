@@ -1,14 +1,17 @@
-import { constants, accessSync, lstatSync, statSync, realpathSync, openSync, closeSync, fstatSync, readSync, writeSync, fsyncSync, mkdirSync, readdirSync } from 'node:fs';
+import { constants, accessSync, lstatSync, statSync, realpathSync, openSync, closeSync, fstatSync, readSync, writeSync, fsync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { getSystemErrorName, promisify } from 'node:util';
 import * as z from 'zod';
-import { directoryIdentity, verifyDirectory, type DirectoryIdentity } from './file-publication';
+import { directoryIdentity, isFinderMetadata, verifyDirectory, type DirectoryIdentity } from './file-publication';
 import { StateFileWriter, StatePublicationError, type PublicationStatus } from './state-file';
+import { nativeDirectory, volumeAddon } from './native-volume';
 import { directoryVolumeIdentity, stableDirectoryIdentity, filesystemIdentityMatches, volumeIdentitySchema, type StableDirectoryIdentity } from './volume-identity';
 
 const limit = 2 * 1024 * 1024;
+const synced = promisify(fsync);
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const decimal = z.string().regex(/^\d+$/), digest = z.string().regex(/^[a-f0-9]{64}$/), uuid = z.string().uuid();
 const directorySchema = z.object({ requested: z.string(), path: z.string(), dev: decimal, ino: decimal, volume: volumeIdentitySchema.optional() }).strict();
@@ -41,7 +44,17 @@ export type IntegrationTransaction = {
   verifySources?(): void | Promise<void>;
 };
 export type TerminalRecoveryInspection = { revision: string; transactions: Array<{ id: string; phase: Journal['phase']; error?: string; recoverable: boolean; choices: Array<'restore-original' | 'keep-current'>; files: Array<{ path: string; retained: string | null; snapshot: string | null; current: TerminalFileStamp | null; original: TerminalFileStamp | null; retainedState: TerminalFileStamp | null }> }> };
-const changed = () => new Error('터미널 연동 파일이 변경되었거나 다른 실행 파일이 있어 덮어쓰지 않았습니다. 현재 파일과 보존 원본을 확인한 뒤 복구하세요.');
+const changed = (cause?: unknown) => new Error('터미널 연동 파일이 변경되었거나 다른 실행 파일이 있어 덮어쓰지 않았습니다. 현재 파일과 보존 원본을 확인한 뒤 복구하세요.', { cause });
+function toolFailure(stderr: string, ended: string | number | null) {
+  let report: { error?: unknown; errno?: number };
+  try { report = JSON.parse(stderr); }
+  catch { return new Error(`터미널 파일 저장 도구가 비정상 종료했습니다. 보존된 파일을 확인한 뒤 다시 시도하세요. (${ended})`); }
+  const cause = new Error(`${report.error} ${report.errno ? getSystemErrorName(-report.errno) : ''}`.trim());
+  if (report.error === 'unsupported') return new Error('이 파일시스템은 안전한 터미널 파일 교체를 지원하지 않습니다.', { cause });
+  if (report.error === 'metadata') return new Error('원본의 소유자·권한·ACL·확장 속성·file flags를 안전하게 보존할 수 없어 변경하지 않았습니다.', { cause });
+  if (report.error === 'storage') return new Error('터미널 연동 파일을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인한 뒤 다시 시도하세요.', { cause });
+  return changed(cause);
+}
 export function entry(path: string): Stats | undefined { try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; } }
 const same = (a: Stats | undefined, b: Stats | undefined) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;
 export function integrationFileBytes(path: string): Buffer | null {
@@ -65,12 +78,22 @@ export function integrationProfileBytes(path: string) {
 }
 export function managedContent(path: string, expected?: string) { const bytes = stableBytes(path); if (bytes && (expected === undefined || !bytes.equals(Buffer.from(expected)))) throw changed(); return bytes ?? undefined; }
 export function terminalFilesBinary(entry = join(process.cwd(), 'dist-electron/launcher.cjs')) { return join(dirname(entry.replace(/\/app\.asar\//, '/app.asar.unpacked/')), 'native/terminal-files'); }
+const defaultBinary = join(nativeDirectory, 'terminal-files');
+// The app's own module reads the state without starting a process for each file.
+function inspectInProcess(binary: string, parent: DirectoryIdentity, path: string): TerminalFileStamp | null | undefined {
+  const read = binary === defaultBinary ? volumeAddon()?.fileStamp : undefined;
+  if (!read) return;
+  let state: string;
+  try { state = read(parent.path, parent.dev, parent.ino, basename(path)); } catch { throw changed(); }
+  return stampSchema.nullable().parse(JSON.parse(state));
+}
 export class TerminalFileNative {
   private readonly children = new Set<ChildProcess>();
   private closed = false;
   constructor(readonly binary = terminalFilesBinary(), private readonly onChild?: (child: ChildProcess) => void) {}
+  private assertOpen() { if (this.closed) throw new Error('앱 종료 중에는 터미널 파일 저장 도구를 시작할 수 없습니다.'); }
   async run(args: string[], input?: Buffer): Promise<{ ok: true; file?: TerminalFileStamp | null }> {
-    if (this.closed) throw new Error('앱 종료 중에는 터미널 파일 저장 도구를 시작할 수 없습니다.');
+    this.assertOpen();
     return new Promise((accept, reject) => {
       const child = spawn(this.binary, args, { stdio: ['pipe', 'pipe', 'pipe'] }); this.onChild?.(child);
       this.children.add(child); child.once('close', () => this.children.delete(child));
@@ -80,12 +103,16 @@ export class TerminalFileNative {
       const timer = setTimeout(() => { stopped ??= new Error('터미널 파일 저장 도구가 제한 시간 안에 종료되지 않았습니다. 복구 기록을 확인하세요.'); child.kill('SIGTERM'); force = setTimeout(() => child.kill('SIGKILL'), 500); }, 30_000);
       const collect = (kind: 'stdout' | 'stderr', chunk: Buffer) => { if (stopped) return; if (kind === 'stdout') stdout += chunk.toString('utf8'); else stderr += chunk.toString('utf8'); if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > 128 * 1024) { stopped = new Error('터미널 파일 저장 도구의 응답이 너무 큽니다.'); child.kill('SIGKILL'); } };
       child.stdout.on('data', chunk => collect('stdout', chunk)); child.stderr.on('data', chunk => collect('stderr', chunk));
-      child.on('error', () => { stopped ??= new Error('터미널 파일 저장 도구를 실행하지 못했습니다. 앱을 다시 빌드하거나 설치하세요.'); });
-      child.on('close', code => { if (stopped) finish(stopped); else if (code === 0) finish(); else { let kind: string | undefined; try { kind = JSON.parse(stderr).error; } catch {} finish(kind === 'unsupported' ? new Error('이 파일시스템은 안전한 터미널 파일 교체를 지원하지 않습니다.') : kind === 'metadata' ? new Error('원본의 소유자·권한·ACL·확장 속성·file flags를 안전하게 보존할 수 없어 변경하지 않았습니다.') : changed()); } });
+      child.on('error', cause => { stopped ??= new Error('터미널 파일 저장 도구를 실행하지 못했습니다. 앱을 다시 빌드하거나 설치하세요.', { cause }); });
+      child.on('close', (code, signal) => finish(stopped ?? (code === 0 ? undefined : toolFailure(stderr, signal ?? code))));
       child.stdin.on('error', () => {}); child.stdin.end(input);
     });
   }
-  async inspect(parent: DirectoryIdentity, path: string) { verifyDirectory(parent); const result = await this.run(['inspect', parent.path, parent.dev, parent.ino, basename(path)]); verifyDirectory(parent); return result.file ?? null; }
+  async inspect(parent: DirectoryIdentity, path: string) {
+    this.assertOpen(); verifyDirectory(parent);
+    const known = inspectInProcess(this.binary, parent, path), file = known === undefined ? (await this.run(['inspect', ...parentArgs(parent), basename(path)])).file ?? null : known;
+    verifyDirectory(parent); return file;
+  }
   async close() { this.closed = true; await Promise.all([...this.children].map(child => new Promise<void>(accept => { child.once('close', () => accept()); }))); }
   terminateOwned() { this.closed = true; for (const child of this.children) child.kill('SIGKILL'); }
 }
@@ -95,34 +122,43 @@ const matches = (actual: TerminalFileStamp | null, expected: TerminalFileStamp |
 const retainedMatches = (actual: TerminalFileStamp | null, expected: TerminalFileStamp) => matches(actual, expected) && actual?.ctimeNs === expected.ctimeNs && actual.nlink === expected.nlink && actual.uid === expected.uid && actual.gid === expected.gid && actual.flags === expected.flags && actual.size === expected.size;
 const bytesRecord = (bytes: Buffer) => ({ bytes: bytes.toString('base64'), digest: hash(bytes) });
 function decode(record: z.infer<typeof configBytesSchema>) { const bytes = Buffer.from(record.bytes, 'base64'); if (bytes.toString('base64') !== record.bytes || bytes.length > limit || hash(bytes) !== record.digest) throw changed(); return bytes; }
-function syncDirectory(root: DirectoryIdentity) {
+async function syncDirectory(root: DirectoryIdentity) {
   verifyDirectory(root); const fd = openSync(root.path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try { const current = fstatSync(fd); if (String(current.dev) !== root.dev || String(current.ino) !== root.ino) throw changed(); fsyncSync(fd); verifyDirectory(root); } finally { closeSync(fd); }
+  try { const current = fstatSync(fd); if (String(current.dev) !== root.dev || String(current.ino) !== root.ino) throw changed(); await synced(fd); verifyDirectory(root); } finally { closeSync(fd); }
 }
-function createDirectory(path: string, parent: DirectoryIdentity) {
-  verifyDirectory(parent); if (path !== join(parent.path, basename(path))) throw changed(); mkdirSync(path, { mode: 0o700 }); const root = directoryIdentity(path); syncDirectory(root); syncDirectory(parent); verifyDirectory(root); return root;
+function makeDirectory(path: string, parent: DirectoryIdentity) {
+  verifyDirectory(parent); if (path !== join(parent.path, basename(path))) throw changed(); mkdirSync(path, { mode: 0o700 }); return directoryIdentity(path);
 }
-function ensureDirectory(path: string): DirectoryIdentity {
+async function createDirectory(path: string, parent: DirectoryIdentity) {
+  const root = makeDirectory(path, parent); await syncDirectory(root); await syncDirectory(parent); verifyDirectory(root); return root;
+}
+async function ensureDirectory(path: string): Promise<DirectoryIdentity> {
   if (entry(path)) return directoryIdentity(realpathSync(path));
-  const parent = ensureDirectory(dirname(path)); return createDirectory(join(parent.path, basename(path)), parent);
+  const parent = await ensureDirectory(dirname(path)); return createDirectory(join(parent.path, basename(path)), parent);
 }
 async function immutable(path: string, bytes: Buffer, root: DirectoryIdentity, native: TerminalFileNative) {
   if (bytes.length > limit) throw new Error('터미널 복구 기록의 저장 상한을 초과했습니다. 원본 파일을 변경하지 않았습니다.');
   const temporary = join(root.path, `${basename(path)}.${randomUUID()}.prepared`);
   verifyDirectory(root); const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  try { const identity = fstatSync(fd); for (let offset = 0; offset < bytes.length;) { const n = writeSync(fd, bytes, offset, bytes.length - offset, offset); if (!n) throw changed(); offset += n; } fsyncSync(fd); verifyDirectory(root); if (!same(identity, entry(temporary))) throw changed(); }
+  try { const identity = fstatSync(fd); for (let offset = 0; offset < bytes.length;) { const n = writeSync(fd, bytes, offset, bytes.length - offset, offset); if (!n) throw changed(); offset += n; } await synced(fd); verifyDirectory(root); if (!same(identity, entry(temporary))) throw changed(); }
   finally { closeSync(fd); }
-  syncDirectory(root);
+  await syncDirectory(root);
   if (!stableBytes(temporary)?.equals(bytes)) throw changed();
   const file = await native.inspect(root, temporary); if (!file || file.digest !== hash(bytes)) throw changed();
   await native.run(['retain', ...parentArgs(root), basename(temporary), ...parentArgs(root), basename(path), ...stampArgs(file)]);
   if (!stableBytes(path)?.equals(bytes)) throw changed();
 }
-function recoveryRoot(path: string, create = false) {
-  if (create && !entry(path)) createDirectory(join(realpathSync(dirname(path)), basename(path)), directoryIdentity(realpathSync(dirname(path))));
+function recoveryRoot(path: string) {
   const root = directoryIdentity(path); if (root.path !== join(realpathSync(dirname(path)), 'terminal-recovery') || (statSync(root.path).mode & 0o777) !== 0o700) throw changed();
-  const transactions = join(root.path, 'transactions'); if (create && !entry(transactions)) createDirectory(transactions, root);
-  verifyDirectory(root); return directoryIdentity(transactions);
+  const transactions = join(root.path, 'transactions');
+  verifyDirectory(root); if (entry(transactions)) return directoryIdentity(transactions);
+  // The first installation creates the two folders separately. An exit between them leaves the outer one empty.
+  if (readdirSync(root.path, { withFileTypes: true }).some(file => !isFinderMetadata(file.name, file))) throw changed();
+}
+async function createRecoveryRoot(path: string) {
+  const parent = directoryIdentity(realpathSync(dirname(path))), canonical = join(parent.path, basename(path));
+  if (!entry(path)) await createDirectory(canonical, parent);
+  return recoveryRoot(path) ?? createDirectory(join(canonical, 'transactions'), directoryIdentity(canonical));
 }
 function validateRecord(record: Record) {
   const { intent, prepared, root, journal } = record;
@@ -183,46 +219,45 @@ function bindRecord(record: Record, recovery: string, binary: string, allowLegac
   if (binding && bindingBytes) record.volumeBinding = { value: binding, bytes: bindingBytes };
 }
 function records(path: string, recoverMissing = false, binary = terminalFilesBinary(), allowLegacy = false): Record[] {
+  const volumes = new Map<string, string>();
+  return readRecords(path, recoverMissing, record => { if (record.journal.phase !== 'rolled-back') bindRecord(record, path, binary, allowLegacy, volumes); });
+}
+function readRecords(path: string, recoverMissing = false, bind: (record: Record) => void = () => {}): Record[] {
   if (!entry(path)) return [];
   const transactions = recoveryRoot(path);
+  if (!transactions) return [];
   const names = readdirSync(transactions.path, { withFileTypes: true })
-    .filter(file => file.name !== '.DS_Store' || !file.isFile())
+    .filter(file => !isFinderMetadata(file.name, file))
     .map(file => file.name);
   const ids = new Set(names.filter(name => /^[a-f0-9-]{36}\.intent\.json$/.test(name)).map(name => name.slice(0, 36)));
   const temporary = /^[a-f0-9-]{36}\.intent\.json\.[a-f0-9-]{36}\.prepared$/;
   if (names.some(name => !/^[a-f0-9-]{36}(?:\.intent\.json)?$/.test(name) && !temporary.test(name)) || names.some(name => !name.endsWith('.json') && !temporary.test(name) && !ids.has(name))) throw changed();
   for (const name of names.filter(name => temporary.test(name))) { const file = entry(join(transactions.path, name)); if (!file?.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.() || (file.mode & 0o777) !== 0o600) throw changed(); }
-  const volumes = new Map<string, string>();
   return [...ids].map(id => {
     const intentBytes = stableBytes(join(transactions.path, `${id}.intent.json`))!, intent = intentSchema.parse(JSON.parse(intentBytes.toString('utf8'))), transactionPath = join(transactions.path, id);
-    if (!entry(transactionPath)) { if (!recoverMissing) throw changed(); createDirectory(transactionPath, transactions); }
+    if (!entry(transactionPath)) { if (!recoverMissing) throw changed(); makeDirectory(transactionPath, transactions); }
     const root = directoryIdentity(transactionPath), writer = new StateFileWriter(join(root.path, 'journal.json')), phaseBytes = writer.read();
     const journal: Journal = phaseBytes ? journalSchema.parse(JSON.parse(phaseBytes.toString('utf8'))) : { version: 1, id, sequence: 0, phase: 'preparing', step: 0 };
     const bytes = stableBytes(join(root.path, 'prepared.json')); let prepared: Prepared | undefined;
     if (bytes) { try { prepared = preparedSchema.parse(JSON.parse(bytes.toString('utf8'))); } catch (cause) { if (journal.phase !== 'preparing' || journal.step !== 0) throw cause; } }
     if (prepared && journal.phase === 'preparing' && !journal.preparedDigest) journal.preparedDigest = hash(Buffer.from(JSON.stringify(prepared)));
-    const record: Record = { root, intent, prepared, journal, writer, originals: { intent, prepared, journal, intentDigest: hash(intentBytes), ...(bytes && prepared ? { preparedDigest: hash(bytes) } : {}) } }; validateRecord(record); if (journal.phase !== 'rolled-back') bindRecord(record, path, binary, allowLegacy, volumes); return record;
+    const record: Record = { root, intent, prepared, journal, writer, originals: { intent, prepared, journal, intentDigest: hash(intentBytes), ...(bytes && prepared ? { preparedDigest: hash(bytes) } : {}) } }; validateRecord(record); bind(record); return record;
   });
 }
-function phaseUpdate(record: Record, phase: Journal['phase'], patch: Partial<Journal>) {
+async function writePhase(record: Record, phase: Journal['phase'], patch: Partial<Journal> = {}) {
   verifyDirectory(record.root);
   if (record.live?.uncertain) throw changed();
   const next = journalSchema.parse({ ...record.journal, ...patch, phase, sequence: record.journal.sequence + 1 });
   const bytes = Buffer.from(JSON.stringify(next));
   const accept = () => { record.journal = next; if (record.live) record.live.previous = bytes; };
-  const reject = (cause: unknown): never => {
+  try { await record.writer.writeAsync(bytes, record.live?.previous); accept(); }
+  catch (cause) {
     if (cause instanceof StatePublicationError) {
       if (cause.publication === 'published-verified') accept();
       if (cause.publication === 'publication-unknown' && record.live) record.live.uncertain = true;
     }
     throw new TerminalJournalError(cause);
-  };
-  return { bytes, accept, reject };
-}
-function writePhase(record: Record, phase: Journal['phase'], patch: Partial<Journal> = {}) {
-  const update = phaseUpdate(record, phase, patch);
-  try { record.writer.write(update.bytes, record.live?.previous); update.accept(); }
-  catch (cause) { update.reject(cause); }
+  }
 }
 function sourceGuard(file: Pick<Intent['files'][number], 'sources' | 'parent'>) {
   verifyDirectory(file.parent);
@@ -247,7 +282,7 @@ async function verifyReady(record: Record, native: TerminalFileNative) {
   return values.flatMap((value, index) => value.retained ? [{ path: join(record.prepared!.files[index].stage, record.prepared!.files[index].stageName), file: value.retained }] : []);
 }
 async function reverse(record: Record, native: TerminalFileNative) {
-  writePhase(record, 'rolling-back');
+  await writePhase(record, 'rolling-back');
   const files = record.prepared!.files;
   for (let index = files.length - 1; index >= 0; index--) {
     const file = files[index]; sourceGuard(file);
@@ -258,7 +293,7 @@ async function reverse(record: Record, native: TerminalFileNative) {
     await native.run([file.previous ? 'swap' : 'retain', ...parentArgs(file.parent), basename(file.path), ...parentArgs(file.stageDirectory), file.stageName, ...stampArgs(current), ...(file.previous ? stampArgs(retained) : [])]);
     const restored = await native.inspect(file.parent, file.path); if (file.previous ? !matches(restored, retained) : restored !== null) throw changed();
   }
-  writePhase(record, 'rolled-back');
+  await writePhase(record, 'rolled-back');
 }
 function configTransaction(bytes: Buffer | null) { if (bytes === null) return; return z.object({ transactionId: uuid.optional() }).passthrough().parse(JSON.parse(bytes.toString('utf8'))).transactionId; }
 function succeededBy(record: Record, all: Record[]) { return all.some(next => next.intent.id !== record.intent.id && (next.journal.phase === 'committed' || next.journal.phase === 'resolved') && (next.intent.predecessors?.includes(record.intent.id) || next.intent.resolution?.id === record.intent.id || next.intent.oldConfig && configTransaction(decode(next.intent.oldConfig)) === record.intent.id)); }
@@ -309,8 +344,11 @@ export type LegacyProfileVolumeRecovery = { revision: string; home: StableDirect
 function inspectFileSync(parent: DirectoryIdentity, path: string, binary: string): TerminalFileStamp | null {
   verifyDirectory(parent);
   if (dirname(path) !== parent.path) throw changed();
+  const known = inspectInProcess(binary, parent, path);
+  if (known !== undefined) { verifyDirectory(parent); return known; }
   const result = spawnSync(binary, ['inspect', ...parentArgs(parent), basename(path)], { encoding: 'utf8', timeout: 30_000, maxBuffer: 128 * 1024 });
-  if (result.error || result.status !== 0) throw changed();
+  if (result.error) throw new Error('터미널 파일 확인 도구를 실행하지 못했습니다. 앱을 다시 설치하세요.', { cause: result.error });
+  if (result.status !== 0) throw toolFailure(result.stderr, result.signal ?? result.status);
   const value = z.object({ ok: z.literal(true), file: stampSchema.nullable() }).strict().parse(JSON.parse(result.stdout));
   verifyDirectory(parent); return value.file;
 }
@@ -410,6 +448,8 @@ export function integrationConfigIdentity(path: string, identity: { dev: string;
 }
 export async function recoverIntegrationTransactions(path: string, native = new TerminalFileNative()) {
   const loaded = records(path, true, native.binary);
+  // An exit right after its intent leaves a transaction without a folder. Confirm a new one before its first record.
+  for (const { root, journal } of loaded) if (!journal.sequence) { await syncDirectory(root); await syncDirectory(directoryIdentity(dirname(root.path))); }
   for (const record of loaded) if (record.intent.resolution && record.prepared) {
     const previous = loaded.find(item => item.intent.id === record.intent.resolution!.id);
     // Replay publication only while the paired journals are unfinished. After
@@ -419,27 +459,27 @@ export async function recoverIntegrationTransactions(path: string, native = new 
     if (!config?.equals(decode(record.prepared.candidateConfig))) continue;
     await verifyReady(record, native);
     for (const source of record.intent.resolution.sources) if (!retainedMatches(await native.inspect(directoryIdentity(dirname(source.path)), source.path), source.file)) throw changed();
-    if (record.journal.phase !== 'committed') writePhase(record, 'committed', { retained: await verifyReady(record, native) });
+    if (record.journal.phase !== 'committed') await writePhase(record, 'committed', { retained: await verifyReady(record, native) });
     await markIntegrationRecoveryResolved(path, record.intent.resolution.id, record.intent.id, native, record.intent.resolution.sources);
   }
   for (const record of records(path, true, native.binary)) {
     if (record.journal.phase === 'rolled-back') continue;
     try {
-      if (!record.prepared) { if (record.journal.phase !== 'preparing') throw changed(); writePhase(record, 'rolled-back'); continue; }
+      if (!record.prepared) { if (record.journal.phase !== 'preparing') throw changed(); await writePhase(record, 'rolled-back'); continue; }
       if (record.journal.phase === 'committed' || record.journal.phase === 'resolved') {
         for (const retained of record.journal.retained ?? []) { const parent = directoryIdentity(dirname(retained.path)); if (!retainedMatches(await native.inspect(parent, retained.path), retained.file)) throw changed(); }
         continue;
       }
       if (record.journal.phase === 'conflict' && record.journal.publication !== 'publication-unknown') {
         const config = new StateFileWriter(record.intent.configFile).read();
-        if (record.bound && committedProvenance(record, loaded, config)) { await verifyVolumeBindingSources([record], native); writePhase(record, 'committed'); continue; }
+        if (record.bound && committedProvenance(record, loaded, config)) { await verifyVolumeBindingSources([record], native); await writePhase(record, 'committed'); continue; }
         throw changed();
       }
       const config = new StateFileWriter(record.intent.configFile).read(), candidate = decode(record.prepared.candidateConfig), old = record.intent.oldConfig && decode(record.intent.oldConfig);
-      if (config?.equals(candidate)) { const retained = await verifyReady(record, native); writePhase(record, 'committed', { retained }); }
+      if (config?.equals(candidate)) { const retained = await verifyReady(record, native); await writePhase(record, 'committed', { retained }); }
       else if (old === null ? config === null : !!config?.equals(old)) await reverse(record, native);
       else throw changed();
-    } catch (error) { try { writePhase(record, 'conflict', { error: error instanceof Error ? error.message : changed().message }); } catch {} throw changed(); }
+    } catch (error) { try { await writePhase(record, 'conflict', { error: error instanceof Error ? error.message : changed().message }); } catch {} throw changed(error); }
   }
   const all = records(path, true, native.binary);
   for (const record of all.filter(record => record.journal.phase === 'committed' && record.journal.publication === 'published-verified' && !succeededBy(record, all))) {
@@ -448,8 +488,8 @@ export async function recoverIntegrationTransactions(path: string, native = new 
       if (configTransaction(config) === record.intent.id) continue;
       if (old === null ? config !== null : !config?.equals(old)) throw changed();
       await reverse(record, native);
-      if (record.intent.resolution) { const previous = all.find(previous => previous.intent.id === record.intent.resolution!.id); if (previous?.journal.resolvedBy === record.intent.id) writePhase(previous, 'conflict', { resolvedBy: undefined, error: changed().message }); }
-    } catch { try { writePhase(record, 'conflict', { error: changed().message }); } catch {} throw changed(); }
+      if (record.intent.resolution) { const previous = all.find(previous => previous.intent.id === record.intent.resolution!.id); if (previous?.journal.resolvedBy === record.intent.id) await writePhase(previous, 'conflict', { resolvedBy: undefined, error: changed().message }); }
+    } catch (error) { try { await writePhase(record, 'conflict', { error: error instanceof Error ? error.message : changed().message }); } catch {} throw changed(error); }
   }
 }
 export const terminalRecoveryMessage = '터미널 연동 복구가 필요합니다. SwapDesk에서 ‘터미널 연동 복구’를 누르세요. 계정과 대화는 보존됩니다.';
@@ -509,12 +549,51 @@ export async function inspectIntegrationRecovery(path: string, native = new Term
   const revision = hash(Buffer.from(JSON.stringify({ transactions, configs })));
   return { revision, transactions: reviewed };
 }
+// A restored backup keeps the recorded paths and originals but gives their folders new inodes.
+// Finished transactions then have nothing left to replay, so an approved recovery can retire
+// the whole history. An unfinished one still needs the original files. The same inode on another
+// volume, or a folder without its recorded original, is not a restored copy.
+export async function restoredIntegrationHistory(path: string, current: () => string | undefined, native: TerminalFileNative) {
+  const all = readRecords(path).filter(record => record.journal.phase !== 'rolled-back');
+  if (all.some(({ journal }) => journal.phase !== 'committed' && journal.phase !== 'resolved')) return;
+  const moved: { path: string; ino: string; volume: string }[] = [];
+  for (const saved of all.flatMap(recordDirectories)) {
+    if (!entry(saved.path)?.isDirectory()) return;
+    const { path: canonical, ino, volume } = stableDirectoryIdentity(saved.path, native.binary);
+    if (canonical !== saved.path || ino === saved.ino && saved.volume && volume !== saved.volume) return;
+    if (ino !== saved.ino) moved.push({ path: canonical, ino, volume });
+  }
+  if (!moved.length) return;
+  const state = async (path: string) => entry(dirname(path)) ? native.inspect(directoryIdentity(dirname(path)), path) : null;
+  const inspected = new Map<Record, TerminalRecoveryInspection['transactions'][number]['files']>();
+  for (const record of all) {
+    if (!record.prepared) return;
+    const files: TerminalRecoveryInspection['transactions'][number]['files'] = [];
+    for (const file of record.prepared.files) {
+      const retained = join(file.stage, file.stageName), retainedState = await state(retained);
+      if (file.previous && retainedState?.digest !== file.previous.digest) return;
+      files.push({ path: file.path, retained, snapshot: file.snapshot, current: await state(file.path), original: file.previous, retainedState });
+    }
+    inspected.set(record, files);
+  }
+  const id = current(), record = all.find(record => record.intent.id === id) ?? all.at(-1)!, files = inspected.get(record)!;
+  const transaction: TerminalRecoveryInspection['transactions'][number] = { id: record.intent.id, phase: record.journal.phase, recoverable: true, choices: ['keep-current'], files };
+  const root = directoryIdentity(path);
+  return {
+    transaction,
+    revision: hash(Buffer.from(JSON.stringify([root, moved, [...inspected.values()], all.map(({ originals, journal }) => [originals!.intentDigest, originals!.preparedDigest, journal])]))),
+    async retire() {
+      const parent = directoryIdentity(dirname(root.path)); verifyDirectory(root);
+      renameSync(root.path, join(parent.path, `${basename(root.path)}-restored-${randomUUID()}`)); await syncDirectory(parent);
+    },
+  };
+}
 export function integrationRecoveryRecord(path: string, id: string, binary = terminalFilesBinary(), allowLegacy = false) { const result = records(path, false, binary, allowLegacy).find(record => record.intent.id === id); if (!result?.prepared) throw changed(); return result; }
 export function verifyIntegrationRecoverySources(path: string, id: string, binary = terminalFilesBinary()) { for (const file of integrationRecoveryRecord(path, id, binary).prepared!.files) { sourceGuard(file); verifyDirectory(file.stageDirectory); } }
 export async function markIntegrationRecoveryResolved(path: string, id: string, resolvedBy: string, native = new TerminalFileNative(), expected?: Array<{ path: string; file: TerminalFileStamp }>) {
   const record = integrationRecoveryRecord(path, id, native.binary), retained: NonNullable<Journal['retained']> = [];
   for (const file of record.prepared!.files) { const path = join(file.stage, file.stageName), value = await native.inspect(file.stageDirectory, path), original = expected?.find(source => source.path === path); if (original && !retainedMatches(value, original.file)) throw changed(); if (value) retained.push({ path, file: value }); }
-  writePhase(record, 'resolved', { resolvedBy, retained });
+  await writePhase(record, 'resolved', { resolvedBy, retained });
 }
 
 export async function editIntegrationFiles(edits: FileEdit[], guard: () => void, commit: (files: IntegrationFileReceipt[]) => void, recoveryDirectory?: string, transaction?: IntegrationTransaction) {
@@ -524,7 +603,7 @@ export async function editIntegrationFiles(edits: FileEdit[], guard: () => void,
   const snapshots = [];
   for (const edit of edits) {
     if (edit.managed) managedContent(edit.path, edit.expected);
-    ensureDirectory(dirname(edit.path));
+    await ensureDirectory(dirname(edit.path));
     const sourceParent = stableDirectoryIdentity(realpathSync(dirname(edit.path)), native.binary), originalPath = join(sourceParent.path, basename(edit.path)), original = entry(originalPath);
     const path = !edit.managed && original?.isSymbolicLink() ? realpathSync(originalPath) : originalPath, parent = stableDirectoryIdentity(dirname(path), native.binary);
     const previous = stableBytes(path), stamp = await native.inspect(parent, path);
@@ -588,7 +667,7 @@ export async function editIntegrationFiles(edits: FileEdit[], guard: () => void,
     if (!new StateFileWriter(transaction.configFile).read()?.equals(transaction.oldConfig)) throw changed();
     return;
   }
-  const transactions = recoveryRoot(recoveryDirectory, true);
+  const transactions = await createRecoveryRoot(recoveryDirectory);
   const history = records(recoveryDirectory, false, native.binary);
   const predecessors = history.filter(item => item.journal.publication === 'published-verified' && item.intent.id !== previousId && !succeededBy(item, history)).map(item => item.intent.id);
   const unchangedBin = unchanged.find(item => item.edit.managed)?.parent;
@@ -601,23 +680,18 @@ export async function editIntegrationFiles(edits: FileEdit[], guard: () => void,
   for (const plan of plans) { sourceGuard(plan); await native.run(['probe', ...parentArgs(plan.parent), basename(plan.path), ...stampArgs(plan.previous)]); }
   await transaction.checkpoint?.('before-journal', { id });
   await immutable(join(transactions.path, `${id}.intent.json`), Buffer.from(JSON.stringify(intent)), transactions, native);
-  const transactionPath = join(transactions.path, id); createDirectory(transactionPath, transactions);
-  const root = directoryIdentity(transactionPath), writer = new StateFileWriter(join(root.path, 'journal.json'));
+  const root = await createDirectory(join(transactions.path, id), transactions), writer = new StateFileWriter(join(root.path, 'journal.json'));
   // Only this serialized edit owns a fresh journal. Its rollback must also
   // compare against the last confirmed bytes if publication fails.
   const live: { previous: Buffer | null } = { previous: null };
   const record: Record = { root, intent, journal: { version: 1, id, sequence: 0, phase: 'preparing', step: 0 }, writer, live };
-  const persist = async (phase: Journal['phase'], patch: Partial<Journal> = {}) => {
-    const update = phaseUpdate(record, phase, patch);
-    try { await writer.writeAsync(update.bytes, live.previous); update.accept(); }
-    catch (cause) { update.reject(cause); }
-  };
+  const persist = (phase: Journal['phase'], patch?: Partial<Journal>) => writePhase(record, phase, patch);
   await persist('preparing'); await transaction.checkpoint?.('journal-created', { id });
   const files: Prepared['files'] = [], stagedGroups = new Map<number, Prepared['files'][number]>();
   try {
     for (let index = 0; index < plans.length; index++) {
       await transaction.verifySources?.();
-      const plan = plans[index]; guard(); sourceGuard(plan); createDirectory(plan.stage, plan.parent); const stageDirectory = stableDirectoryIdentity(plan.stage, native.binary);
+      const plan = plans[index]; guard(); sourceGuard(plan); await createDirectory(plan.stage, plan.parent); const stageDirectory = stableDirectoryIdentity(plan.stage, native.binary);
       const snapshot = originalBytes[index] === null ? null : join(plan.stage, 'snapshot'); if (snapshot) await immutable(snapshot, originalBytes[index]!, stageDirectory, native);
       let incoming: TerminalFileStamp | null = null;
       if (contents[index] !== null) {
@@ -638,7 +712,9 @@ export async function editIntegrationFiles(edits: FileEdit[], guard: () => void,
     for (const file of files) { sourceGuard(file); const current = await native.inspect(file.parent, file.path); if (!matches(current, file.previous) || file.previous && current?.nlink !== file.previous.nlink) throw changed(); }
     for (let index = 0; index < files.length; index++) {
       await transaction.verifySources?.();
-      const file = files[index]; guard(); sourceGuard(file); await persist('applying', { step: index });
+      const file = files[index]; guard(); sourceGuard(file);
+      // Later files continue from the step recorded after the previous one.
+      if (!index) await persist('applying', { step: 0 });
       await transaction.checkpoint?.('before-file-publication', { id, path: file.path, step: index });
       if (transaction.resolution) await transaction.verifySources?.();
       guard(); sourceGuard(file);
@@ -663,10 +739,10 @@ export async function editIntegrationFiles(edits: FileEdit[], guard: () => void,
       catch { publication = 'publication-unknown'; }
     }
     if (record.prepared && publication !== 'not-published') {
-      try { if (publication === 'published-verified') writePhase(record, 'committed', { retained: await verifyReady(record, native), publication }); else writePhase(record, 'conflict', { publication, error: cause instanceof Error ? cause.message : changed().message }); }
-      catch { try { writePhase(record, 'conflict', { publication, error: cause instanceof Error ? cause.message : changed().message }); } catch {} }
+      try { if (publication === 'published-verified') await writePhase(record, 'committed', { retained: await verifyReady(record, native), publication }); else await writePhase(record, 'conflict', { publication, error: cause instanceof Error ? cause.message : changed().message }); }
+      catch { try { await writePhase(record, 'conflict', { publication, error: cause instanceof Error ? cause.message : changed().message }); } catch {} }
     }
-    else if (!record.prepared) { try { writePhase(record, 'rolled-back'); } catch {} }
+    else if (!record.prepared) { try { await writePhase(record, 'rolled-back'); } catch {} }
     throw cause;
   }
 }

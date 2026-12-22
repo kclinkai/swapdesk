@@ -63,11 +63,13 @@ const bundle = await build({
     createRoot(document.querySelector('main')).render(<App/>);
   ` },
 });
+// The app's stylesheet bounds this list. Without a bound its height depends on the rows it measures.
+const blank = '<style>.session-list { height: 480px; overflow-y: auto; }</style><main></main>';
 const browser = await chromium.launch({ headless: true });
 try {
   for (const mode of ['filter-retry', 'filter-cancel', 'filter-empty']) {
     const page = await browser.newPage();
-    await page.setContent('<main></main>');
+    await page.setContent(blank);
     await page.evaluate(mode => { window.fixture = { locale: 'ko', mode, calls: [] }; }, mode);
     await page.addScriptTag({ content: bundle.outputFiles[0].text });
     const button = name => page.getByRole('button', { name, exact: true });
@@ -108,7 +110,7 @@ try {
     ['ko', 'published', '보관함', '종료된 보관 세션 정리'],
   ]) {
     const page = await browser.newPage();
-    await page.setContent('<main></main>');
+    await page.setContent(blank);
     await page.evaluate(value => { window.fixture = value; }, { locale, mode, calls: [] });
     await page.addScriptTag({ content: bundle.outputFiles[0].text });
     const button = name => page.getByRole('button', { name, exact: true });

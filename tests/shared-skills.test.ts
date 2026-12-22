@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, symlinkSync, lstatSync, unlinkSync, renameSync, fstatSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, symlinkSync, lstatSync, unlinkSync, renameSync, fstatSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { directoryIdentity } from '../electron/file-publication';
 import { StateFileWriter } from '../electron/state-file';
@@ -49,6 +49,89 @@ test('shared skills merge account-only files, reflect future add/update/delete, 
   new SharedSkills(home, join(home, '.swapdesk'), profileGuard(home, join(home, '.swapdesk'), () => [a])).sync([{ ...a, name: 'Renamed' }], false);
   assert.ok(!lstatSync(personal).isSymbolicLink()); assert.equal(readFileSync(join(personal, 'shared/SKILL.md'), 'utf8'), 'v1'); assert.equal(readFileSync(join(personal, 'private/SKILL.md'), 'utf8'), 'private');
   assert.equal(readFileSync(join(base, 'shared/SKILL.md'), 'utf8'), 'v2');
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} skills deleted while shared stay deleted when sharing is turned on again`, async t => {
+  const home = temporary(t), accounts = [account(home, { provider }), account(home, { provider })], directory = join(home, '.swapdesk');
+  const base = join(home, `.${provider}/skills`), [personal, other] = accounts.map(a => join(a.directory, 'skills'));
+  const manager = () => { const skills = new SharedSkills(home, directory, profileGuard(home, directory, () => accounts)); t.after(() => skills.shutdown()); return skills; };
+  const shared = async (skills: SharedSkills) => assert.deepEqual((await skills.refreshStatus(accounts)).map(link => [link.status, link.error]), [['shared', undefined], ['shared', undefined]]);
+  for (const name of ['deleted', 'edited', 'kept']) write(join(personal, name, 'SKILL.md'), name);
+  write(join(personal, 'kept/notes.md'), 'notes'); write(join(other, 'deleted/SKILL.md'), 'deleted');
+  const first = manager(); first.sync(accounts, true); await shared(first);
+  for (const path of ['deleted', 'edited', 'kept/notes.md']) rmSync(join(base, path), { recursive: true });
+  write(join(base, 'added/SKILL.md'), 'added');
+
+  manager().sync(accounts, false);
+  assert.deepEqual(readdirSync(personal).sort(), ['deleted', 'edited', 'kept']);
+  write(join(personal, 'edited/SKILL.md'), 'changed after sharing'); write(join(personal, 'created/SKILL.md'), 'created');
+
+  for (let i = 0; i < 2; i++) {
+    const again = manager(); again.sync(accounts, true); await shared(again);
+    assert.deepEqual(readdirSync(base).sort(), ['added', 'created', 'edited', 'kept']);
+    assert.deepEqual(readdirSync(join(base, 'kept')), ['SKILL.md']);
+    assert.equal(readFileSync(join(base, 'edited/SKILL.md'), 'utf8'), 'changed after sharing');
+    manager().sync(accounts, false);
+    assert.equal(readFileSync(join(personal, 'deleted/SKILL.md'), 'utf8'), 'deleted');
+    assert.equal(readFileSync(join(personal, 'kept/notes.md'), 'utf8'), 'notes');
+  }
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} skills edited while shared keep the shared version when sharing is turned on again`, async t => {
+  const home = temporary(t), a = account(home, { provider }), directory = join(home, '.swapdesk');
+  const base = join(home, `.${provider}/skills`), personal = join(a.directory, 'skills');
+  const sync = async (enabled: boolean) => {
+    const skills = new SharedSkills(home, directory, profileGuard(home, directory, () => [a])); t.after(() => skills.shutdown());
+    skills.sync([a], enabled); return (await skills.refreshStatus([a]))[0];
+  };
+  for (const name of ['edited', 'replaced', 'same']) write(join(personal, name, 'SKILL.md'), 'v1');
+  assert.equal((await sync(true)).status, 'shared');
+  write(join(base, 'edited/SKILL.md'), 'v2');
+  rmSync(join(base, 'replaced'), { recursive: true }); write(join(base, 'replaced'), 'a file now');
+  for (let i = 0; i < 2; i++) {
+    await sync(false);
+    // The account keeps its own copies while sharing is off.
+    for (const name of ['edited', 'replaced', 'same']) assert.equal(readFileSync(join(personal, name, 'SKILL.md'), 'utf8'), 'v1');
+    const link = await sync(true); assert.deepEqual([link.status, link.error], ['shared', undefined]);
+    assert.equal(readFileSync(join(base, 'edited/SKILL.md'), 'utf8'), 'v2');
+    assert.equal(readFileSync(join(base, 'replaced'), 'utf8'), 'a file now');
+  }
+  // Both sides changed: neither version is chosen for the user.
+  await sync(false); write(join(personal, 'edited/SKILL.md'), 'v3');
+  assert.match((await sync(true)).error ?? '', /공통 폴더와 내용이 다릅니다: edited\/SKILL\.md/);
+  assert.equal(readFileSync(join(base, 'edited/SKILL.md'), 'utf8'), 'v2'); assert.equal(readFileSync(join(personal, 'edited/SKILL.md'), 'utf8'), 'v3');
+});
+
+test('removing an account restores its skills without leaving a record of deleted ones', async t => {
+  const home = temporary(t), a = account(home), directory = join(home, '.swapdesk'), personal = join(a.directory, 'skills');
+  write(join(personal, 'own/SKILL.md'), 'own');
+  const skills = new SharedSkills(home, directory, profileGuard(home, directory, () => [a])); t.after(() => skills.shutdown());
+  skills.sync([a], true); rmSync(join(home, '.claude/skills/own'), { recursive: true });
+  skills.disconnectRemoved(a, directoryIdentity(a.directory));
+  assert.equal(readFileSync(join(personal, 'own/SKILL.md'), 'utf8'), 'own');
+  assert.deepEqual(readdirSync(join(directory, 'skill-links')), []);
+});
+
+test('a missing common skill folder is not taken for deleted skills', async t => {
+  const home = temporary(t), a = account(home), directory = join(home, '.swapdesk'), base = join(home, '.claude/skills'), personal = join(a.directory, 'skills');
+  write(join(personal, 'own/SKILL.md'), 'own');
+  const skills = new SharedSkills(home, directory, profileGuard(home, directory, () => [a])); t.after(() => skills.shutdown());
+  skills.sync([a], true); rmSync(base, { recursive: true });
+  skills.sync([a], false); skills.sync([a], true);
+  assert.equal((await skills.refreshStatus([a]))[0].status, 'shared');
+  assert.equal(readFileSync(join(base, 'own/SKILL.md'), 'utf8'), 'own');
+});
+
+test('skill folders opened in Finder are shared and restored with their own window settings', async t => {
+  const home = temporary(t), a = account(home), base = join(home, '.claude/skills'), personal = join(a.directory, 'skills'), directory = join(home, '.swapdesk');
+  for (const root of [base, personal]) write(join(root, 'one/SKILL.md'), 'same');
+  write(join(base, '.DS_Store'), 'window A'); write(join(personal, '.DS_Store'), 'window B'); write(join(personal, 'one/.DS_Store'), 'window C');
+  const manager = new SharedSkills(home, directory, profileGuard(home, directory, () => [a])); t.after(() => manager.shutdown());
+  manager.sync([a], true);
+  const [link] = await manager.refreshStatus([a]); assert.equal(link.status, 'shared', link.error);
+  assert.equal(readFileSync(join(base, '.DS_Store'), 'utf8'), 'window A');
+  manager.sync([a], false);
+  assert.equal(readFileSync(join(personal, '.DS_Store'), 'utf8'), 'window B'); assert.equal(readFileSync(join(personal, 'one/.DS_Store'), 'utf8'), 'window C');
 });
 
 test('conflicting skills and foreign links are preserved, no partial merge; resolving conflict permits retry', async t => {

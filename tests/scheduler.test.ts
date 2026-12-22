@@ -4,7 +4,6 @@ import { Store } from '../electron/store';
 import { Scheduler } from '../electron/scheduler';
 import { normalizeCodexUsage, scheduleReadback } from '../electron/domain';
 import { account as createAccount, temporary, readStoredState } from './helpers';
-import { UsageRateLimitedError } from '../electron/usage-rate-limit';
 import type { Account } from '../shared/types';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fsyncSync, fstatSync } from 'node:fs';
@@ -416,35 +415,13 @@ test('a changed quota reset can replace a scheduled exhaustion wait without send
   assert.equal(a.schedule.nextRunAt, now + 63000); assert.equal(a.schedule.error, undefined);
 });
 
-test('a pre-send usage limit defers enabled kickoff without sending and resumes after the wait', async t => {
+test('a missing report after a send stays uncertain and an off schedule is not enabled by a manual kickoff that cannot check', async t => {
   const root = temporary(t), store = new Store(root), a = account(root); store.state.accounts.push(a);
-  const now = Date.now(), retryAt = now + 600000, future = retryAt + 3600000;
-  let blocked = true, sends = 0;
-  const driver = {
-    refresh: async (current: Account) => {
-      if (blocked) throw new UsageRateLimitedError(retryAt, 1);
-      if (sends) current.usage.windows = [{ key: 'five_hour', label: '5시간', usedPercent: 1, resetsAt: future }];
-    },
-    send: async () => { sends++; },
-  };
-  let scheduler = new Scheduler(store, driver, () => {});
-  await scheduler.tick(now); assert.equal(sends, 0); assert.equal(a.schedule.enabled, true);
-  assert.equal(a.schedule.state, 'scheduled'); assert.equal(a.schedule.nextRunAt, retryAt);
-  const restored = new Store(root); scheduler = new Scheduler(restored, driver, () => {});
-  const waiting = restored.state.accounts[0]; waiting.usage.windows[0].resetsAt = future;
-  scheduler.reconcileReadback(waiting, now); assert.equal(waiting.schedule.nextRunAt, retryAt);
-  await scheduler.tick(retryAt - 1); assert.equal(sends, 0);
-  blocked = false; await scheduler.tick(retryAt); assert.equal(sends, 1);
-  assert.equal(restored.state.accounts[0].schedule.nextRunAt, future + 3000);
-});
-
-test('a post-send 429 stays uncertain and an off schedule is not enabled by a limited manual kickoff', async t => {
-  const root = temporary(t), store = new Store(root), a = account(root); store.state.accounts.push(a);
-  let reads = 0, sends = 0; const limited = new UsageRateLimitedError(Date.now() + 600000, 1);
-  const scheduler = new Scheduler(store, { refresh: async () => { if (++reads > 1) throw limited; }, send: async () => { sends++; } }, () => {});
+  let reads = 0, sends = 0; const missing = new ProviderReadUnavailableError('offline', true);
+  const scheduler = new Scheduler(store, { refresh: async () => { if (++reads > 1) throw missing; }, send: async () => { sends++; } }, () => {});
   await scheduler.execute(a, true); await scheduler.tick();
   assert.equal(sends, 1); assert.equal(a.schedule.state, 'uncertain'); assert.equal(a.schedule.enabled, false);
-  await assert.rejects(scheduler.execute(a, true), UsageRateLimitedError);
+  await assert.rejects(scheduler.execute(a, true), ProviderReadUnavailableError);
   assert.equal(sends, 1); assert.equal(a.schedule.enabled, false); assert.equal(a.schedule.nextRunAt, null);
 });
 test('an exhausted future weekly window cannot confirm a past target reset after send', async t => {
@@ -576,7 +553,7 @@ test('a failed manual read never advances a future automatic reservation', async
   const root = temporary(t), store = new Store(root), a = account(root), now = Date.now();
   a.schedule.nextRunAt = now + 3600000;
   store.commit({ accounts: [a] }); const before = { ...a.schedule };
-  for (const failure of [new ProviderReadUnavailableError('offline', true), new UsageRateLimitedError(now + 5000, 1)]) {
+  for (const failure of [new ProviderReadUnavailableError('offline', true), new ProviderReadUnavailableError('Claude Code did not answer', true)]) {
     let sends = 0, reads = 0;
     const scheduler = new Scheduler(store, { refresh: async () => { if (++reads === 1) throw failure; }, send: async () => { sends++; } }, () => {});
     await assert.rejects(scheduler.execute(a, true));
@@ -711,4 +688,38 @@ test('persistent not-published write failures leave schedule memory equal to dis
   assert.equal(attempts, 1);
   assert.deepEqual(a.schedule, before);
   assert.deepEqual(readStoredState(root).accounts[0].schedule, before);
+});
+
+test('a kickoff whose result cannot be saved stays off and never repeats the paid message', async t => {
+  for (const manual of [true, false]) for (const outcome of ['sent', 'unclear'] as const) {
+    const root = temporary(t), label = `${manual ? 'manual' : 'automatic'} ${outcome}`;
+    let full = false, sends = 0;
+    const store = new Store(root, { fsyncSync(fd) {
+      if (full && fstatSync(fd).isFile()) throw Object.assign(new Error('ENOSPC: no space left on device, fsync'), { code: 'ENOSPC' });
+      fsyncSync(fd);
+    } });
+    const a = account(root), due = Date.now() + (manual ? 60_000 : -1000);
+    a.schedule.nextRunAt = due; a.usage.windows[0].resetsAt = due;
+    store.commit({ accounts: [a] });
+    const driver = {
+      // The provider still reports an unused window after the send.
+      refresh: async (current: Account) => { current.usage = { ...current.usage, updatedAt: Date.now() }; },
+      send: async () => { sends++; full = true; if (outcome === 'unclear') throw new Error('network disconnected after sending'); },
+    };
+    const scheduler = new Scheduler(store, driver, () => {});
+    await assert.rejects(manual ? scheduler.execute(a, true) : scheduler.tick(),
+      manual && outcome === 'unclear' ? /network disconnected/ : /디스크에 남은 공간이 없습니다/, label);
+    assert.equal(sends, 1, label);
+    assert.equal(a.schedule.state, 'uncertain', label); assert.equal(a.schedule.enabled, false, label);
+    assert.match(a.schedule.error!, /디스크에 남은 공간이 없습니다/, label);
+    if (outcome === 'unclear') assert.match(a.schedule.error!, /network disconnected/, label);
+
+    full = false;
+    await scheduler.tick(due + 1000);
+    assert.equal(sends, 1, label);
+    store.log('later save');
+    assert.equal(readStoredState(root).accounts[0].schedule.state, 'uncertain', label);
+    await new Scheduler(new Store(root), driver, () => {}).tick(due + 1000);
+    assert.equal(sends, 1, label);
+  }
 });

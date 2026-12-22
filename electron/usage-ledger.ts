@@ -1,24 +1,23 @@
 import { DatabaseSync } from 'node:sqlite';
-import { constants, openSync, closeSync, lstatSync, realpathSync, chmodSync, type Stats } from 'node:fs';
+import { constants, openSync, closeSync, lstatSync, realpathSync, chmodSync, statfsSync, type Stats } from 'node:fs';
 import { join, basename } from 'node:path';
-import { pathToFileURL } from 'node:url';
 import { hash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import * as z from 'zod';
-import { StateFileWriter, StatePublicationError, STATE_FILE_MAX_BYTES } from './state-file';
+import { StateFileBusyError, StateFileWriter, StatePublicationError, STATE_FILE_MAX_BYTES } from './state-file';
 import { stableDirectoryIdentity } from './volume-identity';
 import { isNativeUuid, nativeKey } from './usage-parser';
 import type { Account, ManagedSession } from '../shared/types';
 import type { AnalyticsQuery } from '../shared/analytics-query';
-import { usageEventSchema, executionSchema, quotaSampleSchema, type UsageEvent, type WorkExecution, type QuotaSample } from '../shared/analytics';
+import { usageEventSchema, executionSchema, quotaSampleSchema, type UsageEvent, type CountedEvent, type WorkExecution, type QuotaSample } from '../shared/analytics';
 
 export const usageKey = (value: string) => hash('sha256', value);
 const entry = (path: string) => { try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; } };
 export type LedgerIdentity = Pick<Stats,'dev'|'ino'>;
 const same = (a: LedgerIdentity, b: LedgerIdentity) => a.dev === b.dev && a.ino === b.ino;
-const currentVersion = 6;
+const currentVersion = 7;
 export const migrationFailure = '사용량 원장을 업데이트하지 못했습니다. 기존 원장 파일을 보존하고 저장 공간과 잠금 상태를 확인한 뒤 다시 시도하세요.';
-class MigrationRequired extends Error {
+export class MigrationRequired extends Error {
   constructor(readonly version:number){super(migrationFailure);}
 }
 export function ledgerBusy(error:unknown) {
@@ -30,6 +29,13 @@ function ledgerVersion(db:DatabaseSync) {
   if(version>currentVersion)throw new Error('이 앱보다 새로운 사용량 원장입니다. 앱을 업데이트하세요.');
   return version;
 }
+// Unused space worth returning to the disk: only a conversion leaves most of a large file empty.
+function emptyBytes(db:DatabaseSync) {
+  const read=(name:string)=>Number(Object.values(db.prepare(`PRAGMA ${name}`).get()!)[0]);
+  const free=read('freelist_count'),bytes=free*read('page_size');
+  return free*2>read('page_count')&&bytes>=32*1024*1024?bytes:0;
+}
+function freeSpace(root:string) {const {bavail,bsize}=statfsSync(root);return bavail*bsize;}
 function ledgerFile(file:string) {
   const before=entry(file);
   if(before&&(!before.isFile()||before.nlink!==1))throw new Error('사용량 원장 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
@@ -39,7 +45,7 @@ function reserveFile(file:string) {
   try { closeSync(openSync(file,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|constants.O_NOFOLLOW,0o600)); }
   catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
   const reserved=ledgerFile(file);
-  if(!reserved)throw new Error('사용량 원장 파일이 변경되었습니다.');
+  if(!reserved)throw new Error('사용량 원장 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
   return reserved;
 }
 // SQLite can unlink a sidecar as another connection finishes closing. A zero-link
@@ -89,6 +95,7 @@ const terminalStart = executionSchema.omit({workId:true,endedAt:true,state:true,
 const maxStarts = 64;
 const pendingStarts = z.array(terminalStart).max(maxStarts);
 const maxStartBytes = 128 * 1024;
+const maxTerminalConversion = 32 * 1024 * 1024;
 type TerminalLaunch = Pick<WorkExecution,'provider'|'accountId'|'nativeId'|'projectId'|'process'> & { directoryId?: string; protect?: string };
 export type TerminalSnapshot = {origin:string; launches:TerminalLaunch[]};
 function readStarts(file:StateFileWriter) {
@@ -99,24 +106,81 @@ function readStarts(file:StateFileWriter) {
   const records=bytes?pendingStarts.parse(JSON.parse(bytes.toString('utf8'))):[];
   return {bytes,records};
 }
+function appendStart(file:StateFileWriter,record:z.infer<typeof terminalStart>) {
+  const {bytes,records}=readStarts(file);
+  if(records.some(item=>item.id===record.id))return true;
+  if(records.length>=maxStarts)return false;
+  const next=Buffer.from(JSON.stringify(pendingStarts.parse([...records,record])));
+  return next.length<=maxStartBytes&&{next,bytes};
+}
 function deferStart(directory:string,record:z.infer<typeof terminalStart>) {
   const file=new StateFileWriter(join(directory,'usage-starts.json'));
   for(let attempt=0;;attempt++){
     try{
-      const {bytes,records}=readStarts(file);
-      if(records.some(item=>item.id===record.id))return true;
-      if(records.length>=maxStarts)return false;
-      const next=Buffer.from(JSON.stringify(pendingStarts.parse([...records,record])));
-      if(next.length>maxStartBytes)return false;
-      file.write(next,bytes,{beforeReplace:()=>UsageLedger.assertPrepared(directory,record)});
+      const change=appendStart(file,record);
+      if(typeof change==='boolean')return change;
+      file.write(change.next,change.bytes,{beforeReplace:()=>UsageLedger.assertPrepared(directory,record)});
       return true;
     }catch(error){if(attempt===2)throw error;}
   }
 }
-const eventNative="lower(coalesce(data->>'parentNativeId',data->>'nativeId'))";
-type StoredUsageEvent = { id: string; origin: string; data: string; remote: number; at: number };
-type LocalRow=StoredUsageEvent & {project_id:string|null;title:string|null;cache:number|null;model:number|null};
+// The app answers a waiting terminal from its main thread, so its disk syncs run elsewhere.
+async function deferStartAsync(directory:string,record:z.infer<typeof terminalStart>) {
+  const file=new StateFileWriter(join(directory,'usage-starts.json'));
+  for(let attempt=0;;attempt++){
+    try{
+      const change=appendStart(file,record);
+      if(typeof change==='boolean')return change;
+      await file.writeAsync(change.next,change.bytes,{beforeReplace:()=>UsageLedger.assertPrepared(directory,record)});
+      return true;
+    }catch(error){if(attempt===2)throw error;}
+  }
+}
+// Requests of one conversation repeat the same names and owners. Each distinct
+// combination is stored once. A stored scope is never changed or removed. Its
+// remote column is 0 for this device, 1 for a peer and 2 for a withdrawn local event.
+const scopeColumns={provider:'provider',nativeId:'native',parentNativeId:'parent',model:'model',accountId:'account',accountName:'account_name',
+  projectId:'project',project:'project_name',workId:'work',executionId:'execution',attribution:'attribution',origin:'origin'} as const;
+const scopeFields=Object.keys(scopeColumns) as Array<keyof typeof scopeColumns>;
+// What the transcript itself named as the project. An empty ID means it named none.
+type Transcript=[projectId:string,project:string];
+type Scope=Pick<UsageEvent,keyof typeof scopeColumns> & {remote:boolean;transcript:Transcript|null};
+type EventRow={n:number;id:Uint8Array;at:number;scope:number;request:string;input:number;output:number;cache_read:number;cache_write:number;
+  cache_write_5m:number;cache_write_1h:number;cache_write_unknown:number;context:number|null};
+type Counters=Pick<UsageEvent,'input'|'output'|'cacheRead'|'cacheWrite'|'cacheWrite5m'|'cacheWrite1h'|'cacheWriteUnknown'|'contextTokens'>;
+type StoredEvent={n:number;value:UsageEvent;remote:boolean;transcript:Transcript|null;cache:boolean;model:boolean};
+// A request read from a Codex file. A fork can copy its source's header and rows.
+export type CodexRow={event:UsageEvent;header?:string};
+type EventWrite=Pick<StoredEvent,'n'|'value'|'remote'|'transcript'>;
 type Conflict={cache:boolean;model:boolean};
+const threadOf=(alias='')=>`lower(coalesce(${alias}parent,${alias}native))`;
+const eventId=(value:string)=>Buffer.from(value,'hex');
+const eventHex=(value:Uint8Array)=>Buffer.from(value.buffer,value.byteOffset,value.byteLength).toString('hex');
+// A Codex request ID starts with the time of its own event. Store only the rest,
+// which starts with a colon. Other IDs with a special first character are marked.
+const encodeRequest=(id:string,at:number)=>{
+  const time=new Date(at).toJSON();
+  return time&&id.startsWith(time+':')?id.slice(time.length):/^[:=]/.test(id)?'='+id:id;
+};
+const decodeRequest=(value:string,at:number)=>value[0]===':'?new Date(at).toJSON()+value:value[0]==='='?value.slice(1):value;
+const contextSum=(v:Omit<Counters,'contextTokens'>)=>v.input+v.cacheRead+v.cacheWrite+v.cacheWrite5m+v.cacheWrite1h+v.cacheWriteUnknown;
+// NULL is the sum of the input counters, as in almost every event, and -1 is unknown.
+const encodeCounters=(v:Counters)=>[v.input,v.output,v.cacheRead,v.cacheWrite,v.cacheWrite5m,v.cacheWrite1h,v.cacheWriteUnknown,
+  v.contextTokens===contextSum(v)?null:v.contextTokens??-1];
+const decodeContext=(context:number|null,counters:Omit<Counters,'contextTokens'>)=>context===null?contextSum(counters):context<0?null:context;
+function decodeCounters(row:Omit<EventRow,'n'|'id'|'request'>):Counters {
+  const counters={input:row.input,output:row.output,cacheRead:row.cache_read,cacheWrite:row.cache_write,
+    cacheWrite5m:row.cache_write_5m,cacheWrite1h:row.cache_write_1h,cacheWriteUnknown:row.cache_write_unknown};
+  return {...counters,contextTokens:decodeContext(row.context,counters)};
+}
+// The key order is that of the schema, so a restored original matches byte for byte.
+const usageEvent=(id:string,requestId:string,at:number,scope:Pick<UsageEvent,keyof typeof scopeColumns>,counters:Counters):UsageEvent=>({
+  id,origin:scope.origin,provider:scope.provider,nativeId:scope.nativeId,parentNativeId:scope.parentNativeId,requestId,at,model:scope.model,
+  accountId:scope.accountId,accountName:scope.accountName,projectId:scope.projectId,project:scope.project,workId:scope.workId,executionId:scope.executionId,
+  input:counters.input,output:counters.output,cacheRead:counters.cacheRead,cacheWrite:counters.cacheWrite,cacheWrite5m:counters.cacheWrite5m,
+  cacheWrite1h:counters.cacheWrite1h,cacheWriteUnknown:counters.cacheWriteUnknown,contextTokens:counters.contextTokens,attribution:scope.attribution});
+const eventFields=Object.keys(usageEventSchema.shape) as Array<keyof UsageEvent>;
+const sameEvent=(a:UsageEvent,b:UsageEvent)=>eventFields.every(key=>a[key]===b[key]);
 type Candidate=WorkExecution & {confirmedThrough?:number};
 type Boundary={at:number;execution:Candidate|null};
 type Candidates={rows:Candidate[];timeline?:Boundary[]};
@@ -140,11 +204,15 @@ function executionBoundaries(rows:Candidate[]) {
   }
   return timeline;
 }
-const localSelect=`SELECT e.id,e.origin,e.data,e.remote,e.at,p.project_id,p.project AS title,c.cache,c.model`;
-const localJoin=`LEFT JOIN transcript_projects p ON p.id=e.id LEFT JOIN usage_conflicts c ON c.id=e.id`;
-type UsageEventWrite = StoredUsageEvent & { bindings: (string | number | null)[]; correction: boolean };
-const writeBatchSize = 100; // 900 bindings fit even SQLite builds with a 999-variable limit.
-const eventUpdate = 'at=excluded.at,account=excluded.account,project=excluded.project,work=excluded.work,model=excluded.model,origin=excluded.origin,data=excluded.data,remote=excluded.remote';
+const counterColumns='input INTEGER NOT NULL,output INTEGER NOT NULL,cache_read INTEGER NOT NULL,cache_write INTEGER NOT NULL,cache_write_5m INTEGER NOT NULL,cache_write_1h INTEGER NOT NULL,cache_write_unknown INTEGER NOT NULL,context INTEGER';
+// The index holds the first 8 bytes of an ID. The full comparison settles the rare equal prefix.
+const eventKey='substr(e.id,1,8)';
+const storedEvent=`SELECT e.*,c.cache,c.model FROM events e INDEXED BY events_id CROSS JOIN event_scopes s ON s.id=e.scope LEFT JOIN usage_conflicts c ON c.event=e.n`;
+const listedEvent=`${eventKey} IN (SELECT substr(unhex(value),1,8) FROM json_each(?)) AND e.id IN (SELECT unhex(value) FROM json_each(?))`;
+const writeBatchSize = 100;
+const eventUpdate = 'at,scope,request,input,output,cache_read,cache_write,cache_write_5m,cache_write_1h,cache_write_unknown,context'.split(',').map(name=>`${name}=excluded.${name}`).join(',');
+// Attribution as it was before a correction. The bits name every correction that found the same row.
+const correctionKinds=['events','v3-events','v3-event-time'];
 
 export function quotaSnapshot(account: Account, status: QuotaSample['status']) {
   return { id: randomUUID(), value: { accountId: account.id, accountName: account.name, provider: account.provider,
@@ -163,6 +231,8 @@ export class UsageLedger {
   private statements=new Map<string, ReturnType<DatabaseSync['prepare']>>();
   private candidateVersion:string|null=null;
   private candidateCache: Map<string,Candidates>|null=null;
+  private readonly scopeIds=new Map<string,number>();
+  private readonly scopes=new Map<number,Scope>();
   private sql(query:string) {let statement=this.statements.get(query);if(!statement){statement=this.db.prepare(query);this.statements.set(query,statement);}return statement;}
   private check() {if(!this.depth)this.guard();}
   static assertPrepared(directory:string,file:LedgerIdentity) {
@@ -183,7 +253,8 @@ export class UsageLedger {
     let db:DatabaseSync|undefined;
     try{
       db=new DatabaseSync(file,{readOnly:true});
-      return {file:identity,upgrade:ledgerVersion(db)<currentVersion};
+      const version=ledgerVersion(db);
+      return {file:identity,upgrade:version<currentVersion||emptyBytes(db)>0,converts:version>0};
     }catch(error){
       // An exclusive writer can hide even the version. Let the worker check
       // this same file under its bounded busy timeout before deciding to migrate.
@@ -191,27 +262,32 @@ export class UsageLedger {
       return {file:identity,upgrade:true};
     }finally{db?.close();}
   }
-  constructor(directory: string, busyTimeout = 750, options?:{source?:LedgerIdentity; deferMigration?:boolean; synchronous?:'FULL'|'NORMAL'}) {
+  // Set only with keepVersion. The event tables of an older ledger have another layout.
+  readonly older: boolean;
+  constructor(directory: string, busyTimeout = 750, options?:{source?:LedgerIdentity; deferMigration?:boolean; keepVersion?:boolean; synchronous?:'FULL'|'NORMAL'}) {
     const migration=options?.source;
     this.requested = directory; this.root = realpathSync(directory); this.rootIdentity = lstatSync(this.root); this.file = join(this.root, 'usage.sqlite');
     const before = ledgerFile(this.file);
     if(migration&&(!before||!same(migration,before)))throw new Error('사용량 원장의 저장 위치가 변경되었습니다. 원본을 보존하고 앱을 다시 시작하세요.');
     this.fileIdentity = before ? lstatSync(this.file) : reserveFile(this.file);
-    if(!this.fileIdentity.isFile()||this.fileIdentity.nlink!==1||migration&&!same(migration,this.fileIdentity))throw new Error('사용량 원장 파일이 변경되었습니다.');
+    if(!this.fileIdentity.isFile()||this.fileIdentity.nlink!==1||migration&&!same(migration,this.fileIdentity))throw new Error('사용량 원장 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
     this.check(); this.db = new DatabaseSync(this.file);
     try {
       this.db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyTimeout))}`);
       // A larger page reduces the number of page writes for dense imports.
-      // Set it only on an empty file, before WAL. Existing ledgers keep their
-      // original format and never need a startup rewrite.
+      // Set it only on an empty file, before WAL. Existing ledgers keep theirs.
       if(this.fileIdentity.size===0)this.db.exec('PRAGMA page_size=8192');
       const version=ledgerVersion(this.db);
-      if(options?.deferMigration&&version<currentVersion&&before)throw new MigrationRequired(version);
+      this.older=!!options?.keepVersion&&version>0&&version<currentVersion;
+      if(options?.deferMigration&&version<currentVersion&&before&&!this.older)throw new MigrationRequired(version);
       if(this.sql('PRAGMA journal_mode').get()?.journal_mode!=='wal')this.db.exec('PRAGMA journal_mode=WAL');
       const syncMode = options?.synchronous === 'NORMAL' && version === currentVersion ? 'NORMAL' : 'FULL';
       this.db.exec(`PRAGMA synchronous=${syncMode}`);
-      let detachSnapshot:(()=>void)|undefined;
-      if(version<currentVersion)this.transaction(()=>{
+      if(version>0&&version<currentVersion&&!this.older){
+        const needed=this.fileIdentity.size/3,free=freeSpace(this.root),size=(bytes:number)=>`${Math.round(bytes/1e6)} MB`;
+        if(free<needed)throw new Error(`ENOSPC: ${size(needed)} needed, ${size(free)} free`);
+      }
+      if(version<currentVersion&&!this.older)this.transaction(()=>{
         const schemaVersion=ledgerVersion(this.db);
         if(schemaVersion===currentVersion)return;
         if (schemaVersion === 0) {
@@ -226,6 +302,7 @@ export class UsageLedger {
             CREATE TABLE IF NOT EXISTS quota(id TEXT PRIMARY KEY,account TEXT NOT NULL,at INTEGER NOT NULL,data TEXT NOT NULL);
             PRAGMA user_version=1;`);
           this.sql('INSERT OR IGNORE INTO metadata VALUES(?,?)').run('origin', randomUUID());
+          this.setMetadata('claude-copies','done');
         }
         if(schemaVersion<2){
           this.db.exec(`CREATE TABLE IF NOT EXISTS correction_before(kind TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(kind,id));
@@ -252,81 +329,42 @@ export class UsageLedger {
           PRAGMA user_version=4;`);
         // Request IDs identify copies, while the source owns its counters and withdrawals.
         if(schemaVersion<5){
-        if(!this.sql('PRAGMA table_info(events)').all().some(column=>column.name==='origin' && column.pk)) {
-          // BEGIN IMMEDIATE excludes other writers. A separate read-only WAL
-          // snapshot still sees the committed rows after main frees their pages.
-          // Only main is written. A fresh ledger has no committed events table.
-          if(schemaVersion>0&&this.sql('PRAGMA journal_mode').get()?.journal_mode==='wal'){
-            this.db.prepare('ATTACH DATABASE ? AS prior').run(pathToFileURL(this.file).href+'?mode=ro&cache=private');
-            this.guard();
-            if(this.db.location('prior')!==this.db.location()||this.db.prepare('PRAGMA prior.user_version').get()?.user_version!==schemaVersion)
-              throw new Error(migrationFailure);
-            // Hold hot index pages during the rebuild. The reader can detach
-            // only after commit. Rollback closes the whole connection.
-            const cacheSize=Number(this.db.prepare('PRAGMA main.cache_size').get()!.cache_size);
-            this.db.exec('PRAGMA main.cache_size=-4096');
-            detachSnapshot=()=>this.db.exec(`DETACH DATABASE prior; PRAGMA main.cache_size=${cacheSize}`);
+          if(!this.sql('PRAGMA table_info(peer_retired)').all().some(column=>column.name==='origin'))
+            this.db.exec(`CREATE TABLE peer_retired_v5(id TEXT NOT NULL,origin TEXT NOT NULL,PRIMARY KEY(id,origin)) WITHOUT ROWID;
+              INSERT INTO peer_retired_v5 SELECT id,origin FROM events WHERE remote=1 AND id IN (SELECT id FROM peer_retired);
+              DROP TABLE peer_retired;
+              ALTER TABLE peer_retired_v5 RENAME TO peer_retired;`);
+          this.db.exec('CREATE TABLE IF NOT EXISTS source_changes(at INTEGER PRIMARY KEY,revision INTEGER NOT NULL); PRAGMA user_version=5;');
+          this.setMetadata('source-change-floor',String(this.revision() + Number(this.metadata('content-revision')||0)));
+        }
+        if(schemaVersion<6){
+          this.db.exec(`CREATE TABLE IF NOT EXISTS transcript_projects(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,project TEXT NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS external_observation(id TEXT PRIMARY KEY,at INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS usage_conflicts(id TEXT PRIMARY KEY,cache INTEGER NOT NULL,model INTEGER NOT NULL) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS scan_proofs(id TEXT NOT NULL,start INTEGER NOT NULL,stop INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(id,start)) WITHOUT ROWID;
+            CREATE TRIGGER IF NOT EXISTS remove_proofs AFTER DELETE ON scan_files BEGIN DELETE FROM scan_proofs WHERE id=old.id; END;
+            DROP INDEX IF EXISTS scan_native_hint;
+            CREATE INDEX scan_native_hint ON scan_files(lower(substr(path,-42,36)));
+            CREATE INDEX IF NOT EXISTS executions_lower_native ON executions(lower(native));
+            CREATE INDEX IF NOT EXISTS scan_source_path ON scan_files(source,path);
+            CREATE INDEX IF NOT EXISTS scan_rotation ON scan_files(checked,id) WHERE pending=1;
+            CREATE INDEX IF NOT EXISTS scan_recent ON scan_files(modified DESC,id) WHERE pending=1;
+            CREATE INDEX IF NOT EXISTS scan_generation ON scan_directories(source,generation,path);
+            CREATE TRIGGER IF NOT EXISTS remove_cursor AFTER DELETE ON scan_files BEGIN DELETE FROM sources WHERE id=old.id; END;
+            PRAGMA user_version=6;`);
+          if(schemaVersion>0) {
+            this.setMetadata('normalize-v6','');
+            this.setMetadata('partial','true');this.setMetadata('collection-pending','true');
+            // Older confirmed events stored only the execution project. Empty
+            // evidence prevents treating that value as a transcript observation.
+            // Scan once and sort the IDs instead of fetching each row by ID.
+            this.db.exec(`INSERT OR IGNORE INTO transcript_projects SELECT id,'','' FROM events NOT INDEXED WHERE remote=0 AND account IS NOT NULL ORDER BY id;
+              DELETE FROM sources WHERE NOT EXISTS(SELECT 1 FROM scan_files f WHERE f.id=sources.id) AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='correction-v2');
+              UPDATE scan_directories SET signature='' WHERE signature<>'';`);
           }
-          const moveEvents=detachSnapshot
-            ? 'DROP TABLE main.events; INSERT INTO main.events_v5 SELECT * FROM prior.events;'
-            : 'INSERT INTO events_v5 SELECT * FROM events; DROP TABLE events;';
-          this.db.exec(`CREATE TABLE events_v5(id TEXT NOT NULL,at INTEGER NOT NULL,provider TEXT NOT NULL,account TEXT,project TEXT NOT NULL,work TEXT,model TEXT,origin TEXT NOT NULL,data TEXT NOT NULL,remote INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(id,origin));
-            CREATE TABLE peer_retired_v5(id TEXT NOT NULL,origin TEXT NOT NULL,PRIMARY KEY(id,origin)) WITHOUT ROWID;
-            INSERT INTO peer_retired_v5 SELECT id,origin FROM events WHERE remote=1 AND id IN (SELECT id FROM peer_retired);
-            DROP TABLE peer_retired;
-            ALTER TABLE peer_retired_v5 RENAME TO peer_retired;
-            ${moveEvents}
-            ALTER TABLE events_v5 RENAME TO events;`);
         }
-        this.db.exec(`CREATE INDEX IF NOT EXISTS events_time ON events(at,id);
-          CREATE INDEX IF NOT EXISTS events_work ON events(work,at);
-          CREATE UNIQUE INDEX IF NOT EXISTS events_local ON events(id) WHERE remote=0;
-          CREATE INDEX IF NOT EXISTS events_page ON events(id,at) WHERE remote=0;
-          CREATE INDEX IF NOT EXISTS events_peer_time ON events(origin,at,id) WHERE remote=1;
-          CREATE TABLE IF NOT EXISTS source_changes(at INTEGER PRIMARY KEY,revision INTEGER NOT NULL);
-          PRAGMA user_version=5;`);
-        this.setMetadata('source-change-floor',String(this.revision() + Number(this.metadata('content-revision')||0)));
-        }
-        this.db.exec(`CREATE INDEX IF NOT EXISTS events_execution ON events(provider,${eventNative},at) WHERE remote=0;
-          CREATE INDEX IF NOT EXISTS events_provider_time ON events(provider,at);
-          CREATE INDEX IF NOT EXISTS events_account_time ON events(account,at);
-          CREATE TABLE IF NOT EXISTS transcript_projects(id TEXT PRIMARY KEY,project_id TEXT NOT NULL,project TEXT NOT NULL) WITHOUT ROWID;
-          CREATE TABLE IF NOT EXISTS external_observation(id TEXT PRIMARY KEY,at INTEGER NOT NULL) WITHOUT ROWID;
-          CREATE TABLE IF NOT EXISTS usage_conflicts(id TEXT PRIMARY KEY,cache INTEGER NOT NULL,model INTEGER NOT NULL) WITHOUT ROWID;
-          CREATE TABLE IF NOT EXISTS scan_proofs(id TEXT NOT NULL,start INTEGER NOT NULL,stop INTEGER NOT NULL,digest TEXT NOT NULL,PRIMARY KEY(id,start)) WITHOUT ROWID;
-          CREATE TRIGGER IF NOT EXISTS remove_proofs AFTER DELETE ON scan_files BEGIN DELETE FROM scan_proofs WHERE id=old.id; END;
-          DROP INDEX IF EXISTS scan_native_hint;
-          CREATE INDEX scan_native_hint ON scan_files(lower(substr(path,-42,36)));
-          CREATE INDEX IF NOT EXISTS executions_lower_native ON executions(lower(native));
-          CREATE INDEX IF NOT EXISTS scan_source_path ON scan_files(source,path);
-          CREATE INDEX IF NOT EXISTS scan_rotation ON scan_files(checked,id) WHERE pending=1;
-          CREATE INDEX IF NOT EXISTS scan_recent ON scan_files(modified DESC,id) WHERE pending=1;
-          CREATE INDEX IF NOT EXISTS scan_generation ON scan_directories(source,generation,path);
-          CREATE TRIGGER IF NOT EXISTS remove_cursor AFTER DELETE ON scan_files BEGIN DELETE FROM sources WHERE id=old.id; END;
-          PRAGMA user_version=6;`);
-        if(schemaVersion>0) {
-          this.setMetadata('normalize-v6','');
-          this.setMetadata('partial','true');this.setMetadata('collection-pending','true');
-          // Older confirmed events stored only the execution project. Empty
-          // evidence prevents treating that value as a transcript observation.
-          // Scan once and sort the IDs instead of fetching each row by ID.
-          this.db.exec(`INSERT OR IGNORE INTO transcript_projects SELECT id,'','' FROM events NOT INDEXED WHERE remote=0 AND account IS NOT NULL ORDER BY id;
-            DELETE FROM sources WHERE NOT EXISTS(SELECT 1 FROM scan_files f WHERE f.id=sources.id) AND NOT EXISTS(SELECT 1 FROM metadata WHERE key='correction-v2');
-            UPDATE scan_directories SET signature='' WHERE signature<>'';`);
-        }
+        this.storeCompactly();
       });
-      detachSnapshot?.();
-      if(version===currentVersion&&!options?.deferMigration){
-        const existingIndexes=Number((this.sql("SELECT count(*) AS count FROM sqlite_master WHERE type='index' AND name IN ('events_provider_time','events_account_time')").get() as {count?:number}|undefined)?.count??0);
-        if(existingIndexes<2){
-          try{
-            this.transaction(()=>{
-              this.db.exec(`CREATE INDEX IF NOT EXISTS events_provider_time ON events(provider,at);
-                CREATE INDEX IF NOT EXISTS events_account_time ON events(account,at);`);
-            });
-          }catch(error){if(!ledgerBusy(error))throw error;}
-        }
-      }
       this.origin = this.metadata('origin')!;
       for (const file of [this.file, this.file+'-wal', this.file+'-shm']) {
         const current = file===this.file?lstatSync(file):sidecar(file);
@@ -344,10 +382,151 @@ export class UsageLedger {
     sidecar(this.file+'-wal');sidecar(this.file+'-shm');
   }
   close() { this.db.close(); }
+  // Rebuild the event tables in the caller's transaction. The previous tables
+  // go only once every row and token total has been found again.
+  private storeCompactly() {
+    const cacheSize=this.db.prepare('PRAGMA cache_size').get()!.cache_size;
+    const previous={events:'events_v6',correction_before:'corrections_v6',reconcile_queue:'queue_v6',usage_conflicts:'conflicts_v6',
+      peer_scan:'scan_v6',peer_retired:'retired_v6',transcript_projects:'transcripts_v6'};
+    this.db.exec(`PRAGMA cache_size=-131072;
+      ${Object.entries(previous).map(([name,old])=>`ALTER TABLE ${name} RENAME TO ${old};`).join('')}
+      CREATE TABLE event_scopes(id INTEGER PRIMARY KEY,provider TEXT NOT NULL,native TEXT NOT NULL,parent TEXT,model TEXT,account TEXT,account_name TEXT NOT NULL,
+        project TEXT NOT NULL,project_name TEXT NOT NULL,work TEXT,execution TEXT,attribution TEXT NOT NULL,origin TEXT NOT NULL,remote INTEGER NOT NULL,transcript TEXT,transcript_name TEXT);
+      CREATE INDEX event_scopes_thread ON event_scopes(${threadOf()});
+      CREATE TABLE events(n INTEGER PRIMARY KEY,id BLOB NOT NULL,at INTEGER NOT NULL,scope INTEGER NOT NULL,request TEXT NOT NULL,${counterColumns});
+      CREATE TABLE event_corrections(event INTEGER NOT NULL,kind INTEGER NOT NULL,at INTEGER NOT NULL,scope INTEGER NOT NULL,${counterColumns},PRIMARY KEY(event,kind)) WITHOUT ROWID;
+      CREATE TABLE correction_before(kind TEXT NOT NULL,id TEXT NOT NULL,data TEXT NOT NULL,PRIMARY KEY(kind,id)) WITHOUT ROWID;
+      CREATE TABLE reconcile_queue(event INTEGER PRIMARY KEY);
+      CREATE TABLE usage_conflicts(event INTEGER PRIMARY KEY,cache INTEGER NOT NULL,model INTEGER NOT NULL);
+      CREATE TABLE peer_scan(device TEXT NOT NULL,event INTEGER NOT NULL,PRIMARY KEY(device,event)) WITHOUT ROWID;
+      CREATE TABLE peer_retired(event INTEGER PRIMARY KEY);`);
+    const count=(from:string)=>Number(this.db.prepare(`SELECT count(*) AS n FROM ${from}`).get()!.n);
+    const totals=new Map<string,number[]>(),writes:EventWrite[]=[];
+    const keepText=this.db.prepare('INSERT OR IGNORE INTO corrections_v6 VALUES(?,?,?)');
+    let n=0;
+    for(const row of this.db.prepare(`SELECT e.id,e.at,e.data,e.remote,p.project_id,p.project AS title FROM events_v6 e
+      LEFT JOIN transcripts_v6 p ON p.id=e.id AND e.remote=0 ORDER BY e.at,e.id`).iterate()) {
+      const value=JSON.parse(String(row.data)) as UsageEvent,at=Number(row.at);
+      if(value.at!==at){
+        keepText.run('v3-events',value.id,String(row.data));keepText.run('v3-event-time',value.id,String(at));
+        value.at=Math.min(value.at,at);
+      }
+      const key=JSON.stringify([value.provider,value.accountId,value.model,value.projectId,Math.floor(value.at/86400000)]);
+      let sums=totals.get(key);
+      if(!sums)totals.set(key,sums=[0,0,0,0,0,0,0,0]);
+      [1,value.input,value.output,value.cacheRead,value.cacheWrite,value.cacheWrite5m,value.cacheWrite1h,value.cacheWriteUnknown].forEach((amount,i)=>{sums[i]+=amount;});
+      writes.push({n:++n,value,remote:row.remote===1,transcript:row.project_id===null?null:[String(row.project_id),String(row.title)]});
+      if(writes.length===writeBatchSize){this.writeEvents(writes);writes.length=0;}
+    }
+    this.writeEvents(writes);
+    this.db.exec(`CREATE INDEX events_id ON events(substr(id,1,8),at);
+      CREATE INDEX events_at ON events(at);
+      CREATE INDEX events_scope ON events(scope,at);`);
+    const stored=this.db.prepare(`SELECT s.provider,s.account,s.model,s.project,e.at/86400000,count(*),total(input),total(output),total(cache_read),
+      total(cache_write),total(cache_write_5m),total(cache_write_1h),total(cache_write_unknown)
+      FROM events e JOIN event_scopes s ON s.id=e.scope GROUP BY 1,2,3,4,5`);
+    stored.setReturnArrays(true);
+    // Above the exact integer range the order of addition can change the last digits.
+    const equal=(a:number,b:number)=>a===b||a>Number.MAX_SAFE_INTEGER&&Math.abs(a-b)<a*1e-9;
+    for(const row of stored.iterate() as unknown as Iterable<unknown[]>) {
+      const key=JSON.stringify(row.slice(0,5)),sums=totals.get(key);
+      if(!sums?.every((sum,i)=>equal(sum,Number(row[i+5]))))throw new Error(migrationFailure);
+      totals.delete(key);
+    }
+    if(totals.size||n!==count('events_v6')||n!==count('events'))throw new Error(migrationFailure);
+    const byId=(table:string)=>`${table} q CROSS JOIN events e INDEXED BY events_id ON ${eventKey}=substr(unhex(q.id),1,8) AND e.id=unhex(q.id) CROSS JOIN event_scopes s ON s.id=e.scope`;
+    this.db.exec(`INSERT INTO reconcile_queue SELECT e.n FROM ${byId('queue_v6')} WHERE s.remote=0;
+      INSERT INTO usage_conflicts SELECT e.n,q.cache,q.model FROM ${byId('conflicts_v6')} WHERE s.remote=0;
+      INSERT INTO peer_scan SELECT q.device,e.n FROM ${byId('scan_v6')} WHERE s.remote=1;
+      INSERT INTO peer_retired SELECT e.n FROM ${byId('retired_v6')} WHERE s.remote=1 AND s.origin=q.origin;`);
+    for(const row of this.db.prepare('SELECT kind,id,data FROM corrections_v6').iterate())this.keepOriginal(String(row.kind),String(row.id),String(row.data));
+    const kept=Number(this.db.prepare(`SELECT total((kind&1>0)+(kind&2>0)+(kind&4>0)) AS n FROM event_corrections`).get()!.n);
+    if(kept+count('correction_before')!==count('corrections_v6'))throw new Error(migrationFailure);
+    this.db.exec(`${Object.values(previous).map(old=>`DROP TABLE ${old};`).join('')} PRAGMA user_version=7; PRAGMA cache_size=${cacheSize};`);
+  }
+  // An original that its event can restore exactly keeps only what a correction
+  // can change. Everything else, such as an original without its event, stays whole.
+  private keepOriginal(kind:string,id:string,data:string) {
+    if(this.sql('SELECT 1 FROM correction_before WHERE kind=? AND id=?').get(kind,id))return;
+    const bit=1<<correctionKinds.indexOf(kind);
+    const event=correctionKinds.includes(kind)?this.sql(`SELECT e.* FROM events e INDEXED BY events_id CROSS JOIN event_scopes s ON s.id=e.scope
+      WHERE ${eventKey}=? AND e.id=? AND s.remote=0`).get(eventId(id).subarray(0,8),eventId(id)) as EventRow|undefined:undefined;
+    const value=event&&(kind==='v3-event-time'?{...this.stored(event).value,at:Number(data)}:JSON.parse(data) as UsageEvent);
+    if(!event||!value||this.originalText(bit,usageEvent(id,decodeRequest(event.request,event.at),value.at,value,value))!==data){
+      this.sql('INSERT INTO correction_before VALUES(?,?,?)').run(kind,id,data);
+      return;
+    }
+    if(this.sql('SELECT 1 FROM event_corrections WHERE event=? AND kind&?').get(event.n,bit))return;
+    const row=[value.at,this.scopeId(value,false,null),...encodeCounters(value)];
+    const merged=bit<4&&this.sql(`UPDATE event_corrections SET kind=kind|? WHERE event=? AND kind<4 AND at=? AND scope=? AND input=? AND output=? AND cache_read=?
+      AND cache_write=? AND cache_write_5m=? AND cache_write_1h=? AND cache_write_unknown=? AND context IS ?`).run(bit,event.n,...row).changes;
+    if(!merged)this.sql(`INSERT INTO event_corrections VALUES(?,?,${row.map(()=>'?').join(',')})`).run(event.n,bit,...row);
+  }
+  private originalText(bit:number,value:UsageEvent) {return bit===4?String(value.at):JSON.stringify(value);}
+  /** Every value as it was before a correction, in the exact text first stored for it. */
+  *originals():Generator<{kind:string;id:string;data:string}> {
+    this.check();
+    for(const row of this.sql('SELECT kind,id,data FROM correction_before').iterate())yield {kind:String(row.kind),id:String(row.id),data:String(row.data)};
+    yield* this.eventOriginals('');
+  }
+  private *eventOriginals(where:string,...args:number[]):Generator<{kind:string;id:string;data:string}> {
+    for(const row of this.sql(`SELECT c.*,e.id,e.request,e.at AS event_at FROM event_corrections c JOIN events e ON e.n=c.event ${where}`).iterate(...args)) {
+      const original=row as unknown as EventRow&{kind:number;event_at:number},id=eventHex(original.id);
+      const value=usageEvent(id,decodeRequest(original.request,original.event_at),original.at,this.scope(original.scope),decodeCounters(original));
+      for(const [index,kind] of correctionKinds.entries())if(original.kind&1<<index)yield {kind,id,data:this.originalText(1<<index,value)};
+    }
+  }
+  /** Returns the space a conversion freed. A busy or crowded disk leaves it for the next start. */
+  compact() {
+    const free=emptyBytes(this.db),pragma=(name:string)=>Number(this.db.prepare(`PRAGMA ${name}`).get()![name]);
+    if(!free||freeSpace(this.root)<2*(pragma('page_count')*pragma('page_size')-free))return;
+    try{this.db.exec('VACUUM; PRAGMA wal_checkpoint(TRUNCATE)');}
+    catch(error){if(!ledgerBusy(error)&&(error as {errcode?:number}).errcode!==13)throw error;}
+  }
+  private scopeId(value:UsageEvent,remote:boolean|2,transcript:Transcript|null):number {
+    const fields=[...scopeFields.map(field=>value[field]),Number(remote),...transcript??[null,null]] as Array<string|number|null>;
+    const key=JSON.stringify(fields);
+    let id=this.scopeIds.get(key);
+    if(id===undefined){
+      const saved=this.sql(`SELECT id FROM event_scopes WHERE ${threadOf()}=lower(?) AND ${Object.values(scopeColumns).map(name=>`${name} IS ?`).join(' AND ')}
+        AND remote=? AND transcript IS ? AND transcript_name IS ?`).get(value.parentNativeId??value.nativeId,...fields)?.id;
+      id=Number(saved??this.sql(`INSERT INTO event_scopes VALUES(NULL${',?'.repeat(fields.length)})`).run(...fields).lastInsertRowid);
+      this.scopeIds.set(key,id);
+    }
+    return id;
+  }
+  private scope(id:number):Scope {
+    let scope=this.scopes.get(id);
+    if(!scope){
+      const row=this.sql('SELECT * FROM event_scopes WHERE id=?').get(id);
+      if(!row)throw new Error('사용량 원장 파일이 손상됐습니다. 원본을 보존한 뒤 확인하세요.');
+      scope={...Object.fromEntries(scopeFields.map(field=>[field,row[scopeColumns[field]]])) as Pick<UsageEvent,keyof typeof scopeColumns>,
+        remote:row.remote===1,transcript:row.transcript===null?null:[String(row.transcript),String(row.transcript_name)]};
+      this.scopes.set(id,scope);
+    }
+    return scope;
+  }
+  private stored(row:EventRow&{cache?:number|null;model?:number|null}):StoredEvent {
+    const scope=this.scope(row.scope);
+    return {n:row.n,value:usageEvent(eventHex(row.id),decodeRequest(row.request,row.at),row.at,scope,decodeCounters(row)),
+      remote:scope.remote,transcript:scope.transcript,cache:!!row.cache,model:!!row.model};
+  }
+  private storedEvents(ids:string[],where:string,...args:string[]):StoredEvent[] {
+    const list=JSON.stringify(ids);
+    return this.sql(`${storedEvent} WHERE ${listedEvent} AND ${where}`).all(list,list,...args).map(row=>this.stored(row as unknown as EventRow));
+  }
+  // Local events in ID order, after the last ID of the previous page.
+  private eventsAfter(cursor:string,limit:number,from=0,to=Number.MAX_SAFE_INTEGER):StoredEvent[] {
+    const last=eventId(cursor||'00');
+    return this.sql(`${storedEvent} WHERE ${eventKey}>=? AND e.id>? AND e.at BETWEEN ? AND ? AND s.remote=0
+      ORDER BY ${eventKey},e.id LIMIT ?`).all(last.subarray(0,8),last,from,to,limit).map(row=>this.stored(row as unknown as EventRow));
+  }
+  hasEvent(id:string) {return this.storedEvents([id],'s.remote=0').length>0;}
+  private lastEvent() {return Number(this.sql('SELECT max(n) AS n FROM events').get()!.n);}
   transaction<T>(task: () => T,readOnly=false): T {
     if(this.depth)return task();
     this.guard(); this.db.exec(readOnly?'BEGIN':'BEGIN IMMEDIATE');this.depth++;
-    try {if(this.origin){const version=this.metadata('execution-revision');if(version!==this.candidateVersion){this.candidateCache=null;this.candidateVersion=version;}}const result = task(); this.guard(); this.db.exec('COMMIT'); return result; } catch (error) { try { this.db.exec('ROLLBACK'); } catch {} throw error; }finally{this.depth--;}
+    try {if(this.origin){const version=this.metadata('execution-revision');if(version!==this.candidateVersion){this.candidateCache=null;this.candidateVersion=version;}}const result = task(); this.guard(); this.db.exec('COMMIT'); return result; } catch (error) { this.scopeIds.clear();this.scopes.clear();try { this.db.exec('ROLLBACK'); } catch {} throw error; }finally{this.depth--;}
   }
   metadata(key: string) { this.check(); return (this.sql('SELECT value FROM metadata WHERE key=?').get(key) as { value: string } | undefined)?.value ?? null; }
   setMetadata(key: string,value: string) { this.check(); this.sql('INSERT INTO metadata VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value').run(key,value); }
@@ -408,7 +587,7 @@ export class UsageLedger {
   }
   private recordManaged(change:z.infer<typeof managedLaunch>|{id:string;bind:string},save:()=>void) {
     const pending=this.pendingManaged(change.id,'workId' in change?change.workId:undefined);
-    if(!pending){
+    if(!pending&&!this.older){
       let entered=false;
       try {
         this.transaction(()=>{entered=true;save();});
@@ -435,22 +614,30 @@ export class UsageLedger {
   bindManaged(id:string,nativeId:string) {
     this.recordManaged({id,bind:nativeId},()=>this.bind(id,nativeId));
   }
+  // Queue a launch when the ledger cannot be written now. The app imports it later.
+  private static queuedStart(directory:string,account:Account,nativeId:string|null,cwd:string,revision:number,process:NonNullable<WorkExecution['process']>,known:{id?:string;origin?:string;source?:LedgerIdentity;protect?:string}={}) {
+    const path=join(directory,'usage.sqlite'),source=known.source??ledgerFile(path);
+    if(!source)throw new Error(migrationFailure);
+    // A schema writer may have blocked the constructor. The committed WAL
+    // snapshot still identifies the origin without waiting for that writer.
+    UsageLedger.assertPrepared(directory,source);
+    const db=known.origin?undefined:new DatabaseSync(path,{readOnly:true});
+    let origin:string;
+    try{origin=known.origin??z.string().uuid().parse(db!.prepare("SELECT value FROM metadata WHERE key='origin'").get()?.value);}
+    finally{db?.close();}
+    return {...startFields(origin,account,nativeId,cwd,revision),id:known.id??randomUUID(),startedAt:Date.now(),process,
+      origin,protect:known.protect,dev:source.dev,ino:source.ino};
+  }
+  static async queueTerminal(directory:string,account:Account,nativeId:string|null,cwd:string,revision:number,process:NonNullable<WorkExecution['process']>) {
+    if(!await deferStartAsync(directory,UsageLedger.queuedStart(directory,account,nativeId,cwd,revision,process)))throw new Error('작업의 실행 이력 임시 저장 한도를 초과했습니다.');
+  }
   static startTerminal(directory:string,account:Account,nativeId:string|null,cwd:string,revision:number,process:NonNullable<WorkExecution['process']>,protect?:string) {
     const path=join(directory,'usage.sqlite'),source=ledgerFile(path),id=randomUUID();
     let ledger:UsageLedger|undefined;
     const start=(origin:string)=>({...startFields(origin,account,nativeId,cwd,revision),id,startedAt:Date.now(),process});
     const defer=()=>{
-      if(!source?.size)return false;
-      try{
-        // A schema writer may have blocked the constructor. The committed WAL
-        // snapshot still identifies the origin without waiting for that writer.
-        UsageLedger.assertPrepared(directory,source);
-        const db=ledger?undefined:new DatabaseSync(path,{readOnly:true});
-        let origin:string;
-        try{origin=ledger?.origin??z.string().uuid().parse(db!.prepare("SELECT value FROM metadata WHERE key='origin'").get()?.value);}
-        finally{db?.close();}
-        return deferStart(directory,{...start(origin),origin,protect,dev:source.dev,ino:source.ino});
-      }catch{return false;}
+      try{return !!source?.size&&deferStart(directory,UsageLedger.queuedStart(directory,account,nativeId,cwd,revision,process,{id,origin:ledger?.origin,source,protect}));}
+      catch{return false;}
     };
     try {
       try{
@@ -458,8 +645,10 @@ export class UsageLedger {
       }catch(error){
         if(!source||!(error instanceof MigrationRequired))throw error;
         // A terminal should not take the app's migration lock before exec.
-        // Keep the synchronous path if this launch cannot be durably queued.
+        // Convert here only if this launch cannot be durably queued and the
+        // ledger is small. A large one would hold the command for minutes.
         if(error.version>0&&defer())return;
+        if(source.size>maxTerminalConversion)throw error;
         ledger=new UsageLedger(directory,100,{source,synchronous:'NORMAL'});
       }
       const workId=nativeId&&ledger.workFor(account.provider,nativeId)?.id;
@@ -564,6 +753,7 @@ export class UsageLedger {
     const pending=this.hasDeferredHistory();
     return this.transaction(()=>read(()=>pending||this.hasDeferredHistory()),true);
   }
+  startsFailure?:unknown;
   recoverStarts():WorkExecution[] {
     if(!UsageLedger.hasDeferredStarts(this.root))return [];
     const {file,bytes,records,pending}=this.pendingStarts();
@@ -579,8 +769,14 @@ export class UsageLedger {
         restored.push(this.saveStart({...start,workId:workId||randomUUID(),external:true,state:'running',endedAt:null},'',protect));
       }
     });
+    this.startsFailure=undefined;
     try {file.write(JSON.stringify(records.filter(item=>!pending.includes(item))),bytes,{beforeReplace:()=>this.guard()});}
-    catch{/* A concurrent publication stays intact for the next collection. */}
+    catch(error) {
+      // A concurrent publication stays intact for the next collection. Anything else keeps these starts pending.
+      const concurrent=error instanceof StatePublicationError&&error.publication==='not-published'&&
+        (error.cause instanceof StateFileBusyError||!readStarts(file).bytes?.equals(bytes!));
+      if(!concurrent)this.startsFailure=error;
+    }
     return restored;
   }
   // Changed execution windows can invalidate previously confirmed rows as well.
@@ -591,9 +787,9 @@ export class UsageLedger {
     const windows=values.filter(value=>value.nativeId).map(value=>[value.provider,value.nativeId,value.startedAt,value.endedAt??Number.MAX_SAFE_INTEGER]);
     if(!windows.length)return;
     const result=this.sql(`INSERT OR IGNORE INTO reconcile_queue
-      SELECT e.id FROM json_each(?) w CROSS JOIN events e INDEXED BY events_execution
-      WHERE remote=0 AND provider=w.value->>0 AND ${eventNative}=lower(w.value->>1)
-      AND at BETWEEN w.value->>2 AND w.value->>3`).run(JSON.stringify(windows));
+      SELECT e.n FROM json_each(?) w CROSS JOIN event_scopes s CROSS JOIN events e INDEXED BY events_scope ON e.scope=s.id
+      WHERE s.remote=0 AND s.provider=w.value->>0 AND ${threadOf('s.')}=lower(w.value->>1)
+      AND e.at BETWEEN w.value->>2 AND w.value->>3`).run(JSON.stringify(windows));
     if(!result.changes)return;
     const at=values.reduce((min,value)=>Math.min(min,value.startedAt),Infinity),current=this.metadata('reconcile-from');
     if(current===null||Number(current)>at)this.setMetadata('reconcile-from',String(at));
@@ -614,7 +810,7 @@ export class UsageLedger {
     });
   }
   end(id: string,state: 'stopped'|'interrupted'='stopped',at=Date.now()) {
-    if(!this.depth&&this.pendingManaged(id)){
+    if(!this.depth&&(this.older||this.pendingManaged(id))){
       UsageLedger.appendHistory(this.root,{id,state,at},()=>this.guard());
       return;
     }
@@ -848,20 +1044,119 @@ export class UsageLedger {
     if(!this.depth)return this.transaction<void>(()=>this.event(value,remote,authoritative));
     this.check();
     const parsed = usageEventSchema.parse(value);
-    const old = (remote
-      ? this.sql('SELECT id,origin,data,remote,at FROM events WHERE id=? AND origin=?').get(parsed.id,parsed.origin)
-      : this.sql('SELECT id,origin,data,remote,at FROM events WHERE id=? AND remote=0').get(parsed.id)) as StoredUsageEvent | undefined;
+    const [old]=remote?this.storedEvents([parsed.id],'s.origin=?',parsed.origin):this.storedEvents([parsed.id],'s.remote=0');
     const row = this.mergeEvent(parsed, old, remote, authoritative);
     if (!row) return;
-    this.sql(`INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO UPDATE SET ${eventUpdate}`)
-      .run(...row.bindings, row.remote);
-    if(!remote&&!old&&parsed.attribution==='confirmed')this.sql("INSERT OR IGNORE INTO transcript_projects VALUES(?,'','')").run(row.id);
-    if (!remote && parsed.attribution === 'unknown') this.sql('INSERT OR IGNORE INTO reconcile_queue VALUES(?)').run(row.id);
+    const n=old?.n??this.lastEvent()+1,transcript:Transcript|null=!remote&&!old&&parsed.attribution==='confirmed'?['','']:old?.transcript??null;
+    this.writeEvents([{n,value:row.value,remote,transcript}]);
+    if (!remote && parsed.attribution === 'unknown') this.sql('INSERT OR IGNORE INTO reconcile_queue VALUES(?)').run(n);
     this.changed(row.correction,remote);
-    if (!remote) this.recordContentChange(old?[old.at,row.at]:[row.at],1);
+    if (!remote) this.recordContentChange(old?[old.value.at,row.value.at]:[row.value.at],1);
+  }
+  // Claude Code copies earlier responses into a fork under its session ID. The
+  // message ID and time still identify the one request that was charged.
+  recognizeCopies(values:UsageEvent[]):UsageEvent[] {
+    const rows=this.sql(`SELECT v.value->>0 AS own,e.* FROM json_each(?) v CROSS JOIN events e INDEXED BY events_at ON e.at=v.value->>1 AND e.request=v.value->>2
+      CROSS JOIN event_scopes s ON s.id=e.scope WHERE s.remote=0 AND s.provider='claude' ORDER BY e.id=unhex(v.value->>0),e.id`)
+      .all(JSON.stringify(values.map(value=>[value.id,value.at,encodeRequest(value.requestId,value.at)])));
+    const stored=new Map(rows.map(row=>[row.own,this.stored(row as unknown as EventRow).value]));
+    return values.map(value=>{
+      const kept=stored.get(value.id);
+      if(!kept)return value;
+      const attributed=kept.attribution==='unknown'&&this.resolve(value).attribution==='confirmed';
+      return {...value,id:kept.id,...(attributed?{}:{nativeId:kept.nativeId,parentNativeId:kept.parentNativeId})};
+    });
+  }
+  // A withdrawn event keeps its row and originals, but no total, page or lookup includes it.
+  // It still hides the same event of a peer that has not corrected its own ledger.
+  private withdraw(rows:StoredEvent[]) {
+    if(!rows.length)return;
+    for(const {n,value,transcript} of rows)this.sql('UPDATE events SET scope=? WHERE n=?').run(this.scopeId(value,2,transcript),n);
+    this.sql('DELETE FROM reconcile_queue WHERE event IN (SELECT value FROM json_each(?))').run(JSON.stringify(rows.map(row=>row.n)));
+    this.changed(true);
+    this.recordContentChange(rows.map(row=>row.value.at),rows.length);
+  }
+  // Versions up to 0.3.31 stored every copy of a Claude response in a fork as another
+  // request, and limit notices as requests without tokens. The stored rows prove both.
+  correctClaude(limit=50_000,groups=1000) {
+    const cursor=this.metadata('claude-copies');
+    if(cursor==='done')return false;
+    return this.transaction(()=>{
+      const from=Number(cursor),end=this.sql('SELECT at FROM events WHERE at>? ORDER BY at LIMIT 1 OFFSET ?').get(from,limit)?.at;
+      const tokens='e.input+e.output+e.cache_read+e.cache_write+e.cache_write_5m+e.cache_write_1h+e.cache_write_unknown';
+      const wrong=this.sql(`SELECT e.at,e.request FROM events e INDEXED BY events_at CROSS JOIN event_scopes s ON s.id=e.scope
+        WHERE e.at>=? AND e.at<? AND s.remote=0 AND s.provider='claude' GROUP BY e.at,e.request
+        HAVING count(*)>1 OR max(s.model='<synthetic>' AND ${tokens}=0) ORDER BY e.at LIMIT ?`).all(from,Number(end??Number.MAX_SAFE_INTEGER),groups);
+      const rows=this.sql(`SELECT e.* FROM json_each(?) v CROSS JOIN events e INDEXED BY events_at ON e.at=v.value->>0 AND e.request=v.value->>1
+        CROSS JOIN event_scopes s ON s.id=e.scope WHERE s.remote=0 AND s.provider='claude' ORDER BY v.key,s.attribution='confirmed' DESC,s.native`)
+        .all(JSON.stringify(wrong.map(row=>[row.at,row.request]))).map(row=>this.stored(row as unknown as EventRow));
+      const withdrawn:StoredEvent[]=[],merged:UsageEvent[]=[];
+      let kept:UsageEvent|undefined;
+      for(const row of rows) {
+        const {id,nativeId,parentNativeId,...copy}=row.value;
+        if(copy.model==='<synthetic>'&&!contextSum(copy)&&!copy.output)withdrawn.push(row);
+        else if(kept?.at!==copy.at||kept.requestId!==copy.requestId)kept=row.value;
+        else {
+          withdrawn.push(row);
+          const {projectId,project,accountId,accountName,workId,executionId,attribution}=kept;
+          const value={...copy,id:kept.id,nativeId:kept.nativeId,parentNativeId:kept.parentNativeId,projectId,project,accountId,accountName,workId,executionId,attribution};
+          if(!sameEvent(kept,value))merged.push(value);
+        }
+      }
+      this.withdraw(withdrawn);
+      if(merged.length)this.localEvents(merged);
+      const next=wrong.length===groups?wrong.at(-1)!.at:end;
+      this.setMetadata('claude-copies',next===undefined?'done':String(next));
+      return next!==undefined;
+    });
+  }
+  // Versions up to 0.3.31 took the last header in a Codex file for its conversation. Requests
+  // of a fork that copied its source's rows went to the source, and the copies got the time of
+  // the fork. Returns the stored events, the conversations that may lack requests of their own
+  // because of it, and whether a stored copy is still the only evidence of a request.
+  correctCopies(own:CodexRow[],copied:CodexRow[],sources:string[],covered:ReadonlySet<string>) {
+    const misplacedId=({event,header}:CodexRow)=>usageKey(`codex:${header}:${event.requestId}`);
+    const all=[...own,...copied],ids=all.flatMap(row=>row.header?[row.event.id,misplacedId(row)]:[row.event.id]);
+    const stored=new Map(this.storedEvents(ids,'s.remote=0').map(row=>[row.value.id,row]));
+    const withdrawn=new Map<number,StoredEvent>(),affected=new Set<string>();
+    const withdraw=(row:StoredEvent)=>{withdrawn.set(row.n,row);affected.add(row.value.nativeId);};
+    const charged=own.filter(({event})=>stored.has(event.id)||!covered.has(event.id)),known=new Set(charged.map(row=>row.event.id));
+    for(const row of charged){const misplaced=stored.get(misplacedId(row));if(misplaced)withdraw(misplaced);}
+    for(const [,copy] of this.sameTotals(charged.filter(row=>!stored.has(row.event.id)),({event,header})=>[event.nativeId,header],true))
+      if(!known.has(copy.value.id))withdraw(copy);
+    const copies=new Map(copied.map(row=>[row,[row.event.id,misplacedId(row)].flatMap(id=>stored.get(id)??[])]));
+    for(const [row,events] of copies)if(events.length)for(const {value} of events)affected.add(value.nativeId);else copies.delete(row);
+    for(const [row] of this.sameTotals([...copies.keys()],({header})=>[header,...sources],false)){copies.get(row)?.forEach(withdraw);copies.delete(row);}
+    for(const {event} of all)affected.delete(event.nativeId);
+    this.withdraw([...withdrawn.values()]);
+    return {existing:[...stored.values()].filter(row=>!withdrawn.has(row.n)),affected,unproven:copies.size>0};
+  }
+  // Codex writes copied rows at once, while a real request takes far longer than a millisecond.
+  hasCopiedTimes(native:string,parent?:string) {
+    return !!this.sql(`SELECT 1 FROM (SELECT e.at-lag(e.at) OVER (ORDER BY e.at) AS gap FROM event_scopes s CROSS JOIN events e INDEXED BY events_scope ON e.scope=s.id
+      WHERE ${threadOf('s.')}=lower(?) AND s.remote=0 AND s.provider='codex' AND s.native=?) WHERE gap<=1 LIMIT 1`).get(parent??native,native);
+  }
+  // A Codex request ID is its time and cumulative totals. A copy has the same totals and a later time.
+  // A withdrawn event was itself a copy, so it proves an earlier request too.
+  private sameTotals(rows:CodexRow[],natives:(row:CodexRow)=>Array<string|undefined>,later:boolean):Array<[CodexRow,StoredEvent]> {
+    const wanted=new Map<string,CodexRow[]>(),threads=new Set<string>(),requests=new Set<string>();
+    let from=later?Number.MAX_SAFE_INTEGER:0,to=later?Number.MAX_SAFE_INTEGER:0;
+    for(const row of rows) {
+      const {requestId,at,parentNativeId}=row.event,request=encodeRequest(requestId,at);
+      requests.add(request);if(parentNativeId)threads.add(parentNativeId);
+      if(later)from=Math.min(from,at+1);else to=Math.max(to,at);
+      for(const native of natives(row))if(native){threads.add(native);const key=native+request;wanted.set(key,[...wanted.get(key)??[],row]);}
+    }
+    if(from>=to)return [];
+    return this.sql(`SELECT e.* FROM json_each(?) t CROSS JOIN event_scopes s ON ${threadOf('s.')}=lower(t.value) CROSS JOIN events e INDEXED BY events_scope ON e.scope=s.id
+      WHERE s.remote IN (0,?) AND s.provider='codex' AND e.at>=? AND e.at<? AND e.request IN (SELECT value FROM json_each(?))`)
+      .all(JSON.stringify([...threads]),later?0:2,from,to,JSON.stringify([...requests])).flatMap(found=>{
+        const event=this.stored(found as unknown as EventRow),at=event.value.at;
+        return (wanted.get(event.value.nativeId+String(found.request))??[]).filter(row=>later?at>row.event.at:at<row.event.at).map((row):[CodexRow,StoredEvent]=>[row,event]);
+      });
   }
   // One existing-row lookup, one revision and bounded multi-row writes per page.
-  localEvents(values:UsageEvent[],existing?:LocalRow[],enrichOnly?:ReadonlySet<string>):void {
+  localEvents(values:UsageEvent[],existing?:StoredEvent[],enrichOnly?:ReadonlySet<string>):void {
     if(!values.length)return;
     if(!this.depth)return this.transaction(()=>this.localEvents(values,existing,enrichOnly));
     // Adjacent equal IDs preserve input order within a request. Grouping them
@@ -869,32 +1164,30 @@ export class UsageLedger {
     // all the rows and the cursor in the enclosing transaction.
     const ordered=values.slice().sort((a,b)=>a.id===b.id?0:a.id<b.id?-1:1);
     this.loadCandidates(ordered.map(value=>value.parentNativeId??value.nativeId));
-    const rows=existing??this.sql(`${localSelect} FROM events e ${localJoin}
-      WHERE e.remote=0 AND e.id IN (SELECT value FROM json_each(?))`)
-      .all(JSON.stringify(ordered.map(value=>value.id))) as LocalRow[];
-    const originals=new Map(rows.map(row=>[row.id,row]));
-    const projects:Array<[string,string,string]>=[],conflicts:Array<[string,boolean,boolean]>=[];
-    const writes:UsageEventWrite[]=[],times:number[]=[];
-    let correction=false,changed=0;
+    const rows=existing??this.storedEvents(ordered.map(value=>value.id),'s.remote=0');
+    const originals=new Map(rows.map(row=>[row.value.id,row]));
+    const conflicts:Array<[number,boolean,boolean]>=[];
+    const writes:EventWrite[]=[],times:number[]=[];
+    let correction=false,changed=0,last=this.lastEvent();
     for(let index=0;index<ordered.length;){
       const id=ordered[index].id,original=originals.get(id);
       const conflict={cache:!!original?.cache,model:!!original?.model};
-      let evidence=original?.project_id!=null?[id,original.project_id,original.title!] as [string,string,string]:undefined;
-      let pending:UsageEventWrite|undefined;
+      let transcript=original?.transcript??null;
+      let pending:{value:UsageEvent;correction:boolean}|undefined;
       do {
-        const value=ordered[index++],old=pending??original;
+        const value=ordered[index++],old=pending?{value:pending.value,remote:false}:original;
         if(enrichOnly?.has(id)){
           if(!old)continue;
-          const previous=usageEventSchema.parse(JSON.parse(old.data));
+          const previous=old.value;
           if(previous.input!==value.input||previous.output!==value.output||previous.cacheRead!==value.cacheRead||previous.cacheWrite!==value.cacheWrite)continue;
         }
         // The execution normally has the same project as the transcript.
         // Exceptions include an explicitly missing transcript cwd.
         let source=value;
         if(value.attribution==='confirmed'||value.project==='프로젝트 미확인'){
-          if(evidence?.[1])source={...value,projectId:evidence[1],project:evidence[2],attribution:'unknown'};
-          else if(!evidence&&old){
-            const prior=value.attribution==='confirmed'?value:usageEventSchema.parse(JSON.parse(old.data));
+          if(transcript?.[0])source={...value,projectId:transcript[0],project:transcript[1],attribution:'unknown'};
+          else if(!transcript&&old){
+            const prior=value.attribution==='confirmed'?value:old.value;
             source={...value,projectId:prior.projectId,project:prior.project,attribution:'unknown'};
           }
         }
@@ -902,62 +1195,47 @@ export class UsageLedger {
         if(parsed.attribution==='confirmed'){
           const known=source.attribution==='unknown'&&source.project!=='프로젝트 미확인';
           const project=known?source.projectId:'';
-          if((evidence?evidence[1]:parsed.projectId)!==project)evidence=[id,project,known?source.project:''];
+          if((transcript?transcript[0]:parsed.projectId)!==project)transcript=[project,known?source.project:''];
         }
         const row=this.mergeEvent(usageEventSchema.parse(parsed),old,false,true,conflict);
-        if(row)pending=original?.at===row.at&&original.data===row.data?undefined:row;
+        if(row)pending=original&&sameEvent(original.value,row.value)?undefined:row;
       }while(index<ordered.length&&ordered[index].id===id);
-      if(evidence&&evidence[1]!==original?.project_id)projects.push(evidence);
-      if((conflict.cache&&!original?.cache)||(conflict.model&&!original?.model))conflicts.push([id,conflict.cache,conflict.model]);
-      if(!pending)continue;
-      correction ||= pending.correction;changed++;
-      times.push(pending.at);
-      if(original&&original.at!==pending.at)times.push(original.at);
-      writes.push(pending);
-      if(writes.length===writeBatchSize){this.writeEvents(writes,false);writes.length=0;}
+      if(!original&&!pending)continue;
+      const n=original?.n??++last;
+      if((conflict.cache&&!original?.cache)||(conflict.model&&!original?.model))conflicts.push([n,conflict.cache,conflict.model]);
+      if(pending){
+        correction ||= pending.correction;changed++;
+        times.push(pending.value.at);
+        if(original&&original.value.at!==pending.value.at)times.push(original.value.at);
+      }else if(transcript?.[0]===original!.transcript?.[0])continue;
+      writes.push({n,value:pending?.value??original!.value,remote:false,transcript});
+      if(writes.length===writeBatchSize){this.writeEvents(writes);writes.length=0;}
     }
-    if(writes.length)this.writeEvents(writes,false);
-    if(projects.length){
-      for(let offset=0;offset<projects.length;offset+=300){
-        const batch=projects.slice(offset,offset+300);
-        const query='INSERT OR REPLACE INTO transcript_projects VALUES '+batch.map(()=>'(?,?,?)').join(',');
-        const statement=batch.length===300||batch.length===1?this.sql(query):this.db.prepare(query);
-        statement.run(...batch.flat());
-      }
-    }
+    this.writeEvents(writes);
     if(conflicts.length)this.sql('INSERT OR REPLACE INTO usage_conflicts SELECT value->>0,value->>1,value->>2 FROM json_each(?)')
       .run(JSON.stringify(conflicts));
     if(!changed)return;
     this.changed(correction);
     this.recordContentChange(times,changed);
   }
-  private writeEvents(writes:UsageEventWrite[],remote:boolean){
+  private writeEvents(writes:EventWrite[]){
     for(let offset=0;offset<writes.length;offset+=writeBatchSize){
       const batch=writes.slice(offset,offset+writeBatchSize);
-      const [, ,provider,account,project,work,model,origin]=batch[0].bindings;
-      const common=batch.length>1&&batch.every(({bindings:b})=>b[2]===provider&&b[3]===account&&b[4]===project&&b[5]===work&&b[6]===model&&b[7]===origin);
-      const tuple=`(?,?,${common?'@provider,@account,@project,@work,@model,@origin':'?,?,?,?,?,?'},?,${remote?1:0})`;
-      const query=`INSERT INTO events VALUES ${Array(batch.length).fill(tuple).join(',')} ON CONFLICT(id,origin) DO UPDATE SET ${eventUpdate}`;
+      const query=`INSERT INTO events VALUES ${Array(batch.length).fill('(?,?,?,?,?,?,?,?,?,?,?,?,?)').join(',')} ON CONFLICT(n) DO UPDATE SET ${eventUpdate}`;
       const statement=batch.length===writeBatchSize||batch.length===1?this.sql(query):this.db.prepare(query);
-      const args:Array<string|number|null>=[];
-      if(common){
-        for(const row of batch)args.push(row.id,row.at,row.data);
-        statement.run({provider,account,project,work,model,origin},...args);
-      }else{
-        for(const row of batch)args.push(...row.bindings);
-        statement.run(...args);
-      }
+      statement.run(...batch.flatMap(({n,value,remote,transcript})=>[n,eventId(value.id),value.at,this.scopeId(value,remote,transcript),
+        encodeRequest(value.requestId,value.at),...encodeCounters(value)]));
     }
   }
-  private mergeEvent(parsed: UsageEvent, old: StoredUsageEvent | undefined, remote: boolean, authoritative: boolean, conflict:Conflict={cache:false,model:false}): UsageEventWrite | undefined {
+  private mergeEvent(parsed: UsageEvent, old: Pick<StoredEvent,'value'|'remote'> | undefined, remote: boolean, authoritative: boolean, conflict:Conflict={cache:false,model:false}): {value:UsageEvent;correction:boolean} | undefined {
     if(remote&&parsed.origin===this.origin)throw new Error('원격 기기가 이 기기의 분석 원본을 사용할 수 없습니다.');
-    if(remote&&old?.remote===0)return;
-    const previous = old && !(remote && authoritative) ? usageEventSchema.parse(JSON.parse(old.data)) : null;
-    if (previous && old) {
+    if(remote&&old&&!old.remote)return;
+    const previous = old && !(remote && authoritative) ? {...old.value} : null;
+    if (previous) {
       if(!authoritative&&previous.attribution==='confirmed'&&parsed.attribution!=='confirmed')return;
       if(previous.origin!==parsed.origin&&!(previous.attribution==='unknown'&&parsed.attribution==='confirmed'))return;
       if(!authoritative&&previous.attribution==='confirmed'&&parsed.attribution==='confirmed'&&previous.executionId!==parsed.executionId)return;
-      const observed=parsed.at;if(!remote||!authoritative)parsed.at=Math.min(observed,previous.at,old.at);
+      const observed=parsed.at;if(!remote||!authoritative)parsed.at=Math.min(observed,previous.at);
       if(!remote&&observed!==parsed.at)Object.assign(parsed,this.resolve(parsed));
       if(!remote&&parsed.project==='프로젝트 미확인'&&previous.attribution==='unknown'){
         parsed.project=previous.project;parsed.projectId=previous.projectId;
@@ -967,6 +1245,9 @@ export class UsageLedger {
       conflict.cache ||= parsed.cacheWrite5m+parsed.cacheWrite1h>totalWrite;
       if(conflict.cache){parsed.cacheWrite5m=0;parsed.cacheWrite1h=0;}
       parsed.cacheWriteUnknown=totalWrite-parsed.cacheWrite5m-parsed.cacheWrite1h;
+      // Rows stored before the speed was read gain it when the response is read again.
+      if(parsed.model===`${previous.model}:fast`)previous.model=parsed.model;
+      else if(previous.model===`${parsed.model}:fast`)parsed.model=previous.model;
       conflict.model ||= !!parsed.model&&!!previous.model&&parsed.model!==previous.model;
       parsed.model=conflict.model?null:parsed.model??previous.model;
       if(parsed.provider==='claude'&&(parsed.contextTokens!==null||previous.contextTokens!==null)){
@@ -974,11 +1255,9 @@ export class UsageLedger {
         if(!Number.isSafeInteger(parsed.contextTokens))throw new Error('사용량 기록의 토큰 합계를 확인할 수 없습니다.');
       }else if(parsed.contextTokens===null)parsed.contextTokens=previous.contextTokens;
     }
-    const data = JSON.stringify(parsed);
-    if(old&&old.at===parsed.at&&old.data===data&&old.remote===(remote?1:0))return;
+    if(old&&old.remote===remote&&sameEvent(old.value,parsed))return;
     const correction = (!remote && previous?.origin === parsed.origin && (previous.executionId !== parsed.executionId || previous.attribution !== parsed.attribution));
-    const bindings = [parsed.id, parsed.at, parsed.provider, parsed.accountId, parsed.projectId, parsed.workId, parsed.model, parsed.origin, data];
-    return { id: parsed.id, at: parsed.at, origin: parsed.origin, data, remote: remote ? 1 : 0, correction, bindings };
+    return { value: parsed, correction };
   }
   importRemote(values:UsageEvent[],origin:string,revision:number,version:number,deviceId:string,knownPeers:ReadonlyArray<{id:string;origin:string|null}>=[]) {
     return this.transaction(()=>{
@@ -998,22 +1277,21 @@ export class UsageLedger {
           .run(JSON.stringify(knownPeers.map(({id,origin})=>({id,origin}))),this.origin);
       }
       if (values.length) {
-        const rows = this.sql('SELECT id,origin,data,remote,at FROM events WHERE origin=? AND id IN (SELECT value FROM json_each(?))')
-          .all(origin, JSON.stringify(values.map(value => value.id))) as StoredUsageEvent[];
-        const existing = new Map(rows.map(row => [row.id, row]));
-        const changes = new Map<string, UsageEventWrite>();
+        const existing = new Map(this.storedEvents(values.map(value => value.id), 's.origin=?', origin).map(row => [row.value.id, row]));
+        const changes = new Map<string, EventWrite>();
+        let last = this.lastEvent();
         for (const value of values) {
           if (value.origin !== origin) throw new Error('기기 분석 원본이 일치하지 않습니다.');
           const original = existing.get(value.id);
           const old = changes.get(value.id) ?? original;
-          const authoritative = version >= 2 && old?.origin === origin && old.remote === 1;
+          const authoritative = version >= 2 && old?.value.origin === origin && old.remote;
           const row = this.mergeEvent(usageEventSchema.parse(value), old, true, authoritative);
           if (!row) continue;
-          if (original && original.at === row.at && original.remote === row.remote && original.data === row.data) changes.delete(row.id);
-          else changes.set(row.id, row);
+          if (original?.remote && sameEvent(original.value, row.value)) changes.delete(value.id);
+          else changes.set(value.id, { n: old?.n ?? ++last, value: row.value, remote: true, transcript: null });
         }
         if (changes.size) {
-          this.writeEvents([...changes.values()],true);
+          this.writeEvents([...changes.values()]);
           this.changed(false,true);
         }
       }
@@ -1023,22 +1301,28 @@ export class UsageLedger {
       return true;
     });
   }
-  recordPeerPage(device:string,origin:string,from:number,to:number,revision:number,cursor:string|null,values:UsageEvent[],next:string|null,complete:boolean){
+  // Return the revision at which the scan started, or null when the page does not continue it.
+  recordPeerPage(device:string,origin:string,from:number,to:number,revision:number,cursor:string|null,values:UsageEvent[],next:string|null):number|null{
     const scanKey=`peer-scan:${device}`;
-    const scope=JSON.stringify([origin,from,to,revision]);
     if(cursor===null)this.sql('DELETE FROM peer_scan WHERE device=?').run(device);
-    else if(this.metadata(scanKey)!==JSON.stringify([scope,cursor]))return false;
+    else {
+      const [scope,position]=JSON.parse(this.metadata(scanKey)??'["[]",null]');
+      revision=JSON.parse(scope)[3];
+      if(position!==cursor||scope!==JSON.stringify([origin,from,to,revision]))return null;
+    }
+    const scope=JSON.stringify([origin,from,to,revision]);
     const ids=JSON.stringify(values.map(value=>value.id));
-    this.sql('INSERT OR IGNORE INTO peer_scan SELECT ?,value FROM json_each(?)').run(device,ids);
-    if(this.sql('DELETE FROM peer_retired WHERE origin=? AND id IN (SELECT value FROM json_each(?))').run(origin,ids).changes)this.changed(false,true);
-    if(next===null&&complete){
-      const retired=this.sql(`INSERT OR IGNORE INTO peer_retired SELECT id,origin FROM events
-        WHERE origin=? AND remote=1 AND at>=? AND at<? AND NOT EXISTS(SELECT 1 FROM peer_scan s WHERE s.device=? AND s.id=events.id)`).run(origin,from,to,device);
+    const listed=`SELECT e.n FROM events e INDEXED BY events_id CROSS JOIN event_scopes s ON s.id=e.scope WHERE ${listedEvent} AND s.origin=?`;
+    this.sql(`INSERT OR IGNORE INTO peer_scan SELECT ?,n FROM (${listed})`).run(device,ids,ids,origin);
+    if(this.sql(`DELETE FROM peer_retired WHERE event IN (${listed})`).run(ids,ids,origin).changes)this.changed(false,true);
+    if(next===null){
+      const retired=this.sql(`INSERT OR IGNORE INTO peer_retired SELECT e.n FROM event_scopes s CROSS JOIN events e INDEXED BY events_scope ON e.scope=s.id
+        WHERE s.origin=? AND s.remote=1 AND e.at>=? AND e.at<? AND NOT EXISTS(SELECT 1 FROM peer_scan p WHERE p.device=? AND p.event=e.n)`).run(origin,from,to,device);
       if(retired.changes)this.changed(false,true);
     }
     this.setMetadata(scanKey,JSON.stringify([scope,next]));
     if(next===null)this.sql('DELETE FROM peer_scan WHERE device=?').run(device);
-    return true;
+    return revision;
   }
   rangeKey(from:number,to:number) {
     this.check();
@@ -1046,48 +1330,68 @@ export class UsageLedger {
     return [before('events','at',from),before('events','at',to),before('quota','at',from),before('quota','at',to),before('executions','ended',from),before('executions','started',to)];
   }
   events(query: AnalyticsQuery,limit=100000,allowedOrigins?:string[]): UsageEvent[] {
-    return [...this.iterateEvents(query,limit,allowedOrigins)];
+    const {range,args}=this.eventRange(query,allowedOrigins);
+    return this.sql(`SELECT e.* ${range} ORDER BY e.at,e.id LIMIT ?`).all(...args,limit).map(row=>this.stored(row as unknown as EventRow).value);
   }
-  *iterateEvents(query: AnalyticsQuery,limit=100000,allowedOrigins?:string[]): Generator<UsageEvent> {
-    this.check();const clauses=['at>=?','at<?'],args:Array<string|number>=[query.from,query.to];
-    for(const [key,column] of [['provider','provider'],['accountId','account'],['projectId','project'],['model','model'],['workId','work'],['origin','origin']] as const)if(query[key]){clauses.push(`${column}=?`);args.push(query[key]!);}
-    if(!query.allDevices||allowedOrigins?.length===0)clauses.push('remote=0');
+  // Every event of a scope arrives in the same object with new counters, so a
+  // caller can prepare each scope once. Copy it to keep it. A negative limit reads every row.
+  *iterateEvents(query: AnalyticsQuery,limit:number,allowedOrigins?:string[]): Generator<CountedEvent> {
+    const {range,args}=this.eventRange(query,allowedOrigins);
+    const statement=this.sql(`SELECT e.scope,e.at,e.input,e.output,e.cache_read,e.cache_write,e.cache_write_5m,e.cache_write_1h,e.cache_write_unknown,e.context ${range} ORDER BY e.at,e.n LIMIT ?`);
+    statement.setReturnArrays(true);
+    const events=new Map<number,CountedEvent>();
+    for(const row of statement.iterate(...args,limit) as unknown as Iterable<number[]>) {
+      let event=events.get(row[0]);
+      if(!event){
+        const {remote,transcript,...scope}=this.scope(row[0]);
+        events.set(row[0],event={...scope,at:0,input:0,output:0,cacheRead:0,cacheWrite:0,cacheWrite5m:0,cacheWrite1h:0,cacheWriteUnknown:0,contextTokens:0});
+      }
+      event.at=row[1];event.input=row[2];event.output=row[3];event.cacheRead=row[4];event.cacheWrite=row[5];
+      event.cacheWrite5m=row[6];event.cacheWrite1h=row[7];event.cacheWriteUnknown=row[8];
+      event.contextTokens=decodeContext(row[9],event);
+      yield event;
+    }
+  }
+  private eventRange(query:AnalyticsQuery,allowedOrigins?:string[]) {
+    this.check();const clauses=['e.at>=?','e.at<?'],args:Array<string|number>=[query.from,query.to];
+    for(const [key,column] of [['provider','provider'],['accountId','account'],['projectId','project'],['model','model'],['workId','work'],['origin','origin']] as const)if(query[key]){clauses.push(`s.${column}=?`);args.push(query[key]!);}
+    if(!query.allDevices||allowedOrigins?.length===0)clauses.push('s.remote=0');
     else {
       // Keep one copy even when two devices share transcripts. Resolve before filtering
       // counters by time/account, so a local correction cannot reappear via another copy.
-      const active=(alias:string)=>{
-        const conditions=[`NOT EXISTS(SELECT 1 FROM peer_retired r WHERE r.id=${alias}.id AND r.origin=${alias}.origin)`];
+      const active=(event:string,scope:string)=>{
+        const conditions=[`${scope}.remote=1 AND NOT EXISTS(SELECT 1 FROM peer_retired r WHERE r.event=${event}.n)`];
         if(allowedOrigins){
-          conditions.push(`${alias}.origin IN (${allowedOrigins.map(()=>'?').join(',')})`);
+          conditions.push(`${scope}.origin IN (${allowedOrigins.map(()=>'?').join(',')})`);
           args.push(...allowedOrigins);
         }
-        if(query.origin){conditions.push(`${alias}.origin=?`);args.push(query.origin);}
+        if(query.origin){conditions.push(`${scope}.origin=?`);args.push(query.origin);}
         return conditions.join(' AND ');
       };
-      clauses.push(`(remote=0 OR (${active('events')} AND NOT EXISTS(
-        SELECT 1 FROM events p WHERE p.id=events.id AND (p.remote=0 OR
-          (p.origin<>events.origin AND ${active('p')} AND
-          ((p.account IS NOT NULL)>(events.account IS NOT NULL) OR
-           ((p.account IS NULL)=(events.account IS NULL) AND p.origin<events.origin)))))))`);
+      clauses.push(`(s.remote=0 OR (${active('e','s')} AND NOT EXISTS(
+        SELECT 1 FROM events p INDEXED BY events_id CROSS JOIN event_scopes o ON o.id=p.scope WHERE substr(p.id,1,8)=${eventKey} AND p.id=e.id AND (o.remote<>1 OR
+          (o.origin<>s.origin AND ${active('p','o')} AND
+          ((o.account IS NOT NULL)>(s.account IS NOT NULL) OR
+           ((o.account IS NULL)=(s.account IS NULL) AND o.origin<s.origin)))))))`);
     }
-    const rows=this.sql(`SELECT data FROM events WHERE ${clauses.join(' AND ')} ORDER BY at,id LIMIT ?`).iterate(...args,limit);
-    for(const row of rows)yield usageEventSchema.parse(JSON.parse(row.data as string));
+    // One work or account usually owns few of the events in a period.
+    const tables=query.workId||query.accountId?'event_scopes s CROSS JOIN events e INDEXED BY events_scope':'events e INDEXED BY events_at CROSS JOIN event_scopes s';
+    return {range:`FROM ${tables} ON s.id=e.scope WHERE ${clauses.join(' AND ')}`,args};
   }
   page(from:number,to:number,cursor:string|null) {
     this.check();
-    return this.sql('SELECT data FROM events INDEXED BY events_page WHERE remote=0 AND id>? AND at>=? AND at<? ORDER BY id LIMIT 301')
-      .all(cursor??'',from,to).map(row=>usageEventSchema.parse(JSON.parse(row.data as string)));
+    return this.eventsAfter(cursor??'',301,from,to-1).map(row=>row.value);
   }
   reconcile(limit=2000) {
     if(!this.hasPendingReconciliation())return;
     this.transaction(()=>{
-      const rows=this.sql(`${localSelect},q.id AS queued FROM reconcile_queue q LEFT JOIN events e ON e.id=q.id AND e.remote=0
-        ${localJoin} ORDER BY q.id LIMIT ?`).all(limit) as Array<LocalRow & {queued:string}>;
+      const rows=this.sql(`SELECT q.event AS queued,e.*,c.cache,c.model FROM reconcile_queue q LEFT JOIN events e ON e.n=q.event
+        LEFT JOIN usage_conflicts c ON c.event=e.n ORDER BY q.event LIMIT ?`).all(limit);
       if(!rows.length)return;
-      const existing=rows.filter(row=>row.data!==null);
-      this.localEvents(existing.map(row=>usageEventSchema.parse(JSON.parse(row.data))),existing);
-      this.sql('DELETE FROM reconcile_queue WHERE id IN (SELECT value FROM json_each(?))').run(JSON.stringify(rows.map(row=>row.queued)));
-      if(existing.length)this.setMetadata('reconcile-from',String(existing.at(-1)!.at+1));
+      const existing=rows.filter(row=>row.n!==null).map(row=>this.stored(row as unknown as EventRow));
+      this.localEvents(existing.map(row=>row.value),existing);
+      this.sql('DELETE FROM reconcile_queue WHERE event<=?').run(rows.at(-1)!.queued);
+      if(existing.length)this.setMetadata('reconcile-from',String(existing.at(-1)!.value.at+1));
     });
   }
   hasPendingReconciliation() {this.check();return !!this.sql('SELECT 1 FROM reconcile_queue LIMIT 1').get();}
@@ -1098,30 +1402,31 @@ export class UsageLedger {
     // execution can be the only uppercase UUID, including on a parent thread.
     if(this.metadata('execution-case-v6')===null)this.transaction(()=>{
       this.sql(`INSERT OR IGNORE INTO reconcile_queue
-        SELECT e.id FROM (
+        SELECT e.n FROM (
           SELECT data->>'provider' AS service,native,started,ended FROM executions
           WHERE verified=1 AND length(native)=36 AND native<>lower(native)
-        ) x CROSS JOIN events e INDEXED BY events_execution
-        WHERE e.remote=0 AND e.provider=x.service AND ${eventNative}=lower(x.native)
+        ) x CROSS JOIN event_scopes s CROSS JOIN events e INDEXED BY events_scope ON e.scope=s.id
+        WHERE s.remote=0 AND s.provider=x.service AND ${threadOf('s.')}=lower(x.native)
           AND e.at BETWEEN x.started AND coalesce(x.ended,?)`).run(Number.MAX_SAFE_INTEGER);
       this.setMetadata('execution-case-v6','done');
     });
     if(cursor==='done')return false;
     return this.transaction(()=>{
-      const rows=this.sql('SELECT id,data FROM events WHERE remote=0 AND id>? ORDER BY id LIMIT ?').all(cursor,limit);
+      const rows=this.eventsAfter(cursor,limit);
       const replacements:UsageEvent[]=[],removed:number[]=[];
       const normalizedCoverage=new Set<string>();
-      for(const row of rows) {
-        const value=usageEventSchema.parse(JSON.parse(String(row.data)));
+      for(const {n,value} of rows) {
         const native=nativeKey(value.nativeId),parent=value.parentNativeId&&nativeKey(value.parentNativeId);
         if(native===value.nativeId&&parent===value.parentNativeId)continue;
         const request=(id:string)=>usageKey(`${value.provider}:${id}:${value.requestId}`);
         const id=request(value.nativeId)===value.id?request(native):value.id;
-        this.sql('INSERT OR IGNORE INTO correction_before VALUES(?,?,?)').run('v6-events',value.id,row.data);
+        const keep=this.sql('INSERT OR IGNORE INTO correction_before VALUES(?,?,?)');
+        keep.run('v6-events',value.id,JSON.stringify(value));
         if(id!==value.id){
-          this.sql('DELETE FROM events WHERE id=? AND remote=0').run(value.id);
-          this.sql('DELETE FROM reconcile_queue WHERE id=?').run(value.id);
-          this.sql('DELETE FROM transcript_projects WHERE id=?').run(value.id);
+          // Its originals can no longer refer to this event.
+          for(const original of [...this.eventOriginals('WHERE c.event=?',n)])keep.run(original.kind,original.id,original.data);
+          for(const [table,column] of [['events','n'],['event_corrections','event'],['reconcile_queue','event'],['usage_conflicts','event']])
+            this.sql(`DELETE FROM ${table} WHERE ${column}=?`).run(n);
           removed.push(value.at);
         }
         if(value.provider==='codex'&&native!==value.nativeId&&!normalizedCoverage.has(value.nativeId)){
@@ -1136,7 +1441,7 @@ export class UsageLedger {
         if(removed.length){this.changed(true);this.recordContentChange(removed,removed.length);}
       }
       const more=rows.length===limit;
-      this.setMetadata('normalize-v6',more?String(rows.at(-1)!.id):'done');
+      this.setMetadata('normalize-v6',more?rows.at(-1)!.value.id:'done');
       return more;
     });
   }
@@ -1144,16 +1449,13 @@ export class UsageLedger {
     const cursor=this.metadata('correction-v3');
     if(cursor===null||cursor==='done')return false;
     return this.transaction(()=>{
-      const rows=this.sql('SELECT id,data,at FROM events WHERE remote=0 AND id>? ORDER BY id LIMIT ?').all(cursor,limit);
-      for(const row of rows){
-        const original=String(row.data),event=usageEventSchema.parse(JSON.parse(original));
-        this.sql('INSERT OR IGNORE INTO correction_before VALUES(?,?,?)').run('v3-events',row.id,original);
-        if(event.at!==Number(row.at))this.sql('INSERT OR IGNORE INTO correction_before VALUES(?,?,?)').run('v3-event-time',row.id,String(row.at));
-        event.at=Math.min(event.at,Number(row.at));
-        this.event(this.resolve(event),false,true);
+      const rows=this.eventsAfter(cursor,limit);
+      for(const {value} of rows){
+        this.keepOriginal('v3-events',value.id,JSON.stringify(value));
+        this.event(this.resolve(value),false,true);
       }
       const more=rows.length===limit;
-      this.setMetadata('correction-v3',more?String(rows.at(-1)!.id):'done');
+      this.setMetadata('correction-v3',more?rows.at(-1)!.value.id:'done');
       return more;
     });
   }
@@ -1162,13 +1464,14 @@ export class UsageLedger {
     const raw=this.metadata('correction-v2');if(!raw)return false;
     const state=JSON.parse(raw) as {phase:string;cursor:string;processed:number};if(!['events','sources','counters','done'].includes(state.phase)||typeof state.cursor!=='string'||!Number.isSafeInteger(state.processed)||state.processed<0)throw new Error('사용량 보정 진행 기록이 손상됐습니다. 원본을 보존하세요.');if(state.phase==='done')return false;
     this.transaction(()=>{
-      const table=state.phase==='events'?'events':state.phase==='sources'?'sources':'metadata',column=table==='metadata'?'key':'id';
-      const where=table==='events'?' AND remote=0':table==='metadata'?" AND key LIKE 'counter:%'":'';
-      const rows=this.sql(`SELECT ${column} AS id,${table==='metadata'?'value':'data'} AS data FROM ${table} WHERE ${column}>?${where} ORDER BY ${column} LIMIT ?`).all(state.cursor,limit);
-      for(const row of rows){this.sql('INSERT OR IGNORE INTO correction_before VALUES(?,?,?)').run(state.phase,row.id,row.data);
-        if(table==='events'){const value=usageEventSchema.parse(JSON.parse(row.data as string));this.event(this.resolve(value),false,true);}
+      const table=state.phase==='sources'?'sources':'metadata',column=table==='metadata'?'key':'id';
+      const rows=state.phase==='events'?this.eventsAfter(state.cursor,limit).map(({value})=>({id:value.id,data:JSON.stringify(value),value})):
+        this.sql(`SELECT ${column} AS id,${table==='metadata'?'value':'data'} AS data FROM ${table} WHERE ${column}>?${table==='metadata'?" AND key LIKE 'counter:%'":''} ORDER BY ${column} LIMIT ?`)
+          .all(state.cursor,limit).map(row=>({id:String(row.id),data:String(row.data),value:undefined}));
+      for(const row of rows){this.keepOriginal(state.phase,row.id,row.data);
+        if(row.value)this.event(this.resolve(row.value),false,true);
         else this.sql(`DELETE FROM ${table} WHERE ${column}=?`).run(row.id);
-        state.cursor=row.id as string;state.processed++;
+        state.cursor=row.id;state.processed++;
       }
       if(rows.length<limit){state.phase=state.phase==='events'?'sources':state.phase==='sources'?'counters':'done';state.cursor='';}
       this.setMetadata('correction-v2',JSON.stringify(state));this.changed(true);
@@ -1204,6 +1507,10 @@ export class UsageLedger {
     // Provider filtering here would require parsing an unbounded number of samples.
     return this.sql(`SELECT id FROM quota WHERE at>=? AND at<=? ${query.accountId?'AND account=?':''}
       ORDER BY at DESC,rowid DESC LIMIT 1`).get(from,last,...(query.accountId?[query.accountId]:[]))?.id??null;
+  }
+  recentSamples(accountId: string, from: number) {
+    this.check();
+    return this.sql('SELECT data FROM quota WHERE account=? AND at>=? ORDER BY at,rowid').all(accountId,from).map(row=>quotaSampleSchema.parse(JSON.parse(String(row.data))));
   }
   samples(query: AnalyticsQuery,maxBytes=32*1024*1024) {
     this.check();

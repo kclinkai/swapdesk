@@ -2,9 +2,12 @@ import { constants, closeSync, existsSync, fstatSync, lstatSync, openSync, readS
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { getSystemErrorName } from 'node:util';
 import * as z from 'zod';
 import { cleanPinnedStagingFiles } from './staging-files';
 import { volumeAddon } from './native-volume';
+import { run, type ChildScope } from './runtime';
 
 export type DirectoryIdentity = { requested: string; path: string; dev: string; ino: string };
 export type FileReference = { root: DirectoryIdentity; relative: string; dev: string; ino: string; digest: string; size: number; stamp: string };
@@ -23,7 +26,7 @@ export const receiptSchema = z.union([
 export const rebindSchema = z.object({ version: z.literal(1), destination: z.string().min(1), receipt: durableFileSchema, root: durableDirectorySchema, records: durableDirectorySchema, retained: z.object({ path: z.string(), parent: durableDirectorySchema, identity: durableFileSchema }).strict().nullable(), adopted: durableFileSchema }).strict();
 const same = (a: { dev: bigint; ino: bigint }, b: { dev: bigint; ino: bigint }) => a.dev === b.dev && a.ino === b.ino;
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-const changed = () => new Error('대화 또는 설정 파일의 경로·내용·보존 기록을 확인하지 못했습니다. 변경 여부를 계정 폴더에서 확인하세요.');
+const changed = (cause?: unknown) => new Error('대화 또는 설정 파일의 경로·내용·보존 기록을 확인하지 못했습니다. 변경 여부를 계정 폴더에서 확인하세요.', { cause });
 let fileReferenceGuard: ((streaming?: boolean) => void) | undefined;
 export function setFileReferenceGuard(check?: (streaming?: boolean) => void) { fileReferenceGuard = check; }
 function relativePath(root: string, file: string, canonicalRoot?: string) {
@@ -168,7 +171,7 @@ export function unchangedSnapshot(snapshot: FileReference) {
 export function publicationBinary(entry = typeof __dirname === 'string' ? join(__dirname, 'launcher.cjs') : join(process.cwd(), 'dist-electron/launcher.cjs')) {
   return join(dirname(entry.replace(/\/app\.asar\//, '/app.asar.unpacked/')), 'native/file-publication');
 }
-type NativeResult = { status: number | null; stdout: string; stderr: string; error?: unknown };
+type NativeResult = { status: number | null; signal?: string | null; stdout: string; stderr: string; error?: unknown };
 let transport: ((args: string[], input?: PublicationInput) => NativeResult) | undefined;
 export function setPublicationTransport(invoke?: typeof transport) { transport = invoke; }
 function invokeNative(binary: string, args: string[], input?: PublicationInput): NativeResult {
@@ -182,14 +185,19 @@ function invokeNative(binary: string, args: string[], input?: PublicationInput):
   } finally { closeSync(file.fd); }
 }
 function invoke(binary: string, args: string[], input?: PublicationInput) {
-  const result = transport ? transport(args, input) : invokeNative(binary, args, input);
-  if (result.error) throw new Error('파일 저장 도구를 실행하지 못했습니다. SwapDesk를 다시 빌드하거나 설치해 주세요.');
+  return publicationResult(transport ? transport(args, input) : invokeNative(binary, args, input));
+}
+function publicationResult(result: NativeResult) {
+  if (result.error) throw new Error('파일 저장 도구를 실행하지 못했습니다. SwapDesk를 다시 빌드하거나 설치해 주세요.', { cause: result.error });
   if (result.status !== 0) {
-    let error;
-    try { error = JSON.parse(result.stderr).error; } catch {}
-    if (error === 'unsupported') throw new Error('이 계정 폴더의 파일시스템은 안전한 파일 교체를 지원하지 않습니다. 로컬 디스크의 프로필을 선택하세요.');
-    if (error === 'storage') throw new Error('파일 저장을 완료하지 못했습니다. 계정 폴더의 공간과 보존된 원본을 확인하세요.');
-    throw changed();
+    let error: unknown, cause: Error;
+    try {
+      const report: { error?: unknown; errno?: number } = JSON.parse(result.stderr);
+      error = report.error; cause = new Error(`${report.error} ${report.errno ? getSystemErrorName(-report.errno) : ''}`.trim());
+    } catch { throw new Error(`파일 저장 도구가 비정상 종료했습니다. 보존된 원본을 확인한 뒤 다시 시도하세요. (${result.signal ?? result.status})`); }
+    if (error === 'unsupported') throw new Error('이 계정 폴더의 파일시스템은 안전한 파일 교체를 지원하지 않습니다. 로컬 디스크의 프로필을 선택하세요.', { cause });
+    if (error === 'storage') throw new Error('파일 저장을 완료하지 못했습니다. 계정 폴더의 공간과 보존된 원본을 확인하세요.', { cause });
+    throw changed(cause);
   }
   try { return z.object({ ok: z.literal(true), receipt: z.string().regex(/^[a-f0-9-]{36}\.json$/).optional() }).strict().parse(JSON.parse(result.stdout)); }
   catch { throw new Error('파일 저장 결과를 확인하지 못했습니다. 계정 폴더의 원본을 확인하세요.'); }
@@ -206,6 +214,20 @@ export function retargetWorkspaceLink(account: DirectoryIdentity, folder: string
   invoke(publicationBinary(entry), ['workspace-relink', account.path, account.dev, account.ino, folder, identity ? String(identity.dev) : '-', identity ? String(identity.ino) : '-', previous ?? '',
     join(target.path, folder), target.path, target.dev, target.ino, randomUUID()]);
   verifyDirectory(account); verifyDirectory(target);
+}
+// Clones the paths into a prepared folder without blocking the caller. A large folder can take seconds.
+export async function cloneWorkspaceFiles(source: DirectoryIdentity, target: DirectoryIdentity, paths: string[], entry: string, scope: ChildScope) {
+  if (!paths.length) return;
+  verifyDirectory(source); verifyDirectory(target);
+  const { code: status, ...output } = await run(publicationBinary(entry), ['workspace-clone', source.path, source.dev, source.ino, target.path, target.dev, target.ino, ...paths], {}, { scope, timeout: 10 * 60_000 });
+  publicationResult({ status, ...output });
+  verifyDirectory(source); verifyDirectory(target);
+}
+// Replaces the account's link, or a missing folder, with a prepared folder of that account.
+export function adoptWorkspaceFolder(account: DirectoryIdentity, folder: string, prepared: string, previous: { target: string; identity: BigIntStats } | null, entry: string) {
+  verifyDirectory(account);
+  invoke(publicationBinary(entry), ['workspace-adopt', account.path, account.dev, account.ino, folder, previous ? String(previous.identity.dev) : '-', previous ? String(previous.identity.ino) : '-', previous?.target ?? '', prepared]);
+  verifyDirectory(account);
 }
 export function publicationVolume(root: DirectoryIdentity, binary = publicationBinary()): string {
   verifyDirectory(root);
@@ -238,13 +260,15 @@ function sameDurableFile(current: FileReference, saved: z.infer<typeof durableFi
 function sameDurableDirectory(current: DirectoryIdentity, saved: z.infer<typeof durableDirectorySchema>, binary: string) {
   return current.path === saved.path && current.ino === saved.ino && publicationVolume(current, binary) === saved.volume;
 }
+/** Finder writes its window settings into any folder it opens. They are never account data. */
+export const isFinderMetadata = (name: string, entry: { isFile(): boolean }) => name === '.DS_Store' && entry.isFile();
 function historyRecords(root: DirectoryIdentity) {
   const records = join(root.path, '.swapdesk-publications');
   if (!existsSync(records)) return null;
   const identity = directoryIdentity(records);
   if (identity.path !== records) throw changed();
   const names = readdirSync(records, { withFileTypes: true })
-    .filter(entry => entry.name !== '.DS_Store' || !entry.isFile())
+    .filter(entry => !isFinderMetadata(entry.name, entry))
     .map(entry => entry.name);
   if (names.some(name => !/^[a-f0-9-]{36}(?:\.rebind)?\.json$/.test(name))) throw new Error('파일 보존 기록을 읽을 수 없습니다. 계정 폴더의 원본을 확인하세요.');
   const present = new Set(names);
@@ -257,11 +281,13 @@ function readReceipt(root: DirectoryIdentity, records: DirectoryIdentity, name: 
   catch { fileReferenceGuard?.(); throw new Error('파일 보존 기록을 읽을 수 없습니다. 계정 폴더의 원본을 확인하세요.'); }
 }
 function validateRebind(root: DirectoryIdentity, records: DirectoryIdentity, name: string, snapshot: FileReference, receipt: z.infer<typeof receiptSchema>, binary: string) {
+  // Only a legacy receipt needs a pin. A current receipt already records the volume.
+  if (receipt.version !== 1) return null;
   const path = join(records.path, name.replace('.json', '.rebind.json'));
   const saved = readFileSnapshot(root.path, path, true, 512 * 1024);
   if (!saved) return null;
   const pin = rebindSchema.parse(JSON.parse(saved.bytes.toString('utf8')));
-  if (receipt.version !== 1 || pin.destination !== receipt.destination || receipt.phase !== 'verified'
+  if (pin.destination !== receipt.destination || receipt.phase !== 'verified'
     || !sameDurableDirectory(root, pin.root, binary) || !sameDurableDirectory(records, pin.records, binary)
     || !sameDurableFile(snapshot, pin.receipt, binary) || !!receipt.previous !== !!pin.retained) throw changed();
   if (receipt.previous && pin.retained) {
@@ -295,6 +321,25 @@ export function verifiedConfigPublication(file: FileSnapshot, entry?: string) {
     assertPublicationHistory(file.root.path, join(file.root.path, file.relative), entry, binary);
     if (!unchangedSnapshot(file)) throw changed();
     return { previous };
+  }
+}
+// The settings file as something other than this app last wrote it, or null when the app created it.
+export function beforeOwnPublications(file: FileSnapshot, entry?: string): FileSnapshot | null {
+  const history = historyRecords(file.root);
+  if (!history) return file;
+  const binary = publicationBinary(entry);
+  const receipts = history.names.flatMap(name => {
+    const { receipt } = readReceipt(file.root, history.identity, name);
+    return receipt.version === 2 && receipt.phase === 'verified' && receipt.destination === file.relative ? [receipt] : [];
+  });
+  for (let current = file;;) {
+    const at = receipts.findIndex(receipt => sameDurableFile(current, receipt.incoming, binary));
+    if (at < 0) return current;
+    const [{ previous, retained }] = receipts.splice(at, 1);
+    if (!previous) return null;
+    const backup = readFileSnapshot(file.root.path, join(file.root.path, retained), true, file.maxBytes);
+    if (!backup || !sameDurableFile(backup, previous, binary)) return current;
+    current = backup;
   }
 }
 
@@ -410,6 +455,7 @@ export function assertPublicationHistory(rootPath: string, destination: string |
         } else if (pin?.retained) valid = sameDurableFile(previous, pin.retained.identity, binary);
         else valid = previous.dev === receipt.previous.dev;
       }
+      if (!valid && previous?.digest === receipt.previous.digest) throw new Error('보존된 원본의 내용은 같지만 파일이 바뀌었습니다. 직접 복원한 폴더라면 계정 상세에서 ‘로그인 폴더 다시 연결’을 열어 확인하세요.');
       if (!valid) throw new Error('보존된 원본에 다른 CLI가 내용을 추가했습니다. 두 기록을 확인하고 원래 계정 또는 새 프로필을 선택하세요.');
     }
   }
@@ -583,6 +629,43 @@ export function rebindProfileRegistryPublicationHistory(snapshot: FileSnapshot, 
   if (!unchangedSnapshot(snapshot)) throw changed();
   verifyDirectory(history.identity);
   assertPublicationHistory(root.requested, join(root.requested, snapshot.relative), entry, binary);
+}
+// A restored backup keeps every byte but gives each file a new identity. An approved
+// recovery adopts it only while the retained original still has its recorded digest.
+// Changed originals and unfinished records keep blocking their own destination.
+export async function rebindRestoredPublications(rootPath: string, entry?: string, binary = publicationBinary(entry)) {
+  const root = directoryIdentity(rootPath), history = historyRecords(root);
+  if (!history) return;
+  type Identity = z.infer<typeof identitySchema> & { volume?: string };
+  const key = ({ ino, digest }: Identity) => `${ino}:${digest}`;
+  const moved = (saved: Identity, current: Identity) => saved.ino !== current.ino || (saved.volume ? saved.volume !== current.volume : saved.dev !== current.dev);
+  const adopted = new Map<string, Required<Identity>>(), heads = new Map<string, FileReference | null>(), volumes = new Map<string, string>();
+  const adopt = (saved: Identity, file: FileReference | null) => {
+    if (file?.digest !== saved.digest) return;
+    let volume = volumes.get(file.dev);
+    if (!volume) volumes.set(file.dev, volume = publicationVolume(directoryIdentity(dirname(join(file.root.path, file.relative))), binary));
+    adopted.set(key(saved), { dev: file.dev, ino: file.ino, digest: file.digest, volume });
+  };
+  const receipts = [...publicationReceipts(root, history)].filter(([, { receipt }]) => receipt.phase === 'verified' &&
+    // A shared workspace replaces the folder with a link after moving its history out.
+    (!receipt.destination.includes('/') || lstatSync(join(root.path, receipt.destination.split('/')[0]), { throwIfNoEntry: false })?.isDirectory()));
+  for (const [, { receipt }] of receipts) {
+    if (!heads.has(receipt.destination)) heads.set(receipt.destination, readFileReference(root.path, join(root.path, receipt.destination), true));
+    adopt(receipt.incoming, heads.get(receipt.destination)!);
+    if (receipt.previous) adopt(receipt.previous, readFileReference(root.path, join(root.path, receipt.retained), true));
+    await nextTurn();
+  }
+  for (const [name, { receipt, snapshot }] of receipts) {
+    const previous = receipt.previous && adopted.get(key(receipt.previous)), incoming = adopted.get(key(receipt.incoming));
+    if (previous === undefined || !(previous && moved(receipt.previous!, previous)) && !(incoming && moved(receipt.incoming, incoming))) continue;
+    const volume = 'volume' in receipt.incoming ? receipt.incoming.volume : publicationVolume(root, binary);
+    const next = receiptSchema.parse({ ...receipt, version: 2, previous, incoming: incoming ?? { ...receipt.incoming, volume } });
+    const bytes = Buffer.from(JSON.stringify(next) + '\n');
+    verifyDirectory(root); verifyDirectory(history.identity);
+    invoke(binary, ['record', root.path, root.dev, root.ino, receipt.destination, snapshot.dev, snapshot.ino, snapshot.digest, digest(bytes), basename(name, '.json'), 'transcript'], bytes);
+    await nextTurn();
+  }
+  verifyDirectory(root);
 }
 export function invalidatePublication(rootPath: string, receiptPath: string, entry?: string, binary = publicationBinary(entry)) {
   // Cancellation must not prevent recording a conflict after a completed swap.

@@ -5,12 +5,14 @@ import { codexStorageGuard, type StorageProtection } from './codex-storage-guard
 import { sameCodexFiles, sameCodexFolders, scanCodexDisk, type CodexDiskFile, type CodexDiskInventory } from './codex-disk';
 import { assertResumeFiles, readFileReference, type DirectoryIdentity, type FileReference } from './file-publication';
 import { nativeDirectory } from './native-volume';
+import { explained } from './operation-error';
+import { safeError } from './runtime';
 
 type File = { id?: string | null; relative: string };
 type Request = { id: number; rows: [string, string][]; after?: 'snapshot' | 'peers' | 'all' };
 type Protection = StorageProtection | undefined;
 const entry = join(nativeDirectory, '..', 'codex-storage-worker.cjs');
-const unavailable = () => new Error('Codex 대화 보존 기록을 확인하지 못했습니다. 원본을 보존했습니다.');
+const unavailable = (cause?: unknown) => explained('Codex 대화 보존 기록을 확인하지 못했습니다. 원본을 보존했습니다.', cause);
 const scanBudget = () => ({ entries: 100_000, bytes: 1024 ** 3 });
 
 // Resume can resolve a physical history_base in a different account. Keep
@@ -22,8 +24,9 @@ async function dependencies(target: DirectoryIdentity, peers: DirectoryIdentity[
   const sources: { root: DirectoryIdentity; disk: CodexDiskInventory }[] = [];
   const budget = scanBudget();
   for (const root of peers) {
-    const disk = await scanCodexDisk(root, undefined, budget);
-    if (!disk.complete || disk.files.some(file => !file.referencesKnown)) throw unavailable();
+    const disk = await scanCodexDisk(root, undefined, budget).catch(error => { throw new Error(`${safeError(error)} (${root.path})`); });
+    const unknown = disk.files.find(file => !file.referencesKnown);
+    if (!disk.complete || unknown) throw new Error(`다른 계정의 대화 파일을 모두 확인하지 못했습니다. (${unknown ? join(root.path, unknown.relative) : root.path})`);
     for (const file of disk.files) {
       for (const id of file.parents) parents.add(id);
       if (parents.size > 100_000) throw unavailable();
@@ -71,7 +74,7 @@ async function dependencies(target: DirectoryIdentity, peers: DirectoryIdentity[
   }
   return async () => {
     for (const { root, disk } of sources) {
-      if (!await sameCodexFiles(root, disk.files) || !await sameCodexFolders(root, disk)) throw unavailable();
+      if (!await sameCodexFiles(root, disk.files) || !await sameCodexFolders(root, disk)) throw new Error(`검사 중 다른 계정의 대화 파일이 변경되었습니다. (${root.path})`);
     }
     return compare;
   };
@@ -105,7 +108,7 @@ export function serveStorageGuard() {
   if (!parentPort || workerData?.task !== 'references') return false;
   const port = parentPort, roots: DirectoryIdentity[] = workerData.roots;
   let guard: ReturnType<typeof codexStorageGuard> | undefined;
-  let check: Awaited<ReturnType<typeof dependencies>> | undefined, failed = false;
+  let check: Awaited<ReturnType<typeof dependencies>> | undefined, failed = false, failure: string | undefined;
   port.on('message', async ({ id, rows, after }: Request) => {
     if (after === 'peers' || after === 'all') {
       const inspect = after === 'all' ? [roots[0], ...workerData.peers] : workerData.peers;
@@ -118,7 +121,7 @@ export function serveStorageGuard() {
       try {
         check ??= await dependencies(roots[0], workerData.peers);
         compare = await check();
-      } catch { failed = true; check = undefined; }
+      } catch (error) { failed = true; failure = safeError(error); check = undefined; }
     }
     guard?.refresh();
     const protect = guard ??= codexStorageGuard(roots);
@@ -128,7 +131,7 @@ export function serveStorageGuard() {
       // longer be compared to a path the CLI has already removed.
       return protect(thread, relative) ?? (after ? undefined : compare?.(thread, relative));
     });
-    port.postMessage({ id, reasons, failed });
+    port.postMessage({ id, reasons, failed, detail: failure ?? protect.detail() });
   });
   return true;
 }
@@ -139,12 +142,12 @@ function channel(roots: readonly DirectoryIdentity[], signal: AbortSignal, scrip
   const worker = new Worker(script, {
     workerData: { task: 'references', roots, peers }, resourceLimits: { maxOldGenerationSizeMb: 256 },
   });
-  let id = 0, ended = false, failed = false;
+  let id = 0, ended = false, failed = false, stopped: unknown, detail: string | undefined;
   let pending: { signal: AbortSignal; size: number; resolve: (reasons: Protection[]) => void; reject: (error: unknown) => void } | undefined;
   const finish = () => {
     ended = true;
     pending?.signal.removeEventListener('abort', close);
-    pending?.reject(pending.signal.aborted ? pending.signal.reason : unavailable());
+    pending?.reject(pending.signal.aborted ? pending.signal.reason : unavailable(stopped));
     pending = undefined;
   };
   const closed = new Promise<void>(resolve => worker.once('exit', () => { finish(); resolve(); }));
@@ -155,7 +158,7 @@ function channel(roots: readonly DirectoryIdentity[], signal: AbortSignal, scrip
     }
     return closed;
   };
-  worker.on('error', close);
+  worker.on('error', error => { stopped = error; void close(); });
   worker.on('message', response => {
     const values = response?.reasons;
     if (!pending || response?.id !== id || typeof response.failed !== 'boolean' ||
@@ -165,6 +168,7 @@ function channel(roots: readonly DirectoryIdentity[], signal: AbortSignal, scrip
       return;
     }
     failed ||= response.failed;
+    if (typeof response.detail === 'string') detail ??= response.detail;
     pending.signal.removeEventListener('abort', close);
     pending.resolve(values);
     pending = undefined;
@@ -173,13 +177,13 @@ function channel(roots: readonly DirectoryIdentity[], signal: AbortSignal, scrip
   // in-flight CLI deletion. The owner closes the channel at the end of the pass.
   const query = (rows: Request['rows'], request = signal, after?: Request['after']) => new Promise<Protection[]>((resolve, reject) => {
     request.throwIfAborted();
-    if (ended || pending) throw unavailable();
+    if (ended || pending) throw unavailable(stopped);
     pending = { signal: request, size: rows.length, resolve, reject };
     request.addEventListener('abort', close, { once: true });
     try { worker.postMessage({ id: ++id, rows, after }); }
     catch { void close(); }
   });
-  return { query, close, invalidated: () => failed };
+  return { query, close, invalidated: () => failed, detail: () => detail };
 }
 
 export async function readStorageGuards(roots: readonly DirectoryIdentity[], files: readonly File[], signal: AbortSignal,
@@ -227,6 +231,7 @@ export function openStorageGuard(roots: readonly DirectoryIdentity[], signal: Ab
       }
     },
     invalidated: source.invalidated,
+    detail: source.detail,
     close: source.close,
   };
 }

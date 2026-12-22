@@ -4,6 +4,7 @@ import { scanStorageAges } from './codex-storage-age';
 import { scanCodexDisk } from './codex-disk';
 import { serveStorageGuard } from './codex-storage-guard-io';
 import type { DirectoryIdentity } from './file-publication';
+import { safeError } from './runtime';
 
 // A single large structured clone blocks the main thread even when the
 // caller has already cancelled. Allow at most one bounded batch in flight.
@@ -33,8 +34,8 @@ async function inventory(port: MessagePort, signal: AbortSignal) {
 if (!serveStorageGuard()) {
   const cancelled = new AbortController();
   parentPort!.on('message', message => { if (message === 'cancel') cancelled.abort(); });
-  const scan = workerData.task === 'age' ? scanStorageAges(workerData, cancelled.signal)
+  const scan = workerData.task === 'age' ? scanStorageAges(workerData, cancelled.signal, batch => parentPort!.postMessage({ batch }))
     : inventory(parentPort!, cancelled.signal);
-  scan.then(result => parentPort!.postMessage(result), () => parentPort!.postMessage(null))
+  scan.then(result => parentPort!.postMessage(result), error => parentPort!.postMessage({ failure: safeError(error) }))
     .finally(() => parentPort!.close());
 }

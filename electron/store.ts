@@ -7,12 +7,14 @@ import type { AppState, Activity, Account, ManagedSession, SessionResumeDescript
 import { switchEntryResolved, switchStatus } from '../shared/switch-operation';
 import { validBinding, recoveryHint } from './codex-binding';
 import { parseStoredState, StoredStateEncoder, defaultSettings } from './state-schema';
+import type { Locale } from '../shared/locale-info';
 import { StateValidationError } from '../shared/operation-error';
 import { StateFileWriter, StatePublicationError, type StateFileOperations } from './state-file';
 import { reconcileNotifications } from './notifications';
+import { awaitsWorkName, publicWorkName } from './work-name';
 
 export const emptyState = (): AppState => ({ version: 2, accounts: [], sessions: [], active: {}, activities: [], settings: { ...defaultSettings }, notifications: [], switchOperations: [], recentProjects: [] });
-export const operationUnresolved = (operation: SwitchOperation) => operation.status !== 'complete';
+const operationUnresolved = (operation: SwitchOperation) => operation.status !== 'complete';
 const activityLimit = 300;
 const switchBytes = (operation: SwitchOperation) => Buffer.byteLength(JSON.stringify(operation, null, 2), 'utf8');
 const switchReservation = (operation: SwitchOperation) => {
@@ -21,6 +23,10 @@ const switchReservation = (operation: SwitchOperation) => {
   return Math.max(0, switchBytes(base as SwitchOperation) + operation.entries.length * 49152 + 2048 - switchBytes(operation));
 };
 export interface SwitchStart { session: ManagedSession; descriptor: SessionResumeDescriptor }
+
+export function pendingLogin(session: ManagedSession) {
+  return session.kind === 'login' && (session.loginState === 'waiting' || session.loginState === 'checking');
+}
 
 // Metadata carrying user-defined accessors or serialization hooks must keep
 // the original read order. Inspect descriptors without evaluating getters.
@@ -163,12 +169,14 @@ export class Store {
     if (current?.next?.rows !== rows || !current.next.removed) return;
     return { revision: current.revision, total: current.rows.length, removed: current.next.removed, remaining: rows };
   });
-  private projectReservations = new Map<symbol, number>();
   private published: Buffer | null;
   storageError?: string;
   get writable() { return !this.storageError; }
+  // Replaced by every successful save.
+  get saved() { return this.published; }
   assertWritable() { if (this.storageError) throw new StateValidationError(this.storageError); }
-  constructor(readonly directory: string, fileOperations: Partial<StateFileOperations> = {}) {
+  /** `firstLanguage` applies only while nothing has been saved. */
+  constructor(readonly directory: string, fileOperations: Partial<StateFileOperations> = {}, firstLanguage: Locale = defaultSettings.language) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.file = join(directory, 'state.json');
     this.writer = new StateFileWriter(this.file, fileOperations);
@@ -211,14 +219,15 @@ export class Store {
             if (!contents) throw new Error();
             const saved = parseStoredState(JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(contents)));
             if (saved.version !== 1) throw new Error();
-            return `${name} (계정 ${saved.accounts.length}, 세션 ${saved.sessions.length})`;
-          } catch { return `${name} (확인 필요)`; }
+            return `${name} (${saved.accounts.length}/${saved.sessions.length})`;
+          } catch { return `${name} (?)`; }
         });
-        throw new StateValidationError(`기존 상태 폴더에 state.json이 없습니다. 앱을 종료하고 ${directory}에서 보존한 최신 상태를 확인한 뒤 복원하세요.${details.length ? ' v1 백업에는 이후 작업이 없습니다. ' + details.join(', ') : ''}`);
+        throw new StateValidationError(`기존 상태 폴더에 state.json이 없습니다. 앱을 종료하고 ${directory}에서 보존한 최신 상태를 확인한 뒤 복원하세요.${details.length ? ` v1 백업에는 이후 작업이 없습니다. 백업별 계정/세션 수: ${details.join(', ')}` : ''}`);
       }
       this.state = emptyState();
+      this.state.settings.language = firstLanguage;
     }
-    if (value) this.state.sessions = this.restoreSessions((value as AppState).sessions);
+    if (value) this.state.sessions = this.restoreSessions((value as AppState).sessions, this.state.switchOperations);
     for (const account of this.state.accounts) if (account.schedule.state === 'running') {
       account.schedule.state = 'uncertain'; account.schedule.enabled = false;
       account.schedule.nextRunAt = null;
@@ -229,24 +238,34 @@ export class Store {
       const sessions = new Map(this.state.sessions.map(session => [session.id, session]));
       for (const operation of unfinished) this.reconcileSwitch(operation, sessions);
     }
+    // A normal quit stops every work before the last save.
+    const interrupted = (value as AppState | undefined)?.sessions.filter(session => session.kind === 'work' && !['stopped', 'error'].includes(session.state));
+    if (interrupted?.length) this.state.activities = this.activity('앱이 예기치 않게 종료되어 실행 중이던 작업이 중단됐습니다.', 'error', undefined,
+      interrupted.slice(0, 10).map(session => `${publicWorkName(session)}: ${session.cwd}`).join('\n'));
     this.state.notifications = reconcileNotifications(this.state);
     if (!isDeepStrictEqual(value, this.state) || (lstatSync(this.file).mode & 0o777) !== 0o600) this.save();
     else if (this.state.sessions.length >= 128 && this.state.sessions === (value as AppState).sessions && !unfinished?.length &&
-             !this.state.sessions.some(row => row.loginState === 'checking')) {
+             !this.state.sessions.some(pendingLogin)) {
       this.#retain(this.state.sessions);
       this.encoder.bindPrivateRevision(this.#history!.revision);
     }
+    // Leftovers hold account and work details. Keep them until this state has been read and saved.
+    try { this.writer.removeAbandoned(); }
+    catch (error) { this.log('이전에 저장하다 남은 임시 파일을 지우지 못했습니다.', 'error', undefined, error instanceof Error ? error.message : String(error)); }
   }
-  private restoreSessions(saved: ManagedSession[]) {
+  private restoreSessions(saved: ManagedSession[], operations: SwitchOperation[] = []) {
     // The strict session schema has already checked every row without transforms.
     // Copy only repaired rows so unchanged history keeps its published key order.
     let restored = saved;
+    // Versions through 0.3.31 recorded a move only in this history, which drops old results.
+    // A row that now belongs to the requested account was moved there.
+    const moved = new Set(operations.flatMap(({ targetId, entries }) => entries.map(({ sessionId }) => sessionId + targetId)));
     for (let i = 0; i < saved.length; i++) {
       const current = saved[i], binding: unknown = current.codexBinding;
       const block = current.kind === 'work' && current.provider === 'codex' && !validBinding(binding);
-      if (!block && current.state === 'stopped' && current.loginState !== 'waiting') continue;
-      const session: ManagedSession = { ...current, state: 'stopped' };
-      if (session.loginState === 'waiting') session.loginState = 'cancelled';
+      const switched = !current.switched && moved.has(current.id + current.accountId);
+      if (!block && !switched && current.state === 'stopped') continue;
+      const session: ManagedSession = { ...current, ...(switched && { switched }), state: 'stopped' };
       if (block) {
         session.error = `이 대화의 원본을 확인할 수 없습니다. ${recoveryHint}`;
         if (binding && typeof binding === 'object') session.codexBinding = { ...binding, status: 'blocked', invalid: true } as ManagedSession['codexBinding'];
@@ -267,7 +286,7 @@ export class Store {
             (current.provider !== 'codex' || validBinding(current.codexBinding) && current.codexBinding.status === 'verified' &&
               isDeepStrictEqual(current.codexBinding, recorded.codexBinding))) continue;
       } else if (['failed', 'not-attempted', 'recovery-required'].includes(entry.phase)) continue;
-      entry.phase = 'recovery-required'; entry.error = '중단된 작업의 원본과 연결 대상을 확인한 뒤 복구하세요.';
+      entry.phase = 'recovery-required'; entry.error = '전환이 중간에 멈췄습니다. 대화는 남아 있습니다. 이어갈 계정을 고르세요.';
       changed = true;
     }
     const status = switchStatus(operation.entries);
@@ -283,7 +302,7 @@ export class Store {
   }
   capacity(): StorageCapacity {
     const state = this.state, bytes = this.published?.length ?? 0;
-    const reservedBytes = (state.switchOperations ?? []).reduce((sum, operation) => sum + switchReservation(operation), 0) + [...this.projectReservations.values()].reduce((sum, bytes) => sum + bytes, 0);
+    const reservedBytes = (state.switchOperations ?? []).reduce((sum, operation) => sum + switchReservation(operation), 0);
     return { bytes, maxBytes: null, reservedBytes, availableBytes: null };
   }
   commit(patch: Partial<AppState>, apply: () => void = () => Object.assign(this.state, patch)) {
@@ -353,10 +372,10 @@ export class Store {
     const entries: Activity[] = details.map(detail => ({ id: randomUUID(), at: Date.now(), title, level, accountId, detail, provider }));
     return entries.reverse().concat(this.state.activities.slice(0, activityLimit - entries.length));
   }
-  commitAccount(account: Account, candidate: Account, activities = this.state.activities) {
-    this.commitAccounts(new Map([[account, candidate]]), activities);
+  commitAccount(account: Account, candidate: Account, activities = this.state.activities, patch: Partial<AppState> = {}) {
+    this.commitAccounts(new Map([[account, candidate]]), activities, patch);
   }
-  commitAccounts(changes: ReadonlyMap<Account, Account>, activities = this.state.activities) {
+  commitAccounts(changes: ReadonlyMap<Account, Account>, activities = this.state.activities, patch: Partial<AppState> = {}) {
     let found = 0;
     const accounts = this.state.accounts.map(account => {
       const candidate = changes.get(account);
@@ -366,7 +385,7 @@ export class Store {
       return candidate;
     });
     if (found !== changes.size) throw new Error('계정 등록 정보가 변경되었습니다.');
-    this.commit({ accounts, activities }, () => {
+    this.commit({ ...patch, accounts, activities }, () => {
       for (const [account, candidate] of changes) {
         const schedule = account.schedule;
         for (const key of Object.keys(account)) if (!(key in candidate)) Reflect.deleteProperty(account, key);
@@ -374,11 +393,14 @@ export class Store {
         Object.assign(schedule, candidate.schedule);
         Object.assign(account, candidate, { schedule });
       }
-      this.state.activities = activities;
+      Object.assign(this.state, patch, { activities });
     });
   }
+  loginAttempted(accountId: string) {
+    return (this.#privateRows()?.rows ?? this.state.sessions).some(row => row.kind === 'login' && row.accountId === accountId);
+  }
   privateAccountHasWork(accountId: string, pending: (id: string) => boolean) {
-    // Retained rows exclude checking logins. Runtime jobs still need an ID check.
+    // Retained rows exclude unfinished logins. Runtime jobs still need an ID check.
     return this.#privateRows()?.rows.some(row => row.accountId === accountId && pending(row.id));
   }
   privateSessionProvider(id: string) {
@@ -412,6 +434,15 @@ export class Store {
     } finally { delete current.next; }
     return true;
   }
+  unnamedWork() {
+    return (this.#privateRows()?.rows ?? this.state.sessions).filter(row => row.transcript && awaitsWorkName(row))
+      .map(({ id, provider, accountId, transcript }) => ({ id, provider, accountId, transcript }));
+  }
+  commitWorkNames(names: ReadonlyMap<string, Pick<ManagedSession, 'autoName'> & { name?: string }>) {
+    const rows = this.state.sessions.filter(row => names.has(row.id) && awaitsWorkName(row)), changed = new Set(rows);
+    if (rows.length) this.commit({ sessions: this.state.sessions.map(row => changed.has(row) ? { ...row, ...names.get(row.id) } : row) },
+      () => { for (const row of rows) Object.assign(row, names.get(row.id)); });
+  }
   commitSession(session: ManagedSession, candidate: ManagedSession, activities = this.state.activities) {
     this.commitSessionChange(session, candidate, { activities });
   }
@@ -430,7 +461,7 @@ export class Store {
     const switchOperations = [...operations.filter(operationUnresolved), ...complete];
     if (starting) {
       const { session, descriptor } = starting;
-      this.commitSessionChange(session, { ...session, ...descriptor, state: 'stopped' }, { switchOperations });
+      this.commitSessionChange(session, { ...session, ...descriptor, ...(descriptor.accountId !== session.accountId && { switched: true }), state: 'stopped' }, { switchOperations });
     } else this.commit({ switchOperations });
   }
   referencesSession(id: string) { return (this.state.switchOperations ?? []).some(item => operationUnresolved(item) && item.entries.some(entry => entry.sessionId === id)); }
@@ -454,12 +485,6 @@ export class Store {
     this.removeSessions(new Set([id]), removed);
   }
   projectsWith(cwd: string) { return [{ cwd, lastUsedAt: Date.now() }, ...(this.state.recentProjects ?? []).filter(item => item.cwd !== cwd)].slice(0, 12); }
-  reserveProject(cwd: string) {
-    const bytes = Buffer.byteLength(JSON.stringify({ cwd, lastUsedAt: Date.now() }), 'utf8') + 4352;
-    const reservation = Symbol(); this.projectReservations.set(reservation, bytes);
-    return () => this.projectReservations.delete(reservation);
-  }
-  recordProject(cwd: string) { this.commit({ recentProjects: this.projectsWith(cwd) }); }
   removeSessions(ids: Set<string>, removed?: () => void) {
     const current = this.#privateRows();
     let sessions: ManagedSession[];

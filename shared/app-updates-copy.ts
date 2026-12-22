@@ -1,5 +1,5 @@
 export type UpdateBlocker = 'sessions' | 'operations' | 'recovery' | 'recovery-checking' | 'storage';
-export type UpdateUnavailableReason = 'development' | 'unconfigured' | 'unsigned' | 'unsupported' | 'invalid-config' | 'verification-failed';
+export type UpdateUnavailableReason = 'development' | 'unconfigured' | 'unsigned' | 'unsupported' | 'invalid-config' | 'verification-failed' | 'verification-incomplete';
 export type AppUpdateStatus = 'unavailable' | 'idle' | 'checking' | 'current' | 'available' | 'downloading' | 'ready' | 'installing' | 'error';
 export type AppUpdateProgress = {
   percent: number;
@@ -46,6 +46,7 @@ export const updateUnavailableMessages: Record<UpdateUnavailableReason, string> 
   unsupported: '이 환경에서는 자동 업데이트를 사용할 수 없습니다.',
   'invalid-config': '업데이트 연결 설정을 확인하지 못했습니다. 정식 배포본을 다시 설치하세요.',
   'verification-failed': '앱 서명을 확인하지 못했습니다. 정식 배포본을 다시 설치하세요.',
+  'verification-incomplete': '앱 서명 확인을 끝내지 못했습니다. 앱을 다시 시작하면 다시 확인합니다.',
 };
 
 export const updateBlockerMessages: Record<UpdateBlocker, string> = {

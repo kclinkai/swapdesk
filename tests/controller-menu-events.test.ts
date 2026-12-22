@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
-import { setImmediate as nextTurn } from 'node:timers/promises';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { test } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
 import { Controller, commandSchema } from '../electron/controller';
-import { DEFAULT_CLAUDE_AUTOMATION_MODEL, DEFAULT_CODEX_AUTOMATION_MODEL, SUPPORTED_CHROMIUM_BROWSERS } from '../shared/provider-defaults';
+import { DEFAULT_CLAUDE_AUTOMATION_MODEL, DEFAULT_CODEX_AUTOMATION_MODEL } from '../shared/provider-defaults';
 import { appEventSchema, parseAppEvent, unwrapCommandResult } from '../shared/response-schema';
 import type { Account, AppEvent, ManagedSession } from '../shared/types';
 import { account, temporary } from './helpers';
@@ -60,7 +61,6 @@ test('appEventSchema and parseAppEvent accept all typed menu/tray events and rej
 test('provider defaults single source of truth matches account.add defaults', async t => {
   assert.equal(DEFAULT_CLAUDE_AUTOMATION_MODEL, 'haiku');
   assert.equal(DEFAULT_CODEX_AUTOMATION_MODEL, 'gpt-6-luna');
-  assert.equal(SUPPORTED_CHROMIUM_BROWSERS, 'Chrome, Brave, Arc, Edge');
 
   let c!: Controller;
   t.after(() => c?.shutdown());
@@ -159,9 +159,14 @@ test('prepareWork caches steady-state work stamp, invalidates on profile edit, p
   }
   await c.invoke({ type: 'cli.refresh' });
 
-  // First session start sets up shared workspace and cli-settings baseline.
+  // The first start sets up the shared workspace, and the CLI then adds its own
+  // folders there. Let that happen before recording the state a steady launch compares.
   const warmup = await c.invoke({ type: 'session.start', id: first.id, cwd: home, name: 'Warmup' }) as ManagedSession;
+  // It creates the sessions folder last.
+  for (const deadline = performance.now() + 15000; !existsSync(join(first.directory, 'sessions')); await delay(10)) assert.ok(performance.now() < deadline);
   await c.invoke({ type: 'session.stop', id: warmup.id });
+  const settled = await c.invoke({ type: 'session.start', id: first.id, cwd: home, name: 'Settled' }) as ManagedSession;
+  await c.invoke({ type: 'session.stop', id: settled.id });
 
   // Simulate analytics.prepareLedger('initialize') returning a pending Promise on steady-state launch.
   t.mock.method(c.analytics, 'prepareLedger', () => Promise.resolve());
@@ -202,6 +207,7 @@ test('single-Mac local external sessions surface in snapshot even when devices.e
   const home = temporary(t);
   const directory = join(home, '.swapdesk');
   const snapshots: Array<unknown> = [];
+  const workChanges = () => snapshots.filter((work, index) => !isDeepStrictEqual(work, snapshots[index - 1])).length;
   c = new Controller(home, directory, host, event => {
     if (event.type === 'state') snapshots.push((event.snapshot as { externalWork?: unknown }).externalWork);
   });
@@ -231,7 +237,7 @@ test('single-Mac local external sessions surface in snapshot even when devices.e
   assert.equal(view.externalWork?.length, 1);
   assert.equal(view.externalWork?.[0].id, id);
   assert.equal(view.externalWork?.[0].project, 'SwapDesk');
-  assert.equal(snapshots.length, 1);
+  assert.equal(workChanges(), 1);
 
   live = false;
   await c.pollDevices();
@@ -239,7 +245,7 @@ test('single-Mac local external sessions surface in snapshot even when devices.e
 
   const afterExit = unwrapCommandResult({ type: 'snapshot' }, { ok: true, value: c.snapshot() }) as { externalWork?: unknown };
   assert.equal(afterExit.externalWork, undefined);
-  assert.equal(snapshots.length, 2);
+  assert.equal(workChanges(), 2);
 });
 
 test('Controller.shutdown chains sessions.shutdown before workspace.close', async t => {
@@ -315,6 +321,18 @@ test('Controller.init starts LauncherDaemon before CLI refresh finishes and trig
   await c.init();
   assert.equal(daemonAliveDuringCliRefresh, true, 'LauncherDaemon must be started before refreshCli runs');
   assert.ok(prewarmCalls >= 1, 'Controller.init must invoke launcherDaemon.prewarmWork() after refreshCli finishes');
+});
+
+test('a fast launch path that cannot open leaves its reason in the activity log once', async t => {
+  let c!: Controller;
+  t.after(() => c?.shutdown());
+  const home = temporary(t), directory = join(home, '.swapdesk');
+  mkdirSync(directory, { mode: 0o700 }); writeFileSync(join(directory, 'launcher.sock'), 'another file');
+  c = new Controller(home, directory, host, () => {});
+  await c.init();
+  const reported = c.store.state.activities.filter(activity => activity.title.startsWith('터미널 빠른 실행을 준비하지 못했습니다.'));
+  assert.equal(reported.length, 1); assert.match(String(reported[0].detail), /EADDRINUSE/);
+  assert.equal(readFileSync(join(directory, 'launcher.sock'), 'utf8'), 'another file');
 });
 
 test('blocking native dialogs (directory.pick, cli.choose, analytics.export picker) do not hang Controller.shutdown()', async t => {

@@ -6,7 +6,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { randomUUID, createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
-import { presentation, interactiveCommand } from '../electron/cli-presentation';
+import { commandKind, presentation } from '../electron/cli-presentation';
 import { claudeRelaunchArgs } from '../electron/claude-relaunch';
 import { ClaudeSettingsOverlays } from '../electron/claude-settings';
 import { directoryIdentity } from '../electron/file-publication';
@@ -84,7 +84,7 @@ try {
     launcherConfig = join(data, 'launcher.json'); writeFileSync(launcherConfig, JSON.stringify({ version: 1, home: root, stateFile: store.file, entry: launcher, providers: { claude: binary } }));
   }
   for (const args of process.argv.includes('--managed-only') ? [] : [['auto-mode', 'defaults', '--label', 'OwnedNoMatchingRule'], ['daemon', '--help'], ['logs', '--help']]) {
-    assert.equal(interactiveCommand('claude', args, true), false);
+    assert.notEqual(commandKind('claude', args), 'interactive-work');
     const passed = presentation(a, { unifiedStatusline: true, accountBanner: true }, args, false, runtime, bundleDirectory, overlays);
     assert.deepEqual(passed.args, args); assert.equal(passed.banner, '');
     const original = await invoke(args), candidate = await invoke(passed.args);

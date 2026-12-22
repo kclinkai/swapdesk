@@ -1,5 +1,5 @@
 import { formatFullDateTime, t, displayMessage, useLocale } from './i18n';
-import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { Fragment, memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Command, Snapshot } from '../shared/types';
 import type { DevicesSnapshot } from '../shared/devices';
 import { Button } from './Button';
@@ -69,6 +69,7 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
   const tuple = (value: DevicesSnapshot): Draft => ({ enabled: value.enabled, name: value.name, address: value.address, port: String(value.port) });
   const same = (first: Draft, second: Draft) => first.enabled === second.enabled && first.name === second.name && first.address === second.address && first.port === second.port;
   const initial = { ...tuple(data), address: data.address || data.addresses[0] || '' };
+  const [disconnecting, setDisconnecting] = useState<string>(), disconnectTrigger = useRef<HTMLButtonElement>(null);
   const [draft, setDraft] = useState(initial), [baseline, setBaseline] = useState(initial), [saving, setSaving] = useState(false), [error, setError] = useState('');
   const current = useRef(draft), saved = useRef(baseline), editing = useRef(false), submitting = useRef(false), request = useRef(0), observedRevision = useRef(0);
   const stamp = (value: DevicesSnapshot) => JSON.stringify([value.id, tuple(value)]);
@@ -132,17 +133,37 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
   }
   const endpointChange=enabled&&(address!==baseline.address||Number(port)!==Number(baseline.port));
   const { viewers, details, label } = connectionRows(data);
-  function disconnectButton(name: string, command: Extract<Command, { type: 'devices.revoke' | 'devices.remove' }>) {
-    const viewer = command.type === 'devices.revoke';
-    return <button type="button" className="text-button right-label danger-text"
-      aria-label={t("{0} 연결 해제", [name])} disabled={blocked}
-      onKeyDown={event => { if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault(); }}
+  type Disconnect = Extract<Command, { type: 'devices.revoke' | 'devices.remove' }>;
+  const confirming = (command: Disconnect) => disconnecting === command.type + command.id;
+  const closeReview = () => { setDisconnecting(undefined); disconnectTrigger.current?.focus(); };
+  const ignoreRepeat = (event: React.KeyboardEvent) => { if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault(); };
+  function disconnectButton(name: string, command: Disconnect) {
+    return <button type="button" className="text-button right-label danger-text" aria-expanded={confirming(command)}
+      aria-label={t("{0} 연결 해제", [name])} disabled={blocked} onKeyDown={ignoreRepeat}
       onClick={event => {
-        // Another device can move under the pointer as soon as the first one is removed.
         if (event.detail > 1) return;
-        fire(command, viewer ? t("직접 연결을 해제했습니다. 다른 연결 경로가 있으면 그룹 현황은 계속 공유됩니다.")
-          : t("직접 연결을 해제했습니다. 모든 공유를 중지하려면 여러 기기 연결 사용을 끄세요."));
+        disconnectTrigger.current = event.currentTarget;
+        setDisconnecting(confirming(command) ? undefined : command.type + command.id);
       }}>{t("연결 해제")}</button>;
+  }
+  function disconnectReview(name: string, command: Disconnect) {
+    if (!confirming(command)) return null;
+    const viewer = command.type === 'devices.revoke';
+    return <div role="group" aria-label={t("{0} 연결 해제", [name])}>
+      <p>{viewer ? t("상대 기기가 이 Mac의 현황과 사용량을 직접 조회할 수 없게 됩니다. 이미 받아 간 기록은 그 기기에 남습니다.")
+        : t("상대 기기에서 받은 계정·프로젝트 이름과 사용량 기록은 이 Mac의 usage.sqlite에 남습니다. 다른 기기를 거친 연결이 없으면 화면에는 나오지 않습니다. 받은 기록만 지우는 기능은 없습니다. 상대 기기가 이미 받아 간 이 Mac의 기록도 그 기기에 남습니다.")}</p>
+      <div className="device-actions">
+        <Button small type="button" onClick={closeReview}>{t("취소")}</Button>
+        <button type="button" className="text-button danger-text" disabled={blocked} onKeyDown={ignoreRepeat}
+          onClick={event => {
+            // Another device can move under the pointer as soon as the first one is removed.
+            if (event.detail > 1) return;
+            closeReview();
+            fire(command, viewer ? t("직접 연결을 해제했습니다. 다른 연결 경로가 있으면 그룹 현황은 계속 공유됩니다.")
+              : t("직접 연결을 해제했습니다. 모든 공유를 중지하려면 여러 기기 연결 사용을 끄세요."));
+          }}>{t("연결 해제")}</button>
+      </div>
+    </div>;
   }
   const history=t("연결된 기기 그룹에서는 과거 사용량도 조회할 수 있습니다. 계정·프로젝트 이름, 대화·실행 ID, 모델, 사용 시각과 토큰 수가 공유됩니다. 대화 내용과 로그인 키는 공유하지 않습니다.");
   async function save(event: React.FormEvent<HTMLFormElement>) {
@@ -213,7 +234,7 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
       <section className="detail-section"><h3>{t("기기 그룹에 연결하기")}</h3><p>{t("어느 기기에서든 한 번 연결하면 연결된 모든 기기의 계정 현황을 서로 볼 수 있습니다. 코드는 5분 동안 한 번만 사용할 수 있습니다.")}</p>
         <p className="form-help" id="create-pairing-scope">{history}</p>
         <div className="device-actions"><Button type="button" small aria-describedby="create-pairing-scope" disabled={blocked || !data.listening} title={enableDevicesFirstTitle} onClick={() => fire({ type: 'devices.pairing' })}>{t("연결 코드 만들기")}</Button>{visible && data.pairing && data.pairing.expiresAt > now && <><code aria-label={t("이 기기 연결 코드")}>{data.pairing.code}</code><Button type="button" small icon="copy" onClick={() => fire({ type: 'clipboard.copy', text: data.pairing!.code }, t("연결 코드를 복사했습니다."))}>{t("연결 코드 복사")}</Button><small>{t("{0}분 남음", [Math.ceil((data.pairing.expiresAt - now) / 60000)])}</small></>}</div>
-        {viewers.map(v => <div className="list-row" key={v.id}><div>{v.name}{details.has(v) && <p>{details.get(v)}</p>}{v.requiresPairing&&<p>{t("새 코드로 다시 연결하세요.")}</p>}</div>{disconnectButton(label(v), { type: 'devices.revoke', id: v.id })}</div>)}
+        {viewers.map(v => <Fragment key={v.id}><div className="list-row"><div>{v.name}{details.has(v) && <p>{details.get(v)}</p>}{v.requiresPairing&&<p>{t("새 코드로 다시 연결하세요.")}</p>}</div>{disconnectButton(label(v), { type: 'devices.revoke', id: v.id })}</div>{disconnectReview(label(v), { type: 'devices.revoke', id: v.id })}</Fragment>)}
       </section>
       <section className="detail-section"><h3>{t("기기 추가")}</h3><p>{t("상대 기기의 연결 코드를 입력하면 서로의 기기 그룹을 연결합니다. 이 기기에 로그인하지 않은 계정도 현황만 볼 수 있으며 로그인 키는 이동하지 않습니다.")}</p>
         <p className="form-help" id="join-pairing-scope">{history}</p>
@@ -240,10 +261,10 @@ export const DeviceSettings = memo(function DeviceSettings({ data, busy, act, vi
             <Button type="submit" primary aria-describedby="join-pairing-scope" disabled={pairBlocked || !data.listening} title={joinDisabledTitle}>{t("기기 연결")}</Button>
           </div>
         </form>
-        {data.peers.map(p => <div className="list-row" key={p.id}><div><strong>{p.name}</strong><p>{details.get(p) ?? deviceHost(p.address) + ':' + p.port}{!p.group ? t(" · 기존 단방향 연결: 새 코드로 다시 연결하세요.") : ''}</p>{p.requiresPairing&&<div>
+        {data.peers.map(p => <Fragment key={p.id}><div className="list-row"><div><strong>{p.name}</strong><p>{details.get(p) ?? deviceHost(p.address) + ':' + p.port}{!p.group ? t(" · 기존 단방향 연결: 새 코드로 다시 연결하세요.") : ''}</p>{p.requiresPairing&&<div>
           <p className="inline-error">{t("상대 기기가 이전 주소로 접속합니다. 새 코드로 다시 연결하세요.")}</p>
           <Button type="button" small aria-label={t("{0} 다시 연결", [label(p)])} disabled={pairBlocked} onClick={()=>{remoteEdits.current++;setRemoteAddress(p.address);setRemotePort(String(p.port));setCode('');codeInput.current?.focus();}}>{t("다시 연결")}</Button>
-        </div>}</div>{disconnectButton(label(p), { type: 'devices.remove', id: p.id })}</div>)}
+        </div>}</div>{disconnectButton(label(p), { type: 'devices.remove', id: p.id })}</div>{disconnectReview(label(p), { type: 'devices.remove', id: p.id })}</Fragment>)}
       </section>
       <section className="detail-section"><h3>{t("일반 터미널에서 사용하기")}</h3><p>{t("터미널 연동 후 평소처럼 ")}<code>claude</code>{t(" 또는 ")}<code>codex</code>{t("를 실행하면 계정과 시작 폴더명이 자동으로 표시됩니다. 이미 실행 중이거나 원본 실행 파일을 직접 호출한 CLI는 감지되지 않습니다.")}</p><Button type="button" small onClick={terminalSetup}>{terminalInstalled ? t("터미널 연동 확인") : t("터미널 연동 설정")}</Button></section>
     </>}

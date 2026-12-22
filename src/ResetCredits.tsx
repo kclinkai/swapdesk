@@ -1,8 +1,9 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { Account, Command, Snapshot } from '../shared/types';
 import { accountLabels } from '../shared/account-label';
+import { displayEmail } from '../shared/email-display';
 import { creditAvailable, expiresWithinDay, missingResetOwner } from '../shared/reset-credits';
-import { usageRetryAt, usageStatusLabel } from '../shared/usage-status';
+import { usageStatusLabel } from '../shared/usage-status';
 import { displayMessage, formatShortDateTime, t, useLocale } from './i18n';
 import { redemptionRequest, resetOverview, type ResetRow } from './reset-model';
 import { Icon } from './icons';
@@ -276,7 +277,7 @@ export const ResetCredits = memo(function ResetCredits({ notice, accounts, now, 
     if (!command) return;
     returnTo.current = row;
     const { account, credit } = row;
-    const subject = [account.name, service(account), account.email, account.directory].filter(Boolean).join(' · ');
+    const subject = [account.name, service(account), displayEmail(account.email), account.directory].filter(Boolean).join(' · ');
     const creditTarget = !credit
       ? t("리셋권 1개를")
       : row.kind !== 'manual' && credit.title === 'Codex 리셋권'
@@ -347,7 +348,6 @@ export const ResetCredits = memo(function ResetCredits({ notice, accounts, now, 
           : ready ? manual ? t("미사용 메모") : t("사용 가능") : t("사용 불가");
         const heading = creditHeading(row, serverTitle);
         const name = labels.get(a.id)!;
-        const retryAt = usageRetryAt(a.usage, now);
         const missing = pending ? missingResetOwner(a) : undefined;
         const issue = missing || a.authError || a.usage.error;
         const canRedeem = !!redemptionRequest(row, now);
@@ -358,7 +358,7 @@ export const ResetCredits = memo(function ResetCredits({ notice, accounts, now, 
         const checkFirst = pending && (!canRedeem || a.auth !== 'connected' || !!a.authError || a.pendingRedemption?.verifyWorkspace);
         const disabled = busy || busyAccount(a.id);
         const highlighted = reveal === row.id;
-        const unknownDanger = unknown && (status === 'failed' || !!a.usage.error || !!a.authError);
+        const unknownDanger = unknown && status !== 'signed-out' && (status === 'failed' || !!a.usage.error || !!a.authError);
         const tagTone = pending ? 'warning' : unknownDanger ? 'danger' : unknown ? 'warning' : ready ? 'accent' : 'muted';
         const isEditing = manual && !!c && editing?.rowId === row.id;
         const redeemDisabledTitle = disabled ? t("처리 중…")
@@ -403,13 +403,12 @@ export const ResetCredits = memo(function ResetCredits({ notice, accounts, now, 
               {pending ? <>
                 <strong>{missing ? t("이전 요청을 보낼 계정을 확인할 수 없습니다.") : unavailable || (checkFirst ? t("원래 계정과 작업 공간을 확인하세요.") : t("수량 확인 필요"))}</strong>
                 {issue && issue !== feedback?.message && <span className="credit-issue">{displayMessage(issue)}</span>}
-                {retryAt && <span>{t("{0} 이후 다시 조회하세요.", [time(retryAt)])}</span>}
                 {(!feedback || feedback.error) && <span>{checkHint}</span>}
                 {!missing && <span>{retryHint}</span>}
               </>
                 : unknown ? <>
                   {issue && issue !== feedback?.message && <span className="credit-issue">{displayMessage(issue)}</span>}
-                  <span>{retryAt ? t("{0} 이후 다시 조회하세요.", [time(retryAt)]) : t("최신 서버 잔량을 확인하려면 사용량을 새로고침하세요.")}</span>
+                  <span>{t("최신 서버 잔량을 확인하려면 사용량을 새로고침하세요.")}</span>
                 </>
                 : c ? <><span>{t("유효기간")}</span><strong>{c.expiresAt !== null ? time(c.expiresAt) : t("만료일 미제공")}</strong></>
                 : <><strong>{t("리셋권 {0}개", [count])}</strong><span>{t("만료일 미제공")}</span></>}
@@ -417,12 +416,12 @@ export const ResetCredits = memo(function ResetCredits({ notice, accounts, now, 
             </div>
             <div className="credit-actions">
               {pending && <>
-                <Button small icon="refresh" primary={recovering} aria-description={`${name} · ${unavailable || checkHint}`} disabled={disabled || !!retryAt} data-check-account={!missing || undefined} data-focus={checkFirst && !missing ? 'pending-reset' : undefined}
+                <Button small icon="refresh" primary={recovering} aria-description={`${name} · ${unavailable || checkHint}`} disabled={disabled} data-check-account={!missing || undefined} data-focus={checkFirst && !missing ? 'pending-reset' : undefined}
                   onKeyDown={event => { if (event.repeat && event.key === 'Enter') event.preventDefault(); }}
                   onClick={event => refresh(event.currentTarget, row)}>{t("계정만 조회")}</Button>
                 {checkFirst && <Button small aria-description={name} disabled={disabled} data-check-account={!!missing || undefined} data-focus={missing ? 'pending-reset' : undefined} onClick={() => details(a.id)}>{t("계정 상세 열기")}</Button>}
               </>}
-              {unknown ? <Button small icon="refresh" disabled={disabled || !!retryAt} onClick={event => refresh(event.currentTarget, row)}>{t("사용량 새로고침")}</Button>
+              {unknown ? <Button small icon="refresh" disabled={disabled} onClick={event => refresh(event.currentTarget, row)}>{t("사용량 새로고침")}</Button>
                 : manual && c ? <>
                   <Button small icon="external" disabled={disabled} onClick={() => fire({ type: 'account.usagePage', id: a.id })}>{t("공식 화면 열기")}</Button>
                   <Button small disabled={disabled || !ready}

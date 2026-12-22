@@ -15,7 +15,8 @@ export function readPage(ledger:UsageLedger,query:AnalyticsPageRequest,deviceId:
       ?ledger.pageRevision(query.from,query.to,query.knownOrigin===ledger.origin?query.revision:undefined)
       :ledger.revision();
     const matching=query.version!==1&&query.revision===revision&&(query.version===2||query.knownOrigin===ledger.origin);
-    const restart=query.version!==1&&query.cursor!==null&&!matching;
+    // Rows keep their order while new ones arrive, so a version 3 scan can go on.
+    const restart=query.cursor!==null&&(query.version===3?query.knownOrigin!==ledger.origin:query.version===2&&!matching);
     const unchanged=query.version===3&&query.completed===true&&matching&&query.cursor===null;
     const events=unchanged?[]:ledger.page(query.from,query.to,restart?null:query.cursor),more=events.length>300;
     if(more)events.pop();

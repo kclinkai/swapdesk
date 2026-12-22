@@ -1,9 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { temporary, writeFileWithMode } from './helpers';
+import { presentation } from '../electron/cli-presentation';
+import { account, temporary, writeFileWithMode } from './helpers';
 import { ClaudeSettingsOverlays, augmentClaudeSettings } from '../electron/claude-settings';
 
 function setup(root: string) {
@@ -97,4 +98,19 @@ for (const limit of [2, 4]) test(`a file near ${limit} MiB supports chained stat
   owner.release();
   assert.deepEqual(readdirSync(policy), ['settings.json']); assert.equal(readFileSync(file, 'utf8'), source);
   assert.deepEqual(readdirSync(join(data, 'claude-settings-overlays')), []);
+});
+
+test('a settings file SwapDesk refuses to read says why the account status line is missing', t => {
+  const root = temporary(t), { data, file } = setup(root), linked = join(root, 'linked.json');
+  symlinkSync(file, linked);
+  const shown = (path: string) => {
+    const overlays = new ClaudeSettingsOverlays(data), args = ['--settings', path];
+    const result = presentation(account(root), { unifiedStatusline: true, accountBanner: false }, args, true, process.execPath, process.cwd(), overlays);
+    assert.deepEqual(result.args, args);
+    return overlays.warnings;
+  };
+  assert.match(shown(linked)[0], /계정 상태줄을 추가하지 않았습니다/);
+  // Claude reports these itself.
+  assert.deepEqual(shown(join(root, 'missing.json')), []);
+  assert.deepEqual(shown('{broken'), []);
 });

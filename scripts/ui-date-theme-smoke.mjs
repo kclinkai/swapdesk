@@ -7,12 +7,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 
-const options = process.argv.slice(2);
-if (options.length > 1 || options.some(option => !['--date-only', '--theme-only'].includes(option))) {
-  throw new Error('Choose either --date-only or --theme-only, or omit both to run both checks.');
-}
 if (!process.env.SWAPDESK_APP) verifyDevelopmentBuild();
-const completed = [];
 const root = mkdtempSync(join(tmpdir(), 'swapdesk-date-theme-ui-'));
 const fixture = resolve('tests/fixtures/fake-cli.mjs');
 const env = ownedUIEnvironment(root, { TZ: 'America/Los_Angeles' });
@@ -72,7 +67,7 @@ try {
   await launch(); await invoke({ type: 'settings.update', settings: { claudePath: fixture, codexPath: fixture } });
   const codex = await invoke({ type: 'account.add', provider: 'codex', name: 'Renewal' });
   await page.getByRole('button', { name: '계정 1', exact: true }).click();
-  if (options[0] !== '--theme-only') {
+  {
     const dialog = page.getByRole('dialog'), save = dialog.getByRole('button', { name: '설정 저장', exact: true });
     await page.getByRole('button', { name: 'Renewal 설정', exact: true }).click();
     await page.getByLabel('구독 갱신일 · 수동 기록').fill('2026-09-30');
@@ -89,14 +84,15 @@ try {
     await app.close(); app = null; await launch(); await page.getByRole('button', { name: '계정 1', exact: true }).click();
     await page.getByRole('button', { name: 'Renewal 설정', exact: true }).click(); await expect(page.getByLabel('구독 갱신일 · 수동 기록')).toHaveValue('2026-09-30');
     await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/date-theme/calendar-restart-la.png' }); await page.getByRole('button', { name: '닫기', exact: true }).click();
-    completed.push('LA date save/reopen/restart');
   }
-  if (options[0] !== '--date-only') {
+  {
     await page.locator('.account-card').getByRole('button', { name: '로그인 연결', exact: true }).click();
     await expect.poll(async () => (await snapshot()).accounts.find(a => a.id === codex.id).auth).toBe('connected');
     await expect(page.locator('.account-card')).toBeVisible();
-    await page.locator('.account-card').getByRole('button', { name: '새 세션', exact: true }).click(); await page.getByLabel('프로젝트 폴더').fill(root);
+    await page.locator('.account-card').getByRole('button', { name: '새 작업', exact: true }).click(); await page.getByLabel('프로젝트 폴더').fill(root);
     await page.getByRole('button', { name: '세션 시작', exact: true }).click(); await expect.poll(async () => (await snapshot()).sessions.at(-1).state).toBe('idle');
+    // Codex reports its conversation after the session is ready.
+    await expect.poll(async () => (await snapshot()).sessions.at(-1).nativeId, { timeout: 15000 }).not.toBeNull();
     await themeCheck('work');
     const work = (await snapshot()).sessions.at(-1); await invoke({ type: 'session.stop', id: work.id });
     const claude = await invoke({ type: 'account.add', provider: 'claude', name: 'Login' }); writeFileSync(join(claude.directory, '.fixture-login-mode'), 'pending');
@@ -105,8 +101,7 @@ try {
     await expect(page.getByRole('button', { name: '로그인 주소 복사', exact: true })).toBeVisible(); await themeCheck('login');
     await expect(page.getByRole('button', { name: '로그인 주소 복사', exact: true })).toBeVisible();
     await invoke({ type: 'session.stop', id: (await snapshot()).sessions.at(-1).id });
-    completed.push('live work/login terminal themes, stable PTY and XTerm identity');
   }
-  console.log(`PASS: ${completed.join(' and ')}. Fixture-only owned home.`);
+  console.log('PASS: LA date save/reopen/restart, live work/login terminal themes, stable PTY and XTerm identity; fixture-only owned home.');
 } catch (error) { failure = error; if (page && !page.isClosed()) await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/date-theme/failure.png' }); throw error; }
 finally { await cleanupOwnedResources([() => app?.close()], () => rmSync(root, { recursive: true, force: true }), failure); }

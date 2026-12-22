@@ -10,10 +10,12 @@ export interface CanonicalMode {
   utf8?: boolean; erase?: number; kill?: number; interrupt?: number; flush?: boolean; literal?: number;
 }
 
-export interface RolloutWriteWatch { fd: number; token: bigint; generation: number | null }
+interface RolloutWriteWatch { fd: number; token: bigint; generation: number | null }
 
 interface VolumeAddon {
   directoryVolumeIdentity: (path: string, dev: string, ino: string) => string;
+  /** JSON state of one regular file in a verified directory, or 'null' when it is absent. */
+  fileStamp?: (parent: string, dev: string, ino: string, name: string) => string;
   /** Sequential rollout checks only. Opens and closes the file, so the caller must not hold
    * POSIX record locks on it. An unavailable check or null result cannot confirm an idle file. */
   rolloutUse?: (absolutePath: string, dev: string, ino: string) => Promise<'idle' | 'active' | 'user-idle' | null>;
@@ -32,7 +34,9 @@ interface VolumeAddon {
   /** Read-only Keychain metadata stamp (attributes only, never secret data). */
   keychainMetadataStamp?: (service: string) => string | null;
 }
-let loaded: VolumeAddon | null | undefined;
+let loaded: VolumeAddon | null | undefined, failure: unknown;
+// A damaged installation still works through slower checks, so say why they are used.
+export function volumeAddonFailure() { volumeAddon(); return failure; }
 export function volumeAddon() {
   if (loaded !== undefined) return loaded;
   try {
@@ -42,6 +46,7 @@ export function volumeAddon() {
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code !== 'MODULE_NOT_FOUND' && code !== 'ERR_DLOPEN_FAILED') throw error;
+    if (code === 'ERR_DLOPEN_FAILED') failure = error;
     loaded = null;
   }
   return loaded;

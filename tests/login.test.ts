@@ -6,7 +6,6 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Controller } from '../electron/controller';
-import { fixtureClaudeCredentialReader } from './helpers';
 import { Store } from '../electron/store';
 import type { Account, ManagedSession } from '../shared/types';
 
@@ -19,7 +18,7 @@ async function setup(t: TestContext) {
     if (failures.length) throw new AggregateError(failures.map(result => result.reason), 'Owned login controllers did not finish shutdown; the fixture home was preserved.');
     rmSync(root, { recursive: true, force: true });
   });
-  const ownController = () => { const controller = new Controller(root, join(root, '.swapdesk'), host, () => {}); Object.assign(controller.providers, { claudeCredentialReader: fixtureClaudeCredentialReader }); controllers.push(controller); return controller; };
+  const ownController = () => { const controller = new Controller(root, join(root, '.swapdesk'), host, () => {}); controllers.push(controller); return controller; };
   const c = ownController();
   c.store.state.settings.claudePath = resolve('tests/fixtures/fake-cli.mjs');
   const account = await c.invoke({ type: 'account.add', provider: 'claude', name: 'Browser login' }) as Account;
@@ -35,8 +34,7 @@ test('browser callback completion persists without paste input, before slow or f
   writeFileSync(join(c.home, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, lastOnboardingVersion: '2.1.283' }));
   const preferences = { oauthAccount: { emailAddress: `${account.directory.split('/').at(-1)}@example.test` }, theme: 'light', projects: {}, hasAcceptedDangerousMode: false };
   writeFileSync(join(account.directory, '.claude.json'), JSON.stringify(preferences));
-  c.store.state.settings.claudeUsageEnabled = true;
-  let rejectUsage!: (error: Error) => void;
+  let rejectUsage: ((error: Error) => void) | undefined;
   c.providers.usage = () => new Promise((_resolve, reject) => { rejectUsage = reject; });
   const login = await c.invoke({ type: 'account.login', id: account.id }) as ManagedSession;
   await until(() => login.loginState === 'complete');
@@ -46,7 +44,7 @@ test('browser callback completion persists without paste input, before slow or f
   const saved = JSON.parse(readFileSync(c.store.file, 'utf8'));
   assert.equal(saved.sessions[0].loginState, 'complete');
   assert.equal(saved.accounts[0].auth, 'connected');
-  rejectUsage(new Error('usage offline'));
+  await until(() => !!rejectUsage); rejectUsage!(new Error('usage offline'));
   await until(() => account.usage.error === 'usage offline');
   assert.equal(login.loginState, 'complete');
   assert.equal(account.auth, 'connected');
@@ -62,7 +60,10 @@ test('success text and exit zero cannot replace actual profile authentication; r
   writeFileSync(mode, 'success');
   await c.invoke({ type: 'session.restart', id: login.id });
   await until(() => login.loginState === 'complete');
-  assert.equal(account.usage.error, undefined);
+  // The first check of the limits shows as a refresh, so the account is not offered for work and then refused.
+  assert.deepEqual(c.snapshot().refreshingAccountIds, [account.id]);
+  await until(() => !c.snapshot().refreshingAccountIds.length);
+  assert.equal(account.usage.source, 'claude'); assert.equal(account.usage.error, undefined);
   assert.equal(account.auth, 'connected');
   assert.equal(login.error, undefined);
 });
@@ -120,20 +121,74 @@ test('a submitted code reaches only the live Claude login PTY and is never store
   await assert.rejects(c.invoke({ ...form, generation }), /로그인 세션이 없습니다/);
 });
 
-test('restart recovers interrupted identity confirmation and cancels unfinished browser attempts', async t => {
+test('restart finishes a login check and decides an unfinished browser attempt after reading the account once', async t => {
   const { c, account, ownController } = await setup(t);
   writeFileSync(join(account.directory, '.fixture-auth.json'), '{}');
   const base = { kind: 'login' as const, provider: 'claude' as const, accountId: account.id, cwd: account.directory, name: 'Login', nativeId: null, transcript: null, state: 'stopped' as const, startedAt: Date.now() };
   c.store.state.sessions.push({ ...base, id: randomUUID(), loginState: 'checking' }, { ...base, id: randomUUID(), loginState: 'waiting' });
   c.store.save();
   await c.shutdown();
-  assert.deepEqual(JSON.parse(readFileSync(c.store.file, 'utf8')).sessions.map((session: ManagedSession) => session.loginState), ['checking', 'waiting']);
-  const loaded = new Store(c.dataDirectory);
-  assert.equal(loaded.state.sessions[1].loginState, 'cancelled');
-  const recovered = ownController();
-  const login = recovered.store.state.sessions[0];
+  assert.deepEqual(new Store(c.dataDirectory).state.sessions.map(session => session.loginState), ['checking', 'waiting']);
+  const recovered = ownController(), [login, attempt] = recovered.store.state.sessions;
   await Promise.all([recovered.finishLogin(login), recovered.finishLogin(login)]);
   assert.equal(login.loginState, 'complete');
+  // The account was already connected, so nothing shows that this attempt completed.
+  await recovered.finishLogin(attempt);
+  assert.equal(attempt.loginState, 'cancelled');
   assert.equal(recovered.store.state.activities.filter(a => a.title === '로그인을 완료했습니다.').length, 1);
-  assert.equal(recovered.store.state.sessions[1].loginState, 'cancelled');
+});
+
+for (const ending of ['quit', 'crash'] as const) for (const saved of [true, false])
+  test(`a ${ending} during a browser login ${saved ? 'keeps the login the CLI had saved' : 'leaves an unsaved login cancelled'}`, async t => {
+    const { c, account, ownController } = await setup(t);
+    writeFileSync(join(account.directory, '.fixture-login-mode'), 'pending');
+    const login = await c.invoke({ type: 'account.login', id: account.id }) as ManagedSession;
+    await until(() => !!c.sessions.buffers.get(login.id));
+    if (saved) writeFileSync(join(account.directory, '.fixture-auth.json'), '{}');
+    c.store.save();
+    const crashed = readFileSync(c.store.file);
+    await c.shutdown();
+    if (ending === 'crash') writeFileSync(c.store.file, crashed);
+
+    const reopened = ownController();
+    await reopened.init();
+    const session = reopened.store.state.sessions[0], current = reopened.store.state.accounts[0];
+    await until(() => !['waiting', 'checking'].includes(session.loginState!));
+    await reopened.refreshAll();
+    assert.deepEqual([session.loginState, session.state, session.error], [saved ? 'complete' : 'cancelled', 'stopped', undefined]);
+    assert.deepEqual([current.auth, reopened.store.state.active.claude], saved ? ['connected', account.id] : ['signed-out', undefined]);
+    assert.deepEqual(reopened.store.state.activities.filter(a => /로그인/.test(a.title)).map(a => a.title), saved ? ['로그인을 완료했습니다.'] : []);
+  });
+
+test('a login that ended in another organization before the app closed is reported after restart', async t => {
+  const { c, account, ownController } = await setup(t);
+  const answer = (orgId: string, orgName: string) => writeFileSync(join(account.directory, '.fixture-identity-response.json'), JSON.stringify({ code: 0, stdout: JSON.stringify({ loggedIn: true, authMethod: 'claude.ai', email: 'same@example.test', orgId, orgName }) }));
+  answer('company', 'Company Team');
+  await c.invoke({ type: 'account.refresh', id: account.id });
+  writeFileSync(join(account.directory, '.fixture-login-mode'), 'pending');
+  const login = await c.invoke({ type: 'account.login', id: account.id }) as ManagedSession;
+  await until(() => !!c.sessions.buffers.get(login.id));
+  answer('personal', 'Personal');
+  await c.shutdown();
+  const reopened = ownController(); await reopened.init();
+  const session = reopened.store.state.sessions[0];
+  await until(() => !['waiting', 'checking'].includes(session.loginState!));
+  assert.equal(session.loginState, 'error');
+  assert.match(session.error!, /조직\(Company Team\).*조직\(Personal\)/);
+});
+
+test('a login the user cancelled stays cancelled after restart, and a full refresh still reads its account', async t => {
+  const { c, account, ownController } = await setup(t);
+  writeFileSync(join(account.directory, '.fixture-login-mode'), 'pending');
+  const login = await c.invoke({ type: 'account.login', id: account.id }) as ManagedSession;
+  await until(() => !!c.sessions.buffers.get(login.id));
+  writeFileSync(join(account.directory, '.fixture-auth.json'), '{}');
+  await c.invoke({ type: 'session.stop', id: login.id });
+  assert.equal(login.loginState, 'cancelled');
+  await c.shutdown();
+  const reopened = ownController(); await reopened.init();
+  assert.equal(reopened.store.state.accounts[0].auth, 'unknown');
+  assert.deepEqual((await reopened.refreshAll()).results, [{ accountId: account.id, status: 'success' }]);
+  assert.equal(reopened.store.state.accounts[0].auth, 'connected');
+  assert.equal(reopened.store.state.sessions[0].loginState, 'cancelled');
 });

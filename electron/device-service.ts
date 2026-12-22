@@ -10,9 +10,11 @@ import * as z from 'zod';
 import { DEVICE_MAX_AGE } from '../shared/device-usage';
 import { DEVICE_MAX_BODY_BYTES, deviceCacheSchema, deviceJsonBytes, deviceWireSchema, deviceGroupSchema, deviceRelaySchema, parseDeviceExport, DeviceExportError, type DeviceWire, type DevicesSnapshot, type DeviceView } from '../shared/devices';
 import { StateFileWriter, StatePublicationError } from './state-file';
+import { explained } from './operation-error';
+import { errorMessage } from './system-error';
 import { analyticsPageRequestSchema, analyticsPageSchema, type AnalyticsPageRequest, type AnalyticsPage } from '../shared/analytics';
 
-export const DEVICE_PORT = 48171;
+const DEVICE_PORT = 48171;
 const nameSchema = z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f\x7f]+$/);
 const tokenSchema = z.string().regex(/^[a-f0-9]{64}$/);
 const peerSchema = z.object({ id: z.string().uuid(), name: nameSchema, address: z.string().max(64), port: z.number().int().min(1).max(65535), token: tokenSchema, pairAttempt: z.string().uuid().optional(), fetchedAt: z.number().nullable(), data: deviceWireSchema.optional(), group: z.boolean().optional(), relayed: z.array(deviceRelaySchema).max(127).optional() }).strict();
@@ -52,7 +54,7 @@ export class DeviceService {
   private analyticsExporter?: (query: AnalyticsPageRequest, id: string, name: string) => AnalyticsPage | Promise<AnalyticsPage>;
   private analyticsTransports = new Set<TransportOwner>();
   setAnalyticsExporter(exporter: (query: AnalyticsPageRequest, id: string, name: string) => AnalyticsPage | Promise<AnalyticsPage>) { this.analyticsExporter=exporter; }
-  private analyticsCache?:{config:Config;routes:Route[];targets:{id:string;name:string;online:boolean;authorization:string}[];at:number;until:number};
+  private analyticsCache?:{config:Config;routes:Route[];targets:{id:string;name:string;online:boolean;authorization:string;grants:string[]}[];at:number;until:number};
   analyticsTargets() {
     this.requireConfig();
     if(!this.enabled||this.stopped)return [];
@@ -64,13 +66,17 @@ export class DeviceService {
     const peers=new Map(this.config.peers.map(peer=>[peer.id,peer]));
     // Analytics follows one stable route while it is live. Dashboard status can still
     // use a fresher observation from another relay without invalidating a page cursor.
-    const routes=this.allRoutes(true).slice(0,127);
+    const candidates=this.candidateRoutes(),routes=this.allRoutes(true,candidates).slice(0,127);
+    const authorize=({path}:Route)=>{
+      const peer=peers.get(path.at(-1)!)!;
+      return hash(JSON.stringify([this.config.analyticsGeneration??0,peer.token,peer.group,path]));
+    };
     let until=Infinity;
     const targets=routes.map(route=>{
-      const peer=peers.get(route.path.at(-1)!)!;
-      const authorization=hash(JSON.stringify([this.config.analyticsGeneration??0,peer.token,peer.group,route.path]));
       if(route.view.online&&route.view.fetchedAt!==null)until=Math.min(until,route.view.fetchedAt+DEVICE_MAX_AGE);
-      return {id:route.view.id,name:route.view.name,online:route.view.online,authorization};
+      // Records received over another route stay valid only while that route is still allowed.
+      const grants=candidates.filter(candidate=>candidate!==route&&candidate.view.id===route.view.id).map(authorize);
+      return {id:route.view.id,name:route.view.name,online:route.view.online,authorization:authorize(route),grants};
     });
     return this.analyticsCache={config:this.config,routes,targets,at:now,until};
   }
@@ -85,6 +91,14 @@ export class DeviceService {
       const result=analyticsPageSchema.parse(await this.send(peer.address,peer.port,`/v3/analytics?${params}`,peer.token,undefined,owner));
       this.requireConfig();if(owner.controller.signal.aborted||epoch!==this.configEpoch||!this.enabled||this.stopped||!this.config.peers.some(current=>current.id===peer.id&&current.token===peer.token&&current.address===peer.address&&current.port===peer.port)||result.deviceId!==id)throw new Error('분석 기기 연결 상태가 변경됐습니다. 결과를 반영하지 않았습니다.');
       return result;
+    }catch(error){
+      const status=(error as {status?:number}).status;
+      // A 0.3.31 relay answers 400 or 403 for a device it cannot reach, so its last status observation decides.
+      // 400 to a newer request can also mean that the device needs an older format.
+      const legacy=route.path.length>1&&!route.view.online&&(status===403||status===400&&query.version===1);
+      // Callers read an error without a status as a device that was not reached.
+      if(status===504||legacy)throw new Error('기기에 연결하지 못했습니다. 앱 실행·Tailscale 연결·방화벽을 확인하세요.',{cause:error});
+      throw error;
     }finally{signal?.removeEventListener('abort',abort);this.abortTransport(owner);this.analyticsTransports.delete(owner);}
   }
   private config: Config;
@@ -95,6 +109,7 @@ export class DeviceService {
   private error?: string;
   private exportError?: string;
   private groupExportError?: string;
+  private analyticsError?: string;
   private configError?: string;
   private writer?: StateFileWriter;
   readonly cacheFile: string;
@@ -142,7 +157,10 @@ export class DeviceService {
       } catch { /* Observation cache is disposable; permissions remain authoritative. */ }
     }
     catch (error) {
-      this.configError = `기기 설정 파일을 읽지 못해 변경과 연결을 중지했습니다. ${this.file}의 원본을 백업하고 정상 파일을 복원·수정한 뒤 앱을 다시 시작하세요.`;
+      // A JSON error can quote the stored tokens. Name only the field or code.
+      const issue = error instanceof z.ZodError ? error.issues[0] : undefined;
+      const reason = issue ? `${issue.path.join('.')} ${issue.code}`.trim() : error instanceof SyntaxError ? 'JSON' : (error as NodeJS.ErrnoException).code ?? '';
+      this.configError = `기기 설정 파일을 읽지 못해 변경과 연결을 중지했습니다. ${this.file}의 원본을 백업하고 정상 파일을 복원·수정한 뒤 앱을 다시 시작하세요.${reason && ` (${reason})`}`;
     }
     for (const p of this.config.peers) this.views.set(p.id, { id: p.id, name: p.name, local: false, online: false, fetchedAt: p.fetchedAt, data: p.data });
   }
@@ -197,7 +215,7 @@ export class DeviceService {
       try { local = { id: c.id, name: c.name, local: true, online: true, fetchedAt: Date.now(), data: this.exportLocal() }; }
       catch { local = { id: c.id, name: c.name, local: true, online: false, fetchedAt: null, error: this.exportError }; }
     }
-    return { configStatus: this.configError ? 'invalid' : 'ready', enabled, id: c.id, name: c.name, address: c.address, port: c.port, addresses: this.addresses(), listening: !!this.server?.listening, error: this.configError ?? this.error ?? (enabled ? this.exportError ?? this.groupExportError : undefined),
+    return { configStatus: this.configError ? 'invalid' : 'ready', enabled, id: c.id, name: c.name, address: c.address, port: c.port, addresses: this.addresses(), listening: !!this.server?.listening, error: this.configError ?? this.error ?? (enabled ? this.exportError ?? this.groupExportError ?? this.analyticsError : undefined),
       pairing: this.pairing && this.pairing.expiresAt > Date.now() ? { code: this.pairing.code, expiresAt: this.pairing.expiresAt } : null,
       peers: c.peers.length ? c.peers.map(p => ({ id: p.id, name: p.name, address: p.address, port: p.port, group: p.group, ...(reconnect?.has(p.id) ? { requiresPairing: true } : {}) })) : [],
       viewers: c.viewers.length ? c.viewers.map(v => ({ id: v.id, name: v.name, createdAt: v.createdAt, ...(reconnect?.has(v.id) ? { requiresPairing: true } : {}) })) : [],
@@ -226,41 +244,44 @@ export class DeviceService {
       return data;
     } catch (cause) {
       this.localExportCache = undefined;
-      const error = cause instanceof DeviceExportError ? cause : new DeviceExportError();
-      this.exportError = error.message;
+      const error = cause instanceof DeviceExportError ? cause : new DeviceExportError('invalid', cause);
+      this.exportError = explained(error.message, error.cause).message;
       throw error;
     }
   }
   private age(at: number | null) { const now = Date.now(); return at !== null && at <= now ? now - at : DEVICE_MAX_AGE + 1; }
   private routes() { return this.analyticsRoutes().routes; }
-  private allRoutes(analytics=false): Route[] {
+  private allRoutes(analytics=false,candidates=this.candidateRoutes()): Route[] {
     const routes = new Map<string, Route>();
-    const directIds = new Set(this.config.peers.map(peer => peer.id));
-    const put = (route: Route) => {
+    for (const route of candidates) {
       const previous = routes.get(route.view.id);
-      if (!previous || (route.view.online && !previous.view.online)){routes.set(route.view.id,route);return;}
-      if(route.view.online!==previous.view.online)return;
+      if (!previous || (route.view.online && !previous.view.online)){routes.set(route.view.id,route);continue;}
+      if(route.view.online!==previous.view.online)continue;
       const shorter=route.path.length<previous.path.length;
       const preferred=analytics
         ?shorter||route.path.length===previous.path.length&&route.path.join(',')<previous.path.join(',')
         :(route.view.fetchedAt??0)>(previous.view.fetchedAt??0)||route.view.fetchedAt===previous.view.fetchedAt&&shorter;
       if(preferred)routes.set(route.view.id,route);
-    };
-    for (const peer of this.config.peers) {
-      const direct = this.views.get(peer.id) ?? { id: peer.id, name: peer.name, local: false, online: false, fetchedAt: null };
-      put({ view: { ...direct, online: direct.online && this.age(direct.fetchedAt) < DEVICE_MAX_AGE }, path: [peer.id], shareable: !!peer.group });
     }
-    for (const peer of this.config.peers) {
+    return [...routes.values()];
+  }
+  private candidateRoutes(): Route[] {
+    const directIds = new Set(this.config.peers.map(peer => peer.id));
+    const routes: Route[] = this.config.peers.map(peer => {
+      const direct = this.views.get(peer.id) ?? { id: peer.id, name: peer.name, local: false, online: false, fetchedAt: null };
+      return { view: { ...direct, online: direct.online && this.age(direct.fetchedAt) < DEVICE_MAX_AGE }, path: [peer.id], shareable: !!peer.group };
+    });
+    for (const [index, peer] of this.config.peers.entries()) {
       if (!peer.group) continue;
-      const direct = routes.get(peer.id)!.view;
+      const direct = routes[index].view;
       for (const relay of peer.relayed ?? []) {
         if (relay.path.includes(this.config.id) || relay.path.at(-1) !== peer.id || relay.path.length >= 32 || directIds.has(relay.data.id)) continue;
         const age = relay.ageMs + this.age(peer.fetchedAt);
-        put({ path: relay.path, shareable: true, view: { id: relay.data.id, name: relay.data.name, local: false,
+        routes.push({ path: relay.path, shareable: true, view: { id: relay.data.id, name: relay.data.name, local: false,
           online: direct.online && relay.online && age < DEVICE_MAX_AGE, fetchedAt: peer.fetchedAt === null ? null : Math.max(0, peer.fetchedAt - relay.ageMs), data: relay.data, via: peer.name } });
       }
     }
-    return [...routes.values()];
+    return routes;
   }
   private groupData(viewerId: string) {
     return deviceGroupSchema.parse({ version: 2, local: this.exportLocal(),
@@ -290,7 +311,11 @@ export class DeviceService {
       owner = inheritedOwner ?? this.acquire(true); this.assertOwner(owner);
       if (this.server && !this.server.listening) { await this.closeServer(); this.assertOwner(owner); }
       if (!this.valid(this.config.address) || !this.addresses().includes(this.config.address)) throw new Error('이 기기의 Tailscale IP를 확인하세요. Tailscale 연결 후 다시 시도합니다.');
-      server = createServer((req, res) => { void this.handle(req, res).catch(() => { if (!res.headersSent) this.reply(res, 400, { error: '요청을 처리할 수 없습니다.' }); else res.destroy(); }); });
+      server = createServer((req, res) => { void this.handle(req, res).catch(error => {
+        if (error instanceof StatePublicationError) {
+          this.error = explained('다른 기기의 연결 요청을 저장하지 못했습니다.', error).message; this.changed();
+        }
+        if (!res.headersSent) this.reply(res, 400, { error: '요청을 처리할 수 없습니다.' }); else res.destroy(); }); });
       const ownedServer = server;
       this.startingServer = ownedServer;
       server.requestTimeout = 5000; server.headersTimeout = 5000; server.keepAliveTimeout = 1000; server.maxConnections = 32;
@@ -497,7 +522,8 @@ export class DeviceService {
         let result: z.infer<typeof pairResponse>;
         try { result = pairResponse.parse(await this.send(address, port, '/v2/pair', undefined, { id: this.config.id, name: this.config.name, code, port: this.config.port, token }, owner.transport)); }
         catch (error) {
-          if ((error as { status?: number }).status !== undefined || owner.transport.controller.signal.aborted) throw error;
+          if ((error as { status?: number }).status !== undefined || owner.transport.controller.signal.aborted
+            || ['ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL'].includes(((error as Error).cause as NodeJS.ErrnoException | undefined)?.code ?? '')) throw error;
           throw new Error('구버전 기기에 연결이 저장되었을 수 있습니다. 상대 기기에서 새 코드를 만들어 다시 연결하세요.');
         }
         this.assertOwner(owner);
@@ -559,7 +585,7 @@ export class DeviceService {
         }
       }));
       this.publishObservations(cycle);
-    } catch (error) { if (this.pollStartup === startup || owner && this.activePoll === owner) this.error = (error as Error).message; }
+    } catch (error) { if (this.pollStartup === startup || owner && this.activePoll === owner) this.error = errorMessage(error); }
     finally {
       if (budget) clearTimeout(budget);
       if (this.pollStartup === startup) { this.pollStartup = undefined; this.changed(); }
@@ -591,7 +617,7 @@ export class DeviceService {
       }
       if (changed) this.changed();
     } catch (error) {
-      if (this.activePoll === owner) { this.error = (error as Error).message; this.cancelPoll(owner); this.changed(); }
+      if (this.activePoll === owner) { this.error = errorMessage(error); this.cancelPoll(owner); this.changed(); }
     }
   }
   private queueCache() {
@@ -731,7 +757,7 @@ export class DeviceService {
       owner?.requests.add(req); owner?.controller.signal.addEventListener('abort', abort, { once: true });
       timer = setTimeout(() => { const error = new Error('기기가 응답하지 않습니다. 앱 실행·Tailscale 연결·방화벽을 확인하세요.'); finish(error); req.destroy(error); }, REQUEST_TIMEOUT);
       req.on('close', () => { if (!settled && !received?.complete) finish(new Error('기기 응답이 중단되었습니다.')); });
-      req.on('error', error => finish(new Error((error as NodeJS.ErrnoException).code ? '기기에 연결하지 못했습니다. 앱 실행·Tailscale 연결·방화벽을 확인하세요.' : error.message)));
+      req.on('error', error => finish(new Error((error as NodeJS.ErrnoException).code ? '기기에 연결하지 못했습니다. 앱 실행·Tailscale 연결·방화벽을 확인하세요.' : error.message, { cause: error })));
       if (data) req.write(data); req.end();
     });
   }
@@ -782,15 +808,29 @@ export class DeviceService {
           const epoch=this.configEpoch;
           let page:AnalyticsPage;
           try{page=await this.analyticsExporter(input,this.config.id,this.config.name);}
-          catch{if(!res.destroyed)this.reply(res,503,{error:'analytics-unavailable'});return;}
+          catch(error){
+            const message=explained('다른 기기에 분석 기록을 제공하지 못했습니다.',error).message;
+            if(this.analyticsError!==message){this.analyticsError=message;this.changed();}
+            if(!res.destroyed)this.reply(res,503,{error:'analytics-unavailable'});return;
+          }
+          if(this.analyticsError){this.analyticsError=undefined;this.changed();}
           if(res.destroyed)return;
           if(epoch!==this.configEpoch||!this.enabled||this.stopped||!this.config.viewers.some(value=>value.id===viewer.id&&value.hash===viewer.hash)){this.reply(res,403,{});return;}
           this.reply(res,200,analyticsPageSchema.parse(page));return;
         }
         const route=this.routes().find(route=>route.view.id===target&&route.shareable&&!route.path.some(id=>id===viewer.id||trace.includes(id)));
-        if(!viewer.group||!route){this.reply(res,403,{});return;}
-        const signal=new AbortController();res.once('close',()=>signal.abort());const page=await this.fetchAnalytics(target,input,trace,signal.signal);if(!res.destroyed)this.reply(res,200,page);
-      }catch(error){if(!res.destroyed)this.reply(res,(error as {status?:number}).status===404?404:400,{error:'analytics-unavailable'});}return;
+        if(!viewer.group){this.reply(res,403,{});return;}
+        if(!route){this.reply(res,504,{error:'analytics-unreachable'});return;}
+        const signal=new AbortController();res.once('close',()=>signal.abort());
+        let page:AnalyticsPage;
+        // The caller retries an older request format after 400 or 404. Any other failure is not about the format.
+        try{page=await this.fetchAnalytics(target,input,trace,signal.signal);}
+        catch(error){
+          const status=(error as {status?:number}).status,answered=status!==undefined||error instanceof z.ZodError;
+          if(!res.destroyed)this.reply(res,status===400||status===404?status:answered?503:504,{error:answered?'analytics-unavailable':'analytics-unreachable'});return;
+        }
+        if(!res.destroyed)this.reply(res,200,page);
+      }catch{if(!res.destroyed)this.reply(res,400,{error:'analytics-unavailable'});}return;
     }
     if (req.method === 'GET' && ['/v1/status', '/v2/status'].includes(req.url ?? '')) {
       const auth = req.headers.authorization ?? '';

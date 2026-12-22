@@ -37,7 +37,11 @@ async function supportsCleanup(cli: CliStatus, home: string, scope: ChildScope, 
       { ...cliEnv(cli.path, home), CODEX_HOME: folder, CODEX_SQLITE_HOME: folder },
       { cwd: folder, scope, signal, timeout: 15000, completeStdoutBytes: 65536 });
     if (result.code !== 0) return false;
-    const schema = async (name: string) => JSON.parse(await readFile(join(out, 'v2', name + '.json'), 'utf8'));
+    const schema = async (name: string): Promise<unknown> => {
+      try { return JSON.parse(await readFile(join(out, 'v2', name + '.json'), 'utf8')); }
+      // A CLI without this method or schema format does not support cleanup.
+      catch (error) { if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
+    };
     const [request, list] = await Promise.all([schema('ThreadDeleteParams'), schema('ThreadListParams')]);
     if (!deleteParams.safeParse(request).success || !listParams.safeParse(list).success) return false;
     signal.throwIfAborted();
@@ -66,7 +70,7 @@ export async function connectStorage(home: string, settings: () => Settings, sco
   const current = () => settings().codexPath === preferred && currentCliStatus('codex', cli);
   if (!current()) return 'cli-unavailable';
   verifyDirectory(root);
-  const compatible = await supportsCleanup(cli, home, scope, signal).catch(() => false);
+  const compatible = await supportsCleanup(cli, home, scope, signal).catch(error => { signal.throwIfAborted(); throw error; });
   signal.throwIfAborted();
   if (!current()) return 'cli-unavailable';
   if (!compatible) return 'cli-unsupported';

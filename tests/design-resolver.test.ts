@@ -152,6 +152,7 @@ fs.readSync = (...args) => { if (descriptors.get(args[0]) === 'dev-os-design.bun
       env: { ...process.env, BUNDLE_TEST_PHASE: phase, BUNDLE_TEST_DIRECTORY: destination }, encoding: 'utf8', timeout: 5000,
     });
     assert.notEqual(result.status, 0, `${phase}: ${result.stdout}`); assert.equal(result.stdout, '');
+    if (['write', 'file-sync', 'before-rename'].includes(phase)) assert.equal(JSON.parse(result.stderr).detail.message, 'controlled ' + phase);
     if (phase === 'same-bytes-replacement') assert.equal(JSON.parse(result.stderr).detail.publication, 'publication-unknown');
     if (phase === 'root-swap') { assert.deepEqual(readdirSync(destination), ['sentinel']); assert.equal(readFileSync(join(destination, 'sentinel'), 'utf8'), 'foreign'); }
     const selected = join(phase === 'root-swap' ? destination + '-owned' : destination, bundleName);

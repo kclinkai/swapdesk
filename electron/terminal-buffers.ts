@@ -2,8 +2,8 @@ import { deflateRaw, inflateRawSync } from 'node:zlib';
 import { terminalBufferLimit as limit } from '../shared/terminal-control';
 
 type Scrollback = { bytes: Buffer; next: number };
-export const MAX_INACTIVE_BUFFERS = 64;
-export const MAX_INACTIVE_BUFFER_BYTES = 8 * 1024 * 1024;
+const MAX_INACTIVE_BUFFERS = 64;
+const MAX_INACTIVE_BUFFER_BYTES = 8 * 1024 * 1024;
 
 function recordBytes(value: string | Buffer | Scrollback): number {
   if (typeof value === 'string') return value.length * 2;

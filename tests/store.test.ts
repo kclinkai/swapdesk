@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, readFileSync, writeFileSync, statSync, readdirSync, symlinkSync, lstatSync, openSync, writeSync, fsyncSync, renameSync, unlinkSync, closeSync, fstatSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, readFileSync, writeFileSync, statSync, readdirSync, symlinkSync, lstatSync, openSync, writeSync, fsyncSync, renameSync, unlinkSync, closeSync, fstatSync, readSync, existsSync, rmSync } from 'node:fs';
+import { basename, join } from 'node:path';
 import { Controller } from '../electron/controller';
 import { Store } from '../electron/store';
 import type { ManagedSession, SwitchOperation } from '../shared/types';
@@ -47,10 +47,9 @@ test('resolved alerts disappear and recurring or changed alerts become unread no
   store.commit({ accounts: [] }); assert.deepEqual(new Store(root).state.notifications, []);
 });
 
-test('legacy state migrates current alerts and disabled Claude queries do not create stale alerts', t => {
+test('legacy state migrates current alerts', t => {
   const root = temporary(t), store = new Store(root), a = account(root);
-  a.usage.error = 'HTTP 429'; store.commit({ accounts: [a] }); assert.deepEqual(store.state.notifications, []);
-  store.commit({ settings: { ...store.state.settings, claudeUsageEnabled: true } });
+  a.usage.error = 'HTTP 429'; store.commit({ accounts: [a] });
   const legacy = JSON.parse(readFileSync(store.file, 'utf8')); delete legacy.notifications;
   writeFileSync(store.file, JSON.stringify(legacy));
   const migrated = new Store(root); assert.equal(migrated.state.notifications!.length, 1); assert.equal(migrated.state.notifications![0].read, false);
@@ -773,13 +772,14 @@ test('startup repairs interrupted sessions and missing settings without reorderi
   const updated = JSON.parse(saved.toString('utf8'));
   assert.equal(updated.settings.language, 'ko');
   assert.equal(updated.sessions.at(-3).state, 'stopped');
-  assert.equal(updated.sessions.at(-2).loginState, 'cancelled');
+  // The app reads the account before it decides how an interrupted login ended.
+  assert.deepEqual([updated.sessions.at(-2).state, updated.sessions.at(-2).loginState], ['stopped', 'waiting']);
   assert.deepEqual(updated.sessions.at(-1).codexBinding, { version: 1, status: 'blocked', invalid: true });
   assert.match(updated.sessions.at(-1).error, /원본/);
   assert.equal(JSON.stringify(updated.sessions.slice(0, archived.length)), JSON.stringify(archived));
   assert.deepEqual(reopened.state.sessions, updated.sessions);
   const stable = new Store(root, { fsyncSync: () => { throw new Error('unchanged startup must not publish'); } });
-  assert.deepEqual(stable.state, reopened.state);
+  assert.deepEqual(stable.state, JSON.parse(JSON.stringify(reopened.state)));
   assert.deepEqual(readFileSync(original.file), saved);
 });
 
@@ -1136,7 +1136,7 @@ test('missing primary state preserves both migration inputs and identifies backu
   writeFileSync(store.file, JSON.stringify(first)); new Store(directory);
   first.accounts.push(account(directory)); writeFileSync(store.file, JSON.stringify(first)); new Store(directory);
   renameSync(store.file, store.file + '.moved');
-  assert.throws(() => new Store(directory), error => error instanceof Error && error.message.includes('계정 0') && error.message.includes('계정 1'));
+  assert.throws(() => new Store(directory), /계정\/세션 수: state-v1-backup-\w{64}\.json \(1\/0\), state-v1-backup\.json \(0\/0\)$/);
   assert.equal(lstatSync(store.file, { throwIfNoEntry: false }), undefined);
 });
 
@@ -1337,4 +1337,26 @@ test('an archive row encoding failure leaves the published revision usable', t =
   assert.equal(store.snapshotState().sessions[0].archivedAt, 2);
   assert.equal(store.archivePrivate(id, false, () => {}), true);
   assert.equal(new Store(root).state.sessions[0].archivedAt, undefined);
+});
+
+test('opening the state removes only copies left by an interrupted save and reports a failure to do so', t => {
+  const directory = join(temporary(t), 'app'); new Store(directory).save();
+  const left = join(directory, `state.json.${randomUUID()}.tmp`), linked = join(directory, `state.json.${randomUUID()}.tmp`);
+  const others = [join(directory, `usage-starts.json.${randomUUID()}.tmp`), join(directory, 'state.json.backup.tmp')];
+  for (const file of [left, ...others]) writeFileSync(file, 'copy'); symlinkSync(others[1], linked);
+  const refused = new Store(directory, { unlinkSync: () => { throw new Error('EPERM'); } });
+  assert.equal(existsSync(left), true); assert.match(refused.state.activities.at(-1)!.title, /임시 파일/); assert.equal(refused.state.activities.at(-1)!.level, 'error');
+  new Store(directory);
+  assert.equal(existsSync(left), false); for (const file of [linked, ...others]) assert.equal(lstatSync(file, { throwIfNoEntry: false }) !== undefined, true, file);
+  rmSync(join(directory, 'state.json')); writeFileSync(left, 'copy'); writeFileSync(join(directory, 'profile-roots.json'), '{}');
+  assert.throws(() => new Store(directory), /state.json이 없습니다/); assert.equal(existsSync(left), true, 'a copy stays when the state is missing');
+});
+
+test('work cut off by an unexpected quit is recorded once, without the request that named it', t => {
+  const root = temporary(t), a = account(root, { provider: 'codex' }), store = new Store(root);
+  const session = (name: string, state: ManagedSession['state'], kind: ManagedSession['kind'] = 'work'): ManagedSession => ({ id: randomUUID(), accountId: a.id, provider: 'codex', kind, name, cwd: root, nativeId: null, transcript: null, state, startedAt: 1 });
+  store.commit({ accounts: [a], sessions: [session('running', 'idle'), { ...session('Keep this request out of activity', 'busy'), autoName: true }, session('새 작업', 'idle'), session('finished', 'stopped'), session('failed', 'error'), session('sign-in', 'idle', 'login')] });
+  const [event, ...rest] = new Store(root).state.activities;
+  assert.deepEqual([event.title, event.level, event.detail, rest], ['앱이 예기치 않게 종료되어 실행 중이던 작업이 중단됐습니다.', 'error', ['running', basename(root), basename(root)].map(name => `${name}: ${root}`).join('\n'), []]);
+  assert.equal(new Store(root).state.activities.length, 1);
 });

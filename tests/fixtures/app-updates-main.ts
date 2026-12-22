@@ -13,7 +13,7 @@ const transport: UpdateTransport = {
   async check() {
     record('check'); await new Promise(resolve => setTimeout(resolve, 120));
     const { mode } = plan();
-    if (mode === 'failure') throw new Error('Test-only network failure');
+    if (mode === 'failure') throw new Error('net::ERR_INTERNET_DISCONNECTED');
     return mode === 'available' ? { version: '0.3.6', notes: 'Test-only public release notes <script>window.fixtureLeak = true</script>' } : null;
   },
   download(progress) {

@@ -1,3 +1,4 @@
+import { explained } from './operation-error';
 import { initialAppUpdate, updateUnavailableMessages, type AppUpdateView, type UpdateBlocker, type UpdateUnavailableReason } from '../shared/app-updates';
 
 export type UpdateInfo = { version: string; notes: string; artifactId?: string };
@@ -10,7 +11,7 @@ export interface UpdateTransport {
   check(): Promise<UpdateInfo | null>;
   download(progress: (value: NonNullable<AppUpdateView['progress']>) => void, version?: string): UpdateDownload;
   install(version?: string): void;
-  onError(callback: () => void): () => void;
+  onError(callback: (error: unknown) => void): () => void;
 }
 export interface AppUpdatesPort {
   snapshot(blockers: UpdateBlocker[]): AppUpdateView;
@@ -24,6 +25,16 @@ export interface AppUpdatesPort {
   install(): void;
   close(): void;
 }
+
+// Updater messages can quote signed addresses and response headers. Codes identify the failure without them.
+function failureCode(error: unknown) {
+  const { code, domain } = (error ?? {}) as { code?: unknown; domain?: unknown };
+  if (typeof code === 'string' && /^[A-Z0-9_]+$/.test(code)) return code;
+  if (typeof code === 'number' && typeof domain === 'string' && /^[A-Za-z0-9.]+$/.test(domain)) return `${domain} ${code}`;
+  return /net::ERR_[A-Z0-9_]+/.exec(String((error as Error | undefined)?.message))?.[0];
+}
+const because = (message: string, error: unknown) => explained(message, failureCode(error)).message;
+const offline = (error: unknown) => /^(?:net::ERR_\w+|ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ENETUNREACH|EHOSTUNREACH|ENETDOWN|ETIMEDOUT)$/.test(failureCode(error) ?? '');
 
 export class AppUpdates implements AppUpdatesPort {
   private value: AppUpdateView;
@@ -41,10 +52,10 @@ export class AppUpdates implements AppUpdatesPort {
   private removeErrorListener: () => void;
   constructor(currentVersion: string, private transport: UpdateTransport, private interval = 6 * 60 * 60 * 1000) {
     this.value = initialAppUpdate(currentVersion, transport.unavailableReason);
-    this.removeErrorListener = transport.onError(() => {
+    this.removeErrorListener = transport.onError(error => {
       if (this.closed || this.checkFlight || this.downloadFlight) return;
       this.artifact = undefined;
-      this.publish({ artifactVersion: null, status: 'error', error: '업데이트를 준비하지 못했습니다. 다시 확인하세요.', progress: null });
+      this.publish({ artifactVersion: null, status: 'error', error: because('업데이트를 준비하지 못했습니다. 다시 확인하세요.', error), progress: null });
     });
   }
   snapshot(blockers: UpdateBlocker[] = []): AppUpdateView {
@@ -97,9 +108,10 @@ export class AppUpdates implements AppUpdatesPort {
         if (this.closed) return;
         this.release = info ?? undefined;
         this.publish({ status: info ? this.artifact?.version === info.version && this.artifact.artifactId === info.artifactId ? 'ready' : 'available' : 'current', version: info?.version ?? null, notes: info?.notes ?? '', checkedAt: Date.now(), progress: null });
-      } catch {
+      } catch (error) {
         this.release = undefined;
-        if (!this.closed) this.publish({ status: 'error', version: null, notes: '', error: '업데이트를 확인하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요.' });
+        if (!this.closed) this.publish({ status: 'error', version: null, notes: '', error: because(offline(error)
+          ? '업데이트를 확인하지 못했습니다. 인터넷 연결을 확인한 뒤 다시 시도하세요.' : '업데이트 정보를 읽지 못했습니다. 잠시 후 다시 시도하세요.', error) });
       }
     }).finally(() => {
       if (this.checkFlight === flight) this.checkFlight = undefined;
@@ -129,8 +141,10 @@ export class AppUpdates implements AppUpdatesPort {
           if (!cancelled) this.artifact = release;
           this.publish({ status: cancelled ? 'available' : 'ready', artifactVersion: cancelled ? null : release.version, progress: null, error: null });
         }
-      } catch {
-        if (!this.closed) this.publish({ status: cancelled ? 'available' : 'error', progress: null, error: cancelled ? null : '업데이트를 다운로드하지 못했습니다. 연결 또는 저장 공간을 확인한 뒤 다시 시도하세요.' });
+      } catch (error) {
+        if (!this.closed) this.publish({ status: cancelled ? 'available' : 'error', progress: null, error: cancelled ? null : because(
+          (error as NodeJS.ErrnoException | undefined)?.code === 'ERR_CHECKSUM_MISMATCH' ? '내려받은 업데이트가 배포본과 다릅니다. 다시 다운로드하세요.'
+            : '업데이트를 다운로드하지 못했습니다. 연결 또는 저장 공간을 확인한 뒤 다시 시도하세요.', error) });
       }
     }).finally(() => {
       if (this.downloadFlight === flight) this.downloadFlight = undefined;

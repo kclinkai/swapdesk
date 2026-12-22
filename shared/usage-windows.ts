@@ -23,6 +23,9 @@ export function codexMainWindow(window: UsageWindow) {
   if (match) return { role: match[1], minutes: match[2] || undefined };
 }
 
+// Providers report the same reset a few seconds apart on each read.
+export const RESET_DRIFT = 10 * 60_000;
+
 export type QuotaKind = 'short' | 'weekly' | 'fable';
 export function quotaWindow(provider: Provider, windows: UsageWindow[], kind: QuotaKind): UsageWindow | undefined {
   if (provider === 'claude') {

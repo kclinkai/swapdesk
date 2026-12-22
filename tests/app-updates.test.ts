@@ -25,7 +25,7 @@ function fixture(t: Parameters<typeof temporary>[0]) {
   let checks = 0, downloads = 0, installs = 0, cancelled = 0;
   let next: UpdateInfo | null = { version: '1.1.0', notes: 'Public release notes' }, failure = false;
   let download = gate<void>(); let report: (value: { percent: number; transferred: number; total: number; bytesPerSecond: number }) => void = () => {};
-  let error: () => void = () => {};
+  let error: (cause: unknown) => void = () => {};
   const transport: UpdateTransport = {
     unavailableReason: null,
     async check() { checks++; if (failure) throw new Error('Bearer secret?token=private'); return next; },
@@ -36,7 +36,7 @@ function fixture(t: Parameters<typeof temporary>[0]) {
   const updates = new AppUpdates('1.0.0', transport, 30);
   updates.preferences({ automaticUpdateChecks: false, autoDownloadUpdates: false });
   t.after(() => updates.close());
-  return { updates, transport, error: () => error(), report: () => report({ percent: 45, transferred: 45, total: 100, bytesPerSecond: 10 }), resolve: () => download.resolve(), reject: () => download.reject(new Error('bad archive?token=private')), retry: () => { download = gate<void>(); }, next: (value: UpdateInfo | null) => { next = value; }, fail: (value: boolean) => { failure = value; }, counts: () => ({ checks, downloads, installs, cancelled }) };
+  return { updates, transport, error: (cause: unknown = new Error('fixture')) => error(cause), report: () => report({ percent: 45, transferred: 45, total: 100, bytesPerSecond: 10 }), resolve: () => download.resolve(), reject: () => download.reject(new Error('bad archive?token=private')), retry: () => { download = gate<void>(); }, next: (value: UpdateInfo | null) => { next = value; }, fail: (value: boolean) => { failure = value; }, counts: () => ({ checks, downloads, installs, cancelled }) };
 }
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' };
 
@@ -81,6 +81,25 @@ test('startup respects disabled checks and background polling retries after a fa
   await new Promise(resolve => setImmediate(resolve)); assert.equal(f.updates.snapshot().status, 'error');
   f.fail(false); f.next(null); await new Promise(resolve => setTimeout(resolve, 45));
   assert.equal(f.updates.snapshot().status, 'current'); assert.ok(f.counts().checks >= 2);
+});
+
+test('update failures name their code and only blame the connection for connection errors', async t => {
+  const fail = (code: string) => Object.assign(new Error('https://example.test/latest-mac.yml?token=private'), { code });
+  let checking: Error | undefined = fail('ENOTFOUND'), emit: (error: unknown) => void = () => {};
+  const downloading = fail('ERR_CHECKSUM_MISMATCH');
+  const updates = new AppUpdates('1.0.0', { unavailableReason: null, install() {},
+    async check() { if (checking) throw checking; return { version: '1.1.0', notes: '' }; },
+    download: () => ({ result: Promise.reject(downloading), cancel() {} }), onError(callback) { emit = callback; return () => {}; } });
+  t.after(() => updates.close());
+  updates.preferences({ automaticUpdateChecks: false, autoDownloadUpdates: false });
+  const shown = () => { const { error } = updates.snapshot(); assert.doesNotMatch(error!, /token|private|example/); return error!; };
+  await updates.check(); assert.match(shown(), /인터넷 연결.*\(ENOTFOUND\)$/);
+  checking = fail('ERR_UPDATER_NO_PUBLISHED_VERSIONS');
+  await updates.check(); assert.match(shown(), /^업데이트 정보를 읽지 못했습니다.*\(ERR_UPDATER_NO_PUBLISHED_VERSIONS\)$/);
+  checking = undefined;
+  await updates.check(); await updates.download(); assert.match(shown(), /배포본과 다릅니다.*\(ERR_CHECKSUM_MISMATCH\)$/);
+  emit(Object.assign(new Error('signature'), { domain: 'SQRLCodeSignatureErrorDomain', code: -1 }));
+  assert.match(shown(), /준비하지 못했습니다.*\(SQRLCodeSignatureErrorDomain -1\)$/);
 });
 
 test('unavailable distributions do not contact a feed and IPC rejects feed, token and restart overrides', async t => {
@@ -183,7 +202,7 @@ test('replacing legacy update bytes invalidates the downloaded selection before 
   const updater = new EventEmitter(); let installs = 0;
   let info = { version: '1.1.0', path: 'SwapDesk-first-arm64.zip', sha512: Buffer.alloc(64, 1).toString('base64') };
   Object.assign(updater, { checkForUpdates: async () => ({ isUpdateAvailable: true, updateInfo: info }), downloadUpdate: async () => [], quitAndInstall: () => { installs++; } });
-  const transport = nativeUpdateTransport(updater as Parameters<typeof nativeUpdateTransport>[0], null);
+  const transport = nativeUpdateTransport(updater as Parameters<typeof nativeUpdateTransport>[0]);
   const updates = new AppUpdates('1.0.0', transport); t.after(() => updates.close());
   updates.preferences({ automaticUpdateChecks: false, autoDownloadUpdates: false });
   await updates.check(); await updates.download(); assert.equal(updates.snapshot().canInstall, true);
@@ -216,8 +235,9 @@ test('an unreadable or stale terminal recovery snapshot never authorizes update 
   try {
     await c.terminalIntegration.refreshStatus();
     const pending = c.snapshot();
-    assert.equal(pending.terminalIntegration.checking, true);
-    assert.deepEqual(pending.updates.blockers, ['recovery-checking']);
+    assert.equal(pending.terminalIntegration.checking, undefined);
+    assert.match(pending.terminalIntegration.error!, /열 권한이 없습니다\..*transactions/);
+    assert.deepEqual(pending.updates.blockers, ['recovery']);
     assert.equal(appUpdateSchema.parse(pending.updates).canInstall, false);
     await assert.rejects(c.invoke({ type: 'updates.install' }), /복구/);
     assert.equal(f.updates.snapshot().status, 'ready');
@@ -236,7 +256,7 @@ test('withdrawn, unconfirmed and replaced releases show only actions supported b
   const f = fixture(t);
   const render = () => renderToStaticMarkup(createElement(AppUpdatesPanel, {
     state: { settings: {}, updates: f.updates.snapshot() } as Snapshot,
-    busy: false, act: async () => {}, defer: () => {},
+    busy: false, act: async () => {}, defer: () => {}, openWork: () => {},
   }));
   await f.updates.check(); const download = f.updates.download(); f.resolve(); await download;
   f.next(null); await f.updates.check();

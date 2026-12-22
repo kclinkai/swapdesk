@@ -14,9 +14,8 @@ import { Providers } from '../electron/providers';
 import { CodexRpc } from '../electron/rpc';
 import { defaultSettings } from '../electron/state-schema';
 import { directoryIdentity } from '../electron/file-publication';
-import { localDeviceData } from '../electron/device-local';
 import { Store } from '../electron/store';
-import { account, temporary } from './helpers';
+import { account, localDeviceData, temporary } from './helpers';
 
 const range = { from: 0, to: 86400000 };
 

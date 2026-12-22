@@ -1,4 +1,5 @@
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -36,7 +37,10 @@ static int exec_original(char **args) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--swapdesk-statusline") == 0) {
-        return run_statusline(argc > 2 ? argv[2] : "");
+        return run_statusline(argc > 2 ? argv[2] : "", argc > 3 ? argv[3] : NULL);
+    }
+    if (argc >= 4 && strcmp(argv[1], "--swapdesk-node") == 0) {
+        return exec_node(argv[2], NODE_SCRIPT, &argv[3]);
     }
     char executable[PATH_MAX], self[PATH_MAX];
     uint32_t len = sizeof(executable);
@@ -49,6 +53,13 @@ int main(int argc, char **argv) {
     if (argc < 2 || argv[1][0] != '/') {
         fputs("SwapDesk: Expected an absolute CLI executable path.\n", stderr);
         return 126;
+    }
+    // Node leaves inherited pipes non-blocking and the flag outlives exec; the CLI expects ordinary ones.
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+        const int flags = fcntl(fd, F_GETFL);
+        if (flags >= 0 && flags & O_NONBLOCK) {
+            fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
+        }
     }
     return exec_original(&argv[1]);
 }

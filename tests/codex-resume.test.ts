@@ -15,7 +15,8 @@ import { CodexJsonlScanner } from '../electron/codex-jsonl';
 import { CodexHistoryConflict, historySelection } from '../electron/codex-history';
 import { Store } from '../electron/store';
 import { TerminalIntegration } from '../electron/terminal-integration';
-import { account, temporary, smallPublicationFixtureInput } from './helpers';
+import { SharedWorkspace } from '../electron/shared-workspace';
+import { account, temporary, profileGuard, smallPublicationFixtureInput } from './helpers';
 import { directoryIdentity, publicationBinary, setFileReferenceGuard, setPublicationTransport } from '../electron/file-publication';
 import { enterConversationJob, writeConversationRecord } from '../electron/conversation-job-records';
 import { identityCliFixture } from './fixtures/identity-cli';
@@ -43,7 +44,7 @@ test('a multi-account prefix chain selects the newest Codex history in one compa
 
 test('a verified Codex body can be reused only after full digest, header and execution checks', t => {
   const home = temporary(t), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' });
-  const id = randomUUID(), originator = `Codex SwapDesk ${randomUUID()}`, execution = { originator, cwd: fs.realpathSync(home) };
+  const id = randomUUID(), originator = `Codex SwapDesk ${randomUUID()}`, execution = { originator };
   const header = JSON.stringify({ type: 'session_meta', payload: { id, source: 'cli', cwd: home, originator } }) + '\n';
   const row = JSON.stringify({ type: 'response_item', payload: { text: 'x'.repeat(1024 * 1024) }, timestamp: '2026-09-02T12:00:01Z' }) + '\n';
   const source = rollout(a.directory, id), copy = rollout(b.directory, id);
@@ -673,6 +674,25 @@ test('installed launcher compares a registered alternate physical root before ch
     const result = run(); assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /STARTED_FROM_STORED_UUID/);
     assert.deepEqual(readFileSync(destination), readFileSync(alias));
   }
+});
+
+test('installed launcher resumes other conversations while an account keeps an undecided fork', async t => {
+  const home = fs.realpathSync(temporary(t)), a = account(home, { provider: 'codex', identity: 'fixture-forked' }), b = account(home, { provider: 'codex', identity: 'fixture-selected' });
+  const id = randomUUID(), unrelated = randomUUID(), row = (text: string) => JSON.stringify({ type: 'event_msg', payload: { type: 'user_message', message: text } }) + '\n';
+  rollout(b.directory, id, row('first')); rollout(b.directory, unrelated, row('other work'));
+  const fork = rollout(a.directory, id, row('second')), original = readFileSync(fork);
+  const store = new Store(join(home, '.swapdesk')), cli = join(home, 'fixture');
+  writeFileSync(cli, identityCliFixture([a, b], "console.log('CODEX_STARTED')"), { mode: 0o700 });
+  store.state.settings.codexPath = cli; store.state.accounts = [a, b]; store.state.active.codex = b.id; store.save();
+  const entry = resolve('dist-electron/launcher.cjs'), integration = new TerminalIntegration(home, store.directory, process.execPath, entry);
+  await integration.install('zsh', { codex: cli });
+  const workspace = new SharedWorkspace(home, store.directory, entry, profileGuard(home, store.directory, () => [a, b]));
+  t.after(() => workspace.close());
+  await workspace.prepare(b); await assert.rejects(workspace.prepare(a), /갈라졌/);
+  const result = spawnSync(join(integration.bin, 'codex'), ['resume', unrelated], { cwd: home, encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /CODEX_STARTED/);
+  assert.equal(spawnSync(join(integration.bin, 'codex'), ['resume', id], { cwd: home, encoding: 'utf8' }).status, 1);
+  assert.deepEqual(readFileSync(fork), original);
 });
 
 test('unchanged ancestry shares each directory traversal across all rollout IDs', t => {

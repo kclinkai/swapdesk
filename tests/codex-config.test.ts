@@ -153,14 +153,14 @@ test('the legacy agent limit changes in place without detaching the comment', t 
 });
 
 test('selected TOML values that cannot survive the ledger stop import and sharing before publication', t => {
-  const { first, second, shared, home, workspace } = fixture(t);
+  const { first, second, shared, workspace } = fixture(t);
   const workspaceFile = file(workspace), source = file(first.directory), target = file(second.directory);
   writeFileSync(workspaceFile, '# workspace');
   writeFileSync(target, '# second');
   for (const value of ['1.0', '-0.0', 'nan', 'inf', '2026-02-04T12:00:00.123456Z', '9223372036854775807']) {
     const raw = '[tui]\nscale=' + value;
     writeFileSync(source, raw);
-    assert.throws(() => initialProfileSettings('codex', first.directory, home), /표현/);
+    assert.throws(() => initialProfileSettings('codex', first.directory), /표현/);
     assert.throws(() => shared.sync([first, second], first, root, directoryIdentity(workspace)), /표현/);
     assert.equal(readFileSync(source, 'utf8'), raw);
     assert.equal(readFileSync(target, 'utf8'), '# second');

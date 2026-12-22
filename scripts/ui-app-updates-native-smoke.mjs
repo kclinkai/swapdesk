@@ -13,7 +13,7 @@ import { ownedUpdateApp } from './owned-update-app.mjs';
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-updater-sdk-'))), output = resolve('artifacts/ui/app-updates-sdk'); mkdirSync(output, { recursive: true });
 const currentVersion = JSON.parse(readFileSync('package.json')).version.split('.').map(Number), nextVersion = `${currentVersion[0]}.${currentVersion[1]}.${currentVersion[2] + 1}`;
 const bytes = Buffer.alloc(8 * 1024 * 1024, 42), digest = createHash('sha512').update(bytes).digest('base64'), file = `SwapDesk-${nextVersion}-arm64.zip`;
-let failCheck = true, corrupt = false, transfers = 0;
+let failCheck = true, corrupt = false, unfinished = true, transfers = 0;
 const server = createServer((request, response) => {
   if (request.url?.split('?')[0] === '/latest-mac.yml') {
     response.writeHead(failCheck ? 503 : 200, { 'content-type': 'text/yaml' });
@@ -22,7 +22,7 @@ const server = createServer((request, response) => {
   if (request.url?.split('?')[0] !== `/${file}`) { response.writeHead(404); response.end(); return; }
   transfers++; const body = corrupt ? Buffer.alloc(bytes.length, 43) : bytes;
   response.writeHead(200, { 'content-length': body.length, 'content-type': 'application/zip' }); let offset = 0;
-  const timer = setInterval(() => { const end = Math.min(body.length, offset + 128 * 1024); response.write(body.subarray(offset, end)); offset = end; if (offset === body.length) { clearInterval(timer); response.end(); } }, 30);
+  const timer = setInterval(() => { const end = Math.min(body.length, offset + 128 * 1024); if (unfinished && end === body.length) return; response.write(body.subarray(offset, end)); offset = end; if (offset === body.length) { clearInterval(timer); response.end(); } }, 30);
   response.on('close', () => clearInterval(timer));
 });
 let app, page, failure, env, fixture; const errors = [];
@@ -40,8 +40,8 @@ try {
   await launch(); await invoke({ type: 'updates.check' }); await expect.poll(async () => (await updates()).status).toBe('error');
   failCheck = false; await invoke({ type: 'updates.check' }); await expect.poll(async () => (await updates()).status).toBe('available');
   await invoke({ type: 'updates.download' }); await expect.poll(async () => (await updates()).progress?.transferred ?? 0, { timeout: 12000 }).toBeGreaterThan(0);
-  await invoke({ type: 'updates.cancel' }); assert.equal((await updates()).status, 'available');
-  corrupt = true; await invoke({ type: 'updates.download' }); await expect.poll(async () => (await updates()).status, { timeout: 15000 }).toBe('error');
+  await invoke({ type: 'updates.cancel' }); assert.equal((await updates()).status, 'available'); assert.equal(transfers, 1);
+  unfinished = false; corrupt = true; await invoke({ type: 'updates.download' }); await expect.poll(async () => (await updates()).status, { timeout: 15000 }).toBe('error'); assert.equal(transfers, 2);
   corrupt = false; await invoke({ type: 'updates.download' }); await expect.poll(async () => (await updates()).status, { timeout: 15000 }).toBe('ready');
   failCheck = true;
   await invoke({ type: 'updates.check' });

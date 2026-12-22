@@ -69,7 +69,7 @@ try {
   main();
 } catch (error) {
   if (error instanceof BundlePublicationError) {
-    process.stderr.write(`${JSON.stringify({ ok: false, reason: "bundle-publication-failed", detail: { publication: error.publication } })}\n`);
+    process.stderr.write(`${JSON.stringify({ ok: false, reason: "bundle-publication-failed", detail: { publication: error.publication, code: error.cause?.code, message: error.cause?.message } })}\n`);
     process.exit(1);
   }
   if (error instanceof ResolveError) {

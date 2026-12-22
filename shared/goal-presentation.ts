@@ -1,7 +1,7 @@
 import type { MessageValues } from './localization';
 import type { WorkspaceGoalView } from './workspace-goal';
 
-export const goalStatusMessages = {
+const goalStatusMessages = {
   active: '진행 중', paused: '일시 정지', blocked: '차단됨', usage_limited: '사용 한도 도달', budget_limited: '예산 한도 도달', complete: '완료',
 } satisfies Record<NonNullable<WorkspaceGoalView['status']>, string>;
 

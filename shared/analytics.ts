@@ -11,20 +11,25 @@ export const usageEventSchema = z.object({
   attribution: z.enum(['confirmed', 'unknown']),
 }).strict();
 export type UsageEvent = z.infer<typeof usageEventSchema>;
+/** What totals and prices need of an event. */
+export type CountedEvent = Omit<UsageEvent, 'id' | 'requestId'>;
 export const executionSchema = z.object({ id: z.string().uuid(), workId: id, provider: z.enum(['claude', 'codex']), accountId: z.string().uuid(), accountName: name, nativeId: id.nullable(), projectId: id, project: name, startedAt: count, endedAt: count.nullable(), settingsRevision: count, state: z.enum(['running', 'stopped', 'interrupted']), external: z.boolean(), process: z.object({ pid: z.number().int().positive(), birth: z.string().min(1).max(100) }).strict().optional() }).strict();
 export type WorkExecution = z.infer<typeof executionSchema>;
 const tokens = { input: count, output: count, cacheRead: count, cacheWrite:count, cacheWrite5m: count, cacheWrite1h: count, cacheWriteUnknown: count };
-export const analyticsRowSchema = z.object({ key: groupKey, label: name, provider: z.enum(['claude', 'codex']).nullable(), ...tokens, events: count, unknownCostEvents: count, costUsd: z.number().finite().nonnegative().nullable() }).strict();
+const analyticsRowSchema = z.object({ key: groupKey, label: name, provider: z.enum(['claude', 'codex']).nullable(), ...tokens, events: count, unknownCostEvents: count, costUsd: z.number().finite().nonnegative().nullable() }).strict();
 export type AnalyticsRow = z.infer<typeof analyticsRowSchema>;
 export const quotaWindowsSchema = z.array(z.object({ key: z.string(), label: z.string(), usedPercent: z.number().finite(), resetsAt: z.number().nonnegative().max(8_640_000_000_000_000).nullable() }).strict());
 export const quotaSampleSchema = z.object({ accountId: z.string().uuid(), accountName: z.string(), provider: z.enum(['claude','codex']), at: count, status: z.enum(['ready','failed','unknown']), windows: quotaWindowsSchema }).strict();
 export type QuotaSample = z.infer<typeof quotaSampleSchema>;
+// Records left out of the totals, with the path and reason when known.
+export const usageProblemsSchema = z.array(z.object({ path: z.string().max(4096), reason: z.string().max(400) }).strict()).max(5);
+export type UsageProblem = z.infer<typeof usageProblemsSchema>[number];
 export const analyticsReportSchema = z.object({
-  origin: z.string().uuid(), collectedAt: count.nullable(), collecting: z.boolean(), pending:z.boolean().optional(), loss:z.boolean().optional(), error: z.string().max(4096).optional(), partial: z.boolean(),
+  origin: z.string().uuid(), collectedAt: count.nullable(), collecting: z.boolean(), pending:z.boolean().optional(), loss:z.boolean().optional(), error: z.string().max(4096).optional(), problems: usageProblemsSchema.optional(), partial: z.boolean(),
   total: analyticsRowSchema, projects: z.array(analyticsRowSchema).max(500), accounts: z.array(analyticsRowSchema).max(500), models: z.array(analyticsRowSchema).max(500), devices: z.array(analyticsRowSchema).max(128), days: z.array(analyticsRowSchema).max(367),
   comparison: z.object({ group: analyticsComparisonSchema.shape.group, series: z.array(z.object({ total: analyticsRowSchema, days: z.array(analyticsRowSchema).max(367) }).strict()).max(6) }).strict().optional(),
   activeWorkCosts:z.array(z.object({workId:id,total:analyticsRowSchema.nullable()}).strict()).optional(),
-  quotaTruncated:z.boolean().optional(),eventTruncated:z.boolean().optional(),customPricedEvents:count.optional(),selectedOverrides:priceOverridesSchema.optional(),
+  quotaTruncated:z.boolean().optional(),customPricedEvents:count.optional(),selectedOverrides:priceOverridesSchema.optional(),
   executions: z.array(executionSchema).max(100), quotaSamples: z.array(quotaSampleSchema).max(100), unknownAttributionEvents: count,
   prices: z.array(z.object({ version: id, provider: z.enum(['claude','codex']), source: z.string().url(), effectiveAt: count }).strict()).max(32),
   priceVersion:id,customModels:z.array(id).max(128),

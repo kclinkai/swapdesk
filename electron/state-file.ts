@@ -1,9 +1,10 @@
-import { constants, lstatSync, statSync, realpathSync, fstatSync, openSync, readSync, writeSync, ftruncateSync, fchmodSync, fsync, fsyncSync, closeSync, renameSync, unlinkSync } from 'node:fs';
+import { constants, lstatSync, statSync, realpathSync, fstatSync, openSync, readSync, writeSync, ftruncateSync, fchmodSync, fsync, fsyncSync, closeSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
 import type { BigIntStats, Stats } from 'node:fs';
 import { dirname, basename, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import { volumeAddon } from './native-volume';
+import { systemErrorMessage } from './system-error';
 
 function cloneStateTemporary(source: number, parent: number, name: string) {
   try { return volumeAddon()?.cloneStateTemporary?.(source, parent, name) ?? -1; }
@@ -44,7 +45,7 @@ function cloneWrites(bytes: Buffer, expected: Buffer): WriteRange[] | undefined 
 const operations = { cloneStateTemporary, lstatSync, statSync, realpathSync, fstatSync, openSync, readSync, writeSync, ftruncateSync, fchmodSync, fsync: promisify(fsync), fsyncSync, closeSync, renameSync, unlinkSync };
 export type StateFileOperations = typeof operations;
 const operationNames = Object.keys(operations) as (keyof StateFileOperations)[];
-type PublicationHooks = {
+export type PublicationHooks = {
   beforeReplace: () => void;
   verified?: () => void;
   // Retain the identity of the descriptor checked on the last readback,
@@ -57,7 +58,7 @@ type PublicationHooks = {
 export type PublicationStatus = 'not-published' | 'published-verified' | 'publication-unknown';
 export class StatePublicationError extends Error {
   constructor(readonly publication: PublicationStatus, cause: unknown) {
-    const detail = cause instanceof Error ? cause.message : '파일을 저장하지 못했습니다.';
+    const detail = systemErrorMessage(cause instanceof AggregateError ? cause.errors[0] : cause) ?? (cause instanceof Error ? cause.message : '파일을 저장하지 못했습니다.');
     super(publication === 'not-published' ? detail : publication === 'published-verified'
       ? `파일은 저장됐지만 후속 처리를 완료하지 못했습니다. ${detail}`
       : '파일을 교체한 뒤 저장 결과를 확인하지 못했습니다. 원본을 보존하고 앱을 다시 시작하세요.', { cause });
@@ -225,6 +226,16 @@ export class StateFileWriter {
     const buffer = borrow ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : Buffer.from(bytes);
     this.flush(this.publish(buffer, expected, hooks));
   }
+  // A crash before the rename leaves a complete private copy. Only the exclusive owner of this file may remove it.
+  removeAbandoned() {
+    const name = basename(this.file);
+    this.guard();
+    for (const entry of readdirSync(this.root)) {
+      if (!entry.startsWith(`${name}.`) || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.tmp$/.test(entry.slice(name.length + 1))) continue;
+      const path = join(this.root, entry), current = this.entry(path);
+      if (current?.isFile() && current.uid === process.getuid!() && current.nlink === 1) this.io.unlinkSync(path);
+    }
+  }
   private flush(job: Generator<number, void>) {
     for (const fd of job) {
       try { this.io.fsyncSync(fd); }
@@ -233,8 +244,8 @@ export class StateFileWriter {
   }
   // The owner must hold its reservation through completion. A synchronous
   // withFileLockSync callback cannot hold a lock across these waits.
-  async writeAsync(bytes: string | Buffer, expected: Buffer | null, hooks?: PublicationHooks & { afterFileSync?: () => Promise<void> }) {
-    const original = expected === null ? null : Buffer.from(expected);
+  async writeAsync(bytes: string | Buffer, expected?: Buffer | null, hooks?: PublicationHooks & { afterFileSync?: () => Promise<void> }) {
+    const original = expected && Buffer.from(expected);
     const guards = hooks && { beforeReplace: hooks.beforeReplace.bind(hooks), verified: hooks.verified?.bind(hooks), readback: hooks.readback?.bind(hooks), unconfirmed: hooks.unconfirmed?.bind(hooks) };
     const job = this.publish(Buffer.from(bytes), original, guards);
     let verify = hooks?.afterFileSync;

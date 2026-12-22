@@ -6,7 +6,12 @@ import { missingResetOwner } from '../shared/reset-credits';
 import { shellQuote } from '../shared/shell-quote';
 import { terminalAccountSelection } from './dashboard-model';
 import { accountLabels } from '../shared/account-label';
+import { displayPath } from './display-path';
+import { displayEmail } from '../shared/email-display';
 import { useAccountChoiceFocus } from './LaunchAccounts';
+import { SeparationReconnect } from './SeparationReconnect';
+import { RunningWork } from './RunningWork';
+import { isRunning } from '../shared/running-work';
 import { Button } from './Button';
 import { Icon, ProviderMark } from './icons';
 
@@ -27,19 +32,20 @@ function canChooseRecovery(transaction: TerminalRecoveryInspection['transactions
   return transaction.recoverable && transaction.choices.includes('keep-current') && transaction.choices.includes('restore-original');
 }
 
-export function TerminalIntegration({ state, busy, act, reviewRedemptions, editPaths, nativePending, focusSelection }: { state: Snapshot; nativePending: boolean; focusSelection?: boolean; reviewRedemptions: (accountId: string) => void; editPaths: () => void; busy: boolean; act: (command: Command, message?: string, callerHandlesError?: boolean) => Promise<unknown> }) {
+export function TerminalIntegration({ state, busy, act, reviewRedemptions, editPaths, openWork, nativePending, focusSelection, focusSeparation = false }: { state: Snapshot; nativePending: boolean; focusSelection?: boolean; focusSeparation?: boolean; reviewRedemptions: (accountId: string) => void; openWork: (id: string) => void; editPaths: () => void; busy: boolean; act: (command: Command, message?: string, callerHandlesError?: boolean) => Promise<unknown> }) {
   const [shell, setShell] = useState<TerminalShell>(state.terminalIntegration.pathConflicts?.[0] ?? state.terminalIntegration.defaultShell);
-  const [notice, setNotice] = useState<{ message: string; native?: boolean; shellResult?: ShellResult } | null>(null);
+  const [notice, setNotice] = useState<{ message: string; command: Command['type']; shellResult?: ShellResult } | null>(null);
   const [selectionNotice, setSelectionNotice] = useState(''), [recoveryNotice, setRecoveryNotice] = useState('');
   const labels = useMemo(() => accountLabels(state.accounts), [state.accounts]);
   const [inspection, setInspection] = useState<TerminalRecoveryInspection | null>(null), [recoveryError, setRecoveryError] = useState('');
   const [operation, setOperation] = useState<Command['type']>();
-  const working = operation !== undefined;
+  const [reconnecting, setReconnecting] = useState(false);
+  const working = operation !== undefined || reconnecting;
   const [inspectionStale, setInspectionStale] = useState(false);
   const [selection, setSelection] = useState<Extract<Command, { type: 'terminal.recovery.resolve' }> | null>(null);
   const [separation, setSeparation] = useState<{ view?: CliSeparationInspection; source: string; terminal: string; skills: string[] } | null>(null);
-  const [separationOpen, setSeparationOpen] = useState(false);
-  const [actionError, setActionError] = useState('');
+  const [separationOpen, setSeparationOpen] = useState(focusSeparation);
+  const [actionError, setActionError] = useState(''), [separationError, setSeparationError] = useState('');
   const request = useRef(0), pending = useRef(false);
   const detached = state.cliSeparation.status === 'detached';
   const managedUnavailable = state.cliSeparation.status !== 'connected';
@@ -50,13 +56,19 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
   const shellHeading = useRef<HTMLHeadingElement>(null), nativeHeading = useRef<HTMLHeadingElement>(null);
   const defaultAccountSectionRef = useRef<HTMLElement>(null);
   const recoveryHeading = useRef<HTMLHeadingElement>(null), recoveryConfirmation = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
+  // The dialog takes focus when it opens, after the layout effects of its contents.
+  useEffect(() => {
     if (!focusSelection) return;
     const target = defaultAccountSectionRef.current?.querySelector<HTMLElement>('select:not(:disabled), h3');
     if (!target) return;
     target.scrollIntoView({ block: 'center', inline: 'nearest' });
     target.focus({ preventScroll: true });
   }, [focusSelection]);
+  useEffect(() => {
+    if (!focusSeparation) return;
+    separationHeading.current?.scrollIntoView({ block: 'start', inline: 'nearest' });
+    separationHeading.current?.focus({ preventScroll: true });
+  }, [focusSeparation]);
   const rememberRecovery = useAccountChoiceFocus(() => recoveryConfirmation.current ?? recoveryHeading.current);
   const choiceId = useId();
   const returnChoice = useRef<HTMLSelectElement | null>(null);
@@ -77,9 +89,12 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
   }, [locked]);
   const unknownOwner = state.accounts.find(account => account.provider === 'codex' && missingResetOwner(account));
   const pendingReset = unknownOwner ?? state.accounts.find(account => account.pendingRedemption);
+  const separationAlert = useRef<HTMLParagraphElement>(null);
+  // The confirmation closes with the error, which moves the message out of the visible part of the dialog.
+  useEffect(() => { if (separationError) separationAlert.current?.scrollIntoView({ block: 'nearest' }); }, [separationError]);
   const separationHeading = useRef<HTMLHeadingElement>(null), confirmation = useRef<HTMLDivElement>(null);
   const rememberConfirmation = useAccountChoiceFocus(() => confirmation.current ?? separationHeading.current);
-  const checkingSkills = state.skillLinks.some(link => link.checking);
+  const checkingSkills = state.skillLinks.some(link => link.checking), running = state.sessions.some(isRunning);
   const terminal = JSON.stringify(state.terminalIntegration);
   const terminalError = !state.terminalIntegration.recoveryRequired && displayMessage(state.terminalIntegration.error);
   useLayoutEffect(() => {
@@ -103,7 +118,7 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
   useLayoutEffect(() => {
     if (!changed) return;
     setSeparation(null);
-    setActionError(t("확인 중에 상태가 변경되었습니다. 분리할 데이터를 다시 확인하세요."));
+    setSeparationError(t("확인 중에 상태가 변경되었습니다. 분리할 데이터를 다시 확인하세요."));
   }, [changed]);
   useEffect(() => () => { request.current++; pending.current = false; }, []);
   async function inspectRecovery() {
@@ -136,7 +151,7 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
       setOperation('snapshot');
       await act({ type: 'snapshot' }, undefined, true);
     } catch (error) {
-      if (request.current === owner) setRecoveryError((error as Error).message);
+      if (request.current === owner) setRecoveryError([...new Set([failure, (error as Error).message])].filter(Boolean).join(' '));
     } finally {
       if (request.current === owner) { pending.current = false; setOperation(undefined); }
     }
@@ -163,7 +178,7 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
   }
   async function run(command: Command, message: string) {
     if (pending.current) return;
-    const owner = ++request.current; pending.current = true; setOperation(command.type); setNotice(null); setActionError(''); setSeparation(null);
+    const owner = ++request.current; pending.current = true; setOperation(command.type); setNotice(null); setActionError(''); setSeparationError(''); setSeparation(null);
     setSelectionNotice('');
     try {
       const reply = await act(command, undefined, true);
@@ -177,21 +192,25 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
         } else setActionError(t("터미널 연동을 확인해 주세요."));
       } else {
         const shellResult = command.type === 'terminal.install' ? command.shell : command.type === 'terminal.uninstall' ? 'removed' : undefined;
-        setNotice(message ? { message, native: command.type === 'terminal.native', shellResult } : null);
+        setNotice(message ? { message, command: command.type, shellResult } : null);
       }
     }
-    catch (error) { if (request.current === owner) setActionError((error as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '')); }
+    catch (error) {
+      if (request.current !== owner) return;
+      const message = (error as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '');
+      if (command.type.startsWith('separation.') || detached && command.type === 'terminal.uninstall') setSeparationError(message); else setActionError(message);
+    }
     finally { if (request.current === owner) { pending.current = false; setOperation(undefined); } }
   }
   async function inspectSeparation() {
-    if (pending.current || locked || checkingSkills || !!pendingReset) return;
+    if (pending.current || locked || checkingSkills || !!pendingReset || running) return;
     const owner = ++request.current;
-    pending.current = true; setOperation('separation.inspect'); setActionError(''); setNotice(null); setSeparation({ source: buildSeparationSource(), terminal, skills: state.skillLinks.map(link => JSON.stringify(link)) }); setSelection(null);
+    pending.current = true; setOperation('separation.inspect'); setActionError(''); setSeparationError(''); setNotice(null); setSeparation({ source: buildSeparationSource(), terminal, skills: state.skillLinks.map(link => JSON.stringify(link)) }); setSelection(null);
     try {
       const view = await act({ type: 'separation.inspect' }, undefined, true) as CliSeparationInspection;
       if (request.current === owner) setSeparation(review => review && { ...review, view });
     } catch (error) {
-      if (request.current === owner) { setSeparation(null); setActionError((error as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '')); }
+      if (request.current === owner) { setSeparation(null); setSeparationError((error as Error).message.replace(/^Error invoking remote method '[^']+': Error: /, '')); }
     }
     finally { if (request.current === owner) { pending.current = false; setOperation(undefined); } }
   }
@@ -205,7 +224,9 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
       {recoveryNotice && <p className="login-feedback" role="status">{recoveryNotice}</p>}
       {inspection && !inspectionStale && inspection.transactions.length > 0 && <p className="form-help" role="status">{t("검토할 복구 기록이 {0}건 남았습니다.", [inspection.transactions.length])}</p>}
       {recoveryError && <p className="inline-error" role="alert">{displayMessage(recoveryError)}{inspectionStale && t(" 현재 파일과 보존 파일을 확인한 뒤 다시 검사하세요.")}</p>}
-      {inspection && !inspectionStale && !inspection.transactions.length && <p className="form-help" role="status">{t("복구가 필요한 기록이 없습니다.")}</p>}
+      {inspection && !inspectionStale && !inspection.transactions.length && (state.terminalIntegration.recoveryRequired && state.terminalIntegration.error
+        ? <p className="inline-error" role="alert">{displayMessage(state.terminalIntegration.error)}</p>
+        : <p className="form-help" role="status">{t("복구가 필요한 기록이 없습니다.")}</p>)}
       {inspection?.transactions.map(transaction => <article className="detail-section" key={transaction.id} aria-label={t("복구 기록 {0}", [transaction.id])}><h4>{transaction.recoverable ? t("복구 방법을 선택하세요") : t("보존 파일을 직접 확인하세요")}</h4>
         {canChooseRecovery(transaction) && <p>{t("지금 설정으로 계속 쓰려면 ‘현재 파일 유지’를 선택하세요. 연동을 중단하고 이전 셸 설정으로 돌아가려면 ‘보존 원본으로 복구’를 선택하세요.")}</p>}
         <details><summary>{t("파일 위치·보존 원본·검사 상세")}</summary>{transaction.error && <p className="inline-error">{displayMessage(transaction.error)}</p>}{transaction.files.map(file => <div className="detail-evidence" key={file.path}><strong>{t("현재 파일")}</strong><code>{file.path}</code><span>{metadata(file.current)}</span><Button type="button" small icon="copy" disabled={busy || working} onClick={() => void copyRecovery(file.path, t("현재 파일 경로를 복사했습니다."))}>{t("현재 파일 경로 복사")}</Button><strong>{t("변경 전 원본 기록")}</strong><span>{metadata(file.original)}</span><span>{originalLocation(file)}</span>{file.retained && <><strong>{t("보존 파일")}</strong><code>{file.retained}</code><span>{metadata(file.retainedState)}</span><Button type="button" small icon="copy" disabled={busy || working} onClick={() => void copyRecovery(file.retained!, t("보존 파일 경로를 복사했습니다."))}>{t("보존 파일 경로 복사")}</Button></>}{file.snapshot && <><strong>{t("검사 기록")}</strong><code>{file.snapshot}</code></>}</div>)}</details>
@@ -244,7 +265,7 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
           }}>
           <option value="" disabled>{selection === 'inactive' ? t("미적용") : t("계정을 선택하세요")}</option>
           {accounts.map(a => <option key={a.id} value={a.id} disabled={a.auth !== 'connected' || !a.subscription || !!codexAccessBlockReason(a)}>
-            {labels.get(a.id)}{saved === a && !applied ? ' · ' + t("저장된 선택") : ''}{a.email && labels.get(a.id) === a.name ? ` · ${a.email}` : ''}{statusSuffix(a)}
+            {labels.get(a.id)}{saved === a && !applied ? ' · ' + t("저장된 선택") : ''}{a.email && labels.get(a.id) === a.name ? ` · ${displayEmail(a.email)}` : ''}{statusSuffix(a)}
           </option>)}
         </select>
         {saved && !applied && <small id={description}>{t("저장된 선택")} · {labels.get(saved.id)}{statusSuffix(saved)}</small>}
@@ -252,12 +273,31 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
     })}</div>
     {selectionNotice && <p className="login-feedback" role="status">{selectionNotice}</p>}
   </section>;
-  const installedPrefix = t("셸 설정 파일을 설치했습니다. 위에서 계정을 선택하고 새 터미널에서 실행 경로를 확인하세요.").split(/(?<=[.。])\s*/)[0];
-  const installedNotice = `${installedPrefix}${installedPrefix.endsWith('。') ? '' : ' '}${t("실행 계정을 먼저 ‘터미널 기본 계정’에서 선택하세요.")}`;
+  const installedAccounts = () => {
+    const applied: string[] = [], native: string[] = [];
+    for (const provider of ['claude', 'codex'] as const) {
+      const saved = state.accounts.find(account => account.provider === provider && account.id === state.active[provider]);
+      const service = provider === 'claude' ? 'Claude Code' : 'Codex';
+      if (saved && terminalAccountSelection(saved, state.active, state.terminalIntegration) === 'selected') applied.push(`${service} · ${labels.get(saved.id)}`);
+      else if (state.accounts.some(account => account.provider === provider)) native.push(service);
+    }
+    return <>{applied.length > 0 && <> {t("새 터미널부터 이 계정을 사용합니다: {0}.", [applied.join(', ')])}</>}
+      {native.length > 0 && <> {t("{0}: 지금은 기본 CLI로 실행됩니다. SwapDesk 계정을 쓰려면 ‘터미널 기본 계정’에서 선택하세요.", [native.join(', ')])}</>}
+      {!applied.length && !native.length && <> {t("실행 계정을 먼저 ‘터미널 기본 계정’에서 선택하세요.")}</>}</>;
+  };
+  const shellNotice = notice && ['terminal.install', 'terminal.uninstall', 'terminal.copyActivation'].includes(notice.command)
+    && (!notice.shellResult || matchesShellResult(state.terminalIntegration, notice.shellResult))
+    && <p className="login-feedback" role="status">{displayMessage(notice.message)}{notice.command === 'terminal.install' && installedAccounts()}</p>;
+  const otherNotice = notice && !shellNotice && !notice.shellResult && notice.command !== 'terminal.native'
+    && <p className="login-feedback" role="status">{displayMessage(notice.message)}</p>;
+  const shellFiles = (state.terminalIntegration.shellFiles?.[shell] ?? []).map(path => displayPath(path, state.home));
   const recoveryDisabledTitle = state.terminalIntegration.recoveryRequired ? t("터미널 연동을 확인해 주세요.") : undefined;
   const copyActivationButton = <Button type="button" icon="copy" disabled={locked || !state.terminalIntegration.installed} title={!state.terminalIntegration.installed ? t("먼저 터미널 연동을 켜세요.") : undefined} onClick={() => void run({ type: 'terminal.copyActivation', shell }, t("설정 명령을 복사했습니다. 사용 중인 터미널에 한 번 붙여넣으세요."))}>{t("현재 터미널 설정 명령 복사")}</Button>;
-  const uninstallButton = (state.terminalIntegration.registered || state.terminalIntegration.installed) && <Button type="button" icon={operation === 'terminal.uninstall' ? 'refresh' : undefined} aria-busy={operation === 'terminal.uninstall' || undefined} disabled={locked || !!state.terminalIntegration.recoveryRequired} title={recoveryDisabledTitle} onClick={() => void run({ type: 'terminal.uninstall' }, t("셸 연동을 제거했습니다. 공유 데이터와 계정 연결은 유지됩니다."))}>{t("셸 연동만 제거")}</Button>;
-  const installButton = <Button type="button" primary={!state.terminalIntegration.installed} icon={operation === 'terminal.install' ? 'refresh' : undefined} aria-busy={operation === 'terminal.install' || undefined} disabled={locked || !!state.terminalIntegration.recoveryRequired} title={recoveryDisabledTitle} onClick={() => void run({ type: 'terminal.install', shell }, installedNotice)}>{state.terminalIntegration.shells.includes(shell) || state.terminalIntegration.pathConflicts?.includes(shell) ? t("연동 다시 적용") : t("터미널 연동 켜기")}</Button>;
+  const uninstallButton = (state.terminalIntegration.registered || state.terminalIntegration.installed) && <Button type="button" icon={operation === 'terminal.uninstall' ? 'refresh' : undefined} aria-busy={operation === 'terminal.uninstall' || undefined} disabled={locked || !!state.terminalIntegration.recoveryRequired} title={recoveryDisabledTitle} onClick={event => {
+    if (detached) focusSection(event, separationHeading.current);
+    void run({ type: 'terminal.uninstall' }, detached ? t("셸 연동을 제거했습니다. 보존한 대화와 로그인 폴더는 그대로이며 이제 앱을 삭제할 수 있습니다.") : t("셸 연동을 제거했습니다. 공유 데이터와 계정 연결은 유지됩니다."));
+  }}>{t("셸 연동만 제거")}</Button>;
+  const installButton = <Button type="button" primary={!state.terminalIntegration.installed} icon={operation === 'terminal.install' ? 'refresh' : undefined} aria-busy={operation === 'terminal.install' || undefined} disabled={locked || !!state.terminalIntegration.recoveryRequired} title={recoveryDisabledTitle} onClick={() => void run({ type: 'terminal.install', shell }, t("셸 설정 파일을 설치했습니다."))}>{state.terminalIntegration.shells.includes(shell) || state.terminalIntegration.pathConflicts?.includes(shell) ? t("연동 다시 적용") : t("터미널 연동 켜기")}</Button>;
   const shellSetupSection = !managedUnavailable && <div className="detail-section"><h3 ref={shellHeading} tabIndex={-1}>{state.terminalIntegration.installed ? t("셸 설정 파일이 설치되었습니다.") : t("터미널 연동 설정")}</h3><p>{t("현재 셸에서 command -v claude 또는 command -v codex로 실행 경로를 확인하세요.").split(/(command -v claude|command -v codex)/g).map((part, index) =>
       part === 'command -v claude' || part === 'command -v codex' ? <code key={index}>{part}</code> : part
     )} {state.terminalIntegration.installed ? t("사용하는 셸마다 한 번 켜세요. 새 터미널부터 적용되며, 이미 열린 터미널에는 아래 설정 명령을 한 번 붙여넣으면 됩니다.") : t("연동을 켠 뒤 아래 ‘현재 터미널 설정 명령 복사’ 버튼으로 명령을 복사해 붙여넣으면 됩니다.")}</p>
@@ -267,40 +307,62 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
         <code>{state.terminalIntegration.bin}/codex</code>
       </div>}
       {!!state.terminalIntegration.pathConflicts?.length && <p className="inline-error">{t("실행 경로 확인이 필요한 셸")}{' · '}{state.terminalIntegration.pathConflicts.join(', ')}</p>}
-      <label className="field">{t("셸")}<select aria-label={t("연동할 셸")} value={shell} onChange={event => setShell(event.target.value as TerminalShell)}><option value="zsh">{t("zsh · macOS 기본")}</option><option value="bash">bash</option><option value="fish">fish</option></select></label><div className="login-code-actions" onClickCapture={event => focusSection(event, shellHeading.current)}>{state.terminalIntegration.installed ? <>{copyActivationButton}{uninstallButton}{installButton}</> : <>{installButton}{copyActivationButton}{uninstallButton}</>}</div>
+      <label className="field">{t("셸")}<select aria-label={t("연동할 셸")} value={shell} onChange={event => setShell(event.target.value as TerminalShell)}><option value="zsh">{t("zsh · macOS 기본")}</option><option value="bash">bash</option><option value="fish">fish</option></select></label>
+      {shellFiles.length > 0 && <p className="form-help">{(state.terminalIntegration.shells.includes(shell)
+        ? t("‘셸 연동만 제거’를 누르면 {0}에서 SwapDesk가 추가한 부분만 지워 원래대로 되돌립니다.", [shellFiles.join(', ')])
+        : t("연동을 켜면 {0}에 SwapDesk 설정을 추가합니다. 기존 내용은 그대로 두며, ‘셸 연동만 제거’를 누르면 추가한 부분만 지웁니다.", [shellFiles.join(', ')]))}</p>}
+      <div className="login-code-actions row-controls" onClickCapture={event => focusSection(event, shellHeading.current)}>{state.terminalIntegration.installed ? <>{copyActivationButton}{uninstallButton}{installButton}</> : <>{installButton}{copyActivationButton}{uninstallButton}</>}</div>
       {shellProgress && <p role="status">{shellProgress}</p>}
+      {shellNotice}
       {state.terminalIntegration.shells.length > 0 && <p className="form-help">{state.terminalIntegration.installed ? t("연동된 셸: ") : t("설정 파일만 확인된 셸: ")}{state.terminalIntegration.shells.join(', ')}</p>}
+      {state.settings.unifiedStatusline && <p className="form-help">{t("새로 실행하는 CLI에는 SwapDesk 상태줄을 표시합니다. 직접 만든 상태줄을 쓰려면 ‘설정 → CLI 표시와 스킬’에서 ‘공통 상태줄 사용’을 끄세요.")}</p>}
       <p className="form-help">{t("이미 실행 중인 외부 CLI의 계정은 바뀌지 않습니다. 기존 별칭, 실행 파일의 절대 경로, 편집기 확장의 내장 CLI, 다른 기기·컨테이너에서 실행한 CLI에는 이 연동이 적용되지 않을 수 있습니다.")}</p></div>;
   const oneOffSection = !managedUnavailable && <div className="detail-section"><h3>{t("한 번만 다른 계정으로 실행")}</h3><p>{t("계정 이름을 눌러 상세 화면의 ‘이 계정 실행 명령 복사’를 사용하세요. 폴더명을 입력할 필요가 없으며 기본 계정은 바뀌지 않습니다.")}</p></div>;
   const nativeSection = <section className="detail-section" aria-label={t("기본 CLI로 돌아가기")}><h3 ref={nativeHeading} tabIndex={-1}>{t("기본 CLI로 돌아가기")}</h3>
     {terminalError && <p className="inline-error" role="alert">{terminalError}</p>}
     {!recoveryRequired && <p>{state.terminalIntegration.routing === 'native' ? t("새 CLI는 SwapDesk 계정 대신 기본 Claude·Codex로 실행됩니다.") : t("SwapDesk 계정 선택을 멈추고 기본 Claude·Codex로 실행할 수 있습니다.")}</p>}
     <p>{t("앱을 완전히 종료하면 기본 CLI로 돌아갑니다. 창만 닫아 트레이에 두면 연동이 계속됩니다. 이미 실행 중인 CLI는 바뀌지 않습니다.")}</p>
-    <p className="form-help">{t("일반 종료는 앱을 닫는 동안 연동만 잠시 멈추고, ‘기본 CLI로 돌리고 종료’는 앱을 다시 열어도 기본 CLI 상태를 유지합니다.")}</p>
-    <div className="login-code-actions" onClickCapture={event => focusSection(event, nativeHeading.current)}><Button type="button" icon={operation === 'terminal.native' ? 'refresh' : undefined} aria-busy={operation === 'terminal.native' || undefined} disabled={working || nativePending} onClick={() => void run({ type: 'terminal.native' }, t("기본 CLI로 돌아갔습니다. 새로 실행하는 CLI부터 적용됩니다."))}>{t("기본 CLI로 돌아가기")}</Button><Button type="button" icon={operation === 'terminal.nativeQuit' ? 'refresh' : undefined} aria-busy={operation === 'terminal.nativeQuit' || undefined} disabled={working || nativePending} onClick={() => void run({ type: 'terminal.nativeQuit' }, '')}>{t("기본 CLI로 돌리고 종료")}</Button></div>
-    {notice?.native && <p className="login-feedback" role="status">{displayMessage(notice.message)}</p>}
+    {[
+      [t("기본 CLI로 돌아가기"), t("새 CLI만 기본 계정으로 실행합니다. 셸 설정 파일은 그대로 두며, ‘터미널 기본 계정’에서 계정을 다시 고를 때까지 유지합니다.")],
+      [t("기본 CLI로 돌리고 종료"), t("위와 같이 바꾼 뒤 앱을 종료합니다. 그냥 종료하면 앱을 다시 열 때 연동이 돌아옵니다.")],
+      ...normalConnected ? [
+        [t("셸 연동만 제거"), t("셸 설정 파일을 원래대로 되돌립니다. 계정과 공유한 대화·설정은 그대로이며, 다시 켜면 저장한 계정을 사용합니다.")],
+        [t("완전 분리·삭제 준비"), t("앱을 삭제할 수 있게 공유한 대화를 기본 폴더로 옮깁니다. 셸 설정 파일은 그대로이므로 ‘셸 연동만 제거’도 누르세요.")],
+      ] : [],
+    ].map(([name, effect]) => <p className="form-help" key={name}><strong>{name}</strong>{' · '}{effect}</p>)}
+    <div className="login-code-actions row-controls" onClickCapture={event => focusSection(event, nativeHeading.current)}><Button type="button" icon={operation === 'terminal.native' ? 'refresh' : undefined} aria-busy={operation === 'terminal.native' || undefined} disabled={working || nativePending} onClick={() => void run({ type: 'terminal.native' }, t("기본 CLI로 돌아갔습니다. 새로 실행하는 CLI부터 적용됩니다."))}>{t("기본 CLI로 돌아가기")}</Button><Button type="button" icon={operation === 'terminal.nativeQuit' ? 'refresh' : undefined} aria-busy={operation === 'terminal.nativeQuit' || undefined} disabled={working || nativePending} onClick={() => void run({ type: 'terminal.nativeQuit' }, '')}>{t("기본 CLI로 돌리고 종료")}</Button></div>
+    {notice?.command === 'terminal.native' && <p className="login-feedback" role="status">{displayMessage(notice.message)}</p>}
     <details><summary>{t("앱 없이 기본 CLI 실행")}</summary>{state.terminalIntegration.nativeDisableCommand && <div className="detail-evidence"><strong>{t("앱 없이 연동 계속 끄기")}</strong><p>{t("아래 명령은 SwapDesk를 열지 않고 기본 CLI 사용을 저장합니다. 이후 새 CLI도 기본 계정으로 실행됩니다.")}</p><code>{state.terminalIntegration.nativeDisableCommand}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'clipboard.copy', text: state.terminalIntegration.nativeDisableCommand! }, t("연동 중단 명령을 복사했습니다."))}>{t("연동 중단 명령 복사")}</Button></div>}<p>{t("아래 서비스별 명령은 기본 CLI를 한 번 직접 실행합니다. 연동 복구 중에도 사용할 수 있습니다.")}</p>{(['claude', 'codex'] as const).map(provider => { const command = state.terminalIntegration.nativeCommands?.[provider]; return <div className="detail-evidence" key={provider}><strong>{provider === 'claude' ? 'Claude Code' : 'Codex'}</strong>{state.cli[provider].available && state.cli[provider].path && <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-start', gap: 'var(--dos-space-3)' }}><p>{t("원본 CLI 직접 실행")}</p><code>{shellQuote(state.cli[provider].path)}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'clipboard.copy', text: shellQuote(state.cli[provider].path) }, t("기본 CLI 실행 명령을 복사했습니다."))}>{t("{0} 원본 실행 경로 복사", [provider === 'claude' ? 'Claude' : 'Codex'])}</Button></div>}{command ? <><code>{command}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'clipboard.copy', text: command }, t("기본 CLI 실행 명령을 복사했습니다."))}>{t("{0} 기본 실행 명령 복사", [provider === 'claude' ? 'Claude' : 'Codex'])}</Button></> : <p className="form-help">{t("기본 실행 명령을 준비하지 못했습니다. CLI 연결 설정을 확인하세요.")}</p>}</div>; })}</details>
   </section>;
+  const reconnect = <SeparationReconnect state={state} disabled={busy || checking || operation !== undefined} act={act} onWorking={setReconnecting}/>;
   const separationBody = <>
-    {detached ? <><p role="status">{t("SwapDesk 연결을 분리했습니다. 앱을 다시 열어도 자동으로 연결하지 않습니다.")}</p><p>{t("로그인·사용자 설정은 기존 계정 폴더에, 공유 대화는 아래 보존 폴더에 유지했습니다. 앱 삭제는 Finder에서 직접 진행하세요.")}</p><Button type="button" small disabled={working} onClick={editPaths}>{t("CLI 실행 경로 변경")}</Button>{state.cliSeparation.portableRoots.map(root => <div className="detail-evidence" key={root.directory}><strong>{root.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{root.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'clipboard.copy', text: root.directory }, t("보존 폴더 경로를 복사했습니다."))}>{t("보존 폴더 경로 복사")}</Button></div>)}{state.accounts.map(account => <div className="detail-evidence" key={account.id}><strong>{account.name} · {account.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{account.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'separation.copyCommand', id: account.id }, t("앱 없이 실행하는 계정 명령을 복사했습니다."))}>{t("앱 없이 계정 실행 명령 복사")}</Button></div>)}</> : <><p>{t("공유 데이터와 계정 연결을 분리해 SwapDesk 없이 사용할 준비를 합니다. 로그인·대화 기록·현재 사용자 설정을 보존하며 앱은 자동 삭제하지 않습니다.")}</p><p className="form-help">{t("앱 세션과 외부 Claude·Codex, 편집기 확장의 작업을 먼저 종료하세요. 분리할 때 실행 상태와 파일 변경을 다시 확인합니다.")}</p>
+    {detached ? <><p role="status">{t("SwapDesk 연결을 분리했습니다. 앱을 다시 열어도 자동으로 연결하지 않습니다.")}</p><p>{t("로그인·사용자 설정은 기존 계정 폴더에, 공유 대화는 아래 보존 폴더에 유지했습니다. 앱 삭제는 Finder에서 직접 진행하세요.")}</p>
+      {uninstallButton && <><p>{t("셸 설정 파일에는 SwapDesk가 추가한 부분이 남아 있습니다. 앱을 삭제하기 전에 ‘셸 연동만 제거’를 눌러 그 부분만 지우세요.")}{state.terminalIntegration.shells.length > 0 && <> {t("연동된 셸: ")}{state.terminalIntegration.shells.join(', ')}</>}</p>{uninstallButton}</>}
+      {shellProgress && <p role="status">{shellProgress}</p>}
+      {shellNotice}
+      {otherNotice}
+      {reconnect}<Button type="button" small disabled={working} onClick={editPaths}>{t("CLI 실행 경로 변경")}</Button>{state.cliSeparation.portableRoots.map(root => <div className="detail-evidence" key={root.directory}><strong>{root.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{root.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'clipboard.copy', text: root.directory }, t("보존 폴더 경로를 복사했습니다."))}>{t("보존 폴더 경로 복사")}</Button></div>)}{state.accounts.map(account => <div className="detail-evidence" key={account.id}><strong>{account.name} · {account.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{account.directory}</code><Button type="button" small icon="copy" disabled={working} onClick={() => void run({ type: 'separation.copyCommand', id: account.id }, t("앱 없이 실행하는 계정 명령을 복사했습니다."))}>{t("앱 없이 계정 실행 명령 복사")}</Button></div>)}</> : <><p>{t("공유 데이터와 계정 연결을 분리해 SwapDesk 없이 사용할 준비를 합니다. 로그인·대화 기록·현재 사용자 설정을 보존하며 앱은 자동 삭제하지 않습니다.")}</p><p className="form-help">{t("앱 세션과 외부 Claude·Codex, 편집기 확장의 작업을 먼저 종료하세요. 분리할 때 실행 상태와 파일 변경을 다시 확인합니다.")}</p>
       {pendingReset && <div className="inline-error" role="status">
         <p>{unknownOwner
           ? <>{t("이전 요청을 보낼 계정을 확인할 수 없습니다.")} {t("미확정 요청 기록을 보존하기 위해 완전히 분리할 수 없습니다. 다른 계정은 계속 사용할 수 있습니다.")}</>
           : t("리셋권에서 이전 요청의 결과를 먼저 확인하세요. 완전히 분리하면 앱에서 확인할 수 없습니다.")}</p>
         <Button type="button" small disabled={working} onClick={() => reviewRedemptions(pendingReset.id)}>{t("확인할 리셋권 보기")}</Button>
       </div>}
-      {checkingSkills && <p role="status">{t("스킬 연결 상태를 확인하고 있습니다.")}</p>}<Button type="button" icon={operation === 'separation.inspect' ? 'refresh' : undefined} aria-busy={operation === 'separation.inspect' || undefined} onFocus={rememberConfirmation} onBlur={rememberConfirmation} disabled={locked || checkingSkills || !!pendingReset} title={checkingSkills ? t("스킬 연결 상태를 확인하고 있습니다.") : pendingReset ? t("리셋권에서 이전 요청의 결과를 먼저 확인하세요. 완전히 분리하면 앱에서 확인할 수 없습니다.") : undefined} onClick={() => void inspectSeparation()}>{t("분리할 데이터 확인")}</Button>
+      <RunningWork sessions={state.sessions} message={t("아래 작업을 종료해야 분리할 데이터를 확인할 수 있습니다.")} open={openWork}/>
+      {checkingSkills && <p role="status">{t("스킬 연결 상태를 확인하고 있습니다.")}</p>}<Button type="button" icon={operation === 'separation.inspect' ? 'refresh' : undefined} aria-busy={operation === 'separation.inspect' || undefined} onFocus={rememberConfirmation} onBlur={rememberConfirmation} disabled={locked || checkingSkills || !!pendingReset || running} title={checkingSkills ? t("스킬 연결 상태를 확인하고 있습니다.") : pendingReset ? t("리셋권에서 이전 요청의 결과를 먼저 확인하세요. 완전히 분리하면 앱에서 확인할 수 없습니다.") : undefined} onClick={() => void inspectSeparation()}>{t("분리할 데이터 확인")}</Button>
       {operation === 'separation.inspect' && <p role="status">{t("분리할 데이터를 확인하고 있습니다.")}</p>}
       {operation === 'separation.apply' && <p role="status">{t("CLI 연동을 완전히 분리하고 있습니다.")}</p>}
     {preview && <div ref={confirmation} tabIndex={-1} onFocus={rememberConfirmation} onBlur={rememberConfirmation} className="detail-section" role="group" aria-label={t("완전 분리 확인")}><p>{t("연결된 계정 {0}개의 로그인·대화 기록·현재 사용자 설정을 보존합니다.", [preview.linkedAccounts])}</p>{preview.portableRoots.map(root => <div className="detail-evidence" key={root.directory}><strong>{root.provider === 'claude' ? 'Claude Code' : 'Codex'}</strong><code>{root.directory}</code></div>)}{separationWarnings(preview.warnings)}<p>{t("분리 후 앱을 다시 열어도 연동·공유를 자동으로 켜지 않습니다. 위 보존 폴더를 확인한 뒤 앱을 직접 삭제할 수 있습니다.")}</p><div className="login-code-actions"><Button type="button" disabled={working} onClick={() => setSeparation(null)}>{t("취소")}</Button><Button type="button" primary icon={operation === 'separation.apply' ? 'refresh' : undefined} aria-busy={operation === 'separation.apply' || undefined} disabled={locked || checkingSkills || !!preview.warnings?.length} title={preview.warnings?.length ? t("앱에 의존하는 사용자 설정이 있어 완전 분리를 진행할 수 없습니다. 아래 계정의 CLI 설정에서 해당 명령을 직접 정리한 뒤 다시 확인하세요. 현재 설정은 보존했습니다.") : undefined} onClick={() => void run({ type: 'separation.apply', revision: preview.revision }, t("완전 분리를 마쳤습니다. 보존 폴더와 계정 실행 명령을 확인하세요."))}>{t("보존하고 완전 분리")}</Button></div></div>}</>}
+    {separationError && <p ref={separationAlert} className="inline-error" role="alert">{displayMessage(separationError)}</p>}
     {state.cliSeparation.status === 'detaching' && <p className="form-help" role="status">{t("분리를 마무리해야 합니다. 오류를 확인한 뒤 다시 분리할 데이터를 확인하세요.")}</p>}
     {separationWarnings(state.cliSeparation.warnings)}
-    {state.cliSeparation.error && <p className="inline-error" role="alert">{displayMessage(state.cliSeparation.error)}</p>}
+    {state.cliSeparation.error && displayMessage(state.cliSeparation.error) !== displayMessage(separationError) && <p className="inline-error" role="alert">{displayMessage(state.cliSeparation.error)}</p>}
+    {state.cliSeparation.status === 'detaching' && reconnect}
   </>;
   const separationSection = state.cliSeparation.status === 'unavailable'
     ? <p className="inline-error" role="alert">{displayMessage(state.cliSeparation.error)} {t("상태 폴더와 shared-workspace.json 원본을 보존하세요. 폴더 위치와 접근 권한, 파일 손상 여부를 확인하고 복구한 뒤 앱을 다시 시작하세요.")}</p>
     : normalConnected
-      ? <details className="detail-section compact" open={separationOpen || Boolean(separation || pendingReset || state.cliSeparation.warnings?.length || state.cliSeparation.error)} onToggle={event => setSeparationOpen(event.currentTarget.open)}>
+      ? <details className="detail-section compact" open={separationOpen || Boolean(separation || separationError || pendingReset || state.cliSeparation.warnings?.length || state.cliSeparation.error)} onToggle={event => setSeparationOpen(event.currentTarget.open)}>
           <summary><h3 ref={separationHeading} tabIndex={-1} style={{ fontSize: 'inherit' }}>{t("완전 분리·삭제 준비")}</h3></summary>
           <section aria-label={t("완전 분리·삭제 준비")}>{separationBody}</section>
         </details>
@@ -324,8 +386,7 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
       {recoveryRequired && recovery}
       {separationSection}
       {checking && <p role="status">{t("셸 설정 파일을 확인하고 있습니다.")}</p>}
-      {detached && (state.terminalIntegration.registered || state.terminalIntegration.installed) && <Button type="button" icon={operation === 'terminal.uninstall' ? 'refresh' : undefined} aria-busy={operation === 'terminal.uninstall' || undefined} disabled={locked || !!state.terminalIntegration.recoveryRequired} onClick={event => { focusSection(event, nativeHeading.current); void run({ type: 'terminal.uninstall' }, t("셸 연동을 제거했습니다. 공유 데이터와 계정 연결은 유지됩니다.")); }}>{t("셸 연동만 제거")}</Button>}
-      {managedUnavailable && shellProgress && <p role="status">{shellProgress}</p>}
+      {managedUnavailable && !detached && shellProgress && <p role="status">{shellProgress}</p>}
       {actionError && displayMessage(actionError) !== terminalError && <p className="inline-error" role="alert">{displayMessage(actionError)}</p>}
       {nativeSection}
       {initialInstalled.current ? <>
@@ -337,6 +398,7 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
       </>}
       {oneOffSection}
     </>}
-    {notice && !notice.native && (!notice.shellResult || matchesShellResult(state.terminalIntegration, notice.shellResult)) && <p className="login-feedback" role="status">{displayMessage(notice.message)}</p>}
+    {managedUnavailable && !detached && shellNotice}
+    {!detached && otherNotice}
   </div>;
 }

@@ -58,13 +58,13 @@ test('known portions and sub-micro-dollar formatting survive locale changes', ()
     for (const locale of ['ko', 'en', 'zh-CN'] as const) {
       setLocale(locale);
       const partial = { ...row('2026-10-25', 0.0000001), unknownCostEvents: 1 };
-      assert.equal(usageAmount(partial), t("확인분 ") + '<$0.000001');
+      assert.equal(usageAmount(partial), t("최소 ") + '<$0.000001');
       assert.equal(usageAmount(row('2026-10-25', 2)), '$2.00');
       assert.equal(usageAmount(row('2026-10-25', null)), t("금액 미확인"));
       assert.equal(usageSummaryAmount(row('2026-10-25', 19.584321)), '$19.58');
       assert.equal(usageSummaryAmount(row('2026-10-25', 5.876)), '$5.88');
       assert.equal(usageSummaryAmount(row('2026-10-25', 0.004523)), '$0.004523');
-      assert.equal(usageSummaryAmount(partial), t("확인분 ") + '<$0.000001');
+      assert.equal(usageSummaryAmount(partial), t("최소 ") + '<$0.000001');
       assert.equal(usageSummaryAmount(row('2026-10-25', null)), t("금액 미확인"));
     }
   } finally { setLocale('en'); }

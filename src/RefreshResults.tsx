@@ -1,6 +1,7 @@
 import { useMemo } from 'react';
 import type { Account, RefreshReport, RefreshSkipReason } from '../shared/types';
 import { accountLabels } from '../shared/account-label';
+import { displayEmail } from '../shared/email-display';
 import { useAccountPages } from './AccountPages';
 import { Button } from './Button';
 import { displayPath } from './display-path';
@@ -14,12 +15,26 @@ export function refreshReview({ results }: RefreshReport, requested: Account[]) 
   const byId = new Map(requested.map(account => [account.id, account]));
   const rows = issues.map(({ accountId: id, status, error, reason }) => {
     const account = byId.get(id);
-    return { id, status, error, reason, createdAt: account?.createdAt, directory: account?.directory, provider: account?.provider };
+    return { id, status, error, reason, recorded: false, createdAt: account?.createdAt, directory: account?.directory, provider: account?.provider };
   });
   return { rows, at: Date.now(), read: false, failed: rows.filter(row => row.status === 'error').length, updated: results.length - rows.length };
 }
 
 type Review = NonNullable<ReturnType<typeof refreshReview>>;
+
+/** Drops a failure once a later check has cleared it from the account. A failure the account never showed stays. */
+export function settleReview(review: Review, accounts: Account[]): Review | undefined {
+  const failing = new Map(accounts.map(account => [account.id, !!(account.authError || account.usage.error)]));
+  let changed = false;
+  const rows = review.rows.flatMap(row => {
+    if (row.status !== 'error' || row.recorded === failing.get(row.id) || !failing.has(row.id)) return [row];
+    changed = true;
+    return row.recorded ? [] : [{ ...row, recorded: true }];
+  });
+  if (!changed) return review;
+  const settled = review.rows.length - rows.length;
+  return rows.length ? { ...review, rows, failed: review.failed - settled, updated: review.updated + settled } : undefined;
+}
 
 function skippedBecause(reason?: RefreshSkipReason) {
   switch (reason) {
@@ -73,7 +88,7 @@ export function RefreshResults({ review, accounts, home, close, details }: {
             <span className="refresh-entry">
               <span><strong>{account.name}</strong><span className={`tag ${failed ? 'danger' : 'warning'}`}>{status}</span></span>
               <small id={qualified ? undefined : noteId}>
-                {[account.provider === 'claude' ? 'Claude Code' : 'Codex', account.email, displayPath(account.directory, home)].filter(Boolean).join(' · ')}
+                {[account.provider === 'claude' ? 'Claude Code' : 'Codex', displayEmail(account.email), displayPath(account.directory, home)].filter(Boolean).join(' · ')}
                 {note && <span id={qualified ? noteId : undefined} className={failed ? 'danger' : undefined}>{note}</span>}
               </small>
             </span>

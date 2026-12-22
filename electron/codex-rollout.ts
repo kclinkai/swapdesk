@@ -21,18 +21,19 @@ function rolloutMetadata(row: Record<string, any>, nativeId: string | null, phys
 
 export type CodexHeaderReference = { size: number; digest: string };
 export type CodexRolloutReference = { snapshot: FileReference; metadata: CodexRolloutMetadata; header: CodexHeaderReference; timestamp: string | null };
-export type CodexExecution = { originator: string; cwd: string };
+// The originator is unique to one work. Its project folder can move, but the recorded header never changes.
+export type CodexExecution = { originator: string };
 export function matchesCodexProject(recorded: string, saved: string) {
   try {
     const actual = realpathSync.native(recorded);
     // Older sessions kept the caller's case and Unicode spelling. Accept only
     // aliases resolved by this filesystem, never a redirected saved path.
     return actual === saved || realpathSync(saved) === saved && realpathSync.native(saved) === actual;
-  } catch { return undefined; }
+  } catch { return recorded === saved || undefined; }
 }
 
 // Retain only the last large, validated body's result. Header checks (including
-// execution identity and canonical cwd) and the complete file hash always run.
+// execution identity) and the complete file hash always run.
 type ValidatedBody = { size: number; headerDigest: string; digest: string; timestamp: string | null };
 let lastBody: ValidatedBody | undefined;
 function rolloutScanner(nativeId: string | null, physical: boolean, execution?: CodexExecution, knownDigest?: string) {
@@ -49,8 +50,7 @@ function rolloutScanner(nativeId: string | null, physical: boolean, execution?: 
       metadata = rolloutMetadata(head.firstRow!, nativeId, physical);
       if (execution) {
         const payload = head.firstRow!.payload as Record<string, unknown>;
-        if (payload.source !== 'cli' || payload.originator !== execution.originator || typeof payload.cwd !== 'string'
-          || !matchesCodexProject(payload.cwd, execution.cwd)) throw new Error('저장된 원본 대화와 현재 기록이 일치하지 않습니다.');
+        if (payload.source !== 'cli' || payload.originator !== execution.originator) throw new Error('저장된 원본 대화와 현재 기록이 일치하지 않습니다.');
       }
       if (lastBody?.size === fileSize && lastBody.headerDigest === header.digest && (!knownDigest || knownDigest === lastBody.digest)) candidate = lastBody;
       chunk = chunk.subarray(length);
@@ -97,7 +97,7 @@ function assertRolloutJobs(profile: string, path: string, logicalId: string) {
 export function physicalRolloutId(path: string) {
   return path.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i)?.[1].toLowerCase();
 }
-function rolloutIndex(profile: string, folder: string) {
+function rolloutIndex(profile: string, folder: string, compared?: ReadonlySet<string>) {
   const root = directoryIdentity(profile), actual = root.path;
   const found = new Map<string, string[]>(), invalid = new Set<string>();
   const pending = [join(profile, folder)];
@@ -106,6 +106,8 @@ function rolloutIndex(profile: string, folder: string) {
     let stat;
     try { stat = lstatSync(directory); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') { verifyDirectory(root); continue; } throw error; }
+    // A folder already connected to another compared profile is read there.
+    if (stat.isSymbolicLink() && compared?.has(realpathSync(directory))) continue;
     const folder = stat.isDirectory() && !stat.isSymbolicLink() ? directoryIdentity(directory) : undefined;
     if (!folder || !inside(actual, folder.path)) throw new Error('대화 폴더가 계정 밖이나 링크를 가리킵니다. 원본 위치를 확인하세요.');
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
@@ -130,13 +132,13 @@ function rolloutIndex(profile: string, folder: string) {
     return found.get(id) ?? [];
   };
 }
-export function codexRolloutLookup(profile: string) {
-  const active = rolloutIndex(profile, 'sessions');
+export function codexRolloutLookup(profile: string, compared?: ReadonlySet<string>) {
+  const active = rolloutIndex(profile, 'sessions', compared);
   let archived: ReturnType<typeof rolloutIndex> | undefined;
   return (id: string, includeArchived = false) => {
     const paths = active(id);
     if (!includeArchived) return paths;
-    archived ??= rolloutIndex(profile, 'archived_sessions');
+    archived ??= rolloutIndex(profile, 'archived_sessions', compared);
     return [...paths, ...archived(id)];
   };
 }

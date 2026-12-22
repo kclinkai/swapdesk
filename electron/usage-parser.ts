@@ -1,13 +1,21 @@
 import type { Provider } from '../shared/types';
 
-export type TokenValues = { input: number; output: number; cacheRead: number; cacheWrite:number;cacheWrite5m: number; cacheWrite1h: number; cacheWriteUnknown: number; contextTokens: number | null };
-export type RecordedUsage = TokenValues & { nativeId: string; parentNativeId:string|null;requestId: string; at: number; model: string | null; cwd: string | null; enrichOnly?:boolean; checkpoint?: {previous:number[];totals:number[];at:number} };
-export type ParserState = { nativeId?: string;parentNativeId?:string;inheritedBefore?:number; model?: string; cwd?: string; totals?: number[]; checkpointAt?: number; partial?: boolean; loss?:boolean; gap?:number[]; gapAt?:number; inheritedTotals?:number[]; inheritedAt?:number; inheritedRequest?:string; inheritedFrom?:string };
+type TokenValues = { input: number; output: number; cacheRead: number; cacheWrite:number;cacheWrite5m: number; cacheWrite1h: number; cacheWriteUnknown: number; contextTokens: number | null };
+export type RecordedUsage = TokenValues & { nativeId: string; parentNativeId:string|null;requestId: string; at: number; model: string | null; cwd: string | null; header?:string; enrichOnly?:boolean; checkpoint?: {previous:number[];totals:number[];at:number} };
+export type ParserState = { nativeId?: string;parentNativeId?:string;inheritedBefore?:number; model?: string; cwd?: string; totals?: number[]; checkpointAt?: number; partial?: boolean; loss?:boolean; gap?:number[]; gapAt?:number; inheritedTotals?:number[]; inheritedAt?:number; inheritedRequest?:string; inheritedFrom?:string; header?:string; copied?:boolean; recorded?:number[]; base?:number[]; request?:{id:string;at:number} };
 const object = (v: unknown): Record<string, any> | null => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : null;
 const text = (v: unknown, max=200): string | null => typeof v === 'string' && v.length > 0 && v.length <= max ? v : null;
 const number = (v: unknown): number | null => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
 const optionalNumber=(v:unknown)=>v===undefined?0:number(v);
+const counters=(usage:Record<string, any>|null)=>usage&&[number(usage.input_tokens),optionalNumber(usage.cached_input_tokens),number(usage.output_tokens),optionalNumber(usage.cache_write_input_tokens)];
 const lost=(state:ParserState)=>{state.partial=true;state.loss=true;};
+const codexRows=new Set(['session_meta','turn_context','token_usage_record','token_count','model_reroute','thread_settings_applied']);
+// Large rows are not parsed. Their first fields still tell whether usage or a model could be lost.
+export function skipLargeRow(provider: Provider, state: ParserState, head: string) {
+  const [,row,event]=/^\{(?:"[^"\\]*":(?:null|true|false|\d+|"[^"\\]*"),)*?"type":"([^"\\]*)"(?:,"payload":\{"type":"([^"\\]*)")?/.exec(head)??[];
+  const type=row==='event_msg'?event:row;
+  if(!type||(provider==='claude'?type==='assistant':codexRows.has(type)))skipUsage(provider,state);
+}
 export function skipUsage(provider: Provider, state: ParserState) {
   lost(state);
   // A skipped Codex row may be the only record of a model change.
@@ -15,36 +23,45 @@ export function skipUsage(provider: Provider, state: ParserState) {
 }
 export const isNativeUuid = (value: string) => /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
 export const nativeKey = (value: string) => isNativeUuid(value)?value.toLowerCase():value;
+// UUIDv7 starts with its creation time. A turn older than its conversation was copied from the source.
+const predates = (turn: string, native: string) => [turn,native].every(id=>isNativeUuid(id)&&id[14]==='7')&&nativeKey(turn).slice(0,13)<native.slice(0,13);
 const time = (value: unknown) => {
   const at=typeof value==='string'?Date.parse(value):NaN;
   return Number.isFinite(at)&&at>=0?at:null;
 };
-export function parseUsage(provider: Provider, raw: unknown, state: ParserState, coverage?: {totals:number[];checkpointAt:number}): RecordedUsage | null {
+// Returns the row's own request. A request that a fork only copied from its source goes to copies.
+export function parseUsage(provider: Provider, raw: unknown, state: ParserState, coverage?: {totals:number[];checkpointAt:number}, copies?: RecordedUsage[]): RecordedUsage | null {
   const row=object(raw); if(!row)return null;
   if(provider==='claude') {
     const native=text(row.sessionId); if(native&&native!==state.nativeId)state.nativeId=nativeKey(native);
     const cwd=text(row.cwd,4096); if(cwd&&cwd!==state.cwd)state.cwd=cwd;
     if(row.type!=='assistant')return null;
     const message=object(row.message),usage=object(message?.usage); if(!message||!usage)return null;
-    const at=time(row.timestamp),requestId=text(message.id),nativeId=state.nativeId;
+    // Claude Code writes limit and interruption notices as zero-token responses.
+    if(message.model==='<synthetic>')return null;
+    const observed=time(row.timestamp),requestId=text(message.id),nativeId=state.nativeId;
     const input=number(usage.input_tokens),output=number(usage.output_tokens);
-    if(at===null||!requestId||!nativeId||input===null||output===null){lost(state);return null;}
+    if(observed===null||!requestId||!nativeId||input===null||output===null){lost(state);return null;}
+    // One response spans several rows. The first one gives its time.
+    if(state.request?.id!==requestId)state.request={id:requestId,at:observed};
+    const at=Math.min(state.request.at,observed);
     const creation=object(usage.cache_creation),cacheWrite5m=optionalNumber(creation?.ephemeral_5m_input_tokens),cacheWrite1h=optionalNumber(creation?.ephemeral_1h_input_tokens),cacheRead=optionalNumber(usage.cache_read_input_tokens),totalWrite=usage.cache_creation_input_tokens===undefined&&cacheWrite5m!==null&&cacheWrite1h!==null?cacheWrite5m+cacheWrite1h:number(usage.cache_creation_input_tokens);
     if(cacheRead===null||totalWrite===null||cacheWrite5m===null||cacheWrite1h===null){lost(state);return null;}
     if(cacheWrite5m+cacheWrite1h>totalWrite){lost(state);return null;}
     const cacheWriteUnknown=totalWrite-cacheWrite5m-cacheWrite1h;
     const contextTokens=input+cacheRead+totalWrite;if(!Number.isSafeInteger(contextTokens)){lost(state);return null;}
-    return {nativeId,parentNativeId:null,requestId,at,model:text(message.model),cwd:state.cwd??null,input,output,cacheRead,cacheWrite:0,cacheWrite5m,cacheWrite1h,cacheWriteUnknown,contextTokens};
+    const model=text(message.model);
+    return {nativeId,parentNativeId:null,requestId,at,model:model&&usage.speed==='fast'?text(`${model}:fast`):model,cwd:state.cwd??null,input,output,cacheRead,cacheWrite:0,cacheWrite5m,cacheWrite1h,cacheWriteUnknown,contextTokens};
   }
   const payload=object(row.payload);
   if(!payload){if(row.type==='turn_context')skipUsage(provider,state);return null;}
+  const turn=text(payload.turn_id);
+  if(turn&&state.nativeId){if(predates(turn,state.nativeId))state.copied=true;else delete state.copied;}
   if(row.type==='session_meta') {
     const id=text(payload.id),native=id&&nativeKey(id),cwd=text(payload.cwd,4096);
-    if(native&&state.nativeId&&native!==state.nativeId){
-      delete state.totals;delete state.checkpointAt;delete state.model;delete state.parentNativeId;delete state.cwd;
-      delete state.inheritedBefore;delete state.inheritedTotals;delete state.inheritedAt;delete state.inheritedRequest;delete state.inheritedFrom;delete state.gap;delete state.gapAt;
-    }
-    if(native)state.nativeId=native;
+    // Forks and subagents can copy their source's rows, including its header.
+    if(native&&state.nativeId&&native!==state.nativeId){state.header=native;return null;}
+    if(native){state.nativeId=native;delete state.header;}
     if(cwd)state.cwd=cwd;
     const parent=text(payload.parent_thread_id)??text(object(object(object(payload.source)?.subagent)?.thread_spawn)?.parent_thread_id),root=text(payload.session_id);
     if(parent)state.parentNativeId=root&&nativeKey(root)!==native?nativeKey(root):nativeKey(parent);
@@ -52,6 +69,8 @@ export function parseUsage(provider: Provider, raw: unknown, state: ParserState,
       const created=time(payload.timestamp)??time(row.timestamp),from=text(payload.forked_from_id)??parent;
       if(created!==null)state.inheritedBefore=created;else lost(state);
       if(from)state.inheritedFrom=nativeKey(from);
+      // This fork continues its source's counters without copying the rows.
+      if(object(payload.history_base))state.recorded=[0,0,0,0];
     }
     return null;
   }
@@ -66,18 +85,28 @@ export function parseUsage(provider: Provider, raw: unknown, state: ParserState,
     if(!settings||'model' in settings)state.model=text(settings?.model)??undefined;
     return null;
   }
+  if(row.type==='token_usage_record') {
+    const thread=text(payload.thread_id),usage=counters(object(payload.usage));
+    if(state.recorded&&thread&&nativeKey(thread)===state.nativeId&&usage?.every(v=>v!==null))state.recorded=usage as number[];
+    return null;
+  }
   if(row.type!=='event_msg'||payload.type!=='token_count')return null;
   const info=object(payload.info),total=object(info?.total_token_usage),last=object(info?.last_token_usage);
   if(!total){if(info?.last_token_usage!=null||info?.total_token_usage!=null)lost(state);return null;}
-  const values=[number(total.input_tokens),optionalNumber(total.cached_input_tokens),number(total.output_tokens),optionalNumber(total.cache_write_input_tokens)];
+  const values=counters(total)!;
   if(values.some(v=>v===null)||values[1]!+values[3]!>values[0]!){lost(state);return null;}
-  const current=values as number[],at=time(row.timestamp),nativeId=state.nativeId;
+  let current=values as number[];
+  const at=time(row.timestamp),nativeId=state.nativeId;
   if(at===null||!nativeId){lost(state);return null;}
   const requestId=`${row.timestamp}:${current.join(':')}`;
-  const sizes=last&&[number(last.input_tokens),optionalNumber(last.cached_input_tokens),number(last.output_tokens),optionalNumber(last.cache_write_input_tokens)];
+  const sizes=counters(last);
   if(sizes&&(sizes.some((v,i)=>v===null||v>current[i])||sizes[1]!+sizes[3]!>sizes[0]!)){lost(state);return null;}
+  // Codex restarts its counters at zero when a conversation overflows the context window.
+  if(current.every(v=>v===0)){if(state.totals)state.base=state.totals;return null;}
+  if(state.base)current=current.map((v,i)=>v+state.base![i]);
   const usage=(delta:number[]):RecordedUsage=>({
     nativeId,parentNativeId:state.parentNativeId??null,requestId,at,model:state.model??null,cwd:state.cwd??null,
+    ...(state.header?{header:state.header}:{}),
     input:delta[0]-delta[1]-delta[3],output:delta[2],cacheRead:delta[1],cacheWrite:delta[3],
     cacheWrite5m:0,cacheWrite1h:0,cacheWriteUnknown:0,contextTokens:delta[0],
   });
@@ -87,6 +116,16 @@ export function parseUsage(provider: Provider, raw: unknown, state: ParserState,
     state.totals=coverage.totals;
     state.checkpointAt=coverage.checkpointAt;
   }
+  const inherited=state.copied||state.inheritedBefore!==undefined&&at<=state.inheritedBefore;
+  const copied=()=>{if(sizes&&state.inheritedBefore!==undefined&&at>state.inheritedBefore)copies?.push(usage(sizes as number[]));};
+  // Without a recorded request of its own, the fork only repeated the source's counters.
+  if(state.recorded&&!state.totals&&sizes){
+    const own=sizes.every((v,i)=>v===state.recorded![i]);
+    state.totals=state.inheritedTotals=own?current.map((v,i)=>v-sizes[i]!):current;
+    state.inheritedAt=own?state.inheritedBefore:at;
+    if(!own)copied();
+  }
+  delete state.recorded;
   const previous=state.totals?[...state.totals,0].slice(0,4):[0,0,0,0];
   if(current.every((v,i)=>v<=previous[i])){
     if(state.checkpointAt!==undefined&&at>state.checkpointAt&&current.some((v,i)=>v<previous[i]))lost(state);
@@ -98,9 +137,10 @@ export function parseUsage(provider: Provider, raw: unknown, state: ParserState,
   }
   if(current.some((v,i)=>v<previous[i])){lost(state);return null;}
   state.totals=current;state.checkpointAt=Math.max(state.checkpointAt??0,at);
-  if(state.inheritedBefore!==undefined&&at<=state.inheritedBefore){
+  if(inherited){
     state.inheritedTotals=current;state.inheritedAt=at;
-    if(at===state.inheritedBefore){state.inheritedRequest=requestId;state.partial=true;}
+    copied();
+    if(!state.copied&&at===state.inheritedBefore){state.inheritedRequest=requestId;state.partial=true;}
     return null;
   }
   const delta=current.map((v,i)=>v-previous[i]);

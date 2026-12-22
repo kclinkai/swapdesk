@@ -1,6 +1,6 @@
 import { _electron as electron, expect } from '@playwright/test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, realpathSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, renameSync, rmSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -12,7 +12,7 @@ const root = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-routing-ui-'))), 
 const output = 'artifacts/ui/terminal-routing'; mkdirSync(output, { recursive: true });
 const old = join(root, 'homebrew/bin/codex'), current = join(root, '.nvm/versions/node/v24.22.1/bin/codex');
 const source = readFileSync(resolve('tests/fixtures/fake-cli.mjs'), 'utf8').replace('#!/usr/bin/env node', `#!${process.execPath}`);
-const cli = (path, version) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, source.replace('SwapDesk test CLI 1.0', version), { mode: 0o700 }); };
+const cli = (path, version) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, source.replace('2.1.354 (SwapDesk test CLI)', version), { mode: 0o700 }); };
 cli(old, 'Old CLI'); cli(current, 'Updated CLI');
 const env = ownedUIEnvironment(root, { PATH: `${dirname(old)}:${dirname(process.execPath)}:/usr/bin:/bin` });
 const stateFile = join(directory, 'state.json'), state = JSON.parse(readFileSync(stateFile, 'utf8'));
@@ -145,8 +145,25 @@ try {
   await applied('claude', true, true); await applied('codex', true, true);
   assert.deepEqual((await snapshot()).terminalIntegration.routingByProvider, { claude: 'managed', codex: 'managed' });
   await page.screenshot({ animations: 'disabled', path: join(output, 'dashboard-device-applied-routing.png') });
+  const damaged = join(directory, 'terminal-routing-claude'), repair = page.getByRole('button', { name: '터미널 연동 복구', exact: true });
+  const recoveryRequired = async () => !!(await snapshot()).terminalIntegration.recoveryRequired;
+  writeFileSync(damaged, 'damaged');
+  await expect.poll(recoveryRequired).toBe(true);
+  await repair.click();
+  const cause = page.locator('.terminal-recovery').getByRole('alert');
+  await expect(cause).toContainText(damaged);
+  await page.screenshot({ animations: 'disabled', path: join(output, 'unreadable-route.png') });
+  renameSync(damaged, `${damaged}.moved`);
+  await expect.poll(recoveryRequired).toBe(false);
+  await expect(cause).toHaveCount(0);
+  await page.getByRole('button', { name: '닫기', exact: true }).click();
+  await expect(repair).toHaveCount(0);
+  await applied('claude', false, true); await applied('codex', true, true);
+  const reselected = await clickOwnedCommand(app, selection('claude', true), 'terminal.select');
+  assert.equal(reselected.status, 'fulfilled', reselected.message);
+  await applied('claude', true, true);
   assert.deepEqual(errors, []);
-  console.log('PASS: ordinary app restart restores managed routing while explicit native persists; local and device dashboards show native selections as not applied, reselect only the chosen provider and preserve mixed routing across restart; CLI path failure remains visible and pending after restart; retry and terminal reapply persist the new path; automatic native routing follows terminal updates; explicit paths stay pinned. Fixture CLI only; provider turns 0.');
+  console.log('PASS: ordinary app restart restores managed routing while explicit native persists; local and device dashboards show native selections as not applied, reselect only the chosen provider and preserve mixed routing across restart; an unreadable route names its file and can be reselected after it is moved; CLI path failure remains visible and pending after restart; retry and terminal reapply persist the new path; automatic native routing follows terminal updates; explicit paths stay pinned. Fixture CLI only; provider turns 0.');
 } catch (error) {
   failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); throw error;
 } finally {

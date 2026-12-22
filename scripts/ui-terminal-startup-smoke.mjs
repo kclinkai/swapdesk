@@ -26,7 +26,7 @@ for (const { damaged, detached } of [
   let running;
   const originalVersion = () => {
     const result = spawnSync('codex', ['--version'], { cwd: home, env, encoding: 'utf8', timeout: 10000 });
-    assert.equal(result.status, 0); assert.equal(result.stdout.trim(), 'SwapDesk test CLI 1.0');
+    assert.equal(result.status, 0); assert.equal(result.stdout.trim(), '2.1.354 (SwapDesk test CLI)');
   };
   try {
     running = await electron.launch({ executablePath: process.env.SWAPDESK_APP, args: process.env.SWAPDESK_APP ? [] : [resolve('.')], env, timeout: 30000 });

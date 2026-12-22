@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, statSync, symlinkSync, renameSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync, statSync, symlinkSync, renameSync, unlinkSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -9,10 +9,11 @@ import { basename, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { currentCliStatus, probeCliCapabilities, resolveCliCapabilities } from '../electron/cli-capabilities';
-import { ChildScope } from '../electron/runtime';
+import { ChildScope, missingCliReason } from '../electron/runtime';
 import { Controller } from '../electron/controller';
 import { Store } from '../electron/store';
 import { operationError } from '../electron/operation-error';
+import { localizeMessage } from '../shared/localization';
 import { temporary, account, readStoredState } from './helpers';
 import type { ManagedSession, Snapshot, SwitchPreview } from '../shared/types';
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin() {}, copyText: async () => {}, readText: async () => '' };
@@ -247,6 +248,42 @@ test('unsupported original CLI refuses native login and work startup with a type
   assert.equal(controller.store.state.sessions.length, 0); assert.equal(controller.snapshot().cli.claude.available, false); assert.equal(controller.snapshot().cli.claude.unsupported, true);
 });
 
+test('a refresh finds a CLI that was installed again and does not check a working one', async t => {
+  for (const all of [true, false]) {
+    let controller!: Controller;
+    const root = temporary(t, () => controller.shutdown()), binary = join(root, 'codex'), log = join(root, 'calls');
+    controller = new Controller(root, join(root, '.swapdesk'), host, () => {});
+    const install = () => writeFileSync(binary, `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');\nimport(${JSON.stringify(pathToFileURL(resolve('tests/fixtures/fake-cli.mjs')).href)});\n`, { mode: 0o700 });
+    const probes = () => readFileSync(log, 'utf8').split('\n').filter(line => line === 'exec --help').length;
+    const a = account(root, { provider: 'codex', name: 'Codex' }); writeFileSync(join(a.directory, '.fixture-auth.json'), '{}');
+    install(); controller.store.commit({ accounts: [a], settings: { ...controller.store.state.settings, codexPath: binary } });
+    const refresh = () => controller.invoke(all ? { type: 'accounts.refresh' } : { type: 'account.refresh', id: a.id });
+    const status = () => controller.snapshot().cli.codex;
+    await controller.invoke({ type: 'cli.refresh' }); assert.equal(status().available, true);
+    const checked = probes();
+    await refresh(); assert.equal(a.authError, undefined); assert.equal(probes(), checked);
+    // The refresh is also the first to notice that the CLI is gone.
+    unlinkSync(binary); await refresh();
+    assert.equal(status().available, false); assert.equal(a.authError, status().reason);
+    install(); await refresh();
+    assert.equal(status().available, true); assert.equal(a.authError, undefined);
+  }
+});
+
+test('a CLI that cannot be used says whether it is gone, not executable or never found', async t => {
+  const root = temporary(t), scope = new ChildScope(); t.after(() => scope.shutdown());
+  const binary = join(root, 'bin/codex'), settings = new Store(join(root, '.swapdesk')).state.settings;
+  mkdirSync(join(root, 'bin')); writeFileSync(binary, '#!/bin/sh\n', { mode: 0o600 });
+  const chosen = async (codexPath: string) => { const status = await resolveCliCapabilities('codex', root, { ...settings, codexPath }, scope, { force: true }); assert.equal(status.available, false); return status.reason; };
+  const denied = `CLI 파일에 실행 권한이 없습니다. 파일 권한을 확인하거나 CLI를 다시 설치하세요. 경로: ${binary}`;
+  assert.equal(await chosen(binary), denied);
+  assert.equal(missingCliReason('codex', root, settings, { PATH: join(root, 'bin') }), denied);
+  assert.equal(await chosen(join(root, 'bin')), 'CLI 실행 파일을 읽을 수 없습니다. 실행 경로를 다시 확인하세요.');
+  unlinkSync(binary);
+  assert.equal(await chosen(binary), `지정한 위치에 CLI 실행 파일이 없습니다. 실행 파일을 다시 선택하거나 경로를 비우고 저장하세요. 경로: ${binary}`);
+  assert.equal(missingCliReason('codex', root, settings, { PATH: join(root, 'bin') }), 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.');
+});
+
 test('Codex account refresh reads quotas when unrelated work capabilities are missing and keeps work blocked in either probe order', async t => {
   for (const missing of ['--no-daemon', '--ignore-user-config', 'generate-json-schema']) {
     for (const workFirst of [false, true]) {
@@ -344,16 +381,30 @@ test('account switching rechecks a replaced CLI before stopping the live source 
   assert.equal(existsSync(join(target.directory, '.fixture-session-starts.jsonl')), false);
 });
 
-test('Claude read-only identity and isolated token renewal probe their own CLI contracts', async t => {
+test('Claude identity and limit checks probe their own CLI contracts', async t => {
   const root = temporary(t), binary = join(root, 'claude'), scope = new ChildScope(); writeFileSync(binary, 'fixture'); t.after(() => scope.shutdown());
-  let help = '--json';
-  const runner = async (_binary: string, args: string[]) => ({ stdout: args[0] === '--version' ? 'fixture' : help, stderr: '', code: 0 });
-  assert.equal((await probeCliCapabilities('claude', binary, root, scope, false, runner, 'claude-identity')).available, true);
-  assert.equal((await probeCliCapabilities('claude', binary, root, scope, false, runner, 'full')).available, false);
-  help = '--print --input-format --output-format --verbose --no-session-persistence --strict-mcp-config --mcp-config --tools --safe-mode --setting-sources --settings';
-  assert.equal((await probeCliCapabilities('claude', binary, root, scope, false, runner, 'claude-renewal')).available, true);
-  help = help.replace('--safe-mode', '');
-  assert.match((await probeCliCapabilities('claude', binary, root, scope, false, runner, 'claude-renewal')).reason!, /--safe-mode/);
+  let help = '--json', version = 'fixture';
+  const runner = async (_binary: string, args: string[]) => ({ stdout: args[0] === '--version' ? version : help, stderr: '', code: 0 });
+  const probe = (capability: 'claude-identity' | 'full' | 'claude-usage') => probeCliCapabilities('claude', binary, root, scope, false, runner, capability);
+  assert.equal((await probe('claude-identity')).available, true);
+  assert.equal((await probe('full')).available, false);
+  const usage = '--print --model --input-format --output-format --verbose --no-session-persistence --strict-mcp-config --mcp-config --tools --safe-mode --setting-sources --settings';
+  help = usage.replace('--safe-mode', '');
+  assert.match((await probe('claude-usage')).reason!, /--safe-mode/);
+  // An older Claude Code could send `/usage` to the model as a message.
+  help = usage;
+  for (version of ['fixture', '1.9.999 (Claude Code)', '2.0.400 (Claude Code)', '2.1.272 (Claude Code)']) {
+    const status = await probe('claude-usage');
+    assert.equal(status.available, false); assert.equal(status.unsupported, true); assert.match(status.reason!, /Claude Code 2\.1\.273 이상이 필요합니다/);
+    for (const locale of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(status.reason!, locale), /[가-힣]/);
+  }
+  version = '2.1.273 (Claude Code)'; assert.equal((await probe('claude-usage')).available, true);
+});
+
+for (const version of ['2.1.354', '2.2.0', '3.0.0']) test(`Claude Code ${version} can report limits`, async t => {
+  const root = temporary(t), binary = join(root, 'claude'), scope = new ChildScope(); writeFileSync(binary, 'fixture'); t.after(() => scope.shutdown());
+  const runner = async (_binary: string, args: string[]) => ({ stdout: args[0] === '--version' ? `${version} (Claude Code)` : '--print --model --input-format --output-format --verbose --no-session-persistence --strict-mcp-config --mcp-config --tools --safe-mode --setting-sources --settings', stderr: '', code: 0 });
+  assert.equal((await probeCliCapabilities('claude', binary, root, scope, false, runner, 'claude-usage')).available, true);
 });
 
 test('concurrent native copy and RPC checks leave snapshot and terminal buffer responsive and invalidate replaced npm CLIs', async t => {
@@ -462,7 +513,7 @@ test('a valid cached full capability satisfies narrower checks without re-probin
 import { appendFileSync } from 'node:fs';
 const args = process.argv.slice(2);
 appendFileSync(${JSON.stringify(claudeLog)}, JSON.stringify(args) + '\\n');
-if (args[0] === '--version') console.log('Claude Code 2.0.0');
+if (args[0] === '--version') console.log('2.1.354 (Claude Code)');
 else console.log('--resume --session-id --print --model --tools --strict-mcp-config --mcp-config --no-session-persistence --output-format --settings --claudeai --json --input-format --verbose --safe-mode --setting-sources');
 `, { mode: 0o700 });
   const claudeFull = await probeCliCapabilities('claude', claude, root, scope);
@@ -472,13 +523,13 @@ else console.log('--resume --session-id --print --model --tools --strict-mcp-con
     assert.equal(await probeCliCapabilities('claude', claude, root, scope, false, undefined, capability), claudeFull);
   }
   assert.equal(readFileSync(claudeLog, 'utf8').trim().split('\n').length, claudeCount);
-  const renewal = await probeCliCapabilities('claude', claude, root, scope, false, undefined, 'claude-renewal');
-  assert.equal(renewal.available, true);
+  const usage = await probeCliCapabilities('claude', claude, root, scope, false, undefined, 'claude-usage');
+  assert.equal(usage.available, true);
   assert.ok(readFileSync(claudeLog, 'utf8').trim().split('\n').length > claudeCount);
 
-  const baseNow = Date.now();
   const nativeStatus = await probeCliCapabilities('claude', process.execPath, root, scope, false, undefined, 'native');
   const scriptStatus = await probeCliCapabilities('claude', claude, root, scope, true, undefined, 'native');
+  const baseNow = Date.now();
   let now = baseNow + 60_000;
   const clock = t.mock.method(Date, 'now', () => now);
   try {

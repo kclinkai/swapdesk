@@ -36,12 +36,13 @@ export class WorkHistory {
     const stat = lstatSync(file, { bigint: true, throwIfNoEntry: false });
     if (
       this.cached &&
-      (!stat || !stat.isFile() || stat.nlink !== 1n || stat.dev !== this.cached.dev || stat.ino !== this.cached.ino)
+      (this.cached.ledger.older || !stat || !stat.isFile() || stat.nlink !== 1n || stat.dev !== this.cached.dev || stat.ino !== this.cached.ino)
     ) {
       this.close();
     }
     if (!this.cached) {
-      const ledger = new UsageLedger(this.directory, timeout, { deferMigration: true, synchronous: 'NORMAL' });
+      // An older ledger converts for minutes. Until then its changes wait in the journal.
+      const ledger = new UsageLedger(this.directory, timeout, { deferMigration: true, keepVersion: true, synchronous: 'NORMAL' });
       try {
         const opened = lstatSync(file, { bigint: true });
         this.cached = { ledger, dev: opened.dev, ino: opened.ino };

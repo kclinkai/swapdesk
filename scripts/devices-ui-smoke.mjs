@@ -698,8 +698,10 @@ try {
   await expect(left.page.getByRole('tab', { name: '계정별 보기', exact: true })).toBeFocused();
   await expect(left.page.locator('.device-table tbody').filter({ hasText: '.codex-shared@example.test' })).toContainText('1개 실행 중');
   const detachedSource = (await snapshot(right.page)).accounts.find(account => account.slug === 'shared');
-  await expect.poll(async () => (await snapshot(right.page)).refreshingAccountIds.includes(detachedSource.id)).toBe(false);
-  await right.page.evaluate(command => window.relay.invoke(command), (await prepareAccountRemoval(await snapshot(right.page), detachedSource.id)).command);
+  // The check that runs after launch refuses the removal with a request to wait, and it may not have started yet.
+  await expect(async () => {
+    await right.page.evaluate(command => window.relay.invoke(command), (await prepareAccountRemoval(await snapshot(right.page), detachedSource.id)).command);
+  }).toPass({ timeout: 5000 });
   await syncGroup();
   assert.ok((await snapshot(right.page)).devices.devices[0].data.accounts.some(account => account.id.startsWith('launch:')));
   await right.page.getByRole('button', { name: '전체 기기', exact: true }).click();
@@ -712,11 +714,11 @@ try {
   await expect(detachedGroup.locator('.table-cli button')).toHaveCount(0);
   terminal.write('\x03');
   await expect.poll(async () => { await right.page.evaluate(() => window.relay.invoke({ type: 'devices.refresh' })); return (await snapshot(right.page)).devices.devices[0].data.work.length; }).toBe(0); terminal = null;
-  await settings(right); await right.page.getByRole('button', { name: 'MacBook 연결 해제', exact: true }).click();
+  await settings(right); await right.page.getByRole('button', { name: 'MacBook 연결 해제', exact: true }).click(); await right.page.getByRole('group', { name: 'MacBook 연결 해제', exact: true }).getByRole('button', { name: '연결 해제', exact: true }).click();
   await left.page.getByRole('button', { name: '기기 새로고침', exact: true }).click();
   await expect(left.page.locator('.device-dashboard')).toContainText('접근 권한이 해제');
   await settings(left);
-  await left.page.getByRole('button', { name: 'Observer 연결 해제', exact: true }).click();
+  await left.page.getByRole('button', { name: 'Observer 연결 해제', exact: true }).click(); await left.page.getByRole('group', { name: 'Observer 연결 해제', exact: true }).getByRole('button', { name: '연결 해제', exact: true }).click();
   await expect.poll(async () => (await snapshot(left.page)).devices.peers.length).toBe(1);
   await left.page.getByRole('checkbox', { name: '여러 기기 연결 사용', exact: false }).uncheck();
   await left.page.getByRole('button', { name: '기기 설정 저장', exact: true }).click();
@@ -732,7 +734,7 @@ try {
   await settings(left); await left.page.getByRole('checkbox', { name: '여러 기기 연결 사용', exact: false }).check();
   await left.page.getByRole('button', { name: '기기 설정 저장', exact: true }).click();
   await expect.poll(async () => (await snapshot(left.page)).devices.enabled).toBe(true);
-  await left.page.getByRole('button', { name: 'Linux-workstation 연결 해제', exact: true }).click();
+  await left.page.getByRole('button', { name: 'Linux-workstation 연결 해제', exact: true }).click(); await left.page.getByRole('group', { name: 'Linux-workstation 연결 해제', exact: true }).getByRole('button', { name: '연결 해제', exact: true }).click();
   await expect.poll(async () => (await snapshot(left.page)).devices.peers.length).toBe(0);
   await left.page.getByRole('checkbox', { name: '여러 기기 연결 사용', exact: false }).uncheck();
   await left.page.getByRole('button', { name: '기기 설정 저장', exact: true }).click();
