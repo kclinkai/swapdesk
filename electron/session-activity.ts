@@ -118,18 +118,23 @@ export async function firstRequest(provider: Provider, profile: string, path: st
   } finally { await handle.close(); }
 }
 
-/** Where Claude continued this conversation when it moved to the background after `since`. */
-export async function continuedClaudeConversation(profile: string, path: string, since: number) {
+/** The last rows that Claude added to a conversation after `from`, with undefined for one that cannot be read whole. */
+async function lastClaudeRows(profile: string, path: string, from = 0) {
   await transcriptPath(profile, path);
   const before = await lstat(path), handle = await openTranscript(path, before);
   try {
-    const start = Math.max(0, before.size - 64 * 1024), { buffer, bytesRead } = await handle.read(Buffer.alloc(before.size - start), 0, before.size - start, start);
-    const line = buffer.toString('utf8', 0, bytesRead).split('\n').filter(item => item.includes('"continued-in"')).at(-1);
-    let row;
-    try { row = line && JSON.parse(line); } catch { return; /* The row is cut off at the start or still being written. */ }
-    const at = Date.parse(row?.timestamp);
-    if (row?.type === 'continued-in' && typeof row.continuedInSessionId === 'string' && at >= since) return { nativeId: row.continuedInSessionId as string, at, copied: true };
+    const start = Math.max(from, before.size - 64 * 1024), length = Math.max(0, before.size - start), { buffer, bytesRead } = await handle.read(Buffer.alloc(length), 0, length, start);
+    return buffer.toString('utf8', 0, bytesRead).split('\n').filter(Boolean).map(line => { try { return JSON.parse(line); } catch { return undefined; /* The row is cut off at the start or still being written. */ } });
   } finally { await handle.close(); }
+}
+
+/**
+ * Where Claude continued this conversation when it moved to the background after `since`. Claude then adds only its own
+ * records to the previous file, so a later request or reply shows that the user went back to it.
+ */
+export async function continuedClaudeConversation(profile: string, path: string, since: number) {
+  const last = (await lastClaudeRows(profile, path)).filter(row => !row || ['continued-in', 'user', 'assistant'].includes(row.type)).at(-1), at = Date.parse(last?.timestamp);
+  if (last?.type === 'continued-in' && typeof last.continuedInSessionId === 'string' && at >= since) return { nativeId: last.continuedInSessionId as string, at, copied: true };
 }
 
 export class SessionActivity {
@@ -191,6 +196,8 @@ export class SessionActivity {
   // Codex shows its current conversation in the title, cut to a unique prefix.
   thread?: string;
   threadAt = 0;
+  /** The folder that Codex recorded with the last request. The header of a conversation keeps its first one. */
+  folder?: string;
   private threadChecked = false;
   private osc = '';
   private control: 'text' | 'escape' | 'osc' | 'oscEscape' | 'discard' = 'text';
@@ -546,16 +553,22 @@ export class SessionActivity {
   }
   // A new Codex conversation has no file before its first request. The same conversation continues in another file after
   // it goes back to an earlier request, so the file read so far lacks the next one. Look again only after a title change.
-  movedThread(nativeId: string, ended = false) {
+  // Requests typed while another conversation was open are missing from this file for that reason alone.
+  movedThread(nativeId: string, ended = false, elsewhere = false) {
     if (!this.thread || this.threadChecked && !ended) return;
     let at = this.threadAt;
-    if (nativeId.startsWith(this.thread)) {
+    if (!elsewhere && nativeId.startsWith(this.thread)) {
       const missing = this.caughtUp && this.pending.find(item => item.after >= this.offset);
       if (!missing) return;
-      at = Date.now() - (performance.now() - missing.at) - 1;
+      at = Math.floor(Date.now() - (performance.now() - missing.at)) - 1;
     }
     this.threadChecked = true;
     return { nativeId: this.thread, at };
+  }
+  /** The folder that Claude recorded in this conversation after the last regular check. */
+  async relocated(profile: string, path: string) {
+    const row = (await lastClaudeRows(profile, path, this.offset)).filter(item => item?.type === 'relocated').at(-1);
+    return typeof row?.relocatedCwd === 'string' ? row.relocatedCwd as string : undefined;
   }
   get working() { return this.turns.size > 0 || this.legacyActive || (this.provider === 'codex' ? /^(Working|Thinking|Waiting)(?:$|\s)/ : claudeWorking).test(this.title); }
   // A single failure can meet the CLI while it replaces the file. The next poll settles it.
@@ -650,6 +663,7 @@ export class SessionActivity {
     if (this.provider === 'codex') {
       const turnEnded = event.type === 'event_msg' && ['task_complete', 'turn_aborted'].includes(event.payload?.type);
       if (turnEnded || event.type === 'response_item' && /_output$/.test(event.payload?.type)) this.questionEnded(time, turnEnded);
+      if (event.type === 'turn_context' && typeof event.payload?.cwd === 'string') this.folder = event.payload.cwd;
     }
     if (this.provider === 'codex' && event.type === 'event_msg') {
       const payload = event.payload, id = typeof payload?.turn_id === 'string' ? payload.turn_id : undefined;

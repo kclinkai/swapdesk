@@ -284,6 +284,26 @@ test('a Codex conversation that went back to earlier requests resumes from its n
   assert.throws(() => resume(), CodexHistoryConflict);
 });
 
+/** What is left of a state database after a failed disk or an interrupted copy. SQLite calls the first "not a database" and the second "malformed". */
+const damagedStates = { 'not a database': () => Buffer.alloc(8192, 0x41), malformed: (saved: Buffer) => Buffer.from(saved).fill(0xff, 100) };
+for (const [damage, change] of Object.entries(damagedStates)) for (const owner of ['selected', 'other'] as const) test(`a state database of the ${owner} account that is ${damage} does not keep an earlier request of a Codex conversation from resuming`, t => {
+  const home = temporary(t), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' }), id = randomUUID();
+  const newest = `rollout-2026-09-27T00-00-00-${id}_019f0000-0000-7000-8000-000000000001.jsonl`, folder = 'sessions/2026/09/27';
+  const first = paginated(a.directory, id), kept = paginated(b.directory, id), back = join(a.directory, folder, newest);
+  writeFileSync(back, readFileSync(first, 'utf8').replace(/}}\n$/, `,"history_base":{"thread_id":"${id}","end_ordinal_exclusive":1,"end_byte_offset":1}}}\n`));
+  const state = join((owner === 'selected' ? b : a).directory, 'state_5.sqlite'), db = new DatabaseSync(state);
+  db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL)'); db.prepare('INSERT INTO threads VALUES (?,?)').run(id, owner === 'selected' ? kept : first); db.close();
+  const saved = readFileSync(state), resume = () => prepareCodexResume(home, b, [a, b], ['resume', id]);
+  // Another failure says nothing about the saved path, so the reason is reported.
+  const holder = new DatabaseSync(state); holder.exec('BEGIN EXCLUSIVE');
+  try { assert.throws(resume, /어느 기록을 여는지 확인하지 못했습니다.*database is locked/); } finally { holder.close(); }
+  assert.ok(!existsSync(join(b.directory, folder, newest)));
+  writeFileSync(state, change(saved)); const damaged = readFileSync(state);
+  // Codex rebuilds a damaged database and opens the newest file, so that file has to be there.
+  assert.equal(resume()?.destination, join(b.directory, folder, newest)); assert.equal(resume(), null);
+  assert.deepEqual(readFileSync(join(b.directory, folder, newest)), readFileSync(back)); assert.deepEqual(readFileSync(state), damaged);
+});
+
 test('missing, cyclic, conflicting or truncated Codex ancestry fails before publishing any history', t => {
   const home = temporary(t), original = join(home, '.codex'), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' });
   const id = randomUUID(), parent = randomUUID(), base = randomUUID();

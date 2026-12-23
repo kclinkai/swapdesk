@@ -6,6 +6,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join, resolve, dirname } from 'node:path';
 import childProcess, { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import * as pty from 'node-pty';
 import { TerminalIntegration, shellQuote } from '../electron/terminal-integration';
 import { Controller } from '../electron/controller';
@@ -20,14 +21,14 @@ test('modified managed blocks retain registered status so users can restore and 
 });
 import { Store } from '../electron/store';
 import { findCli } from '../electron/runtime';
-import { account, readStoredState, temporary, writeFileWithMode } from './helpers';
+import { account, readStoredState, removeAccount, temporary, writeFileWithMode } from './helpers';
 import { prepareAccountRemoval } from '../shared/account-removal';
 import { identityCliFixture } from './fixtures/identity-cli';
 import { editIntegrationFiles, TerminalFileNative } from '../electron/integration-files';
 import { exclusiveStagingLock } from '../electron/staging-files';
 import { TerminalRouting, terminalRoutingSelection } from '../electron/terminal-routing';
 import type { StateFileOperations } from '../electron/state-file';
-import type { Snapshot } from '../shared/types';
+import type { Account, ManagedSession, Provider, Snapshot } from '../shared/types';
 
 function terminal(...args: ConstructorParameters<typeof TerminalIntegration>) {
   const binary = process.env.SWAPDESK_TERMINAL_NATIVE_TEST;
@@ -50,6 +51,72 @@ async function selectionFixture(t: Parameters<typeof temporary>[0], install = tr
   if (install) { await controller.invoke({ type: 'terminal.install', shell: 'zsh' }); await controller.invoke({ type: 'terminal.native' }); }
   return { controller, home, directory, first, next };
 }
+
+async function firstAccountFixture(t: Parameters<typeof temporary>[0]) {
+  let controller!: Controller;
+  t.after(() => controller.shutdown());
+  const home = temporary(t), directory = join(home, '.swapdesk'), fixture = resolve('tests/fixtures/fake-cli.mjs');
+  const open = () => controller = new Controller(home, directory, selectionHost, () => {});
+  open().store.commit({ settings: { ...controller.store.state.settings, claudePath: fixture, codexPath: fixture } });
+  await controller.invoke({ type: 'terminal.install', shell: 'zsh' });
+  const signIn = async (provider: Provider, name: string) => {
+    const added = await controller.invoke({ type: 'account.add', provider, name }) as Account;
+    const login = await controller.invoke({ type: 'account.login', id: added.id }) as ManagedSession, deadline = Date.now() + 10_000;
+    while (login.loginState !== 'complete' || controller['pending'].size) { assert.ok(Date.now() < deadline, login.error); await delay(5); }
+    return added;
+  };
+  const run = (provider: Provider, ...args: string[]) => spawnSync(join(directory, 'bin', provider), args, { cwd: home, env: { ...process.env, HOME: home }, encoding: 'utf8', timeout: 15000 });
+  return { home, directory, signIn, run, route: (provider: Provider) => terminalRoutingSelection(directory, provider), current: () => controller,
+    restart: async () => { await controller.shutdown(); await open().init(); } };
+}
+
+for (const provider of ['claude', 'codex'] as const) test(`the first ${provider} account uses the terminal integration that was turned on before it`, async t => {
+  const { signIn, run, route, current, restart } = await firstAccountFixture(t), other = provider === 'codex' ? 'claude' : 'codex';
+  assert.equal(route(provider), 'native');
+  // Without an account, the terminal command stays the original CLI and can continue its own conversations.
+  const waiting = run(provider, ...(provider === 'codex' ? ['resume', '--version'] : ['--resume', '--version']));
+  assert.equal(waiting.status, 0, waiting.stderr); assert.equal(waiting.stderr, '');
+  await restart();
+  const first = await signIn(provider, 'First');
+  assert.equal(route(provider), 'managed'); assert.equal(route(other), 'native');
+  assert.equal(current().snapshot().terminalIntegration.routingByProvider?.[provider], 'managed');
+  // The default CLI that follows the removal of the last account is not a choice either.
+  await removeAccount(current(), first.id);
+  assert.equal(route(provider), 'native');
+  const second = await signIn(provider, 'Second');
+  assert.equal(route(provider), 'managed');
+  await current().invoke({ type: 'terminal.native', provider });
+  await removeAccount(current(), second.id);
+  const third = await signIn(provider, 'Third');
+  assert.equal(current().store.state.active[provider], third.id); assert.equal(route(provider), 'native');
+});
+
+for (const [choice, choose] of [
+  ['in the app', async ({ current }) => { await current().invoke({ type: 'terminal.native', provider: 'codex' }); }],
+  ['in a terminal', async ({ directory }) => { const result = spawnSync(join(directory, 'bin/swapdesk-native'), ['--disable', 'codex'], { encoding: 'utf8' }); assert.equal(result.status, 0, result.stderr); }],
+  ['when the default account was removed and another was not chosen', async ({ signIn, current }) => {
+    const removed = await signIn('codex', 'Removed'); await current().invoke({ type: 'account.add', provider: 'codex', name: 'Other' });
+    await removeAccount(current(), removed.id);
+  }],
+  // An earlier version recorded a chosen default CLI and a service without an account alike.
+  ['by an earlier version', async ({ directory }) => { writeFileSync(join(directory, 'terminal-routing-codex'), `native\n${resolve('tests/fixtures/fake-cli.mjs')}\n`); }],
+] as [string, (fixture: Awaited<ReturnType<typeof firstAccountFixture>>) => Promise<void>][]) test(`the first account keeps the default CLI recorded ${choice}`, async t => {
+  const fixture = await firstAccountFixture(t), { signIn, route, current, restart } = fixture;
+  await choose(fixture); await restart();
+  const first = await signIn('codex', 'First');
+  assert.equal(current().store.state.active.codex, first.id); assert.equal(route('codex'), 'native');
+  await current().invoke({ type: 'terminal.select', id: first.id });
+  assert.equal(route('codex'), 'managed');
+});
+
+test('a login completes when its terminal command cannot be turned on', async t => {
+  const { directory, signIn, route, current } = await firstAccountFixture(t);
+  appendFileSync(join(directory, 'bin/codex'), '# user edit\n');
+  const first = await signIn('codex', 'First');
+  assert.equal(first.auth, 'connected'); assert.equal(route('codex'), 'native');
+  const [reported] = current().store.state.activities.filter(({ level }) => level === 'error');
+  assert.equal(reported.title, '터미널 연동을 확인해 주세요.'); assert.equal(reported.accountId, first.id); assert.ok(reported.detail);
+});
 
 test('a copied Codex command cannot start while cleanup awaits a deletion reply', async t => {
   const { controller, directory, first, home } = await selectionFixture(t);

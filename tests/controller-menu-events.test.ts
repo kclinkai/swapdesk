@@ -30,6 +30,7 @@ test('appEventSchema and parseAppEvent accept all typed menu/tray events and rej
     { type: 'open-session', id: sessionId },
     { type: 'open-terminal-integration' },
     { type: 'show-expiring-credits' },
+    { type: 'show-accounts' },
     { type: 'visibility', visible: true },
     { type: 'terminal', id: sessionId, data: 'ok', sequence: 1 },
   ] as const;

@@ -59,7 +59,7 @@ export function profileGuard(home: string, directory: string, accounts: () => Ac
   return (a: Account) => roots.access(a, accounts());
 }
 
-/** One row of the `/usage` report of Claude Code: the 5-hour limit, the weekly limit, or the weekly limit of a model. */
+/** One limit that Claude Code reports: the 5-hour limit, the weekly limit, or the weekly limit of a model. */
 export function claudeLimit(limit: 'session' | 'weekly_all' | { model: string }, percent: number, resetsAt: number | null = null) {
   const model = typeof limit === 'object' && { model: { id: null, display_name: limit.model }, surface: null };
   return { kind: model ? 'weekly_scoped' : limit, group: limit === 'session' ? 'session' : 'weekly', percent, resets_at: resetsAt === null ? null : new Date(resetsAt).toISOString(), scope: model || null, severity: 'normal', is_active: false };

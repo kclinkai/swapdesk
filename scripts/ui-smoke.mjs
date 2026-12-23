@@ -47,6 +47,8 @@ if (process.argv.includes('--headless')) {
   const allowed = new Set(uiScenarios({ packaged }));
   if (!names.length || names.some(name => !allowed.has(name))) throw new Error('Choose a UI scenario supported by the selected target');
   for (const name of new Set(names)) await runUiScenario(name);
+} else if (process.argv.length > 2) {
+  throw new Error('Use --headless, --only <scenario…> or no option.');
 } else {
 const root = mkdtempSync(join(tmpdir(), 'swapdesk-ui-'));
 writeFileSync(join(root, '.claude.json'), JSON.stringify({ hasCompletedOnboarding: true, lastOnboardingVersion: '2.1.283' }));
@@ -62,7 +64,7 @@ if (process.env.SWAPDESK_UI_MINIMAL_PATH === '1') {
   symlinkSync(process.execPath, join(nodeBin, 'node'));
   claudeFixture = join(localBin, 'claude'); codexFixture = join(nodeBin, 'codex');
   symlinkSync(fixture, claudeFixture); symlinkSync(fixture, codexFixture);
-  for (const key of ['NVM_BIN', 'NVM_DIR', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DATA_DIR', 'MISE_DATA_DIR']) delete env[key];
+  for (const key of ['NVM_BIN', 'NVM_DIR', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'BUN_INSTALL', 'PNPM_HOME']) delete env[key];
   env.PATH = '/usr/bin:/bin:/usr/sbin:/sbin';
   if (process.env.SWAPDESK_UI_BROKEN_CODEX === '1') {
     const prefix = join(root, 'homebrew'), packageRoot = join(prefix, 'lib/node_modules/@openai/codex');

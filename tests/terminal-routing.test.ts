@@ -690,6 +690,21 @@ test('pinned CLI failure cannot substitute a second CLI while offline npm fallba
   assert.ok(JSON.parse(invoke(PATH).stdout).args.includes('--version'));
 });
 
+for (const choice of ['native', 'managed'] as const) test(`a ${choice} choice made while the first account is applied decides without an error`, async t => {
+  const home = temporary(t), integration = integrationFor(home), paths = { claude: fixture(home), codex: fixture(home,'codex') };
+  t.after(() => integration.terminateOwned());
+  await integration.install('zsh', paths, [], []);
+  const record = () => readFileSync(terminalRoutingFile(join(home,'.swapdesk'),'codex'),'utf8');
+  assert.equal(record(), `native\n${paths.codex}\nmanaged-on-first-account\n`);
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(done => { enter = done; }), checked = new Promise<void>(done => { release = done; });
+  const applying = integration.selectFirst('codex', () => assert.fail('The earlier account must not be applied.'), async () => { enter(); await checked; });
+  await entered;
+  const chosen = choice === 'native' ? integration.nativeRouting(['codex']) : integration.select('codex', () => {});
+  release(); await Promise.all([applying, chosen]);
+  assert.equal(record(), `${choice}\n${paths.codex}\n`);
+});
+
 test('single-provider installation, adding a shell, and reapplying preserve independent choices', async t => {
   const home = temporary(t), integration = integrationFor(home), paths = { claude: fixture(home), codex: fixture(home,'codex') };
   t.after(() => integration.terminateOwned());
@@ -788,7 +803,12 @@ test('native and managed routing readers agree on Unicode path validity and pres
   const output = spawnSync(routing.command,['codex','--version'],{encoding:'utf8',env:{PATH:'/usr/bin:/bin'}});
   assert.equal(output.status,0, output.stderr); assert.equal(output.stdout.trim(),'# SwapDesk managed CLI launcher');
   const file = terminalRoutingFile(directory,'codex');
-  for (const malformed of [Buffer.concat([Buffer.from('managed\n/'), Buffer.from([255]), Buffer.from('\n')]), Buffer.from('managed\n/'+ 'x'.repeat(1024) +'\n')]) {
+  for (const reason of ['managed-on-restart','managed-on-first-account']) for (const discover of ['','automatic\n']) {
+    writeFileSync(file,`native\n${cli}\n${discover}${reason}\n`); assert.equal(routing.invocationMode('codex'),reason === 'managed-on-restart' ? 'automatic' : 'native'); assert.equal(mode(),routing.invocationMode('codex'));
+    assert.equal(spawnSync(routing.command,['--disable','codex']).status,0); assert.equal(readFileSync(file,'utf8'),`native\n${cli}\n${discover}`);
+  }
+  for (const malformed of [Buffer.concat([Buffer.from('managed\n/'), Buffer.from([255]), Buffer.from('\n')]), Buffer.from('managed\n/'+ 'x'.repeat(1024) +'\n'),
+    Buffer.from('managed\n\nmanaged-on-first-account\n'), Buffer.from('native\n\nmanaged-on-restart\nmanaged-on-first-account\n'), Buffer.from('native\n\nmanaged-on-first-account\nmanaged-on-first-account\n')]) {
     writeFileSync(file,malformed); assert.equal(mode(),'automatic'); assert.equal(routing.invocationMode('codex'),'automatic'); assert.deepEqual(readFileSync(file),malformed);
   }
 });

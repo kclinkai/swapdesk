@@ -2261,7 +2261,7 @@ for (const provider of ['codex', 'claude'] as const) test(`${provider} preserves
       limitId: 'codex', primary: omitted ? null : { usedPercent: 100, windowDurationMins: 300, resetsAt: reset === null ? null : reset / 1000 },
       secondary: { usedPercent: sends, windowDurationMins: 10080, resetsAt: target / 1000 },
     } }) });
-    c.providers.usage = async () => normalizeClaudeUsage([claudeLimit('session', sends, target), ...(omitted ? [] : [claudeLimit('weekly_all', 100, reset)])]);
+    c.providers.usage = async () => normalizeClaudeUsage([claudeLimit('session', sends, sends ? target : null), ...(omitted ? [] : [claudeLimit('weekly_all', 100, reset)])]);
     c.providers.kickoff = async (current, check) => { check?.(); assert.equal(current.schedule.model, model); sends++; };
   }
   open();

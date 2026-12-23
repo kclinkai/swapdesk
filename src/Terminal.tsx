@@ -215,6 +215,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     const core = (terminal as unknown as { _core?: {
       viewport?: { syncScrollArea?: (immediate?: boolean) => void; _innerRefresh?: () => void; _currentRowHeight?: number; getLinesScrolled?: (event: WheelEvent) => number };
       coreService?: { onUserInput?: (listener: () => void) => { dispose(): void } };
+      _compositionHelper?: { isComposing: boolean; _isSendingComposition: boolean; _compositionPosition: { end: number }; _finalizeComposition(wait: boolean): void };
       _coreBrowserService?: { _screenDprMonitor?: { dispose?(): void } };
     } })._core;
     // xterm 5.5 does not cancel the viewport constructor timer or reset animation frame on dispose.
@@ -319,6 +320,21 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     };
     textarea?.addEventListener('compositionstart', startComposition);
     textarea?.addEventListener('compositionend', finishComposition);
+    // xterm 5.5 empties its input on blur, before that timer reads the text. A hidden terminal or
+    // window even blurs without compositionend. Send the text first, unless a key such as the ⌘
+    // of a shortcut made xterm send it while the browser was still composing.
+    const helper = core?._compositionHelper;
+    let unsent = false;
+    const endComposition = () => { unsent = !!helper?.isComposing; };
+    const leaveComposition = () => {
+      if (textarea && helper && (helper.isComposing || (unsent && helper._isSendingComposition))) {
+        helper._compositionPosition.end = textarea.value.length;
+        helper._finalizeComposition(false);
+      }
+      composing = undefined;
+    };
+    textarea?.addEventListener('compositionend', endComposition, true);
+    textarea?.addEventListener('blur', leaveComposition, true);
     // A key held since before the terminal took focus must not reach the prompt.
     let carried = false;
     terminal.attachCustomKeyEventHandler(event => {
@@ -595,6 +611,8 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       clearTimeout(settle); clearTimeout(compositionTimer); user?.dispose();
       textarea?.removeEventListener('compositionstart', startComposition);
       textarea?.removeEventListener('compositionend', finishComposition);
+      textarea?.removeEventListener('compositionend', endComposition, true);
+      textarea?.removeEventListener('blur', leaveComposition, true);
       // xterm 5.5 omits its pixel ratio monitor from CoreBrowserService disposal.
       core?._coreBrowserService?._screenDprMonitor?.dispose?.();
       terminal.dispose();

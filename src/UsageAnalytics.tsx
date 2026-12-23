@@ -1,4 +1,4 @@
-import { localDay, rollingRange, usageRange, usageFacets, usageFacetScope, usageAccountNames, type UsageFacets } from './analytics-filters';
+import { localDay, rollingRange, usageRange, usageFacets, usageFacetScope, usageAccountNames, nameAccounts, type UsageFacets } from './analytics-filters';
 import { analyticsLabel } from './analytics-label';
 import { t, displayMessage, intlLocale, useLocale, formatFullDateTime } from './i18n';
 import { accountPageSize, useAccountPages } from './AccountPages';
@@ -421,6 +421,8 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
   const reset = () => { setAllDevices(false); setProvider(''); setAccount(''); setProject(''); setModel(''); setOrigin(''); setWork(''); setPeriod('7'); };
   const costs = useMemo(() => new Map(report?.activeWorkCosts?.map(row => [row.workId, row.total])), [report]);
   const accountNames = useMemo(() => usageAccountNames(accounts, facets.accounts), [accounts, facets.accounts]);
+  const namesKey = JSON.stringify([...accountNames]);
+  const namedReport = useMemo(() => report && nameAccounts(report, accountNames), [report, namesKey]);
   const searchedAccounts = useMemo(() => accountSearchLabels(accounts), [accounts]);
   const accountProviders = useMemo(() => {
     const map = new Map<string, 'claude' | 'codex'>();
@@ -464,11 +466,11 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
     if (missingOrigin) setOrigin('');
     if (missingModel) setModel('');
   };
-  const charts = useMemo(() => report?.total.events
-    ? <UsageCharts metric={metric} report={report} group={group} setGroup={setGroup}
+  const charts = useMemo(() => namedReport?.total.events
+    ? <UsageCharts metric={metric} report={namedReport} group={group} setGroup={setGroup}
         pick={pick} comparison={comparison} setComparison={setComparison}/>
-    : null, [report, group, metric, comparison, pick, locale]);
-  const detailRows = report?.[group], customModels = report?.customModels;
+    : null, [namedReport, group, metric, comparison, pick, locale]);
+  const detailRows = namedReport?.[group], customModels = report?.customModels;
   const remainingDetailRows = detailRows ? Math.max(0, detailRows.length - detailLimit) : 0;
   const details = useMemo(() => {
     if (!expanded.usage || !detailRows || !customModels) return null;
@@ -486,8 +488,8 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
       </tr>;
     });
   }, [expanded.usage, detailRows, detailLimit, customModels, group, report?.origin, pick, locale]);
-  const executions = expanded.executions ? report?.executions : undefined;
-  const quotaSamples = expanded.quotas ? report?.quotaSamples : undefined;
+  const executions = expanded.executions ? namedReport?.executions : undefined;
+  const quotaSamples = expanded.quotas ? namedReport?.quotaSamples : undefined;
   // Local timestamps can change with the system time zone before a new report arrives.
   const historyTimeZone = executions || quotaSamples ? resolvedTimeZone() : undefined;
   const executionRows = useMemo(() => executions?.map(execution =>

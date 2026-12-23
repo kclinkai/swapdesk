@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import type { AnalyticsRow } from '../shared/analytics';
+import type { AnalyticsReport, AnalyticsRow } from '../shared/analytics';
 import { analyticsQuerySchema } from '../shared/analytics-query';
-import { usageAccountNames, usageFacets, usageFacetScope, usageRange } from '../src/analytics-filters';
+import { nameAccounts, usageAccountNames, usageFacets, usageFacetScope, usageRange } from '../src/analytics-filters';
 import { account, temporary } from './helpers';
 
 const row = (key: string, label = key): AnalyticsRow => ({
@@ -43,6 +43,17 @@ test('usage account filters prefer the current name, disambiguate duplicates and
   const duplicate = usageAccountNames([a, b], past);
   assert.match(duplicate.get(a.id)!, /New.*Claude/);
   assert.match(duplicate.get(b.id)!, /New.*Codex/);
+});
+
+test('usage recorded before accounts changed names is shown under the names they have now', t => {
+  const root = temporary(t), first = account(root, { name: 'Home' }), second = account(root, { name: 'Work' });
+  const accounts = [row(first.id, 'Work'), row(second.id, 'Home'), row('removed', 'Former'), row('unknown:claude')], names = usageAccountNames([first, second], accounts);
+  const report = (group: 'accounts' | 'models') => ({ accounts, models: [row(first.id, 'model')], comparison: { group, series: [{ total: accounts[0], days: [] }] },
+    executions: [{ accountId: first.id, accountName: 'Work' }], quotaSamples: [{ accountId: second.id, accountName: 'Home' }] }) as unknown as AnalyticsReport;
+  const named = nameAccounts(report('accounts'), names);
+  assert.deepEqual(named.accounts.map(item => item.label), ['Home', 'Work', 'Former', 'unknown:claude']);
+  assert.equal(named.comparison!.series[0].total.label, 'Home'); assert.equal(named.executions[0].accountName, 'Home'); assert.equal(named.quotaSamples[0].accountName, 'Work');
+  assert.equal(named.models[0].label, 'model'); assert.equal(nameAccounts(report('models'), names).comparison!.series[0].total.label, 'Work');
 });
 
 test('retained usage options expire on device rename but survive reordering and clock updates', () => {

@@ -1286,11 +1286,12 @@ test('workspace-specific Codex quotas stay independent and only negotiated keys 
   await viewer.add('127.0.0.1',local.snapshot().port,local.snapshot().pairing!.code);
   const devices=viewer.snapshot().devices;
   assert.ok(!JSON.stringify(devices).includes('owned-workspace-'));
+  assert.deepEqual(devices.find(d=>!d.local)!.data!.accounts.map(a=>a.notOffered),[['weekly'],['weekly']]);
   assert.deepEqual(groupDeviceAccounts(devices).map(g=>g.windows[0].usedPercent).sort((a,b)=>a-b),[10,95]);
   const legacy=await fetch(`http://127.0.0.1:${local.snapshot().port}/v2/status`,{headers:{Authorization:`Bearer ${rights(viewer).peers[0].token}`,'X-SwapDesk-Features':'reset-credits'}});
   assert.equal(legacy.status,200);
   const response=await legacy.json() as {local:{accounts:Array<Record<string,unknown>>}};
-  assert.ok(response.local.accounts.every(a=>'resetCredits' in a&&!('workspaceKey' in a)&&!('codexAccess' in a)));
+  assert.ok(response.local.accounts.every(a=>'resetCredits' in a&&!('workspaceKey' in a)&&!('codexAccess' in a)&&!('notOffered' in a)));
   const data=deviceWireSchema.parse(response.local);
   const legacyGroups=groupDeviceAccounts([{id:data.id,name:data.name,local:false,online:true,fetchedAt:now,data}],now);
   assert.equal(legacyGroups.length,1);

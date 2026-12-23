@@ -117,6 +117,29 @@ test('different Claude screen preferences stop the account that joins', t => {
   for (const item of [first, original]) assert.deepEqual(JSON.parse(readFileSync(path(item, '.claude.json'), 'utf8')), { theme: 'dark', verbose: true });
 });
 
+// Claude 2.1.353 to 2.1.356 remove "theme":"dark" from .claude.json when they start.
+test('an account that names the default Claude theme works when the shared settings have no theme', t => {
+  const { accounts: [first, second, late], path, settings, launch } = launches(t, 'claude'), file = (item: Account) => path(item, '.claude.json');
+  const write = (item: Account, value: Config) => writeFileSync(file(item), JSON.stringify(value));
+  const differing = (item: Account) => settings().conflicts([item], x => directoryIdentity(x.directory)).conflicts.map(({ id }) => id);
+  write(first, { theme: 'light' }); launch(first); write(second, {}); launch(second);
+  // The CLI leaves no value when the user returns to the default.
+  write(first, {}); launch(first);
+  write(second, { theme: 'dark' }); assert.deepEqual(differing(second), []); launch(second);
+  write(late, { theme: 'dark', verbose: true }); assert.deepEqual(differing(late), []); launch(late);
+  assert.equal(JSON.parse(readFileSync(file(late), 'utf8')).verbose, true);
+  write(second, { theme: 'light' }); launch(second); launch(first);
+  assert.equal(JSON.parse(readFileSync(file(first), 'utf8')).theme, 'light');
+});
+test('the default theme that Claude removes from an account is not an edit', t => {
+  const { accounts: [first, second], path, launch } = launches(t, 'claude'), file = (item: Account) => path(item, '.claude.json');
+  writeFileSync(file(first), '{"theme":"dark"}'); launch(first); launch(second);
+  writeFileSync(file(first), '{}'); launch(first);
+  assert.equal(readFileSync(file(first), 'utf8'), '{}');
+  writeFileSync(file(second), '{"theme":"light"}'); launch(second); launch(first);
+  assert.equal(JSON.parse(readFileSync(file(first), 'utf8')).theme, 'light');
+});
+
 const deny = ['Read(./secret)'];
 for (const [name, provider, common, mine, result] of [
   ['rules the shared settings lack', 'claude', {}, { permissions: { deny } }, { permissions: { deny } }],

@@ -11,6 +11,7 @@ export const deviceAccountSchema = z.object({
   auth: z.enum(['unknown', 'connected', 'signed-out', 'error']), selected: z.boolean(),
   usageAt: time.nullable(), windows: z.array(z.object({ key: text, label: text, usedPercent: z.number().finite().min(0).max(100), resetsAt: time.nullable() }).strict()).max(DEVICE_LIMITS.windows),
   usageStatus: z.enum(['ready', 'rate-limited', 'failed', 'stale', 'unknown']).optional(),
+  notOffered: z.array(z.enum(['short', 'weekly', 'fable'])).max(3).optional(),
   resetCredits: z.object({ serverCount: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).nullable(), manualCount: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER) }).strict().optional(),
 }).strict();
 export const deviceWorkSchema = z.object({

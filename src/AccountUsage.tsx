@@ -2,7 +2,7 @@ import { createContext, useContext, useEffect, useId, useRef, useState, type CSS
 import type { Account, Snapshot, UsageWindow } from '../shared/types';
 import { limitNotOffered, usageStatus, usageStatusLabel, visibleUsageWindows } from '../shared/usage-status';
 import { quotaWindow, type QuotaKind } from '../shared/usage-windows';
-import { shortResetRefusal, startBlock } from '../shared/schedule-change';
+import { shortResetRefusal, shownSchedule, startBlock } from '../shared/schedule-change';
 import { accountLabel, sameLogins } from '../shared/account-label';
 import { nextAccountUpdate } from './dashboard-model';
 import { Icon } from './icons';
@@ -58,7 +58,7 @@ export function relative(timestamp: number | null | undefined, now: number, kind
 }
 
 export function startSummary(account: Account, now: number, cli?: Snapshot['cli']): { label: string; text?: string; hint?: string; warning: boolean } | undefined {
-  const { schedule } = account, planned = schedule.state === 'waiting' ? null : schedule.nextRunAt, block = startBlock(account, cli), unneeded = account.auth === 'connected' && !startBlock(account) && shortResetRefusal(account);
+  const schedule = shownSchedule(account), planned = schedule.state === 'waiting' ? null : schedule.nextRunAt, block = startBlock(account, cli), unneeded = account.auth === 'connected' && !startBlock(account) && shortResetRefusal(account);
   if (unneeded && schedule.state !== 'running') return { label: t("필요 없음"), hint: displayMessage(unneeded), warning: false };
   if (schedule.state === 'uncertain') return { label: t("결과 점검"), text: t("결과 확인 필요"), warning: true };
   if (schedule.state === 'error') return { label: t("실행 오류"), text: t("실행 중단"), warning: true };
@@ -74,6 +74,9 @@ export function startSummary(account: Account, now: number, cli?: Snapshot['cli'
 
 export type QuotaDisplayStatus = 'ready' | 'error' | 'cooldown' | 'stale' | 'unknown';
 
+/** The normal state of a limit that the provider left out of a current report. */
+export const notOfferedLabel = (kind: QuotaKind, others: boolean) => kind === 'short' && others ? t("5시간 한도 없음") : t("미제공");
+
 export function accountQuotas(account: Account, now: number) {
   const { provider, usage } = account, windows = visibleUsageWindows(account, now), rawStatus = usageStatus(account, now);
   const status: QuotaDisplayStatus = rawStatus === 'failed' ? 'error'
@@ -81,7 +84,7 @@ export function accountQuotas(account: Account, now: number) {
     : rawStatus === 'signed-out' ? 'unknown'
     : rawStatus;
   const unread = displayMessage(usageStatusLabel[rawStatus === 'ready' ? 'unknown' : rawStatus]);
-  const absent = (kind: QuotaKind) => limitNotOffered(account, kind, now) ? kind === 'short' && windows.length ? t("5시간 한도 없음") : t("미제공")
+  const absent = (kind: QuotaKind) => limitNotOffered(account, kind, now) ? notOfferedLabel(kind, windows.length > 0)
     : rawStatus === 'ready' && quotaWindow(provider, usage.windows, kind) ? t("리셋 시각 지남") : unread;
   const fableOffered = provider === 'claude' && !limitNotOffered(account, 'fable', now);
   return {

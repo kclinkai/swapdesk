@@ -5,7 +5,7 @@ import { displayEmail } from '../shared/email-display';
 import { workStartReason } from '../shared/work-availability';
 import { Button } from './Button';
 import { dashboardAvailability } from './dashboard-model';
-import { displayPath, projectChoices } from './display-path';
+import { displayPath, projectChoices } from '../shared/display-path';
 import { formatShortDateTime, t, useLocale } from './i18n';
 import { Icon, ProviderMark, type IconName } from './icons';
 import { useDialog } from './Modal';

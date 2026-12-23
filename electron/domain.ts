@@ -107,7 +107,7 @@ export function assertNewCodexRedemption(account: Account, creditId?: string, no
   if (!canStartCodexRedemption(account, creditId, now))
     throw new OperationError('invalid', '사용할 수 있는 Codex 리셋권을 확인하지 못했습니다. 최신 수량과 리셋권을 확인하세요.');
 }
-/** The rows of the `/usage` report of Claude Code. */
+/** The limits that Claude Code reports. */
 export function normalizeClaudeUsage(input: unknown): Usage {
   const windows = new Map<string, UsageWindow>();
   for (const raw of rawUsage(z.array(z.object({ kind: z.string() }).passthrough()), input)) {
@@ -204,10 +204,12 @@ export function nextSchedule(account: Account, now = Date.now()) {
   const next = Math.max(now, ...(resets as number[]));
   return Number.isFinite(new Date(next).getTime()) ? next : null;
 }
-/** Claude names no reset until a message opens the next 5-hour window. */
+/** No message has opened this window yet. Claude names no reset for it. Codex names one that stays a whole week away on every read. */
 export function unopenedWindow(account: Account) {
-  const window = schedulingWindow(account);
-  return account.provider === 'claude' && window?.usedPercent === 0 && window.resetsAt === null;
+  const window = schedulingWindow(account), { updatedAt } = account.usage;
+  if (window?.usedPercent !== 0) return false;
+  if (account.provider === 'claude') return window.resetsAt === null;
+  return window.resetsAt !== null && updatedAt !== null && window.resetsAt - updatedAt >= 7 * 24 * 60 * 60_000 - 60_000;
 }
 export function resetWithGrace(reset: number | null) {
   if (reset === null || reset < 0 || !Number.isFinite(reset)) return null;

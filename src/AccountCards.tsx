@@ -1,4 +1,4 @@
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { memo, useMemo, useState } from 'react';
 import type { Account, Command, Snapshot } from '../shared/types';
 import { accountEmail, accountLabels } from '../shared/account-label';

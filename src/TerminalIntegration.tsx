@@ -6,7 +6,7 @@ import { missingResetOwner } from '../shared/reset-credits';
 import { shellQuote } from '../shared/shell-quote';
 import { terminalAccountSelection } from './dashboard-model';
 import { accountLabels } from '../shared/account-label';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { displayEmail } from '../shared/email-display';
 import { useAccountChoiceFocus } from './LaunchAccounts';
 import { SeparationReconnect } from './SeparationReconnect';
@@ -273,6 +273,8 @@ export function TerminalIntegration({ state, busy, act, reviewRedemptions, editP
         {saved && !applied && <small id={description}>{t("저장된 선택")} · {labels.get(saved.id)}{statusSuffix(saved)}</small>}
       </label>;
     })}</div>
+    {state.terminalIntegration.installed && state.accounts.some(account => terminalAccountSelection(account, state.active, state.terminalIntegration) === 'inactive')
+      && <p className="form-help">{t("계정을 선택하면 설치된 터미널 연동이 다시 켜지고 새 CLI에 적용됩니다. 실행 중인 CLI의 계정은 바뀌지 않습니다.")}</p>}
     {selectionNotice && <p className="login-feedback" role="status">{selectionNotice}</p>}
   </section>;
   const installedAccounts = () => {

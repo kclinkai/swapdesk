@@ -211,7 +211,7 @@ test('standalone launcher refuses a replaced registered profile before exec', as
 });
 
 function finderEnvironment(t: TestContext) {
-  for (const key of ['PATH', 'NVM_BIN', 'NVM_DIR', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DATA_DIR', 'MISE_DATA_DIR']) {
+  for (const key of ['PATH', 'NVM_BIN', 'NVM_DIR', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'BUN_INSTALL', 'PNPM_HOME']) {
     const before = process.env[key]; delete process.env[key];
     t.after(() => { if (before === undefined) delete process.env[key]; else process.env[key] = before; });
   }
@@ -248,6 +248,19 @@ test('CLI lookup reuses unchanged Node installations and observes an added or re
     rmSync(join(root, 'v20.1.0'), { recursive: true });
     assert.deepEqual(bins(), [bin('v24.0.0'), bin('v8.17.0')]); assert.equal(listings, 3);
   } finally { names.mock.restore(); syncBuiltinESMExports(); }
+});
+
+test('CLI lookup finds bun, pnpm, yarn and earlier local Claude installs after the existing locations', t => {
+  finderEnvironment(t);
+  const home = temporary(t), settings = new Store(join(home, '.swapdesk')).state.settings;
+  const install = (directory: string) => { mkdirSync(join(home, directory), { recursive: true }); writeFileSync(join(home, directory, 'claude'), '#!/bin/sh\n', { mode: 0o700 }); return join(home, directory, 'claude'); };
+  const found = (env?: NodeJS.ProcessEnv) => [...cliCandidates('claude', home, settings, path => !path.startsWith(home + '/'), { env })];
+  const defaults = ['.bun/bin', 'Library/pnpm/bin', 'Library/pnpm', '.yarn/bin', '.config/yarn/global/node_modules/.bin', '.claude/local'].map(install);
+  assert.deepEqual(found(), defaults);
+  const existing = ['.local/bin', '.local/share/mise/shims'].map(install);
+  assert.deepEqual(found(), [...existing, ...defaults]);
+  const moved = ['custom bun/bin', 'custom pnpm/bin', 'custom pnpm'].map(install);
+  assert.deepEqual(found({ PATH: '/usr/bin:/bin', BUN_INSTALL: join(home, 'custom bun'), PNPM_HOME: join(home, 'custom pnpm') }), [...existing, ...moved, ...defaults.slice(3)]);
 });
 
 test('CLI discovery keeps candidate order, avoids duplicate launchers and never falls back from a skipped explicit path', t => {

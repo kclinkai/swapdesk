@@ -4,7 +4,7 @@ import { codexAccessBlockReason } from '../shared/codex-access';
 import type { Snapshot } from '../shared/types';
 import { accountLabels } from '../shared/account-label';
 import { terminalAccountSelection } from './dashboard-model';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { t } from './i18n';
 import { Icon } from './icons';
 

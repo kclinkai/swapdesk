@@ -16,7 +16,7 @@ const originalFixture = readFileSync(resolve('tests/fixtures/fake-cli.mjs'), 'ut
 const fixtureMarker = "const auth = join(home, '.fixture-auth.json');";
 assert.ok(originalFixture.includes(fixtureMarker));
 writeFileSync(fixture, originalFixture.replace(fixtureMarker, fixtureMarker + `
-if (args[0] === 'exec' || args.includes('-p') && !args.includes('/usage')) appendFileSync(join(home, '.fixture-kickoff-starts.jsonl'), JSON.stringify({ args }) + String.fromCharCode(10));
+if (args[0] === 'exec' || args.includes('-p') && args.includes('--model')) appendFileSync(join(home, '.fixture-kickoff-starts.jsonl'), JSON.stringify({ args }) + String.fromCharCode(10));
 if ((args.includes('status') || args[0] === 'app-server') && existsSync(join(home, '.fixture-identity-error'))) { console.error('Owned identity failure'); process.exit(2); }
 if (args.includes('status') && existsSync(join(home, '.fixture-api-identity'))) { console.log(JSON.stringify({ loggedIn: true, authMethod: 'api_key', email: basename(home) + '@example.test' })); process.exit(0); }
 `), { mode: 0o700 });

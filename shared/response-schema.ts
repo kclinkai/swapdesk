@@ -144,6 +144,7 @@ export function unwrapCommandResult<C extends Command>(command: C, response: unk
 const stateEvent = z.object({ type: z.literal('state'), snapshot: z.unknown() }).strict();
 const visibilityEvent = z.object({ type: z.literal('visibility'), visible: z.boolean() }).strict();
 const creditReminderEvent = z.object({ type: z.literal('show-expiring-credits') }).strict();
+const showAccountsEvent = z.object({ type: z.literal('show-accounts') }).strict();
 const openSettingsEvent = z.object({ type: z.literal('open-settings') }).strict();
 const openQuickJumpEvent = z.object({ type: z.literal('open-quick-jump') }).strict();
 const newSessionEvent = z.object({ type: z.literal('new-session') }).strict();
@@ -157,6 +158,7 @@ export const appEventSchema = z.discriminatedUnion('type', [
   stateEvent,
   visibilityEvent,
   creditReminderEvent,
+  showAccountsEvent,
   openSettingsEvent,
   openQuickJumpEvent,
   newSessionEvent,
@@ -183,6 +185,7 @@ export function parseAppEvent(value: unknown): AppEvent {
     case 'state': stateEvent.parse(event); validateSnapshot(event.snapshot); break;
     case 'visibility': visibilityEvent.parse(event); break;
     case 'show-expiring-credits': creditReminderEvent.parse(event); break;
+    case 'show-accounts': showAccountsEvent.parse(event); break;
     case 'open-settings': openSettingsEvent.parse(event); break;
     case 'open-quick-jump': openQuickJumpEvent.parse(event); break;
     case 'new-session': newSessionEvent.parse(event); break;

@@ -1,7 +1,7 @@
 import { createPortal } from 'react-dom';
 import { managedWorkReason } from '../shared/settings-availability';
 import { backgroundJobs } from '../shared/background-work';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { usedUpLimits, useNow } from './AccountUsage';
 import { t, displayMessage, formatCompactResetTime, formatLastUsed, formatShortDateTime, intlLocale, useLocale } from './i18n';
 import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';

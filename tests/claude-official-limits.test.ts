@@ -2,17 +2,20 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { Socket } from 'node:net';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { Controller } from '../electron/controller';
 import { blankUsage, sampledUsage } from '../electron/domain';
 import { scheduleEnableReason, scheduleExpectation } from '../shared/schedule-change';
 import type { Account } from '../shared/types';
 import { usageStatus } from '../shared/usage-status';
 import { accountQuotas, pastUsage, startSummary } from '../src/AccountUsage';
+import { AutomationAccounts } from '../src/AutomationAccounts';
 import { reservedStarts, scheduleNeedsReview } from '../src/dashboard-model';
 import { groupNotifications } from '../src/notification-groups';
 import { account, claudeLimit, readStoredState, temporary } from './helpers';
@@ -82,6 +85,19 @@ test('a check that Claude Code cannot finish in time points to a waiting macOS p
   assert.match(a.usage.error!, /접근 권한을 묻는 macOS 창이 떠 있으면 허용하고/);
 });
 
+test('a check and an automatic start finish while an external disk with old conversations does not answer', async t => {
+  const { c, a } = signedIn(t), disk = temporary(t), session = join(a.directory, 'projects/example/11111111-1111-4111-8111-111111111111'), reset = Math.floor(Date.now() / 1000) * 1000 + 5 * HOUR;
+  // Another tool moved part of a conversation and left a link. Opening a file there waits until the macOS question is answered.
+  mkdirSync(session, { recursive: true }); symlinkSync(disk, join(session, 'subagents'));
+  assert.equal(childProcess.spawnSync('/usr/bin/mkfifo', [join(disk, 'agent-1.jsonl')]).status, 0);
+  report(a, '.fixture-usage.json', [claudeLimit('session', 60, Date.now() - 5000)]); report(a, '.fixture-started-usage.json', [claudeLimit('session', 1, reset)]);
+  await c.invoke({ type: 'account.refresh', id: a.id });
+  assert.equal(a.usage.error, undefined); assert.equal(a.usage.windows[0].usedPercent, 60);
+  await c.scheduler.tick();
+  assert.equal(lines(a, '.fixture-kickoff-starts.jsonl').length, 1);
+  assert.equal(a.schedule.state, 'scheduled'); assert.equal(a.schedule.nextRunAt, reset + 3000);
+});
+
 test('screens and periodic work never read a stored Claude login or contact Anthropic', async t => {
   let c!: Controller;
   const root = temporary(t, () => c?.shutdown()), { directory, a } = savedBy0331(root, true), watched = watchApp(t);
@@ -142,8 +158,9 @@ test('limits come from the usage report of Claude Code, without a message to the
   await c.invoke({ type: 'account.refresh', id: a.id });
   assert.deepEqual(a.usage.windows.map(window => [window.key, window.usedPercent]), [['five_hour', 12], ['seven_day', 34]]);
   assert.equal(a.usage.source, 'claude'); assert.equal(accountQuotas(a, Date.now()).absent.fable, 'Not provided');
-  const [{ args, cwd }] = lines(a, '.fixture-usage-reads.jsonl');
-  for (const flag of ['/usage', '--safe-mode', '--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
+  const [{ args, cwd, request }] = lines(a, '.fixture-usage-reads.jsonl');
+  assert.deepEqual(request, { subtype: 'get_usage', skip_behaviors: true });
+  for (const flag of ['--safe-mode', '--no-session-persistence', '--strict-mcp-config']) assert.ok(args.includes(flag), flag);
   assert.equal(args[args.indexOf('--setting-sources') + 1], ''); assert.equal(args[args.indexOf('--tools') + 1], '');
   assert.notEqual(cwd, a.directory); assert.equal(existsSync(cwd), false);
   assert.deepEqual(lines(a, '.fixture-kickoff-starts.jsonl'), []);
@@ -152,7 +169,8 @@ test('limits come from the usage report of Claude Code, without a message to the
 test('a check without a report keeps the last value as an old one and never invents a number', async t => {
   const { c, a } = signedIn(t); await c.invoke({ type: 'account.refresh', id: a.id });
   const before = structuredClone(a.usage);
-  for (const missing of ['null', '{"limits":null,"extra_usage":null}']) {
+  // The last one is an older copy, as Claude Code gives it when the server does not answer.
+  for (const missing of ['null', '{"limits":null,"extra_usage":null}', '{"five_hour":{"utilization":42,"resets_at":null},"seven_day":{"utilization":34,"resets_at":null}}']) {
     writeFileSync(join(a.directory, '.fixture-usage.json'), missing); await c.invoke({ type: 'account.refresh', id: a.id });
     assert.match(a.usage.error!, /사용 한도를 알려 주지 않았습니다/); assert.deepEqual(a.usage.windows, before.windows); assert.equal(a.usage.updatedAt, before.updatedAt);
     assert.equal(accountQuotas(a, Date.now()).short, undefined); assert.match(pastUsage(a, Date.now())!, /88%/);
@@ -271,17 +289,28 @@ test('a start that is already on waits without an error while the 5-hour limit i
   assert.equal(app.current().schedule.state, 'scheduled'); assert.equal(app.current().schedule.nextRunAt, reset + 3000);
 });
 
-test('a report without a 5-hour limit settles what earlier starts left behind', async t => {
-  for (const left of [{ state: 'uncertain', error: '메시지는 전송됐지만 다음 리셋 시각을 확인하지 못했습니다. 사용량을 확인하고 다시 켜세요.' }, { state: 'error', error: '아직 소진된 한도가 남아 있습니다. 다음 리셋 이후 다시 시도하세요.', nextRunAt: Date.now() - HOUR }] as const) {
+test('a report without a 5-hour limit only hides a failed start and an unknown result', async t => {
+  for (const left of [{ state: 'uncertain', error: '메시지는 전송됐지만 다음 리셋 시각을 확인하지 못했습니다. 사용량을 확인하고 다시 켜세요.' }, { state: 'error', error: '아직 소진된 한도가 남아 있습니다. 다음 리셋 이후 다시 시도하세요.', nextRunAt: Date.now() - HOUR }] as const) await t.test(left.state, async t => {
     const app = restartable(t, { ...off, ...left, lastRunAt: 1000 }), notices = () => app.app().store.state.notifications!.filter(item => item.kind === 'schedule');
+    const saved = () => { const { enabled, state, error, nextRunAt, lastRunAt } = app.current().schedule; return [enabled, state, error, nextRunAt, lastRunAt]; };
+    const row = () => renderToStaticMarkup(createElement(AutomationAccounts, { accounts: [app.current()], busyAccount: () => false, details() {}, toggle() {} }));
+    const warned = (expected: boolean) => {
+      assert.equal(notices().length, Number(expected)); assert.equal(scheduleNeedsReview(app.current()), expected); assert.equal(startSummary(app.current(), Date.now())?.warning ?? false, expected);
+      assert.equal(row().includes('inline-error'), expected);
+    };
     // While the limit exists, the result still has to be checked.
-    report(app.current(), '.fixture-usage.json', [claudeLimit('session', 3, Date.now() + HOUR), ...weeklyOnly()]); await app.refresh();
-    assert.equal(app.current().schedule.state, left.state); assert.equal(notices().length, 1);
+    const known = () => report(app.current(), '.fixture-usage.json', [claudeLimit('session', 3, Date.now() + HOUR), ...weeklyOnly()]);
+    known(); await app.refresh(); const kept = saved(); assert.deepEqual(kept.slice(0, 3), [false, left.state, left.error]); warned(true);
     report(app.current(), '.fixture-usage.json', weeklyOnly()); await app.refresh(); await app.restart();
-    const { state, error, nextRunAt, lastRunAt } = app.current().schedule;
-    assert.deepEqual([state, error, nextRunAt, lastRunAt], ['off', undefined, null, 1000]); assert.deepEqual(notices(), []);
-    assert.equal(starts(app.current()), 0);
-  }
+    assert.deepEqual(saved(), kept);
+    warned(false); assert.equal(startSummary({ ...app.current(), auth: 'signed-out' }, Date.now()), undefined);
+    assert.doesNotMatch(renderToStaticMarkup(createElement(AutomationAccounts, { accounts: [{ ...app.current(), auth: 'signed-out' }], busyAccount: () => false, details() {}, toggle() {} })), /결과 확인 필요/);
+    await assert.rejects(app.turnOn(), /5시간 한도가 없어/);
+    // One report can leave the limit out. The start still waits for the user, who alone can turn it on again.
+    known(); await app.refresh(); await app.app().scheduler.tick(Date.now() + 6 * HOUR); warned(true); assert.equal(starts(app.current()), 0);
+    if (left.state === 'uncertain') await assert.rejects(app.app().invoke({ type: 'schedule.update', id: app.current().id, expected: scheduleExpectation(app.current().schedule), enabled: true }), /이전 전송 결과를 먼저 확인/);
+    await app.turnOn(); assert.equal(app.current().schedule.state, 'scheduled'); warned(false); assert.equal(starts(app.current()), 0);
+  });
 });
 
 test('a reset that only running work gave starts nothing once the report leaves the 5-hour limit out', async t => {
@@ -420,6 +449,22 @@ test('a start that waits only for an exhausted model limit follows a change of t
   await app.useModel('haiku'); app.opened(first + 6 * HOUR); await Promise.all([app.tick(), app.tick()]); app.scheduled(first + 6 * HOUR + 3000, 1);
 });
 
+test('an unused window seen just before the start is due does not tie the start to an exhausted model limit', async t => {
+  // The clock of this Mac can be a little behind, and a start waits three seconds after the reset.
+  for (const [seen, restart] of [[-1000, false], [0, false], [2000, false], [2000, true]] as const) await t.test(`${seen} ms after the reset${restart ? ' and a restart' : ''}`, async t => {
+    const release = Math.floor(Date.now() / 1000) * 1000 + 72 * HOUR, exhausted = [claudeLimit('weekly_all', 56, release), fable(100, release)];
+    const app = await reserved(t, { model: 'fable', limits: exhausted }), { first } = app; app.scheduled(release + 3000);
+    app.limits(claudeLimit('session', 0), ...exhausted); app.at(first + seen); await app.refresh(); await app.tick(); assert.equal(app.plan().sent, 0);
+    if (restart) await app.restart();
+    // Another model does not start before its time either.
+    await app.useModel('haiku'); await app.tick(); app.scheduled(first + 3000); await app.useModel('fable');
+    app.at(first + 3000); await app.tick(); await app.refresh(); await app.tick();
+    assert.equal(app.plan().nextRunAt, release + 3000); assert.match(app.plan().error!, /소진된 한도의 리셋까지/); assert.equal(app.plan().sent, 0);
+    app.at(first + HOUR); await app.refresh(); await app.useModel('haiku'); app.opened(first + 6 * HOUR);
+    await Promise.all([app.tick(), app.tick()]); app.scheduled(first + 6 * HOUR + 3000, 1);
+  });
+});
+
 test('a start that waits for an exhausted weekly limit runs when that limit is back early', async t => {
   for (const seen of ['together with the unused window', 'after a restart in between', 'after a report without the 5-hour limit', 'after a report without its reset'] as const) await t.test(seen, async t => {
     const app = await reserved(t, { limits: [claudeLimit('weekly_all', 100, Math.floor(Date.now() / 1000) * 1000 + 72 * HOUR)] }), { base, first } = app, unused = claudeLimit('session', 0), week = claudeLimit('weekly_all', 0, base + 200 * HOUR);
@@ -432,6 +477,15 @@ test('a start that waits for an exhausted weekly limit runs when that limit is b
     app.limits(unused, week); app.opened(first + 7 * HOUR); app.at(first + HOUR); await app.refresh(); await app.tick(); await app.tick();
     app.scheduled(first + 7 * HOUR + 3000, 1);
   });
+});
+
+test('a window that work opened a moment ago gets no message although it is still reported at 0%', async t => {
+  const app = await reserved(t), { first, week } = app, second = first + 5 * HOUR;
+  app.limits(claudeLimit('session', 0, second), week); app.opened(second); app.at(first + 60_000);
+  await app.tick(); app.scheduled(second + 3000); await app.refresh(); await app.tick(); app.scheduled(second + 3000);
+  // The next window still gets its message.
+  app.limits(claudeLimit('session', 0), week); app.opened(second + 6 * HOUR); app.at(second + 3000);
+  await app.tick(); await app.refresh(); await app.tick(); app.scheduled(second + 6 * HOUR + 3000, 1);
 });
 
 test('a report that loses the reset of an open window never brings its next start forward', async t => {

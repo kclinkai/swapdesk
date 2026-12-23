@@ -14,7 +14,7 @@ import { WorkspaceConflictPanel } from './WorkspaceConflictPanel';
 import { ConflictAction, ConflictContext } from './ConflictAction';
 import { AppUpdatesPanel } from './AppUpdatesPanel';
 import { ensureLocaleLoaded, formatShortDateTime, intlLocale, isLocaleLoaded, t, displayMessage, useLocale, setLocale } from './i18n';
-import { displayPath, setShownHome } from './display-path';
+import { displayPath, setShownHome } from '../shared/display-path';
 import { DEFAULT_CLAUDE_AUTOMATION_MODEL, DEFAULT_CODEX_AUTOMATION_MODEL } from '../shared/provider-defaults';
 import { SUGGESTED_MODELS } from '../shared/usage-pricing';
 import { LanguageSettings } from './LanguageSettings';
@@ -24,7 +24,7 @@ import type { Account, AppearanceOptions, Command, ManagedSession, ProfileFolder
 import { missingResetOwner, resetCredits, unconfirmedResetMessage } from '../shared/reset-credits';
 import { canConfirmReset, pendingResetRowId, sameResetRequest, type ResetRequest } from './reset-model';
 import { calendarDate, calendarTimestamp, CALENDAR_DATE_MIN, CALENDAR_DATE_MAX } from '../shared/calendar-date';
-import { firstSchedule, scheduleExpectation, scheduleMatches, scheduleEnableReason } from '../shared/schedule-change';
+import { firstSchedule, scheduleExpectation, scheduleMatches, scheduleEnableReason, shownSchedule } from '../shared/schedule-change';
 import { AccountCards, type AccountCardSort } from './AccountCards';
 import { ClockProvider, LimitHint, Meter, accountQuotas, authLabel, pastUsage, sameLoginNote, shortLimitNote, startSummary, useNow } from './AccountUsage';
 import { Icon, ProviderMark } from './icons';
@@ -579,10 +579,10 @@ export function App() {
         refreshAgain = false; stateEvents.current++;
         setState(next);
       } else if (event.type === 'visibility') setWindowVisible(event.visible);
-      else if (event.type === 'show-expiring-credits' && !document.querySelector('dialog[open]')) {
+      else if ((event.type === 'show-expiring-credits' || event.type === 'show-accounts') && !document.querySelector('dialog[open]')) {
         document.querySelector<HTMLElement>('[popover="auto"]:popover-open')?.hidePopover();
         setClockBump(n => n + 1);
-        setPage('resets', 'expiring');
+        if (event.type === 'show-accounts') openAccounts(); else setPage('resets', 'expiring');
       } else if (event.type === 'open-settings') {
         menuEventsRef.current.openSettings();
       } else if (event.type === 'open-quick-jump') {
@@ -918,7 +918,14 @@ export function App() {
     openHelp: () => { if (!canInterrupt()) return; dismissOverlays(); setHelp(true); },
     refreshAll: () => onRefreshAll(),
     openSession: id => { if (!canInterrupt()) return; dismissOverlays(); openWork(id); },
-    openAccount: id => { if (!canInterrupt()) return; dismissOverlays(); setDetailId(id, true); },
+    openAccount: id => {
+      if (latest.current && !latest.current.accounts.some(account => account.id === id)) {
+        setToast({ message: t("제거한 계정의 알림입니다. 다시 쓰려면 ‘계정 추가’에서 등록하세요.") });
+        return;
+      }
+      if (!canInterrupt()) return;
+      dismissOverlays(); setDetailId(id, true);
+    },
     openTerminalIntegration: () => { if (!canInterrupt()) return; dismissOverlays(); setTerminalSetup(true); },
   };
   const deferUpdate = useCallback(() => {
@@ -1149,7 +1156,7 @@ export function App() {
   </Modal> : storageView ? <ErrorBoundary inline resetKey="storage" onReset={closeStorage}><storageView.CodexStorage home={state.home} close={closeStorage}/></ErrorBoundary>
     : <div role="status" className="toast">{t("처리 중…")}</div>)}
   {help && <ErrorBoundary inline resetKey="help" onReset={() => setHelp(false)}><Suspense fallback={<ModalLoading/>}><LazyHelpCenter page={page} close={() => setHelp(false)} navigate={next => { setPage(next); setHelp(false); }}/></Suspense></ErrorBoundary>}
-  {add && <ErrorBoundary inline resetKey={add.instanceId} onReset={() => closeAdd(add.instanceId)}><AddAccount key={add.instanceId} home={state.home} accounts={state.accounts} initial={add.initial} statusline={state.settings.unifiedStatusline} managedReason={managedReason} close={() => closeAdd(add.instanceId)} submit={async values => {
+  {add && <ErrorBoundary inline resetKey={add.instanceId} onReset={() => closeAdd(add.instanceId)}><AddAccount key={add.instanceId} cli={state.cli} home={state.home} accounts={state.accounts} initial={add.initial} statusline={state.settings.unifiedStatusline} managedReason={managedReason} close={() => closeAdd(add.instanceId)} submit={async values => {
     const request = ++addRequest.current;
     const current = () => addCurrent.current?.instanceId === add.instanceId && addRequest.current === request;
     try {
@@ -1197,8 +1204,10 @@ export function App() {
 }
 
 type AddValues = Omit<Extract<Command, { type: 'account.add' }>, 'type'>;
-function AddAccount({ initial, accounts, home, statusline, close, submit, busy, managedReason }: { initial: Provider | 'choose'; accounts: Account[]; home: string; statusline: boolean; close: () => void; submit: (values: AddValues) => Promise<void>; busy: boolean; managedReason?: string }) {
-  const [provider, setProvider] = useState<Provider>(initial === 'choose' ? 'claude' : initial);
+function AddAccount({ initial, cli, accounts, home, statusline, close, submit, busy, managedReason }: { initial: Provider | 'choose'; cli: Snapshot['cli']; accounts: Account[]; home: string; statusline: boolean; close: () => void; submit: (values: AddValues) => Promise<void>; busy: boolean; managedReason?: string }) {
+  // Without a reason, the check of that CLI has not finished.
+  const missing = (service: Provider) => !cli[service].available && !!cli[service].reason;
+  const [provider, setProvider] = useState<Provider>(initial !== 'choose' ? initial : missing('claude') && cli.codex.available ? 'codex' : 'claude');
   const [name, setName] = useState(''); const [existing, setExisting] = useState(false); const [settingsSource, setSettingsSource] = useState(''); const [error, setError] = useState('');
   const [saving, setSaving] = useState(false);
   const savingRef = useRef(false);
@@ -1242,7 +1251,7 @@ function AddAccount({ initial, accounts, home, statusline, close, submit, busy, 
     if (!name) setName(chosen.directory.slice(prefix.length));
     readLogin(chosen.id);
   };
-  return <Modal title={t("계정 연결")} description={t("알아보기 쉬운 이름으로 계정을 관리하세요.")} pending={saving} close={() => { if (!savingRef.current) close(); }}><form noValidate onSubmit={e => {
+  return <Modal title={t("계정 연결")} description={t("알아보기 쉬운 이름으로 계정을 관리하세요.")} pending={saving} dirty={!!name || existing || !!settingsSource || !!folder} close={() => { if (!savingRef.current) close(); }}><form noValidate onSubmit={e => {
     e.preventDefault();
     if (saving || savingRef.current || locked) return;
     setError('');
@@ -1259,6 +1268,7 @@ function AddAccount({ initial, accounts, home, statusline, close, submit, busy, 
   }}>
     {managedReason && <p className="form-help" role="status">{managedReason}</p>}
     <div className="provider-picker">{(['claude', 'codex'] as const).map(p => <button type="button" key={p} aria-label={providerName(p)} aria-pressed={provider === p} disabled={locked} onClick={() => { if (provider !== p) { setProvider(p); chooseFolder(''); } if (!name) nameInput.current?.focus(); }}><ProviderMark decorative provider={p}/><strong>{providerName(p)}</strong>{provider === p && <Icon name="check"/>}</button>)}</div>
+    {missing(provider) && <p className="form-help" role="status">{providerName(provider)} · {displayMessage(cli[provider].reason)} {t("계정을 먼저 등록해도 됩니다.")}</p>}
     <label className="field">{t("계정 이름")}<input ref={nameInput} data-initial-focus required readOnly={saving} disabled={!!managedReason} aria-invalid={invalidName} aria-describedby={invalidName || unusableName ? 'account-name-error' : undefined} maxLength={80} placeholder={t("예: personal-work")} value={name} onChange={e => { setName(e.target.value); setSubmittedName(undefined); }}/></label>
     {(invalidName || unusableName) && <p key={String(invalidName)} id="account-name-error" className={invalidName ? 'inline-error' : 'form-help'} role={invalidName ? 'alert' : 'status'}>{t("계정 이름에는 글자나 숫자가 하나 이상 필요합니다.")}</p>}
     <label className="checkbox-field"><input type="checkbox" checked={existing} disabled={locked} onChange={e => { setExisting(e.target.checked); chooseFolder(''); }}/><span>{t("현재 기본 CLI 계정 연결")}<small>{t("기존 기본 폴더를 사용합니다.")}</small></span></label>
@@ -1419,7 +1429,7 @@ function AccountDetails({ loginCommand, usageFirst, focusSection, home, cli, rev
     return () => { current = false; };
   }, [a.id, a.usage.updatedAt, measured]);
   const status = usageStatus(a, now), issue = a.authError ?? a.usage.error, past = pastUsage(a, now), shortNote = shortLimitNote(a, now);
-  const scheduleReason = scheduleEnableReason(a);
+  const scheduleReason = scheduleEnableReason(a), scheduleError = shownSchedule(a).error;
   const runDisabledTitle = managedReason || displayMessage(scheduleReason) || undefined;
   const removeDisabledTitle = managedReason || (a.pendingRedemption ? t("리셋 결과가 확인되지 않았습니다. 등록 이메일과 로그인 폴더를 확인하고 원래 계정과 작업 공간으로 로그인하세요. 리셋권 화면에서 먼저 ‘계정만 조회’를 누르세요.") : undefined);
   const modelSuggestions = [...new Set(SUGGESTED_MODELS[a.provider])];
@@ -1483,7 +1493,7 @@ function AccountDetails({ loginCommand, usageFirst, focusSection, home, cli, rev
         {loginCommand && <p className="form-help">{t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 아래 명령으로 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.")}<br/><code>{loginCommand}</code></p>}
       </div>
     </div>
-    <form id={formId} noValidate onSubmit={save} className="detail-section compact"><h3 style={{ marginBottom: 'var(--dos-space-5)' }}>{t("기본")}</h3><div className="form-grid"><label className="field">{t("표시 이름")}<input ref={nameInput} required maxLength={80} disabled={locked} value={name.value} aria-invalid={!!nameError} aria-describedby={nameError ? "account-detail-name-error" : undefined} onChange={e => { name.edit(e.target.value); setNameError(''); }}/>{nameError && <p id="account-detail-name-error" className="inline-error" role="alert">{nameError}</p>}</label><label className="field">{t("구독 갱신일 · 수동 기록")}<input disabled={locked} ref={renewalInput} lang={intlLocale()} aria-label={t("구독 갱신일 · 수동 기록")} type="date" min={CALENDAR_DATE_MIN} max={CALENDAR_DATE_MAX} value={renewal.value} aria-invalid={!!renewalError} aria-describedby={renewalError ? "renewal-error" : undefined} onInput={e => setRenewalBadInput(e.currentTarget.validity.badInput)} onChange={e => { renewal.edit(e.target.value); setRenewalBadInput(e.currentTarget.validity.badInput); setRenewalError(''); }}/><small>{t("달력 아이콘으로 선택하거나 표시된 날짜 형식에 맞춰 입력하세요.")}</small>{renewalError && <p id="renewal-error" className="inline-error" role="alert">{displayMessage(renewalError)}</p>}</label></div><div ref={scheduleSectionRef} className="detail-section compact"><h3><Icon name="clock"/>{t("자동 개시")}</h3><p>{t("리셋될 때마다 짧은 메시지를 보내며 구독 사용량을 씁니다. 보낸 뒤 다음 리셋 시각을 확인합니다.")}</p><label className="field">{t("개시 모델")}<input className="input-mono" required maxLength={100} list={modelListId} ref={scheduleModel} disabled={locked} value={model} aria-invalid={!!modelError} aria-describedby={modelError ? "schedule-model-error" : undefined} onChange={e => { setModel(e.target.value); setModelError(''); }} placeholder={a.provider === 'claude' ? DEFAULT_CLAUDE_AUTOMATION_MODEL : DEFAULT_CODEX_AUTOMATION_MODEL}/><datalist id={modelListId}>{modelSuggestions.map(item => <option key={item} value={item}/>)}</datalist>{modelError && <p id="schedule-model-error" className="inline-error" role="alert">{modelError}</p>}</label><label className="checkbox-field"><input type="checkbox" checked={enabled} disabled={busy || locked || (!enabled && !!scheduleReason)} onChange={e => setEnabled(e.target.checked)}/><span>{a.provider === 'claude' ? t("5시간 자동 개시") : t("주간 자동 개시")}<small>{displayMessage(scheduleReason) || startSummary(a, now, cli)?.hint || (a.schedule.enabled ? t("다음 예약: {0}", [date(a.schedule.nextRunAt)]) : t("예약 없음"))}</small></span></label>{a.schedule.error && <p className="inline-error">{displayMessage(a.schedule.error)}</p>}{scheduleConflict && <p className="inline-error" role="alert">{t("자동 개시 상태가 변경됐습니다. 예약 편집을 취소하고 최신 상태에서 다시 설정하세요.")}</p>}<div className="row-controls">{scheduleDirty && <Button type="button" small disabled={locked} onClick={() => { setModel(a.schedule.model); setEnabled(a.schedule.enabled); setScheduleBase(scheduleExpectation(a.schedule)); setModelError(''); scheduleModel.current?.focus(); }}>{t("예약 편집 취소")}</Button>}<Button key={JSON.stringify(runExpectation)} id="schedule-run" onKeyDown={preventScheduleRepeat} onFocus={rememberRun} onBlur={rememberRun} type="button" small icon="play" disabled={busy || locked || !!scheduleReason} title={runDisabledTitle} onClick={runOnce}>{t("지금 한 번 개시")}</Button></div><p className="form-help">{t("저장된 개시 모델({0})로 메시지 1회를 전송하며 구독 사용량이 소모됩니다.", [a.schedule.model])}</p></div></form>
+    <form id={formId} noValidate onSubmit={save} className="detail-section compact"><h3 style={{ marginBottom: 'var(--dos-space-5)' }}>{t("기본")}</h3><div className="form-grid"><label className="field">{t("표시 이름")}<input ref={nameInput} required maxLength={80} disabled={locked} value={name.value} aria-invalid={!!nameError} aria-describedby={nameError ? "account-detail-name-error" : undefined} onChange={e => { name.edit(e.target.value); setNameError(''); }}/>{nameError && <p id="account-detail-name-error" className="inline-error" role="alert">{nameError}</p>}</label><label className="field">{t("구독 갱신일 · 수동 기록")}<input disabled={locked} ref={renewalInput} lang={intlLocale()} aria-label={t("구독 갱신일 · 수동 기록")} type="date" min={CALENDAR_DATE_MIN} max={CALENDAR_DATE_MAX} value={renewal.value} aria-invalid={!!renewalError} aria-describedby={renewalError ? "renewal-error" : undefined} onInput={e => setRenewalBadInput(e.currentTarget.validity.badInput)} onChange={e => { renewal.edit(e.target.value); setRenewalBadInput(e.currentTarget.validity.badInput); setRenewalError(''); }}/><small>{t("달력 아이콘으로 선택하거나 표시된 날짜 형식에 맞춰 입력하세요.")}</small>{renewalError && <p id="renewal-error" className="inline-error" role="alert">{displayMessage(renewalError)}</p>}</label></div><div ref={scheduleSectionRef} className="detail-section compact"><h3><Icon name="clock"/>{t("자동 개시")}</h3><p>{t("리셋될 때마다 짧은 메시지를 보내며 구독 사용량을 씁니다. 보낸 뒤 다음 리셋 시각을 확인합니다.")}</p><label className="field">{t("개시 모델")}<input className="input-mono" required maxLength={100} list={modelListId} ref={scheduleModel} disabled={locked} value={model} aria-invalid={!!modelError} aria-describedby={modelError ? "schedule-model-error" : undefined} onChange={e => { setModel(e.target.value); setModelError(''); }} placeholder={a.provider === 'claude' ? DEFAULT_CLAUDE_AUTOMATION_MODEL : DEFAULT_CODEX_AUTOMATION_MODEL}/><datalist id={modelListId}>{modelSuggestions.map(item => <option key={item} value={item}/>)}</datalist>{modelError && <p id="schedule-model-error" className="inline-error" role="alert">{modelError}</p>}</label><label className="checkbox-field"><input type="checkbox" checked={enabled} disabled={busy || locked || (!enabled && !!scheduleReason)} onChange={e => setEnabled(e.target.checked)}/><span>{a.provider === 'claude' ? t("5시간 자동 개시") : t("주간 자동 개시")}<small>{displayMessage(scheduleReason) || startSummary(a, now, cli)?.hint || (a.schedule.enabled ? t("다음 예약: {0}", [date(a.schedule.nextRunAt)]) : t("예약 없음"))}</small></span></label>{scheduleError && <p className="inline-error">{displayMessage(scheduleError)}</p>}{scheduleConflict && <p className="inline-error" role="alert">{t("자동 개시 상태가 변경됐습니다. 예약 편집을 취소하고 최신 상태에서 다시 설정하세요.")}</p>}<div className="row-controls">{scheduleDirty && <Button type="button" small disabled={locked} onClick={() => { setModel(a.schedule.model); setEnabled(a.schedule.enabled); setScheduleBase(scheduleExpectation(a.schedule)); setModelError(''); scheduleModel.current?.focus(); }}>{t("예약 편집 취소")}</Button>}<Button key={JSON.stringify(runExpectation)} id="schedule-run" onKeyDown={preventScheduleRepeat} onFocus={rememberRun} onBlur={rememberRun} type="button" small icon="play" disabled={busy || locked || !!scheduleReason} title={runDisabledTitle} onClick={runOnce}>{t("지금 한 번 개시")}</Button></div><p className="form-help">{t("저장된 개시 모델({0})로 메시지 1회를 전송하며 구독 사용량이 소모됩니다.", [a.schedule.model])}</p></div></form>
     {managedUnavailable ? <p role="status" className="form-help">{managedReason}</p> : <div className="detail-section compact"><WorkspaceConflictPanel accountId={a.id} inspectNow={focusSection === 'workspace'} busy={busy || locked} act={act} onPending={setSaving}/></div>}
     {!managedUnavailable && (a.owned && !a.identity?.trim() && !a.email?.trim()
       ? <p className="form-help">{t("저장된 계정 ID와 이메일이 모두 없어 로그인 폴더를 다시 연결할 수 없습니다.")}</p>

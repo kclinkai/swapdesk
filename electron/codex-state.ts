@@ -19,7 +19,11 @@ export function savedRolloutCopy(directory: string, conversation: string) {
       const path = db.prepare('SELECT rollout_path FROM threads WHERE id=?').get(conversation)?.rollout_path;
       return typeof path === 'string' && existsSync(path) ? rolloutCopyId(path, conversation) : undefined;
     } finally { db.close(); }
-  } catch (error) { throw explained('Codex가 이 대화의 어느 기록을 여는지 확인하지 못했습니다. 잠시 후 다시 시도하세요.', error); }
+  } catch (error) {
+    // SQLite calls this file malformed (11) or not a database (26). Codex replaces it with a new one, so there is no saved path left.
+    if ([11, 26].includes((error as { errcode?: number }).errcode! & 0xff)) return undefined;
+    throw explained('Codex가 이 대화의 어느 기록을 여는지 확인하지 못했습니다. 잠시 후 다시 시도하세요.', error);
+  }
 }
 
 /**

@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
-import { SharedWorkspace } from '../electron/shared-workspace';
+import { SharedWorkspace, writerCheckProblem } from '../electron/shared-workspace';
 import { publicationBinary, setPublicationTransport } from '../electron/file-publication';
 import { workspaceFolders } from '../electron/shared-workspace-files';
 import { StateFileWriter } from '../electron/state-file';
@@ -264,6 +264,29 @@ test('an unreadable subtree reports an unavailable writer inspection without mov
     assert.equal(workspace.status().status, 'connected'); assert.ok(existsSync(work.directory));
   } finally { chmodSync(inaccessible, 0o700); }
   assert.equal(readFileSync(join(inaccessible, 'review.md'), 'utf8'), 'preserve');
+});
+
+test('a volume that macOS cannot read blocks separation only when it holds the shared folder', async t => {
+  const { home, directory, a, accounts, workspace } = setup(t); await workspace.prepare(a);
+  const lsof = (inspect: string) => {
+    const result = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)(deny file-read* (literal "/System/Volumes/VM"))',
+      process.execPath, '--import', 'tsx', '--input-type=module', '-e', `
+        import { spawnSync } from 'node:child_process';
+        import { SharedWorkspace } from './electron/shared-workspace.ts';
+        import { directoryIdentity } from './electron/file-publication.ts';
+        import { profileGuard } from './tests/helpers.ts';
+        const [home, directory, entry, saved] = process.argv.slice(1), accounts = JSON.parse(saved);
+        ${inspect}`, home, directory, entry, JSON.stringify(accounts)], { encoding: 'utf8', timeout: 20000 });
+    assert.equal(result.status, 0, result.stderr); return result.stdout;
+  };
+  const warning = lsof("process.stdout.write(spawnSync('/usr/sbin/lsof', ['-nP', '+D', directory], { encoding: 'utf8', env: { LC_ALL: 'C' } }).stderr);");
+  assert.match(warning, /can't stat\(\) .* \/System\/Volumes\/VM\n/);
+  assert.equal(lsof(`const workspace = new SharedWorkspace(home, directory, entry, account => directoryIdentity(account.directory), undefined, undefined, profileGuard(home, directory, () => accounts));
+    await workspace.inspectDetach(accounts); await workspace.close(); console.log('inspected');`), 'inspected\n');
+  const dev = (path: string) => ({ dev: String(lstatSync(path).dev) }), other = 'lsof: WARNING: another problem';
+  assert.equal(writerCheckProblem(warning, [dev(home)]), '');
+  assert.equal(writerCheckProblem(warning, [dev(home), dev('/System/Volumes/VM')]), warning.trim());
+  assert.equal(writerCheckProblem(`${warning}${other}\n`, [dev(home)]), other);
 });
 
 test('a replaced profile link invalidates the preview without moving any data', async t => {

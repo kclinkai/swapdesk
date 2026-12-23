@@ -35,6 +35,7 @@ import {
   ChildScope,
   accountEnv,
   cliCandidates,
+  cliSearchKey,
   findCli,
   isManagedLauncher,
   isNativeBinary,
@@ -201,18 +202,6 @@ function codexCleanupActive(directory: string): boolean {
       } catch {}
     }
   }
-}
-
-function envSearchKey(env: NodeJS.ProcessEnv): string {
-  return JSON.stringify([
-    env.PATH ?? '',
-    env.NVM_DIR ?? '',
-    env.NVM_BIN ?? '',
-    env.FNM_DIR ?? '',
-    env.VOLTA_HOME ?? '',
-    env.ASDF_DATA_DIR ?? '',
-    env.MISE_DATA_DIR ?? '',
-  ]);
 }
 
 function parseRequest(raw: unknown): FastpathRequest | null {
@@ -994,7 +983,7 @@ export class LauncherDaemon {
       selectionSettings[`${provider}Path`],
       validPreferred ?? '',
       skipTag,
-      envSearchKey(effectiveEnv),
+      cliSearchKey(effectiveEnv),
       settingsRevisionStamp,
     ]);
     const now = Date.now();
@@ -1075,7 +1064,7 @@ export class LauncherDaemon {
   private computeReplyPath(account: Account, binary: string, effectiveEnv: NodeJS.ProcessEnv): string | undefined {
     const binaryStamp = `${pathStamp(binary)}|${pathStamp(canonicalPath(binary))}`;
     const managedBinStamp = pathStamp(join(this.config.home, '.swapdesk', 'bin'));
-    const cacheKey = `${binary}|${envSearchKey(effectiveEnv)}`;
+    const cacheKey = `${binary}|${cliSearchKey(effectiveEnv)}`;
     const now = Date.now();
     const cached = this.envPathCache.get(cacheKey);
     if (

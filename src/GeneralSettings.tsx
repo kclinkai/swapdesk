@@ -4,7 +4,7 @@ import type { Command, Provider, Settings, Snapshot } from '../shared/types';
 import { managedWorkReason, settingAvailable } from '../shared/settings-availability';
 import { useActionFocus } from './action-focus';
 import { Button } from './Button';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 
 const providerName = (provider: Provider) => provider === 'claude' ? 'Claude Code' : 'Codex';
 type SettingsState = Pick<Snapshot, 'accounts' | 'cli' | 'cliSeparation' | 'dataDirectory' | 'home' | 'settings' | 'settingsApplication' | 'skillLinks'>;

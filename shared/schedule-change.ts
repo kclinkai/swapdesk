@@ -6,6 +6,11 @@ export function shortResetRefusal({ provider, usage }: Account) {
   return usage.source === 'claude' && !quotaWindow(provider, observedWindows(usage), 'short')
     ? '이 계정에는 5시간 한도가 없어 자동 개시가 필요 없습니다.' : '';
 }
+/** One report can leave the limit out, so a failed start and an unknown result stay saved. While the limit is missing, they are shown like a start that is off. */
+export function shownSchedule(account: Account): Schedule {
+  const { schedule } = account;
+  return (schedule.state === 'error' || schedule.state === 'uncertain') && shortResetRefusal(account) ? { ...schedule, state: 'off', error: undefined } : schedule;
+}
 export function scheduleEnableReason(account: Account): string {
   return account.auth !== 'connected' || !account.subscription ? '구독 계정 연결이 필요합니다.' : shortResetRefusal(account);
 }

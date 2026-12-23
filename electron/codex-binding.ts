@@ -1,4 +1,4 @@
-import { constants, type BigIntStats } from 'node:fs';
+import { constants, lstatSync, type BigIntStats } from 'node:fs';
 import { lstat, open, realpath, readdir } from 'node:fs/promises';
 import { dirname, join, relative, isAbsolute, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +7,8 @@ import type { CodexBinding } from '../shared/types';
 
 export const HEADER_CHUNK = 64 * 1024;
 const HEADER_CACHE_LIMIT = 6000;
+// Some file systems keep times in steps of up to two seconds, so a later change in the same step would look like none.
+const FOLDER_SETTLED = 3000;
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isUuid = (value: unknown): value is string => typeof value === 'string' && uuid.test(value);
 export const recoveryHint = '계정 상세에서 ‘대화 이어가기 명령 복사’로 원본 대화를 선택하세요. 이어가지 않으려면 ‘새 작업’을 시작하세요.';
@@ -85,52 +87,75 @@ async function readHeader(profile: string, path: string, before: BigIntStats): P
 
 type Candidate = { path: string; header: Header };
 type Scan = { candidates: Candidate[]; incomplete: boolean };
+type Folder = { fingerprint: string; folders: string[]; files: string[] };
 export class CodexTranscripts {
   private scans = new Map<string, Promise<Scan>>();
   private cache = new Map<string, { fingerprint: string; header: Header }>();
-  scan(profile: string): Promise<Scan> {
-    const existing = this.scans.get(profile); if (existing) return existing;
-    const scan = this.collect(profile).finally(() => this.scans.delete(profile));
-    this.scans.set(profile, scan); return scan;
+  private folders = new Map<string, Folder>();
+  /** Files that carry the `originator` are checked on every scan, because one of them becomes the conversation of the work. */
+  scan(profile: string, originator: string): Promise<Scan> {
+    const key = `${originator}:${profile}`, existing = this.scans.get(key); if (existing) return existing;
+    const scan = this.collect(profile, originator).finally(() => this.scans.delete(key));
+    this.scans.set(key, scan); return scan;
   }
-  private async collect(profile: string): Promise<Scan> {
-    const result: Scan = { candidates: [], incomplete: false }, seen = new Set<string>();
+  private async collect(profile: string, originator: string): Promise<Scan> {
+    const result: Scan = { candidates: [], incomplete: false }, seen = new Set<string>(), visited = new Set<string>();
     const directories = [join(profile, 'sessions')];
     let evictable: string[] | undefined;
+    const check = async (path: string) => {
+      seen.add(path);
+      const stat = await safePath(profile, path), key = fingerprint(stat);
+      const cached = this.cache.get(path);
+      const hit = stat.isFile() && cached?.fingerprint === key;
+      const header: Header = hit ? sameHistory(await safePath(profile, path), stat) ? cached.header : { kind: 'pending' } : await readHeader(profile, path, stat);
+      if (header.kind === 'pending' || header.kind === 'unsafe') this.cache.delete(path);
+      else if (!hit) {
+        // Admit misses without evicting hits later in the same ordered scan.
+        // Reserve at least half the cache for the other active profiles.
+        if (!cached && this.cache.size >= HEADER_CACHE_LIMIT) {
+          evictable ??= [...this.cache.keys()].filter(key => !inside(profile, key)).slice(HEADER_CACHE_LIMIT / 2);
+          const victim = evictable.pop(); if (victim) this.cache.delete(victim);
+        }
+        if (cached || this.cache.size < HEADER_CACHE_LIMIT) this.cache.set(path, { fingerprint: key, header });
+      }
+      result.candidates.push({ path, header });
+    };
     const visit = async (directory: string) => {
+      visited.add(directory);
       try {
-        const directoryBefore = await safePath(profile, directory);
+        const known = this.folders.get(directory);
+        // The same inode and times mean that no entry was created, replaced, linked or removed since safePath checked this folder and its files.
+        if (known?.fingerprint === fingerprint(lstatSync(directory, { bigint: true }))) {
+          for (const path of known.folders) directories.push(path);
+          for (const path of known.files) {
+            const header = this.cache.get(path)?.header;
+            // Codex only adds lines, which does not change the folder, so an unfinished first line is read again.
+            if (header?.kind !== 'complete' || header.meta.originator === originator) { await check(path); continue; }
+            seen.add(path); result.candidates.push({ path, header });
+          }
+          return;
+        }
+        const now = Date.now(), directoryBefore = await safePath(profile, directory);
         if (!directoryBefore.isDirectory()) { result.incomplete = true; return; }
+        const folder: Folder = { fingerprint: fingerprint(directoryBefore), folders: [], files: [] };
+        let reusable = now - Number(directoryBefore.ctimeMs) > FOLDER_SETTLED;
         for (const entry of await readdir(directory, { withFileTypes: true })) {
           const path = join(directory, entry.name);
-          if (entry.isSymbolicLink()) { result.incomplete = true; this.cache.delete(path); continue; }
-          if (entry.isDirectory()) { directories.push(path); continue; }
+          if (entry.isSymbolicLink()) { result.incomplete = true; reusable = false; this.cache.delete(path); continue; }
+          if (entry.isDirectory()) { directories.push(path); folder.folders.push(path); continue; }
           if (!entry.name.endsWith('.jsonl')) continue;
-          seen.add(path);
-          const stat = await safePath(profile, path), key = fingerprint(stat);
-          const cached = this.cache.get(path);
-          const hit = stat.isFile() && cached?.fingerprint === key;
-          const header: Header = hit ? sameHistory(await safePath(profile, path), stat) ? cached.header : { kind: 'pending' } : await readHeader(profile, path, stat);
-          if (header.kind === 'pending' || header.kind === 'unsafe') this.cache.delete(path);
-          else if (!hit) {
-            // Admit misses without evicting hits later in the same ordered scan.
-            // Reserve at least half the cache for the other active profiles.
-            if (!cached && this.cache.size >= HEADER_CACHE_LIMIT) {
-              evictable ??= [...this.cache.keys()].filter(key => !inside(profile, key)).slice(HEADER_CACHE_LIMIT / 2);
-              const victim = evictable.pop(); if (victim) this.cache.delete(victim);
-            }
-            if (cached || this.cache.size < HEADER_CACHE_LIMIT) this.cache.set(path, { fingerprint: key, header });
-          }
-          result.candidates.push({ path, header });
+          folder.files.push(path); await check(path);
         }
-        if (fingerprint(await safePath(profile, directory)) !== fingerprint(directoryBefore)) result.incomplete = true;
+        if (fingerprint(await safePath(profile, directory)) !== folder.fingerprint) result.incomplete = true;
+        else if (reusable) this.folders.set(directory, folder);
       } catch (error) { if (!(directory === join(profile, 'sessions') && (error as NodeJS.ErrnoException).code === 'ENOENT')) result.incomplete = true; }
     };
     let root: string;
     try { root = await realpath(profile); } catch { return { candidates: [], incomplete: true }; }
     while (directories.length) await visit(directories.pop()!);
     if (await realpath(profile).catch(() => '') !== root) result.incomplete = true;
-    for (const path of this.cache.keys()) if (inside(profile, path) && !seen.has(path)) this.cache.delete(path);
+    for (const path of this.cache.keys()) if (!seen.has(path) && inside(profile, path)) this.cache.delete(path);
+    for (const path of this.folders.keys()) if (!visited.has(path) && inside(profile, path)) this.folders.delete(path);
     return result;
   }
 }

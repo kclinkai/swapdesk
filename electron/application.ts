@@ -904,7 +904,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           quotaAlerts.check(accounts, Date.now(), settings.quotaAlerts ? (alert, undelivered) => {
             const affected = new Set([...alert.low, ...alert.reset].map(limit => limit.accountId)), [id] = affected;
             showNotice('quota-alert', failure, quotaAlertText(alert, language()),
-              () => affected.size === 1 ? activateAndSendEvent({ type: 'open-account', id }) : showWindow(), undelivered);
+              () => activateAndSendEvent(affected.size === 1 ? { type: 'open-account', id } : { type: 'show-accounts' }), undelivered);
           } : undefined);
         } catch (error) { currentController.recordOutcome('quota-alert', failure, error); }
       };

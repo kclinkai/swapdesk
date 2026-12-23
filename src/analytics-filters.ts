@@ -52,6 +52,16 @@ export function usageFacets(next: UsageFacets, previous?: UsageFacets): UsageFac
   };
 }
 
+/** Usage keeps the name that an account had at the time. The report shows the one it has now, as the filters do. */
+export function nameAccounts(report: AnalyticsReport, names: ReadonlyMap<string, string>): AnalyticsReport {
+  const named = (row: AnalyticsRow) => ({ ...row, label: names.get(row.key) ?? row.label }), { comparison } = report;
+  const owned = <T extends { accountId: string; accountName: string }>(item: T) => ({ ...item, accountName: names.get(item.accountId) ?? item.accountName });
+  return {
+    ...report, accounts: report.accounts.map(named), executions: report.executions.map(owned), quotaSamples: report.quotaSamples.map(owned),
+    ...(comparison?.group === 'accounts' && { comparison: { ...comparison, series: comparison.series.map(item => ({ ...item, total: named(item.total) })) } }),
+  };
+}
+
 export function usageAccountNames(accounts: Account[], historical: AnalyticsRow[]) {
   const names = new Map(accountLabels(accounts));
   for (const row of historical) {

@@ -3,7 +3,7 @@ import type { StorageEntry, StorageLocation, StorageOutcome, StorageProgress, St
 import { protectedThreads } from '../shared/codex-storage-helpers';
 import { Button } from './Button';
 import { useDialog } from './Modal';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { Icon } from './icons';
 import { displayMessage, formatShortDateTime, intlLocale, t } from './i18n';
 import './codex-storage.css';

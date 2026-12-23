@@ -6,7 +6,7 @@ import { workStartReason } from '../shared/work-availability';
 import { useAccountPages } from './AccountPages';
 import { accountQuotas, basicLimits, LimitHint, Meter, quotaReading, shortLimitNote, type BasicLimits } from './AccountUsage';
 import { Button } from './Button';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { DistinctText, distinctFrom } from './DistinctText';
 import { displayMessage, formatShortDateTime, t } from './i18n';
 import { Icon, ProviderMark } from './icons';
@@ -132,11 +132,12 @@ type Props = {
   current: string;
   alternatives?: { selected?: Account; limits?: BasicLimits };
   home: string;
+  visible?: boolean;
   cancel: () => void;
   choose: (id: string) => void;
 };
 
-export function LaunchAccounts({ accounts, labels, cli, now, current, alternatives, home, cancel, choose }: Props) {
+export function LaunchAccounts({ accounts, labels, cli, now, current, alternatives, home, visible, cancel, choose }: Props) {
   const [query, setQuery] = useState('');
   const [byBalance, setByBalance] = useState(!!alternatives);
   const comparingPeers = !!alternatives;
@@ -193,7 +194,7 @@ export function LaunchAccounts({ accounts, labels, cli, now, current, alternativ
     if (next < 0) search.current?.focus();
     else options[next]?.focus();
   };
-  return <Modal wide title={alternatives ? t("다른 계정 잔여율 비교") : t("계정 비교")} description={t("이 작업에 사용할 계정을 고르세요. 터미널의 기본 계정은 바뀌지 않습니다.")} close={cancel}>
+  return <Modal wide visible={visible} title={alternatives ? t("다른 계정 잔여율 비교") : t("계정 비교")} description={t("이 작업에 사용할 계정을 고르세요. 터미널의 기본 계정은 바뀌지 않습니다.")} close={cancel}>
     <div className="launch-compare" onFocus={rememberChoice} onKeyDown={move}>
       <div className="filter-bar">
         <label className="search-input"><Icon name="search"/>

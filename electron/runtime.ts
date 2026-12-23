@@ -201,13 +201,16 @@ function directoryStamp(roots: readonly string[]) {
     } catch { return ''; }
   }).join('|');
 }
+const searchVariables = ['PATH', 'NVM_DIR', 'NVM_BIN', 'FNM_DIR', 'VOLTA_HOME', 'ASDF_DATA_DIR', 'MISE_DATA_DIR', 'BUN_INSTALL', 'PNPM_HOME'] as const;
+export const cliSearchKey = (env: NodeJS.ProcessEnv) => JSON.stringify(searchVariables.map(name => env[name] ?? ''));
 function searchDirectories(home: string, env: NodeJS.ProcessEnv = process.env): readonly string[] {
   const nvm = env.NVM_DIR && isAbsolute(env.NVM_DIR) ? env.NVM_DIR : join(home, '.nvm');
   const fnm = env.FNM_DIR && isAbsolute(env.FNM_DIR) ? [env.FNM_DIR] : [join(home, '.local/share/fnm'), join(home, 'Library/Application Support/fnm')];
   const nvmRoot = join(nvm, 'versions/node');
   const fnmRoots = fnm.map(root => join(root, 'node-versions'));
   const homebrewRoots = ['/opt/homebrew/opt', '/usr/local/opt'];
-  const key = JSON.stringify([home, env.PATH, env.NVM_DIR, env.NVM_BIN, env.FNM_DIR, env.VOLTA_HOME, env.ASDF_DATA_DIR, env.MISE_DATA_DIR]);
+  const pnpm = env.PNPM_HOME || join(home, 'Library/pnpm');
+  const key = home + cliSearchKey(env);
   const stamp = directoryStamp([nvmRoot, ...fnmRoots, ...homebrewRoots]), now = Date.now();
   const cached = searchDirectoryCache.get(key);
   if (cached && cached.expiresAt > now && cached.stamp === stamp) return cached.directories;
@@ -221,6 +224,10 @@ function searchDirectories(home: string, env: NodeJS.ProcessEnv = process.env): 
     join(env.ASDF_DATA_DIR || join(home, '.asdf'), 'shims'),
     join(env.MISE_DATA_DIR || join(home, '.local/share/mise'), 'shims'),
     ...homebrewRoots.flatMap(root => subdirectories(root, /^node(?:@\d+)?$/).map(path => join(path, 'bin'))),
+    // pnpm 11 keeps global commands in bin, earlier versions in the folder itself.
+    join(env.BUN_INSTALL || join(home, '.bun'), 'bin'), join(pnpm, 'bin'), pnpm,
+    join(home, '.yarn/bin'), join(home, '.config/yarn/global/node_modules/.bin'),
+    join(home, '.claude/local'),
     '/usr/bin', '/bin', '/usr/sbin', '/sbin',
   ].filter(path => isAbsolute(path)))];
   if (searchDirectoryCache.size >= 16) searchDirectoryCache.clear();
@@ -450,7 +457,8 @@ export function execCli(binary: string, args: string[], env: Record<string, stri
   // Node aborts on execve errors; the native owner reports them without changing PID.
   process.execve(helper, [helper, binary, ...args], env);
 }
-export function run(command: string, args: string[], env: NodeJS.ProcessEnv, options: { cwd?: string; timeout?: number; input?: string; completeStdoutBytes?: number; scope?: ChildScope; signal?: AbortSignal } = {}): Promise<{ stdout: string; stderr: string; code: number }> {
+/** `lastInput` sees the output so far. The input stays open until it returns the text that ends it. */
+export function run(command: string, args: string[], env: NodeJS.ProcessEnv, options: { cwd?: string; timeout?: number; input?: string; lastInput?: (stdout: string) => string | undefined; completeStdoutBytes?: number; scope?: ChildScope; signal?: AbortSignal } = {}): Promise<{ stdout: string; stderr: string; code: number }> {
   return new Promise((resolve, reject) => {
     if (!command) return reject(new Error('CLI를 찾을 수 없습니다. 설정에서 실행 파일을 지정하세요.'));
     if (options.completeStdoutBytes !== undefined && (!Number.isSafeInteger(options.completeStdoutBytes) || options.completeStdoutBytes < 1)) return reject(new Error('잘못된 CLI 출력 상한입니다.'));
@@ -481,7 +489,12 @@ export function run(command: string, args: string[], env: NodeJS.ProcessEnv, opt
     });
     child.stdout.on('error', fail); child.stderr.on('error', fail);
     child.stdout.on('data', (data: Buffer) => {
-      if (options.completeStdoutBytes === undefined) { stdout = (stdout + stdoutDecoder.write(data)).slice(-2_000_000); return; }
+      if (options.completeStdoutBytes === undefined) {
+        stdout = (stdout + stdoutDecoder.write(data)).slice(-2_000_000);
+        const last = child.stdin?.writable ? options.lastInput?.(stdout) : undefined;
+        if (last !== undefined) child.stdin!.end(last);
+        return;
+      }
       if (settled) return;
       capturedBytes += data.length;
       if (capturedBytes > options.completeStdoutBytes) {
@@ -504,6 +517,7 @@ export function run(command: string, args: string[], env: NodeJS.ProcessEnv, opt
       resolve({ stdout, stderr, code: code ?? -1 });
     });
     if (signal.aborted) closing();
+    else if (options.lastInput) child.stdin?.write(options.input);
     else child.stdin?.end(options.input);
   });
 }

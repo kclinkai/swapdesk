@@ -851,6 +851,10 @@ export class Controller {
     finally { this.changed('background'); }
     void this.launcherDaemon?.prewarmWork([account.id]).catch(() => {});
   }
+  // With other accounts left, the removal offered them, so the default CLI is the user's choice.
+  private leaveDefault(provider: Provider) {
+    return this.store.state.accounts.some(account => account.provider === provider) ? this.terminalIntegration.nativeRouting([provider]) : this.terminalIntegration.unassign(provider);
+  }
   private async refreshCli(requireTerminalSync = false, force = false) {
     await this.checkCli(force);
     try {
@@ -859,7 +863,7 @@ export class Controller {
         await this.terminalIntegration.sync(this.cliPaths(), this.automaticCliProviders());
         // A route saved for an account that is no longer registered cannot run the terminal command.
         const { active } = this.store.state, stranded = (['claude', 'codex'] as const).filter(provider => !active[provider] && terminalRoutingSelection(this.dataDirectory, provider) === 'managed');
-        if (stranded.length) await this.terminalIntegration.nativeRouting(stranded);
+        for (const provider of stranded) await this.leaveDefault(provider);
       }
     } catch (error) {
       if (requireTerminalSync) throw error;
@@ -1037,7 +1041,7 @@ export class Controller {
     const interrupted = session.loginState === 'waiting' && session.state === 'stopped', previous = account.auth;
     if (!interrupted && session.loginState !== 'checking') return;
     this.finishingLogins.add(session.id);
-    let reserved = false, locked = false, completed = false;
+    let reserved = false, locked = false, completed = false, first = false;
     try {
       await this.refreshFlights.get(account.id)?.result.catch(() => {});
       while (this.locks.has(account.id) || this.scheduler.isRunning(account.id) || this.providerLocks.has(account.provider)) {
@@ -1076,7 +1080,7 @@ export class Controller {
       }
       this.changed();
       if (failure === undefined) {
-        if (!cancelled) this.initializeDefault(account);
+        if (!cancelled) first = this.initializeDefault(account);
         completed = true;
       }
     } catch (error) {
@@ -1091,16 +1095,23 @@ export class Controller {
       if (!this.closing && this.store.writable) this.sessions.trimLogins();
     }
     // A refresh shows the account as busy, so work is not offered and then refused.
-    if (completed && account.provider === 'claude') await this.startRefresh(account, undefined, () => this.refreshUsage(account));
+    const refreshing = completed && account.provider === 'claude' && this.startRefresh(account, undefined, () => this.refreshUsage(account));
+    await Promise.all([refreshing, first && this.applyFirstDefault(account)]);
   }
   private initializeDefault(account: Account) {
-    if (account.auth !== 'connected' || !account.subscription || this.store.state.active[account.provider]) return;
-    try { this.store.commit({ active: { ...this.store.state.active, [account.provider]: account.id } }); }
+    if (account.auth !== 'connected' || !account.subscription || this.store.state.active[account.provider]) return false;
+    try { this.store.commit({ active: { ...this.store.state.active, [account.provider]: account.id } }); return true; }
     catch (error) {
       const message = `로그인은 완료됐지만 기본 계정을 저장하지 못했습니다. 기본 계정을 직접 선택해 주세요. ${safeError(error)}`;
       try { this.store.log('로그인은 완료됐지만 기본 계정을 선택하지 못했습니다.', 'error', account.id, message); } catch { /* Authentication remains confirmed if warning publication also fails. */ }
       throw new OperationError(operationError(error).code, message);
     }
+  }
+  // The account is ready without the terminal, which stays on the default CLI and shows how to turn it on.
+  private async applyFirstDefault(account: Account) {
+    try { await this.terminalIntegration.selectFirst(account.provider, () => { this.assertOpen(); this.assertConnected(); }, async () => { await this.ensureCli(account); }); }
+    catch (error) { if (!this.closing) this.store.log('터미널 연동을 확인해 주세요.', 'error', account.id, failureDetail(error)); }
+    this.changed('background');
   }
   private commitReadback(account: Account, prepare: PendingReadback['prepare']) {
     const candidate = prepare();
@@ -1722,7 +1733,7 @@ export class Controller {
         if (!removed) this.cliSettings.apply(account, candidate => this.registered(candidate));
         this.sharedSkills.sync([account], this.store.state.settings.sharedSkills, this.store.state.accounts);
         if (command.existing) this.workspace.reclaimDefault(account);
-        if (command.existing || removed?.identity.connected) { await this.refresh(account); this.initializeDefault(account); }
+        if (command.existing || removed?.identity.connected) { await this.refresh(account); if (this.initializeDefault(account)) await this.applyFirstDefault(account); }
       } catch (error) { throw new OperationError(operationError(error).code, `계정은 등록됐지만 후속 연결을 완료하지 못했습니다. ${safeError(error)}`, operationError(error).retryable); }
       return command.settingsSource && !settings ? { ...account, settingsMissing: true } : account;
     }
@@ -1881,7 +1892,7 @@ export class Controller {
           try { if (!root) throw new Error('등록한 폴더를 확인할 수 없어 스킬 연결을 보존했습니다.'); this.sharedSkills.disconnectRemoved(account, root); }
           catch (error) { report('skills', error); }
           if (wasDefault && !command.nextDefault) {
-            try { await this.terminalIntegration.nativeRouting([provider]); this.changed('background'); }
+            try { await this.leaveDefault(provider); this.changed('background'); }
             catch (error) { report('terminal', error); }
           }
           if (cleanup.length) {

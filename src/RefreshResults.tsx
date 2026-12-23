@@ -4,7 +4,7 @@ import { accountLabels } from '../shared/account-label';
 import { displayEmail } from '../shared/email-display';
 import { useAccountPages } from './AccountPages';
 import { Button } from './Button';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { displayMessage, formatShortDateTime, t } from './i18n';
 import { Icon, ProviderMark } from './icons';
 import { Modal } from './Modal';

@@ -1,5 +1,6 @@
-import { lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { createReadStream, lstatSync, readdirSync, realpathSync } from 'node:fs';
 import { isAbsolute, join, relative, dirname, basename, resolve } from 'node:path';
+import * as z from 'zod';
 import type { Account } from '../shared/types';
 import { assertPublicationHistory, assertResumeFiles, directoryIdentity, matchingFilePrefixes, readFileReference, streamFileReference, unchangedSnapshot, verifyDirectory, type FileReference, type DirectoryIdentity } from './file-publication';
 import { assertConversationJobs } from './conversation-job-records';
@@ -28,9 +29,12 @@ export function claudeSessionFiles(profile: string, id: string) {
   for (const folder of readdirSync(projectsRoot.path, { withFileTypes: true })) {
     if (folder.isSymbolicLink()) throw new Error('Claude 프로젝트 기록에 연결된 폴더가 있습니다. 탐색을 완료하지 못했습니다.');
     if (!folder.isDirectory()) continue;
+    const directory = join(projectsRoot.path, folder.name);
+    // Only a folder that holds the conversation needs every check below. The others just have to be real folders.
+    if (!lstatSync(join(directory, `${id.toLowerCase()}.jsonl`), { throwIfNoEntry: false }) && lstatSync(directory).isDirectory()) continue;
     verifyDirectory(root); verifyDirectory(projectsRoot);
-    const projectRoot = directoryIdentity(join(projectsRoot.path, folder.name));
-    if (projectRoot.path !== join(projectsRoot.path, folder.name)) throw new Error('Claude 프로젝트 폴더가 변경되었습니다. 탐색을 완료하지 못했습니다.');
+    const projectRoot = directoryIdentity(directory);
+    if (projectRoot.path !== directory) throw new Error('Claude 프로젝트 폴더가 변경되었습니다. 탐색을 완료하지 못했습니다.');
     const path = join(projectRoot.path, `${id.toLowerCase()}.jsonl`);
     try {
       const stat = lstatSync(path);
@@ -41,6 +45,30 @@ export function claudeSessionFiles(profile: string, id: string) {
   }
   verifyDirectory(projectsRoot); verifyDirectory(root); assertConversationJobs(root.requested, id.toLowerCase());
   return result;
+}
+
+const folderRow = z.object({ type: z.string(), relocatedCwd: z.string().optional(), worktreeSession: z.object({ worktreePath: z.string(), preEnterOriginalCwd: z.string().optional() }).nullish() });
+/**
+ * The project folder that Claude continues a conversation in: the one it has `opened`, or the last one recorded in the file.
+ * Claude enters a worktree again by itself when it resumes, so the project is the folder it entered the worktree from.
+ */
+export async function claudeProjectFolder(transcript: string | null, opened?: string) {
+  let recorded: string | undefined, worktree: z.infer<typeof folderRow>['worktreeSession'], rest = '';
+  if (transcript) for await (const chunk of createReadStream(transcript, { encoding: 'utf8', highWaterMark: 1024 * 1024 })) {
+    const lines = (rest + chunk).split('\n'); rest = lines.pop()!;
+    for (const line of lines) {
+      if (!/"type":"(?:relocated|worktree-state)"/.test(line)) continue;
+      const row = folderRow.parse(JSON.parse(line));
+      if (row.type === 'relocated') recorded = row.relocatedCwd;
+      else if (row.type === 'worktree-state') worktree = row.worktreeSession;
+    }
+  }
+  const folder = opened ?? recorded, project = folder && worktree?.worktreePath === folder ? worktree.preEnterOriginalCwd : folder;
+  return project && existingFolder(project);
+}
+export function existingFolder(path: string) {
+  try { return realpathSync.native(path); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
 }
 
 type ClaudeSessionReference = { path: string; snapshot: FileReference; root: DirectoryIdentity; relative: string };

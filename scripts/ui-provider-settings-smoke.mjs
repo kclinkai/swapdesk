@@ -31,7 +31,7 @@ async function launch() {
   page = await app.firstWindow(); page.setDefaultTimeout(12000); page.on('pageerror', error => errors.push(error.message));
   await expect(page.getByRole('heading', { name: '대시보드.' })).toBeVisible();
 }
-// The report that the test CLI returns for `/usage`. Without limits, Claude Code could not read them.
+// The limits that the test CLI reports. Without limits, Claude Code could not read them.
 async function claudeReports(account, answered) {
   const resets_at = new Date(Date.now() + 3600000).toISOString(), limit = (kind, percent, scope = null) => ({ kind, group: 'weekly', percent, resets_at, scope });
   writeFileSync(join(account.directory, '.fixture-usage.json'), JSON.stringify({ extra_usage: null, limits: answered ? [

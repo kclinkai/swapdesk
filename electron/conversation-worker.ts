@@ -12,7 +12,7 @@ import { codexRolloutLookup, codexRollouts, matchesCodexProject, physicalRollout
 import { CodexHistoryConflict } from './codex-history';
 import { resumedRollout, resumedRolloutCopy } from './codex-state';
 import { prepareCodexResume } from './codex-resume';
-import { claudeSessionFiles, DivergedTransfer, managedClaudeResume, validateClaudeTransfer } from './claude-resume';
+import { claudeProjectFolder, claudeSessionFiles, existingFolder, DivergedTransfer, managedClaudeResume, validateClaudeTransfer } from './claude-resume';
 import { explained } from './operation-error';
 import { copyTranscript } from './transcripts';
 import { nativeRequestSchema, type NativeRequest, type NativeResponse } from './conversation-protocol';
@@ -47,15 +47,18 @@ async function discover(job: ConversationJob, account = job.account, session = j
   verifyDirectory(account.root);
   const result: ConversationResult = { nativeId: session.nativeId, transcript: session.transcript, ...(session.codexBinding ? { codexBinding: { ...session.codexBinding } } : {}) };
   if (account.provider === 'claude') {
-    if (!result.transcript && session.nativeId) {
+    // Claude moves the file to the folder it continues in after /cd or in a worktree.
+    const moved = result.transcript && !existsSync(result.transcript);
+    if ((moved || !result.transcript) && session.nativeId) {
       const candidates = claudeSessionFiles(account.directory, session.nativeId);
-      if (candidates.length > 1) throw new Error('이 작업의 Claude 대화 기록이 여러 곳에 있습니다. 원본을 확인하세요.');
-      result.transcript = candidates[0] ?? null;
+      if (candidates.length > 1) throw new Error(`이 작업의 Claude 대화 기록이 여러 곳에 있어 연결하지 않았습니다. 이어갈 파일 하나만 남기고 나머지는 다른 폴더로 옮기세요. 대화 파일: ${candidates.join(', ')}`);
+      result.transcript = candidates[0] ?? result.transcript;
     }
     if (result.transcript) {
       if (!existsSync(result.transcript)) throw new Error(missingTranscript(result.transcript));
       assertPublicationHistory(account.directory, result.transcript);
     }
+    if (moved || job.openFolder) result.cwd = await claudeProjectFolder(result.transcript, job.openFolder);
     verifyDirectory(account.root); return result;
   }
   const binding = result.codexBinding;
@@ -95,7 +98,7 @@ async function discover(job: ConversationJob, account = job.account, session = j
     result.codexBinding = { ...binding, status: 'blocked', error };
     result.error = error; return result;
   }
-  const scan = await codex.scan(account.directory);
+  const scan = await codex.scan(account.directory, binding.originator);
   const written: { path: string; meta: Record<string, unknown> }[] = [], owned: { path: string; id: string }[] = [];
   let issue = '', unknown = scan.incomplete ? '대화 폴더 탐색을 완료하지 못했습니다.' : '', pending = false;
   for (const { path, header } of scan.candidates) {
@@ -111,7 +114,8 @@ async function discover(job: ConversationJob, account = job.account, session = j
   const shown = written.filter(({ meta }) => job.thread && isUuid(meta.id) && meta.id.startsWith(job.thread));
   for (const { path, meta: { id, cwd, source } } of shown.length ? shown : written) {
     if (!isUuid(id) || typeof cwd !== 'string' || source !== 'cli') { issue = '대화의 ID 또는 CLI 출처를 확인하지 못했습니다.'; continue; }
-    const sameProject = matchesCodexProject(cwd, session.cwd);
+    // Codex starts another conversation when /cd changes its folder.
+    const sameProject = shown.length > 0 || matchesCodexProject(cwd, session.cwd);
     if (!sameProject) {
       issue = sameProject === undefined ? '대화의 프로젝트 폴더를 확인하지 못했습니다.' : '대화의 프로젝트 폴더가 일치하지 않습니다.';
       continue;
@@ -124,13 +128,18 @@ async function discover(job: ConversationJob, account = job.account, session = j
     owned.splice(0, owned.length, ...owned.filter(({ path, id }) => rolloutCopyId(path, id) === copy));
   }
   verifyDirectory(account.root);
+  // The title can also name a conversation that this execution did not start, such as one of other work after /resume.
+  if (job.thread && !shown.length) for (const { header } of scan.candidates)
+    if (header.kind === 'complete' && isUuid(header.meta.id) && header.meta.id.startsWith(job.thread)) result.elsewhere = header.meta.id;
   if (!owned.length) issue ||= unknown;
   else pending = false;
   if (owned.length > 1) issue = '이 작업에 연결된 대화가 여러 개 있습니다.';
   if (owned.length === 1 && (session.nativeId && session.nativeId !== owned[0].id || session.transcript && session.transcript !== owned[0].path)) issue = '저장된 원본 대화와 현재 기록이 일치하지 않습니다.';
   if (allowMissing && !issue && !pending && !owned.length) return result;
   if (issue || pending || owned.length !== 1) {
-    binding.status = issue ? 'blocked' : 'pending'; binding.error = `${issue || '원본 대화 기록이 아직 확인되지 않았습니다.'} ${recoveryHint}`;
+    // After the CLI ends, only the last check knows which conversation it had opened instead.
+    if (issue || job.thread || binding.status !== 'pending' || !binding.error) binding.error = `${issue || '원본 대화 기록이 아직 확인되지 않았습니다.'} ${recoveryHint}`;
+    binding.status = issue ? 'blocked' : 'pending';
     if (issue || pending || session.hasInput || session.nativeId) result.error = binding.error;
   } else {
     result.nativeId = owned[0].id; result.transcript = owned[0].path; binding.status = 'verified'; delete binding.error;
@@ -225,12 +234,18 @@ port.on('message', async (message: unknown) => {
 
     }
     else if (job.action === 'recover') { recoverCurrent(); result = { nativeId: job.session.nativeId, transcript: job.session.transcript }; }
-    else if (job.action === 'discover') result = await discover(job);
+    else if (job.action === 'discover') {
+      result = await discover(job);
+      if (job.openFolder && job.account.provider === 'codex') result.cwd = existingFolder(job.openFolder);
+    }
     else if (job.action === 'resume' || job.action === 'transfer' && job.target?.provider === job.account.provider
       && job.target.directory === job.account.directory && job.session.transcript && job.session.nativeId) {
       const files: ConversationResult['resumeFiles'] = [];
-      if (job.account.provider === 'claude') result = { nativeId: job.session.nativeId, transcript: managedClaudeResume(job.account, job.session.nativeId, job.session.transcript, files) };
-      else {
+      if (job.account.provider === 'claude') {
+        const moved = !job.session.transcript || !existsSync(job.session.transcript);
+        const transcript = managedClaudeResume(job.account, job.session.nativeId, job.session.transcript, files);
+        result = { nativeId: job.session.nativeId, transcript, ...(moved && { cwd: await claudeProjectFolder(transcript) }) };
+      } else {
         result = await discover(job);
         if (!validBinding(result.codexBinding) || result.codexBinding.status !== 'verified' || !result.nativeId || !result.transcript) throw new Error(result.error ?? recoveryHint);
         const bound = { profile: job.account.directory, path: result.transcript, execution: { originator: result.codexBinding.originator } };

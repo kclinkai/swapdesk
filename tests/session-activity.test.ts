@@ -1114,7 +1114,7 @@ test('a Codex request that its conversation file never receives points to anothe
   activity.input('steer'); activity.input('\r'); message('steer', 'one'); event('task_complete', 'one'); title('Ready'); await read();
   assert.equal(activity.busy, true); assert.equal(activity.movedThread(id), undefined, 'the file grew after the request');
   const sent = Date.now(); activity.input('second'); activity.input('\r'); title('Working'); await read();
-  const moved = activity.movedThread(id); assert.ok(moved && id.startsWith(moved.nativeId)); assert.ok(moved.at >= sent - 5 && moved.at <= Date.now());
+  const moved = activity.movedThread(id); assert.ok(moved && id.startsWith(moved.nativeId)); assert.ok(moved.at >= sent - 5 && moved.at <= Date.now()); assert.ok(Number.isInteger(moved.at), 'the work history saves whole milliseconds');
   assert.equal(activity.movedThread(id), undefined, 'checked once for each title'); title('Ready'); assert.ok(activity.movedThread(id));
   assert.ok(activity.movedThread(id, true), 'the last check of an ended CLI');
 });

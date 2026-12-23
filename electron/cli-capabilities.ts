@@ -12,7 +12,7 @@ type Runner = typeof run;
 const codexRpcRequirements = [{ args: ['--help'], tokens: ['app-server'] }];
 const claudeIdentityRequirements = [{ args: ['auth', 'status', '--help'], tokens: ['--json'] }];
 const claudeUsageRequirements = [{ args: ['--help'], tokens: ['--print', '--model', '--input-format', '--output-format', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '--tools', '--safe-mode', '--setting-sources', '--settings'] }];
-// The first version that reports limits in a structured form. An older one could send `/usage` to the model as a message.
+// The oldest version that was checked to report limits without a message to the model and without reading conversations.
 const claudeUsageVersion = [2, 1, 273];
 function reportsClaudeUsage(version = '') {
   const parts = /(?<![\d.])(\d+)\.(\d+)\.(\d+)/.exec(version)?.slice(1).map(Number);

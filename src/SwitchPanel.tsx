@@ -6,7 +6,7 @@ import { workStartBlock } from '../shared/work-availability';
 import { terminalAccountSelection } from './dashboard-model';
 import { accountLabels } from '../shared/account-label';
 import { accountQuotas, quotaReading, usedUpLimits } from './AccountUsage';
-import { displayPath } from './display-path';
+import { displayPath } from '../shared/display-path';
 import { LaunchQuota, rankLaunchAccounts } from './LaunchAccounts';
 import { sessionDisplayName, sessionLabel, switchedWorkName } from './session-label';
 import { switchReferences } from '../shared/switch-operation';

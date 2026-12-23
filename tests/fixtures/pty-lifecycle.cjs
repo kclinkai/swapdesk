@@ -23,7 +23,18 @@ async function run(kill) {
   else { assert.equal(event.exitCode, 0); assert.equal(output, 'tty-ok'); }
 }
 
+// macOS drops output that is not read within 0.6 seconds after the last process closed the terminal.
+async function runBusy() {
+  const terminal = pty.spawn('/usr/bin/printf', ['last words'], { cwd: root, env: { PATH: '/usr/bin:/bin' }, cols: 76, rows: 17 });
+  let output = '';
+  terminal.onData(data => { output += data; });
+  const finished = new Promise(resolve => terminal.onExit(resolve)), busyUntil = performance.now() + 1500;
+  while (performance.now() < busyUntil);
+  assert.equal((await finished).exitCode, 0); assert.equal(output, 'last words');
+}
+
 async function check() {
+  await runBusy();
   await run(false);
   await delay(40);
   const baseline = descriptors();

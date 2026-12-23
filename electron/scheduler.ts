@@ -14,6 +14,7 @@ class ExpiredReadback extends ProviderReadUnavailableError {
   constructor() { super('최신 사용량을 확인할 수 없어 이번 개시 메시지는 보내지 않았습니다. 사용량을 새로고침한 뒤 다시 시도하세요.', true); }
 }
 const quotaResetWait = '소진된 한도의 리셋까지 자동 개시를 기다립니다.';
+const unknownQuotaReset = '소진된 한도의 리셋 예약 시각을 확인하거나 표현할 수 없습니다. 사용량을 새로고침한 뒤 다시 확인합니다.';
 const dueQuotaWait = '자동 개시 시각이 지났지만 소진된 다른 한도의 리셋 시각을 확인할 수 없습니다. 사용량을 새로고침하세요.';
 function pendingQuotaReset(account: Account) {
   const { error, nextRunAt } = account.schedule;
@@ -26,24 +27,22 @@ function pendingQuotaReset(account: Account) {
 }
 function waitForQuota(account: Account, releases: (number | null)[], due: boolean) {
   const schedule = account.schedule, unknown = releases.some(reset => reset === null);
-  schedule.nextRunAt = !schedule.enabled || unknown ? null : Math.max(...releases as number[]);
-  schedule.state = !schedule.enabled ? 'off' : unknown ? 'waiting' : 'scheduled';
-  schedule.error = !unknown ? quotaResetWait : schedule.enabled && due ? dueQuotaWait
-    : '소진된 한도의 리셋 예약 시각을 확인하거나 표현할 수 없습니다. 사용량을 새로고침한 뒤 다시 확인합니다.';
+  schedule.nextRunAt = unknown ? null : Math.max(...releases as number[]);
+  schedule.state = unknown ? 'waiting' : 'scheduled';
+  schedule.error = !unknown ? quotaResetWait : due ? dueQuotaWait : unknownQuotaReset;
 }
-/** When the last 5-hour reset that Claude reported allows the next start. An exhausted limit can have moved the reservation past that time. */
+/** When the last reported reset allows the next start. An exhausted limit can have moved the reservation past that time. */
 function reservedStart(account: Account, now: number) {
-  const { error, nextRunAt } = account.schedule, reset = schedulingWindow(account)?.resetsAt;
+  const { error, nextRunAt } = account.schedule, reset = unopenedWindow(account) ? null : schedulingWindow(account)?.resetsAt;
   if (reset != null) return resetWithGrace(reset);
-  return error === quotaResetWait || error === dueQuotaWait ? now : nextRunAt;
+  return error === quotaResetWait || error === dueQuotaWait || codexAccessBlockReason(account) ? now : nextRunAt;
 }
-/** Claude names no reset for an unopened window, so its start keeps the time from the reset before it. */
+/** An unopened window has no reset of its own, so its start keeps the time from the reset before it. */
 function reserveUnopened(account: Account, start: number, now: number) {
-  const schedule = account.schedule, releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
-  if (releases.length) waitForQuota(account, [start, ...releases], start <= now);
-  else { schedule.nextRunAt = start; schedule.state = 'scheduled'; }
-  // The quota errors mean that the reset has passed and only exhausted limits delay the start.
-  if (!releases.length || start > now && schedule.nextRunAt !== null) delete schedule.error;
+  // Waiting for an exhausted limit replaces that time, and its errors mean that the reset has passed. Until then the start keeps its time.
+  const schedule = account.schedule, releases = start > now ? [] : blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
+  if (releases.length) return waitForQuota(account, [start, ...releases], true);
+  schedule.nextRunAt = start; schedule.state = 'scheduled'; delete schedule.error;
 }
 export class Scheduler {
   private running = new Set<string>();
@@ -56,19 +55,25 @@ export class Scheduler {
     const schedule = account.schedule, reserved = reservedStart(previous, now);
     if (this.running.has(account.id)) return;
     if (shortResetRefusal(account)) {
+      // Only the user settles a failed start or an unknown result.
+      if (schedule.state === 'error' || schedule.state === 'uncertain') return;
       // Without a 5-hour limit there is no reset to wait for and no earlier start left to check.
       scheduleReadback(account, now);
       // One report can leave the limit out. The waiting reservation does nothing until a report has the limit again.
       if (schedule.enabled) schedule.nextRunAt = reserved;
       return;
     }
-    if (!schedule.enabled) return;
+    if (!schedule.enabled) {
+      // Before 0.3.38 a refused one-off start left its reason here, although nothing waits while starts are off.
+      if (schedule.state === 'off' && (schedule.error === quotaResetWait || schedule.error === unknownQuotaReset)) delete schedule.error;
+      return;
+    }
     if (schedule.state === 'scheduled' && (schedule.nextRunAt ?? 0) > now) {
       // A scheduled error other than quota exhaustion reserves a pre-send retry.
       // Preserve its deadline across ordinary refreshes and application restarts.
       if (schedule.error && schedule.error !== quotaResetWait) return;
     } else if (schedule.state !== 'waiting') return;
-    if (reserved !== null && unopenedWindow(account)) return reserveUnopened(account, reserved, now);
+    if (reserved !== null && unopenedWindow(account) && !codexAccessBlockReason(account)) return reserveUnopened(account, reserved, now);
     const pending = pendingQuotaReset(previous);
     if (pending !== undefined && pending === pendingQuotaReset(account) && !codexAccessBlockReason(account)) {
       const releases = blockingWindows(account, now).map(window => resetWithGrace(window.resetsAt));
@@ -159,21 +164,23 @@ export class Scheduler {
       const exhausted = blockingWindows(account, now);
       if (exhausted.length) {
         this.readRetries.delete(account);
+        // No automatic start waits for the reset, so nothing about this refusal is saved.
+        if (!original.enabled) throw new QuotaWait('소진된 한도가 있어 메시지를 보내지 않았습니다. 한도가 리셋된 뒤 다시 시도하세요.');
         const resets = exhausted.map(w => resetWithGrace(w.resetsAt));
         // A refused one-off request must not turn a secondary reset into an early automatic kickoff.
         const due = !manual || original.nextRunAt !== null && original.nextRunAt <= now
           || pending !== undefined && pending === pendingQuotaReset(account);
-        if (original.enabled && !due) resets.push(resetWithGrace(current?.resetsAt ?? null));
+        if (!due) resets.push(resetWithGrace(current?.resetsAt ?? null));
         const candidate: Account = { ...account, schedule: { ...account.schedule } };
-        if (original.enabled && reserved !== null && unopenedWindow(account)) reserveUnopened(candidate, reserved, now);
+        if (reserved !== null && unopenedWindow(account)) reserveUnopened(candidate, reserved, now);
         else waitForQuota(candidate, resets, due && current?.usedPercent === 0 && current.resetsAt !== null && current.resetsAt > now);
         const refusal = candidate.schedule.error ?? quotaResetWait;
-        if (manual && original.state === 'uncertain') throw new QuotaWait(refusal);
         if (manual) { commitSchedule(candidate.schedule); throw new QuotaWait(refusal); }
         commitSchedule(candidate.schedule, { title: '한도 리셋까지 자동 개시를 기다립니다.', level: 'info' });
         completed = true; return;
       }
-      if (!manual && current?.resetsAt && current.resetsAt > now && current.usedPercent > 0) {
+      // Claude names a reset only while a window runs. Codex can name one for a weekly window without any use, which still needs its message.
+      if (!manual && current?.resetsAt && current.resetsAt > now && (account.provider === 'claude' || current.usedPercent > 0)) {
         this.readRetries.delete(account);
         const candidate: Account = { ...account, schedule: { ...account.schedule } };
         scheduleReadback(candidate, now);

@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import type { Account, Command, Snapshot } from '../shared/types';
 import { accountEmail, accountLabels, nameKey } from '../shared/account-label';
-import { scheduleEnableReason, scheduleExpectation } from '../shared/schedule-change';
+import { scheduleEnableReason, scheduleExpectation, shownSchedule } from '../shared/schedule-change';
 import { startSummary } from './AccountUsage';
 import { Button } from './Button';
 import { useAccountChoiceFocus } from './LaunchAccounts';
@@ -192,7 +192,7 @@ export const AutomationAccounts = memo(function AutomationAccounts({ accounts, c
         const label = labels.get(a.id) ?? a.name;
         const identity = label === a.name ? `${a.name} ${a.provider === 'claude' ? 'Claude' : 'Codex'}` : label;
         const folder = folderName(a.directory), email = accountEmail(a, accounts);
-        const { enabled, model, state, nextRunAt, lastRunAt, error } = a.schedule;
+        const { enabled, model, state, nextRunAt, lastRunAt, error } = shownSchedule(a);
         const reason = managedReason || (!enabled ? displayMessage(scheduleEnableReason(a)) : '');
         const start = managedReason ? undefined : startSummary(a, 0, cli);
         const blocked = !!managedReason || !enabled && !!reason;

@@ -55,13 +55,17 @@ async function finishLater<T>(job: Generator<Save, T, void>): Promise<T> {
 const waiting = new Map<string, Promise<void>>();
 class InvalidRouteError extends Error {}
 export class RoutePublicationError extends Error {}
-function parseRoute(bytes: Buffer | null): { mode: TerminalRoutingMode | 'automatic'; binary: string; automatic: boolean; suspended: boolean } {
-  if (!bytes) return { mode: 'automatic', binary: '', automatic: false, suspended: false };
+// Why a service runs the default CLI when the user did not choose it.
+const nativeReasons = ['managed-on-restart', 'managed-on-first-account'];
+// 'unassigned' runs the default CLI until the service gets its first default account.
+type RouteChange = TerminalRoutingMode | 'unassigned';
+function parseRoute(bytes: Buffer | null): { mode: TerminalRoutingMode | 'automatic'; binary: string; automatic: boolean; suspended: boolean; unassigned: boolean } {
+  if (!bytes) return { mode: 'automatic', binary: '', automatic: false, suspended: false, unassigned: false };
   const content = bytes.toString('utf8');
   const lines = content.split('\n'), flags = lines.slice(2, -1);
   if (!isUtf8(bytes) || /[\u0000\r]/.test(content) || lines.length < 3 || lines.length > 5 || lines.at(-1) !== '' || !['native', 'managed', 'automatic'].includes(lines[0]) || (lines[1] && (!isAbsolute(lines[1]) || Buffer.byteLength(lines[1]) >= 1024))
-    || new Set(flags).size !== flags.length || flags.some(flag => !['automatic', 'managed-on-restart'].includes(flag)) || flags.includes('managed-on-restart') && lines[0] !== 'native') throw new InvalidRouteError('터미널 실행 방식 기록이 올바르지 않습니다. 원본을 보존하고 터미널 연동을 확인하세요.');
-  return { mode: lines[0] as TerminalRoutingMode | 'automatic', binary: lines[1], automatic: flags.includes('automatic'), suspended: flags.includes('managed-on-restart') };
+    || new Set(flags).size !== flags.length || flags.some(flag => !['automatic', ...nativeReasons].includes(flag)) || flags.filter(flag => nativeReasons.includes(flag)).length > (lines[0] === 'native' ? 1 : 0)) throw new InvalidRouteError('터미널 실행 방식 기록이 올바르지 않습니다. 원본을 보존하고 터미널 연동을 확인하세요.');
+  return { mode: lines[0] as TerminalRoutingMode | 'automatic', binary: lines[1], automatic: flags.includes('automatic'), suspended: flags.includes('managed-on-restart'), unassigned: flags.includes('managed-on-first-account') };
 }
 function readRoute(directory: string, provider: Provider) {
   return parseRoute(new StateFileWriter(terminalRoutingFile(directory, provider)).read(16384));
@@ -417,16 +421,17 @@ export class TerminalRouting {
     const entry = lstatSync(terminalRoutingFile(this.directory, provider), { bigint: true, throwIfNoEntry: false });
     return entry ? `${entry.dev}:${entry.ino}:${entry.ctimeNs}` : '';
   }
-  setMode(mode: TerminalRoutingMode, selected?: readonly Provider[], revisions?: RouteRevisions) { finish(this.modeChange(mode, selected, revisions)); }
-  setModeAsync(mode: TerminalRoutingMode, selected?: readonly Provider[], revisions?: RouteRevisions) { return this.later(this.modeChange(mode, selected, revisions)); }
-  private *modeChange(mode: TerminalRoutingMode, selected?: readonly Provider[], revisions?: RouteRevisions) {
+  setMode(mode: RouteChange, selected?: readonly Provider[], revisions?: RouteRevisions) { finish(this.modeChange(mode, selected, revisions)); }
+  setModeAsync(mode: RouteChange, selected?: readonly Provider[], revisions?: RouteRevisions) { return this.later(this.modeChange(mode, selected, revisions)); }
+  private *modeChange(mode: RouteChange, selected?: readonly Provider[], revisions?: RouteRevisions) {
     mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     yield* this.publishRoutes({}, mode, selected, undefined, revisions);
   }
   suspend() { finish(this.publishRoutes({}, 'suspend')); }
   suspendedProviders() { return providers.filter(provider => { try { return readRoute(this.directory, provider).suspended; } catch { return false; } }); }
+  unassigned(provider: Provider) { return readRoute(this.directory, provider).unassigned; }
   restore(selected: readonly Provider[]) { return this.later(this.publishRoutes({}, 'restore', selected)); }
-  private *publishRoutes(paths: Partial<Record<Provider, string>>, mode?: TerminalRoutingMode | 'suspend' | 'restore', selected: readonly Provider[] = providers, automatic?: readonly Provider[], revisions?: RouteRevisions): Generator<Save, void, void> {
+  private *publishRoutes(paths: Partial<Record<Provider, string>>, mode?: RouteChange | 'suspend' | 'restore', selected: readonly Provider[] = providers, automatic?: readonly Provider[], revisions?: RouteRevisions): Generator<Save, void, void> {
     const failures: string[] = [];
     for (const provider of selected) {
       try {
@@ -440,11 +445,13 @@ export class TerminalRouting {
         const route = parseRoute(previous);
         const binary = paths[provider] ?? route.binary, discover = automatic ? automatic.includes(provider) : route.automatic;
         if (binary && (!isAbsolute(binary) || Buffer.byteLength(binary) >= 1024 || /[\r\n\0]/.test(binary))) throw new Error('원본 CLI 실행 파일 경로는 절대 경로여야 하며 macOS 경로 길이 제한 이내이고 줄바꿈이 없어야 합니다.');
-        let selection = route.mode, suspended = route.suspended;
+        let selection = route.mode, { suspended, unassigned } = route;
         if (mode === 'suspend' && selection === 'managed') { selection = 'native'; suspended = true; }
         else if (mode === 'restore' && suspended) { selection = 'managed'; suspended = false; }
-        else if (mode === 'native' || mode === 'managed') { selection = mode; suspended = false; }
-        const content = Buffer.from(`${selection}\n${binary}\n${discover ? 'automatic\n' : ''}${suspended ? 'managed-on-restart\n' : ''}`);
+        else if (mode === 'native' || mode === 'managed' || mode === 'unassigned') {
+          unassigned = mode === 'unassigned'; selection = mode === 'unassigned' ? 'native' : mode; suspended = false;
+        }
+        const content = Buffer.from(`${selection}\n${binary}\n${discover ? 'automatic\n' : ''}${suspended ? 'managed-on-restart\n' : ''}${unassigned ? 'managed-on-first-account\n' : ''}`);
         if (!previous?.equals(content)) {
           yield save(routeWriter, content, previous, guard && {
             beforeReplace: guard,

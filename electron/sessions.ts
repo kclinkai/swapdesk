@@ -1,7 +1,7 @@
 import * as pty from 'node-pty';
 import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { randomUUID, createHash } from 'node:crypto';
-import { accessSync, constants, statSync, realpathSync } from 'node:fs';
+import { accessSync, constants, existsSync, statSync, realpathSync } from 'node:fs';
 import { join, isAbsolute, dirname } from 'node:path';
 import { noticeAccountName } from '../shared/account-label';
 import type { Account, AppEvent, AppState, Command, ManagedSession, SwitchPreview, SwitchOperation, SwitchEntry, SessionResumeDescriptor, TerminalStream } from '../shared/types';
@@ -22,7 +22,7 @@ import { ConversationExecutionChanged, ConversationJobs, type NativeRunner } fro
 import type { ConversationJob, ConversationResult } from './conversation-job-records';
 import { terminalSize, type TerminalSize } from '../shared/terminal-size';
 import { ClaudeSettingsOverlays } from './claude-settings';
-import { backgroundClaudeJob, movedClaudeConversation, startedClaudeConversation } from './claude-process';
+import { backgroundClaudeJob, openClaudeConversation, startedClaudeConversation } from './claude-process';
 import { EmptyClaudeConversation } from './claude-jsonl';
 import { claudeSessionFiles, readClaudeSession } from './claude-resume';
 import { CliSettings } from './cli-settings';
@@ -34,14 +34,19 @@ import { assertResumeFiles, directoryIdentity } from './file-publication';
 import { volumeAddon } from './native-volume';
 import { OperationError, failureDetail } from './operation-error';
 import { projectUnavailable } from '../shared/operation-error';
+import { displayPath } from '../shared/display-path';
 import { canonicalEdit, discardWidths, nextLine, rememberLine, type CanonicalEdit, type TerminalLine } from './terminal-line';
 
 /** A conversation that the CLI opened in place of the saved one. */
 type Conversation = { nativeId: string; at: number; copied?: boolean };
+/** The folder that the CLI recorded last, and what remains before the work follows it. */
+type OpenFolder = { cwd: string; next?: 'wait' | 'read'; notice?: string };
+/** A conversation in the terminal that belongs to other work or was started outside the app, so this work keeps its own. */
+type Elsewhere = { nativeId: string; notice: string };
 type Execution = {
   sessionIndex: number; inputHeld?: boolean; awaitingEcho?: boolean; stopRevision?: number; control: TerminalControl; terminal: pty.IPty;
   exited: boolean; finished: Promise<void>; stop?: Promise<void>; switchStop?: boolean; history?: { id: string; nativeId: string | null; settingsRevision: number; movedAt?: number };
-  job?: string; opened?: Conversation; line?: TerminalLine; inputWait?: AbortController; limits?: { file: string; login: Pick<Account, 'identity' | 'organization'>; at?: number };
+  job?: string; opened?: Conversation; elsewhere?: Elsewhere; folder: OpenFolder; line?: TerminalLine; inputWait?: AbortController; limits?: { file: string; login: Pick<Account, 'identity' | 'organization'>; at?: number };
 };
 
 const finishingExit = 'CLI가 종료되었습니다. 작업 종료 처리가 끝날 때까지 잠시 기다려 주세요.';
@@ -333,6 +338,7 @@ export class Sessions {
       settingsRevision?: number | string;
       identityVerified?: boolean;
       project?: SessionProject;
+      relocated?: boolean;
       dimensions?: { cols: number; rows: number };
     } = {},
   ) {
@@ -357,7 +363,9 @@ export class Sessions {
     if (resume && session.kind === 'work' && !job) {
       const stampBeforeResume = options.identityVerified ? this.providers.credentialStamp(account) : null;
       resumeResult = await this.conversation('resume', session, account);
-      assertCurrent(); this.applyConversation(session, resumeResult);
+      assertCurrent();
+      const { cwd } = session; this.applyConversation(session, options.relocated ? { ...resumeResult, cwd } : resumeResult);
+      if (session.cwd !== cwd) project = undefined;
       if (stampBeforeResume === null || this.providers.credentialStamp(account) !== stampBeforeResume) {
         needIdentity = true;
       }
@@ -377,12 +385,15 @@ export class Sessions {
       : undefined;
     let args: string[];
     if (session.kind === 'login') args = account.provider === 'claude' ? ['auth', 'login', '--claudeai'] : ['login'];
-    else if (account.provider === 'claude') args = job ? ['attach', job] : resume ? ['--resume', session.transcript!] : ['--session-id', session.nativeId!];
+    else if (account.provider === 'claude') args = job ? ['attach', job.id] : resume ? ['--resume', session.transcript!] : ['--session-id', session.nativeId!];
     else args = [...(resume && session.nativeId ? ['resume', session.nativeId] : []), '--no-daemon', '--no-alt-screen', '-C', session.cwd, '-c', 'tui.terminal_title=["status","thread-id"]',
       // Only these launch options report a question. The title keeps saying Working.
       '-c', 'tui.notifications=["approval-requested","plan-mode-prompt"]', '-c', 'tui.notification_method="osc9"', '-c', 'tui.notification_condition="always"'];
     if (needIdentity) { await this.providers.assertExecutionIdentity(account); assertCurrent(); this.registered(account); }
     session.startedAt = Date.now(); session.state = 'starting'; delete session.error;
+    // The background process stays in its folder, also after the user chose the new location of the project.
+    const folder: OpenFolder = job?.cwd && !existsSync(job.cwd) ? { cwd: job.cwd, notice: `이 대화는 Claude가 백그라운드에서 예전 프로젝트 폴더로 실행하고 있어 명령이 실패할 수 있습니다. 새 폴더에서 이어가려면 대화에 다음을 입력하세요: /cd ${displayPath(session.cwd, this.providers.home)}` } : { cwd: session.cwd };
+    if (folder.notice) session.error = folder.notice;
     if (session.kind === 'login') { session.loginState = 'waiting'; this.buffers.delete(session.id); }
     const overlays = account.provider === 'claude' && session.kind === 'work' ? new ClaudeSettingsOverlays(this.store.directory, true) : undefined;
     const limitsFile = overlays && this.limitSamples.file();
@@ -432,8 +443,8 @@ export class Sessions {
       catch (error) { this.historyFailed(`start:${session.id}:${generation}`, session, '작업의 실행 이력을 저장하지 못했습니다. 사용량 화면에서 저장 위치를 확인하세요.', error); }
     }
     let finish!: (error?: Error) => void;
-    const execution: Execution = { sessionIndex: this.store.state.sessions.indexOf(session), control: activity?.terminal ?? new TerminalControl(), terminal, exited: false, finished: new Promise<void>((resolve, reject) => { finish = error => error ? reject(error) : resolve(); }) };
-    if (job) execution.job = job;
+    const execution: Execution = { sessionIndex: this.store.state.sessions.indexOf(session), control: activity?.terminal ?? new TerminalControl(), terminal, exited: false, folder, finished: new Promise<void>((resolve, reject) => { finish = error => error ? reject(error) : resolve(); }) };
+    if (job) execution.job = job.id;
     if (workExecutionId) execution.history = { id: workExecutionId, nativeId: session.nativeId, settingsRevision: settingsRevision! };
     if (limitsFile) execution.limits = { file: limitsFile, login: { identity: account.identity, organization: account.organization } };
     void execution.finished.catch(() => {});
@@ -515,7 +526,7 @@ export class Sessions {
             if (!current()) return;
             if (eligible() && activity.acknowledgedAfter(pending.revision)) { cancelled = false; recordEnd(); }
           }
-          if (session.error === activityUnreadable) delete session.error;
+          if (session.error === activityUnreadable || session.error === folder.notice) delete session.error;
           session.state = this.closing || cancelled || successful ? 'stopped' : 'error';
           if (session.state === 'error' && !session.error) session.error = `CLI가 종료되었습니다 (${signal ? 'SIG ' + signal : exitCode}). 터미널의 안내를 확인하세요.`;
           if (session.kind === 'login') {
@@ -804,7 +815,8 @@ export class Sessions {
     const preparedProject = prepared && typeof prepared === 'object' ? prepared : undefined;
     const isPrepared = Boolean(prepared);
     const relocated = moved && session.kind === 'work' ? preparedProject : undefined;
-    const project = relocated ?? (session.kind === 'work' ? this.reportMissingProject(session, () => this.workProject(session, preparedProject)) : sessionProjectDirectory(session.cwd));
+    const { cwd } = session;
+    let project = relocated ?? (session.kind === 'work' ? this.reportMissingProject(session, () => this.workProject(session, preparedProject)) : sessionProjectDirectory(cwd));
     if (session.kind === 'login') assertLoginProfile(account);
     if (session.kind === 'work') assertSubscription(account);
     this.restarting.add(id);
@@ -829,13 +841,15 @@ export class Sessions {
         // Both CLIs append to the saved conversation file from any folder, so only this work's folder changes.
         this.updateSession(session, { ...session, cwd: relocated.cwd });
         this.projects.set(session, relocated);
-      }
+      // The end of the previous run can move the work to the folder that the CLI had opened.
+      } else if (session.cwd !== cwd) project = this.reportMissingProject(session, () => this.workProject(session));
       await this.spawn(session, account, true, {
         workspacePrepared: true,
         settingsPrepared: isPrepared,
         settingsRevision: settingsRevision ?? preparedProject?.settingsRevision,
         identityVerified: isPrepared,
         project,
+        relocated: !!relocated,
         dimensions,
       });
       if (session.kind === 'work') running = this.executions.get(id);
@@ -883,10 +897,19 @@ export class Sessions {
     try { result = await this.conversation('discover', session, account, undefined, true, () => { if (!current()) throw new Error('작업 실행이 변경되었습니다.'); }, mode); }
     catch (error) { if (!current()) return; throw error; }
     if (!current()) return;
-    const previous = session.transcript, activity = this.activities.get(session.id);
+    const previous = session.transcript, activity = this.activities.get(session.id), execution = this.executions.get(session.id);
+    if (account.provider === 'codex' && !result.nativeId && activity) {
+      this.openElsewhere(session, result.elsewhere, activity.threadAt);
+      if (execution?.elsewhere && result.codexBinding) {
+        result.error = result.codexBinding.error = execution.elsewhere.notice;
+        // Without a file of its own, only the title says that the reply has ended.
+        if (session.state === 'busy' && !activity.working && activity.ready) { session.state = 'idle'; this.changed(); }
+      }
+    }
     this.applyConversation(session, result);
     // Requests sent before this conversation was opened belong to an earlier one.
-    if (!previous && session.transcript && activity?.thread) activity.follow(session.transcript, activity.threadAt);
+    const found = !previous && !!session.transcript && !!activity?.thread;
+    if (found) activity.follow(session.transcript!, activity.threadAt);
     if (mode === 'direct' && this.restarting.has(session.id) && previous !== session.transcript) {
       // A relocated transcript has just been committed. Let timers run before
       // the resume job publishes its own durable record.
@@ -896,8 +919,9 @@ export class Sessions {
     }
     this.recordConversation(session, account);
     await this.nameWork(session, account, current);
-    await this.readActivity(session, account, current);
-    if (await this.followConversation(session, account, current, mode)) await this.readActivity(session, account, current);
+    await this.readActivity(session, account, current, found);
+    if (await this.followConversation(session, account, current, mode)) await this.readActivity(session, account, current, true);
+    await this.followFolder(session, account, current, mode);
     if (current()) this.readLimits(session, account);
   }
   private async hasConversation({ id, provider, nativeId, transcript }: Pick<ManagedSession, 'id' | 'provider' | 'nativeId' | 'transcript'>, account: Account) {
@@ -958,20 +982,22 @@ export class Sessions {
     if (sample && this.limitsChanged?.(account, sample)) limits.at = sample.at;
   }
   private recordConversation(session: ManagedSession, account: Account) {
-    const history = this.executions.get(session.id)?.history;
-    if (!history || !session.nativeId || history.nativeId === session.nativeId) return;
+    const execution = this.executions.get(session.id), history = execution?.history;
+    // Requests in a conversation that belongs elsewhere still use the account of this work.
+    const nativeId = execution?.elsewhere?.nativeId ?? session.nativeId;
+    if (!history || !nativeId || history.nativeId === nativeId && history.movedAt === undefined) return;
     const step = `bind:${history.id}`;
     try {
-      if (history.movedAt === undefined) this.workHistory.bind(history.id, session.nativeId);
+      if (history.movedAt === undefined) this.workHistory.bind(history.id, nativeId);
       else {
         // The previous conversation keeps its own time range, so its usage stays with this work and account.
         // WorkHistory rethrows a SQLite lock only after saving the cutoff. After the exit the start is queued behind it.
         try { this.workHistory.end(history.id, 'stopped', history.movedAt); }
         catch (error) { if (!ledgerBusy(error) || this.terminals.has(session.id)) throw error; }
-        history.id = this.workHistory.start({ ...session, startedAt: history.movedAt }, account, history.settingsRevision);
+        history.id = this.workHistory.start({ ...session, nativeId, startedAt: history.movedAt }, account, history.settingsRevision);
         delete history.movedAt;
       }
-      history.nativeId = session.nativeId;
+      history.nativeId = nativeId;
       this.historyFailures.delete(step);
     } catch (error) {
       // The next check of a running session tries a locked ledger again.
@@ -979,13 +1005,15 @@ export class Sessions {
       this.historyFailed(step, session, '대화와 실행 이력을 연결하지 못했습니다. 사용량 귀속이 불완전할 수 있습니다.', error);
     }
   }
-  private async readActivity(session: ManagedSession, account: Account, current: () => boolean) {
-    if (!session.transcript || !this.terminals.has(session.id) || account.provider === 'codex' && session.codexBinding?.status !== 'verified') return;
+  /** A file that was `found` when the CLI ended is read once for the folder of its last request. */
+  private async readActivity(session: ManagedSession, account: Account, current: () => boolean, found = false) {
+    const running = this.terminals.has(session.id);
+    if (!session.transcript || !running && !found || account.provider === 'codex' && session.codexBinding?.status !== 'verified') return;
     const activity = this.activities.get(session.id);
     if (!activity) return;
     const work = this.workspace?.access(account) ?? account;
     const waiting = activity.waiting;
-    await activity.read(work.directory, session.transcript, () => current() && this.activities.get(session.id) === activity && this.terminals.has(session.id));
+    await activity.read(work.directory, session.transcript, () => current() && this.activities.get(session.id) === activity && this.terminals.has(session.id) === running);
     if (!current() || !this.terminals.has(session.id)) return;
     const candidate = { ...session, state: activity.working ? 'busy' as const : activity.idle ? 'idle' as const : session.state };
     if (activity.unreadable) candidate.error ??= activityUnreadable;
@@ -996,30 +1024,87 @@ export class Sessions {
   // Claude deletes the record of its conversation when it exits, so each request reads it before the CLI can end.
   private async noteConversation(session: ManagedSession, execution: Execution) {
     const account = this.store.state.accounts.find(item => item.id === session.accountId);
-    const opened = account && await movedClaudeConversation(account.directory, execution.terminal.pid, session.startedAt, execution.job)
+    const open = account && await openClaudeConversation(account.directory, execution.terminal.pid, session.startedAt, execution.job)
       .catch(() => undefined /* The regular check reads the same record and reports why it cannot. A missing or unfinished one is no error. */);
-    if (opened && opened.at >= (execution.opened?.at ?? 0)) execution.opened = opened;
+    if (open?.moved && open.moved.at >= (execution.opened?.at ?? 0)) execution.opened = open.moved;
+    this.noteFolder(execution, open?.cwd);
+  }
+  private noteFolder(execution: Execution, cwd?: string, next: OpenFolder['next'] = 'wait') {
+    if (cwd && cwd !== execution.folder.cwd) execution.folder = { ...execution.folder, cwd, next };
+  }
+  private async followFolder(session: ManagedSession, account: Account, current: () => boolean, mode: Discovery) {
+    const execution = this.executions.get(session.id);
+    // The folder of a conversation that belongs elsewhere says nothing about this work.
+    if (!execution || execution.elsewhere) return;
+    if (account.provider === 'codex') this.noteFolder(execution, this.activities.get(session.id)?.folder, 'read');
+    else if (!this.terminals.has(session.id) && session.transcript) this.noteFolder(execution, await this.activities.get(session.id)?.relocated((this.workspace?.access(account) ?? account).directory, session.transcript)
+      .catch(() => undefined /* The file can be gone. Resuming or transferring it reports that. */), 'read');
+    const folder = execution.folder;
+    if (!folder.next || !current()) return;
+    // Claude updates its process record a few milliseconds before it records a worktree in the conversation.
+    if (folder.next === 'wait' && this.terminals.has(session.id)) { folder.next = 'read'; return; }
+    let result: ConversationResult;
+    try { result = await this.conversation('discover', session, account, undefined, true, () => { if (!current()) throw new Error('세션 실행이 변경되었습니다.'); }, mode, undefined, folder.cwd); }
+    catch (error) { if (!current()) return; throw error; }
+    if (!current()) return;
+    this.applyConversation(session, result); delete folder.next;
+    if (folder.notice && result.cwd && session.error === folder.notice) this.updateSession(session, { ...session, error: undefined });
+    this.recordConversation(session, account);
+  }
+  private otherWork(session: ManagedSession, nativeId: string) {
+    return this.store.state.sessions.find(item => item !== session && item.kind === 'work' && item.provider === session.provider && item.nativeId === nativeId);
+  }
+  private openElsewhere(session: ManagedSession, nativeId: string | undefined, at?: number) {
+    const execution = this.executions.get(session.id), previous = execution?.elsewhere;
+    if (!execution || !nativeId && !previous) return;
+    const candidate = { ...session }, moved = previous?.nativeId !== nativeId;
+    if (nativeId) {
+      const other = this.otherWork(session, nativeId);
+      const notice = other ? `이 터미널은 다른 작업 ‘${publicWorkName(other)}’의 대화를 열었습니다. 여기서 한 질문은 이 작업에 연결되지 않으므로 재접속하면 이어지지 않습니다. 두 작업에서 함께 질문하면 기록이 갈라질 수 있으니 이 작업을 종료한 뒤 그 작업에서 계속하세요.`
+        : '이 터미널은 이 작업에서 시작하지 않은 대화를 열었습니다. 여기서 한 질문은 이 작업에 연결되지 않으므로 재접속하면 이어지지 않습니다. 이어가려면 이 작업을 종료한 뒤 계정 상세에서 ‘대화 이어가기 명령 복사’로 그 대화를 여세요.';
+      // The other work can be renamed or removed while its conversation stays open here.
+      if (moved || session.error === previous!.notice) candidate.error = notice;
+      execution.elsewhere = { nativeId, notice };
+    } else {
+      delete execution.elsewhere;
+      if (session.error === previous!.notice) delete candidate.error;
+    }
+    if (candidate.error !== session.error) this.updateSession(session, candidate);
+    if (moved && execution.history) execution.history.movedAt = at;
   }
   // The previous transcript has been read to its end before this process is followed to another one.
   private async followConversation(session: ManagedSession, account: Account, current: () => boolean, mode: Discovery) {
     const terminal = this.terminals.get(session.id), activity = this.activities.get(session.id), execution = this.executions.get(session.id), history = execution?.history;
     if (!session.nativeId) return false;
+    const { elsewhere } = execution ?? {};
     let moved: Conversation | undefined;
-    if (account.provider === 'codex') moved = activity?.movedThread(session.nativeId, !terminal);
+    if (account.provider === 'codex') moved = activity?.movedThread(session.nativeId, !terminal, !!elsewhere);
     else if (terminal) {
-      moved = await movedClaudeConversation(account.directory, terminal.pid, session.startedAt, execution?.job);
+      const open = await openClaudeConversation(account.directory, terminal.pid, session.startedAt, execution?.job);
+      moved = open?.moved;
       if (moved && execution) execution.opened = moved;
-    } else if (execution?.opened && execution.opened.nativeId !== session.nativeId) moved = execution.opened;
-    else if (session.transcript) moved = await continuedClaudeConversation((this.workspace?.access(account) ?? account).directory, session.transcript, session.startedAt)
+      if (execution) this.noteFolder(execution, open?.cwd);
+    } else if (execution?.opened && (elsewhere || execution.opened.nativeId !== session.nativeId)) moved = execution.opened;
+    else if (!session.transcript) moved = await startedClaudeConversation(account.directory, session.nativeId);
+    // A background process that went back to this conversation still has it open.
+    else if (!await backgroundClaudeJob(account.directory, session.nativeId)) moved = await continuedClaudeConversation((this.workspace?.access(account) ?? account).directory, session.transcript, session.startedAt)
       .catch(() => undefined /* The file can be gone. Resuming or transferring it reports that. */);
-    else moved = await startedClaudeConversation(account.directory, session.nativeId);
-    if (!moved || account.provider === 'claude' && moved.nativeId === session.nativeId || !current()) return false;
+    if (!current()) return false;
+    if (!moved) { if (elsewhere) this.openElsewhere(session, elsewhere.nativeId); return false; }
+    const own = session.nativeId.startsWith(moved.nativeId), returned = own && !!elsewhere;
+    if (own && !returned && account.provider === 'claude') return false;
+    if (!own && account.provider === 'claude' && this.otherWork(session, moved.nativeId)) {
+      this.openElsewhere(session, moved.nativeId, moved.at); this.recordConversation(session, account);
+      return false;
+    }
     let result: ConversationResult;
     try { result = await this.conversation('discover', session, account, undefined, true, () => { if (!current()) throw new Error('작업 실행이 변경되었습니다.'); }, mode, moved.nativeId); }
     catch (error) { if (!current()) return false; throw error; }
+    if (!current()) return false;
+    this.openElsewhere(session, result.elsewhere, moved.at);
     // An ended first request to /background names the conversation before its file exists.
-    if (!result.transcript && (terminal || session.transcript) || !result.nativeId?.startsWith(moved.nativeId) || !current()) return false;
-    if (result.transcript && result.transcript === session.transcript) return false;
+    if (!result.transcript && (terminal || session.transcript) || !result.nativeId?.startsWith(moved.nativeId)) { this.recordConversation(session, account); return false; }
+    if (result.transcript && result.transcript === session.transcript && !returned) return false;
     const opened = result.nativeId !== session.nativeId;
     this.applyConversation(session, result);
     if (result.transcript) activity?.follow(result.transcript, moved.at, moved.copied);
@@ -1048,13 +1133,19 @@ export class Sessions {
     this.changed();
   }
   private applyConversation(session: ManagedSession, result: ConversationResult) {
-    const candidate = { ...session, nativeId: result.nativeId, transcript: result.transcript };
+    const candidate = { ...session, nativeId: result.nativeId, transcript: result.transcript, cwd: result.cwd ?? session.cwd };
+    if (candidate.cwd !== session.cwd) {
+      this.projects.delete(session);
+      // The usage of one conversation belongs to each project it ran in.
+      const history = this.terminals.has(session.id) ? this.executions.get(session.id)?.history : undefined;
+      if (history) history.movedAt = Date.now();
+    }
     if (result.codexBinding) candidate.codexBinding = result.codexBinding;
     if (result.error) candidate.error = result.error;
     else if (session.error === session.codexBinding?.error) delete candidate.error;
     if (JSON.stringify(candidate) !== JSON.stringify(session)) this.updateSession(session, candidate);
   }
-  private async conversation(action: ConversationJob['action'], session: ManagedSession, account: Account, target?: Account, dryRun = false, extraGuard = () => {}, mode: Discovery | 'repair-transfer' = 'direct', moved?: string) {
+  private async conversation(action: ConversationJob['action'], session: ManagedSession, account: Account, target?: Account, dryRun = false, extraGuard = () => {}, mode: Discovery | 'repair-transfer' = 'direct', moved?: string, openFolder?: string) {
     const final = mode === 'final';
     if (!final) this.assertOpen();
     if (action === 'transfer' && account.provider === 'claude' && session.nativeId && await backgroundClaudeJob(account.directory, session.nativeId, this.terminals.get(session.id)?.pid))
@@ -1112,7 +1203,7 @@ export class Sessions {
     if (originalRoot) roots.push(originalRoot);
     try {
       return this.jobs.run({ action, home: this.providers.home, storageDirectory: this.store.directory, entry: this.launcherEntry, account: selected, target: destination, profiles, roots,
-        ...(mode === 'repair-transfer' && { repairTransfer: true }), ...(action === 'discover' && account.provider === 'codex' && { thread: this.activities.get(session.id)?.thread }),
+        ...(mode === 'repair-transfer' && { repairTransfer: true }), ...(action === 'discover' && account.provider === 'codex' && { thread: this.activities.get(session.id)?.thread }), ...(openFolder && { openFolder }),
         session: { id: session.id, kind: session.kind, provider: session.provider, accountId: session.accountId, cwd: session.cwd, nativeId: moved ? account.provider === 'claude' ? moved : null : session.nativeId, transcript: moved ? null : transcript, originalRoot: moved ? undefined : originalRoot, hasInput: session.hasInput, codexBinding: session.codexBinding }, dryRun }, guard, action === 'discover' ? `${session.id}:${generation}:discover` : undefined);
     } finally { prepared = false; }
   }
@@ -1676,6 +1767,8 @@ export class Sessions {
     if (state === 'unknown') throw new Error(`${publicWorkName(session)}의 입력 상태를 확인하지 못했습니다. 열린 메뉴를 닫고 입력 줄을 비운 뒤 새 질문을 보내면 응답이 끝난 뒤 전환할 수 있습니다. 작업을 종료한 뒤 재접속해도 됩니다.`);
   }
   private assertSwitchable(session: ManagedSession) {
+    const elsewhere = this.executions.get(session.id)?.elsewhere;
+    if (elsewhere) throw new Error(elsewhere.notice);
     if (session.state === 'busy' && !this.activities.get(session.id)?.unreadable) throw new Error(`${publicWorkName(session)}의 응답 또는 도구 실행이 끝난 후 전환하세요.`);
     this.assertInputClear(session);
     if (!this.activities.get(session.id)?.safe) throw new Error(`${publicWorkName(session)}의 작업 완료를 확인하지 못했습니다. 터미널에서 입력과 작업 상태를 확인하거나 종료 후 재접속하세요.`);

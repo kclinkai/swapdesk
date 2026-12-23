@@ -534,6 +534,49 @@ async function quickJump({ page, snapshot, commands }) {
   await page.keyboard.press('Escape');
   await button(dialog.getByRole('status'), '닫기').click();
   await expect(dialog).toHaveCount(0);
+  await button(page.locator('header'), '계정 추가').click();
+  await label(dialog, '계정 이름').fill('Unsaved');
+  await openAccount();
+  await expect(label(dialog, '계정 이름')).toHaveValue('Unsaved');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  // The account of an earlier notification may be off the list. The open dialog stays and says so.
+  const removed = '제거한 계정의 알림입니다. 다시 쓰려면 ‘계정 추가’에서 등록하세요.', openRemoved = () => page.evaluate(id => window.dispatchRelayEvent({ type: 'open-account', id }), randomUUID());
+  await openAccount();
+  await expect(dialog).toHaveAccessibleName(notified.name);
+  await openRemoved();
+  await expect(dialog).toHaveAccessibleName(notified.name);
+  await expect(dialog.locator('.modal-feedback')).toHaveText(removed);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await openRemoved();
+  await expect(page.locator('.toast')).toHaveText(removed);
+}
+
+// The first account starts with the service whose CLI is installed.
+async function firstService({ page, snapshot }) {
+  const state = await snapshot(), { publish } = rendererActions(page, state), dialog = page.getByRole('dialog');
+  const missing = { available: false, path: '', reason: 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.' };
+  const note = service => `${service} · ${missing.reason} 계정을 먼저 등록해도 됩니다.`;
+  await page.keyboard.press('Meta+1');
+  const chosen = async (cli, service, message) => {
+    await publish({ ...state, cli: { ...state.cli, ...cli } });
+    await button(page, '첫 계정 연결하기').click();
+    await expect(dialog.locator('.provider-picker [aria-pressed=true]')).toHaveAccessibleName(service);
+    await expect(dialog.getByRole('status')).toHaveText(message ? [message] : []);
+  };
+  await chosen({ claude: missing }, 'Codex');
+  await button(dialog, 'Claude Code').click();
+  await expect(dialog.getByRole('status')).toHaveText(note('Claude Code'));
+  await page.keyboard.press('Escape');
+  await chosen({ codex: missing }, 'Claude Code');
+  await page.keyboard.press('Escape');
+  await chosen({ claude: missing, codex: missing }, 'Claude Code', note('Claude Code'));
+  await page.keyboard.press('Escape');
+  // A check that has not finished says nothing about the installation.
+  await chosen({ claude: { available: false, path: '' } }, 'Claude Code');
+  await page.keyboard.press('Escape');
+  await publish();
 }
 
 async function work({ page, root, snapshot, invoke, commands, events }) {
@@ -1265,6 +1308,15 @@ async function savedTerminalChoice(page, state) {
     await expect(choice.locator('option:checked')).toHaveText('미적용');
     await expect(choice).toHaveAccessibleDescription('저장된 선택 · ' + [account.name, 'Codex', account.email, basename(account.directory)].filter(Boolean).join(' · '));
   }
+  // A saved account that an installed integration does not use shows how to apply it.
+  const apply = dialog.getByRole('region', { name: '터미널 기본 계정' }).getByText('계정을 선택하면 설치된 터미널 연동이 다시 켜지고 새 CLI에 적용됩니다.');
+  await expect(apply).toHaveCount(0);
+  const connected = { ...state.terminalIntegration, installed: true, registered: true, routing: 'native', routingByProvider: { claude: 'native', codex: 'native' } };
+  await publish({ ...state, terminalIntegration: connected });
+  await expect(apply).toBeVisible();
+  await publish({ ...state, terminalIntegration: { ...connected, routing: 'mixed', routingByProvider: { claude: 'native', codex: 'managed' } } });
+  await expect(apply).toHaveCount(0);
+  await publish();
   await page.keyboard.press('Escape');
   const select = page.locator('tr').filter({ has: page.locator('#table-account-' + first.id) }).locator('.cli-select');
   const saved = { ...state, active: { codex: first.id } };
@@ -2799,7 +2851,7 @@ async function folderDefaults(page, state) {
 }
 
 async function similarAccounts(page, state) {
-  const { publish } = rendererActions(page, state);
+  const { publish, hold, reply } = rendererActions(page, state);
   const [first] = state.accounts, dialog = page.getByRole('dialog'), viewport = page.viewportSize();
   const nav = index => page.locator('nav').getByRole('button').nth(index - 1).click();
   const profile = (name, slug, rest = {}) => ({ ...first, id: randomUUID(), provider: 'claude', name, slug, directory: join(state.home, `.claude-${slug}`), email: `${slug}@example.com`, identity: slug, manualCredits: [], ...rest });
@@ -2865,7 +2917,21 @@ async function similarAccounts(page, state) {
   await expect(cards.filter({ hasText: 'Company Korea' }).locator('strong').first()).toHaveText('work');
   await page.keyboard.press('Escape');
   await expect.poll(offset).toBe('end');
+  // An earlier start can fail while its window is open again. The way to the settings puts the comparison aside as well.
+  await hold('session.start');
+  await button(dialog, '작업 시작').click();
+  await page.waitForFunction(() => !!window.replyToAction);
   await page.keyboard.press('Escape');
+  await page.locator('.work-new').click();
+  await button(dialog, '계정 비교').click();
+  await hold('snapshot');
+  await page.evaluate(() => window.replyToAction(null, { code: 'failed', message: '공통 CLI 설정에서 사용할 값을 고르세요', retryable: true }));
+  await page.waitForFunction(() => !!window.replyToAction);
+  await reply();
+  await button(dialog, '설정에서 값 고르기').click();
+  await expect(page.locator('main').getByRole('heading', { level: 1 })).toHaveText('설정.');
+  await expect(dialog).toHaveCount(0);
+  await nav(1);
   await page.locator(`[id="table-account-${fourth.id}"]`).click();
   await expect(dialog.getByRole('heading', { level: 2 })).toHaveText(quarter(4));
   await expect(dialog.locator('.modal-heading')).toContainText(`Claude Code · ${fourth.email}`);
@@ -4143,6 +4209,15 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await expect(button(page, '곧 만료')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('.credit-card')).toHaveCount(1);
   await expect(page.locator('.credit-card')).toContainText('Expiring reminder');
+  // An alert about the limits of several accounts opens their list, also when an earlier search hid them.
+  const listed = () => page.locator('.page:not([hidden]) .account-card').count();
+  await page.evaluate(() => window.dispatchRelayEvent({ type: 'show-accounts' }));
+  await expect(page.locator('.page-heading h1')).toHaveText('계정.');
+  const all = await listed();
+  await label(page, '계정 검색').fill('unknown-identity'); await expect.poll(listed).toBe(0);
+  await page.evaluate(() => window.dispatchRelayEvent({ type: 'show-accounts' }));
+  await expect(page.locator('.page-heading h1')).toBeFocused(); await expect.poll(listed).toBe(all);
+  await page.evaluate(() => window.dispatchRelayEvent({ type: 'show-expiring-credits' }));
   const reviewLastReset = async () => {
     await button(page, '빠른 이동').click();
     await dialog.getByRole('combobox').fill(names.at(-1));
@@ -4998,9 +5073,62 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
     await expect.poll(text).toMatch(new RegExp('F' + (first + next) + '$'));
     sequence += next ? 2 : 1;
   }
+
+  // A taller window shortens the scroll range and the browser moves the thumb. In a lower window
+  // it must not move the thumb back by itself, because that reads as a person's scroll.
+  const send = data => page.evaluate(event => window.dispatchRelayEvent(event), { ...gap, sequence: ++sequence, data });
+  const shown = async () => (await text()).match(/H\d{3}/g)?.at(-1);
+  await send(Array.from({ length: 300 }, (_, n) => '\r\nH' + String(n).padStart(3, '0')).join(''));
+  for (const reading of [false, true]) {
+    await page.setViewportSize({ width: 1320, height: 700 });
+    await expect.poll(shown).toBe('H299');
+    await viewport.evaluate((element, reading) => { element.scrollTop = element.scrollHeight / (reading ? 2 : 1); }, reading);
+    if (reading) await expect.poll(shown).not.toBe('H299');
+    const place = await shown();
+    for (const height of [860, 600]) {
+      const rows = await panel.locator('.xterm-rows > div').count();
+      await page.setViewportSize({ width: 1320, height });
+      await expect.poll(() => panel.locator('.xterm-rows > div').count()).not.toBe(rows);
+      await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+      assert.equal(await shown(), place);
+    }
+  }
+  await viewport.evaluate(element => { element.scrollTop = element.scrollHeight; });
   await expect(panel.locator('.terminal-error')).toHaveCount(0);
   await input.press('q');
   await expect.poll(echo).toBe(prefix + draft + 'v한글x' + history + 'q');
+
+  // Leaving ends a composition. Its syllable must reach this work once: when the browser ends the
+  // composition before the blur, when hiding the terminal only blurs it, and when the ⌘ of a
+  // shortcut made xterm send the syllable already. A deleted syllable must not arrive.
+  const other = tasks[0], untouched = (await other.buffer()).data;
+  const ime = await page.context().newCDPSession(page);
+  const compose = async text => {
+    await ime.send('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length });
+    // xterm records the end of the syllable in a timer.
+    await page.evaluate(() => new Promise(done => setTimeout(done)));
+  };
+  let sent = prefix + draft + 'v한글x' + history + 'q';
+  for (const [syllable, leave] of [
+    ['가', () => pick(other)],
+    ['나', () => page.evaluate(name => [...document.querySelectorAll('.session-item')].find(item => item.textContent.includes(name)).click(), other.session.name)],
+    ['다', () => page.keyboard.press('Meta+1')],
+    ['', async () => { await compose('라'); await compose(''); await pick(other); }],
+  ]) {
+    await input.focus();
+    await page.keyboard.type('a');
+    if (syllable) await compose(syllable);
+    await leave();
+    await expect(page.locator('.composition-view.active')).toHaveCount(0);
+    await sessions.click();
+    await page.locator('.session-item').filter({ hasText: session.name }).click();
+    await input.focus();
+    await page.keyboard.type('b');
+    sent += 'a' + syllable + 'b';
+    await expect.poll(echo).toBe(sent);
+  }
+  await ime.detach();
+  assert.equal((await other.buffer()).data, untouched);
 
   // A fresh renderer can retry the stylesheet without restarting the PTY.
   await page.reload();
@@ -5076,6 +5204,7 @@ async function storageFirstLoad({ page, commands }) {
 
 await withHeadlessUI(async ui => {
   await settings(ui);
+  await firstService(ui);
   await account(ui);
   await quickJump(ui);
   const id = await work(ui);

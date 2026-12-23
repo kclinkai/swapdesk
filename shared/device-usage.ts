@@ -2,7 +2,7 @@ import type { DeviceAccount, DeviceView, DeviceWork } from './devices';
 import { quotaWindows } from './usage-windows';
 import { currentWindows, USAGE_MAX_AGE, type UsageStatus } from './usage-status';
 
-export type DeviceQuota = { usageAt: number | null; usageStatus: UsageStatus; windows: DeviceAccount['windows'] };
+export type DeviceQuota = { usageAt: number | null; usageStatus: UsageStatus; windows: DeviceAccount['windows']; notOffered?: DeviceAccount['notOffered'] };
 export type DeviceAccountMember = { device: DeviceView; account: DeviceAccount; work: DeviceWork[]; profileQuota?: DeviceQuota };
 export type DeviceAccountGroup = DeviceQuota & { key: string; account: DeviceAccount; localRegistered: boolean; members: DeviceAccountMember[] };
 export const DEVICE_MAX_AGE = 30_000;
@@ -57,12 +57,12 @@ export function groupDeviceAccounts(devices: DeviceView[], now = Date.now(), ord
       const { device, account } = member;
       const status = deviceUsageStatus(device, account, now);
       const windows = status === 'ready' ? currentWindows(account.windows, now) : [];
-      if (separate) member.profileQuota = { usageStatus: status, usageAt: status === 'ready' ? account.usageAt : null, windows };
+      if (separate) member.profileQuota = { usageStatus: status, usageAt: status === 'ready' ? account.usageAt : null, windows, notOffered: account.notOffered };
       if (status === 'ready' && account.usageAt !== null) {
         const usable = quotaWindows(account.provider, windows).length > 0;
         if (usable && !hasQuota || usable === hasQuota && (group.usageAt === null || account.usageAt > group.usageAt)) {
           group.usageAt = account.usageAt;
-          group.windows = windows;
+          group.windows = windows; group.notOffered = account.notOffered;
           group.usageStatus = 'ready';
           hasQuota = usable;
         }

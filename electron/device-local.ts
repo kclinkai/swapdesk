@@ -2,7 +2,7 @@ import { basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import type { AppState } from '../shared/types';
 import { type DeviceAccount, type DeviceWork, type DeviceWire, type DeviceObservation } from '../shared/devices';
-import { currentWindows } from '../shared/usage-status';
+import { currentWindows, limitNotOffered } from '../shared/usage-status';
 import { loginWorkspace } from '../shared/account-label';
 import { resetCredits } from '../shared/reset-credits';
 
@@ -13,10 +13,12 @@ export function localDevicePayload(state: Pick<AppState, 'accounts' | 'active' |
     const {serverCount,manualCount,status:readback}=resetCredits(a,now);
     const status=readback==='signed-out'?'unknown':readback;
     const workspace=loginWorkspace(a);
+    const notOffered=(a.provider==='claude'?['short','weekly','fable'] as const:['short','weekly'] as const).filter(kind=>limitNotOffered(a,kind,now));
     return { id:a.id, provider:a.provider, name:a.name, email:a.email, identity:a.identity, auth:a.auth,
       ...(workspace?{workspaceKey:createHash('sha256').update(`${a.provider}-workspace:${workspace}`).digest('hex')}:{}),
       selected:state.active[a.provider]===a.id, usageAt:a.usage.updatedAt,usageStatus:status,
       windows:status==='ready'?currentWindows(a.usage.windows,now).map(w=>({key:w.key,label:w.label,usedPercent:Math.max(0,Math.min(100,w.usedPercent)),resetsAt:w.resetsAt})):[],
+      ...(notOffered.length?{notOffered}:{}),
       resetCredits:{serverCount,manualCount},
     };
   });

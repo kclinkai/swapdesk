@@ -44,7 +44,7 @@ export function deviceCacheWorkerPath(baseDir = typeof __dirname === 'string' ? 
   return join(baseDir.replace(/\/app\.asar(\/|$)/, '/app.asar.unpacked$1'), 'device-cache-worker.cjs');
 }
 // Macs paired before the SwapDesk rename still read the X-RelayDesk names; send and accept both until every paired Mac runs SwapDesk.
-const featureHeaders = Object.fromEntries((['SwapDesk', 'RelayDesk'] as const).flatMap(name => [[`X-${name}-Features`, 'reset-credits'], [`X-${name}-Workspace`, '1'], [`X-${name}-Observation`, '1']]));
+const featureHeaders = Object.fromEntries((['SwapDesk', 'RelayDesk'] as const).flatMap(name => [[`X-${name}-Features`, 'reset-credits'], [`X-${name}-Workspace`, '1'], [`X-${name}-Observation`, '1'], [`X-${name}-Limits`, '1']]));
 
 export function tailscaleAddress(address: string) {
   if (isIP(address) === 4) { const parts = address.split('.').map(Number); return parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127; }
@@ -840,8 +840,9 @@ export class DeviceService {
       const withCredits = String(feature('features') ?? '').split(',').map(value => value.trim()).includes('reset-credits');
       const withWorkspace = feature('workspace') === '1';
       const withObservation = feature('observation') === '1';
-      const compatible = ({ observation, ...data }: DeviceWire): DeviceWire => ({ ...data, ...(withObservation && observation ? { observation } : {}), accounts:withCredits&&withWorkspace?data.accounts:data.accounts.map(({resetCredits,workspaceKey,...account})=>({
-        ...account,...(withCredits&&resetCredits?{resetCredits}:{}),...(withWorkspace&&workspaceKey?{workspaceKey}:{}),
+      const withLimits = feature('limits') === '1';
+      const compatible = ({ observation, ...data }: DeviceWire): DeviceWire => ({ ...data, ...(withObservation && observation ? { observation } : {}), accounts:withCredits&&withWorkspace&&withLimits?data.accounts:data.accounts.map(({resetCredits,workspaceKey,notOffered,...account})=>({
+        ...account,...(withCredits&&resetCredits?{resetCredits}:{}),...(withWorkspace&&workspaceKey?{workspaceKey}:{}),...(withLimits&&notOffered?{notOffered}:{}),
       })) });
       try { if (req.url === '/v2/status') {
         const group = this.groupData(viewer.id);

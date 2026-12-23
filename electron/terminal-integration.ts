@@ -228,6 +228,12 @@ export class TerminalIntegration {
   // Both take effect before returning unless another route is still reaching the disk.
   private async suspendRouting() { this.firstHelper?.abort(new TerminalClosingError()); this.supersede(); const saving = this.routing.settled(); if (saving) await saving; this.routing.suspend(); this.routesChanged(); }
   async nativeRouting(providers?: Provider[]) { this.supersede(providers); const saving = this.routing.settled(); if (saving) await saving; this.routing.setMode('native', providers); this.routesChanged(); }
+  // A service that lost its last account runs the default CLI until it gets another one. A chosen default CLI stays chosen.
+  async unassign(provider: Provider) {
+    this.supersede([provider]); const saving = this.routing.settled(); if (saving) await saving;
+    if (terminalRoutingSelection(this.directory, provider) !== 'native') this.routing.setMode('unassigned', [provider]);
+    this.routesChanged();
+  }
   private routesChanged() { this.refreshRouting(); this.statusCache.invalidate(); }
   // A route this app is still saving is its own earlier change, not a newer choice.
   private knownRoutes() {
@@ -238,38 +244,52 @@ export class TerminalIntegration {
   }
   select(provider: Provider, persistSelection: () => void, validateCli?: () => Promise<void>) {
     const epoch = ++this.routingEpoch[provider], routes = this.knownRoutes();
-    const assertCurrent = () => {
-      if (this.closing) throw new TerminalClosingError();
-      if (epoch !== this.routingEpoch[provider]) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
-    };
+    return this.operation(async () => this.assign(provider, epoch, (await routes)[provider], persistSelection, validateCli))
+      .then(() => { this.assertChoice(provider, epoch); });
+  }
+  // The first default account of a service turns its terminal command on, unless the user chose the default CLI.
+  selectFirst(provider: Provider, confirm: () => void, validateCli: () => Promise<void>) {
+    const epoch = this.routingEpoch[provider];
+    const waits = () => epoch === this.routingEpoch[provider] && this.routing.unassigned(provider);
     return this.operation(async () => {
-      const { [provider]: previousRoute } = await routes;
+      const { [provider]: route } = await this.knownRoutes();
+      if (!waits()) return;
+      try { await this.assign(provider, epoch, route, confirm, validateCli); }
+      // A choice made meanwhile decides, and reports its own result.
+      catch (error) { if (waits()) throw error; }
+    });
+  }
+  private assertChoice(provider: Provider, epoch: number) {
+    if (this.closing) throw new TerminalClosingError();
+    if (epoch !== this.routingEpoch[provider]) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+  }
+  private async assign(provider: Provider, epoch: number, previousRoute: string, persistSelection: () => void, validateCli?: () => Promise<void>) {
+    const assertCurrent = () => this.assertChoice(provider, epoch);
+    assertCurrent();
+    const config = this.read(), installed = config.profiles.length > 0;
+    if (installed) {
+      const checkBin = this.binGuard();
+      const checkInstallation = (current: Config) => {
+        checkBin();
+        if (!this.launcherAvailable()) throw new Error('앱의 CLI 실행 도구를 찾지 못했습니다. 앱을 다시 설치하세요.');
+        const overridden = new Set<TerminalShell>();
+        const available = this.installedShells(current, overridden);
+        if (overridden.size) throw new Error(pathConflict);
+        if (!available.length || !this.launcherContent(current, provider)) throw blockChanged();
+        accessSync(join(this.bin, provider), constants.X_OK);
+      };
+      checkInstallation(config);
+      if (validateCli) await validateCli();
       assertCurrent();
-      const config = this.read(), installed = config.profiles.length > 0;
-      if (installed) {
-        const checkBin = this.binGuard();
-        const checkInstallation = (current: Config) => {
-          checkBin();
-          if (!this.launcherAvailable()) throw new Error('앱의 CLI 실행 도구를 찾지 못했습니다. 앱을 다시 설치하세요.');
-          const overridden = new Set<TerminalShell>();
-          const available = this.installedShells(current, overridden);
-          if (overridden.size) throw new Error(pathConflict);
-          if (!available.length || !this.launcherContent(current, provider)) throw blockChanged();
-          accessSync(join(this.bin, provider), constants.X_OK);
-        };
-        checkInstallation(config);
-        if (validateCli) await validateCli();
-        assertCurrent();
-        if (this.routing.revision(provider) !== previousRoute) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
-        if (validateCli) checkInstallation(this.read());
-        this.prepareNative({}, undefined, []); this.routing.claimOwner();
-      }
-      assertCurrent(); persistSelection(); assertCurrent();
-      if (installed) {
-        if (this.routing.revision(provider) !== previousRoute) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
-        this.routing.setMode('managed', [provider], { [provider]: previousRoute }); this.refreshRouting();
-      }
-    }).then(() => { assertCurrent(); });
+      if (this.routing.revision(provider) !== previousRoute) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+      if (validateCli) checkInstallation(this.read());
+      this.prepareNative({}, undefined, []); this.routing.claimOwner();
+    }
+    assertCurrent(); persistSelection(); assertCurrent();
+    if (installed) {
+      if (this.routing.revision(provider) !== previousRoute) throw new Error('터미널 실행 방식이 변경되었습니다. 계정을 다시 선택하세요.');
+      this.routing.setMode('managed', [provider], { [provider]: previousRoute }); this.refreshRouting();
+    }
   }
   assertReadyForUpdate() {
     if (this.storageError) throw new Error(this.storageError);
@@ -527,7 +547,7 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
         if (first) {
           for (const provider of services) {
             if (superseded(provider) || this.routing.revision(provider) !== revisions[provider]) continue;
-            await this.routing.setModeAsync(checked.enabled.includes(provider) ? 'managed' : 'native', [provider], revisions);
+            await this.routing.setModeAsync(checked.enabled.includes(provider) ? 'managed' : 'unassigned', [provider], revisions);
           }
         } else {
           const suspended = this.routing.suspendedProviders().filter(provider => !superseded(provider));

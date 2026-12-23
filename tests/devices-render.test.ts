@@ -7,7 +7,8 @@ import { DeviceSettings } from '../src/DeviceSettings';
 import { DeviceDashboard } from '../src/DeviceDashboard';
 import { setLocale } from '../src/i18n';
 import type { DevicesSnapshot } from '../shared/devices';
-import type { Account } from '../shared/types';
+import type { Account, AppState } from '../shared/types';
+import { account, localDeviceData, temporary } from './helpers';
 
 const now = Date.now(), id = randomUUID();
 const base: DevicesSnapshot = { configStatus: 'ready', enabled: true, id, name: 'Owned device', address: '', port: 48171, addresses: [], listening: false, pairing: null, peers: [], viewers: [], devices: [] };
@@ -21,6 +22,25 @@ test('English and Chinese device failures are localized at settings and dashboar
       const dashboard = renderToStaticMarkup(createElement(DeviceDashboard, { data, now, busy: false, refresh() {}, settings() {}, accounts: [], active: {}, select() {} }));
       assert.ok(!settings.includes(error)); assert.ok(!dashboard.includes(error));
       assert.match(settings, locale === 'en' ? /port is in use/ : /端口/);
+    }
+  } finally { setLocale('en'); }
+});
+
+test('a limit that the provider does not give is not shown as one to check again', t => {
+  const root = temporary(t), week = { key: 'seven_day', label: '주간', usedPercent: 20, resetsAt: now + 90 * 3_600_000 };
+  const a = account(root, { provider: 'claude', name: 'max', email: 'a@example.test', identity: 'login-a' });
+  const cells = (windows: Account['usage']['windows'], source: Account['usage']['source'] = 'claude') => {
+    a.usage = { ...a.usage, source, updatedAt: now, windows };
+    const data: DevicesSnapshot = { ...base, devices: [{ id, name: 'Other Mac', local: false, online: true, fetchedAt: now, data: localDeviceData({ accounts: [a], active: {}, sessions: [] } as unknown as AppState, [], id, 'Other Mac') }] };
+    const html = renderToStaticMarkup(createElement(DeviceDashboard, { data, now, busy: false, refresh() {}, settings() {}, accounts: [], active: {}, select() {} }));
+    return [...html.matchAll(/<td rowspan="1">(.*?)<\/td>/gi)].map(match => match[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+  };
+  try {
+    for (const [locale, none, notGiven, unread] of [['ko', '5시간 한도 없음', '미제공', '조회 필요'], ['en', 'No 5-hour limit', 'Not provided', 'Check needed'], ['zh-CN', '无 5 小时额度', '未提供', '需要查询']] as const) {
+      setLocale(locale);
+      let [short, weekly, fable] = cells([week]); assert.equal(short, none); assert.match(weekly, /80%/); assert.equal(fable, notGiven);
+      [short, , fable] = cells([week], 'claude-work'); assert.equal(short, unread); assert.equal(fable, unread);
+      [short] = cells([week, { key: 'five_hour', label: '5시간', usedPercent: 40, resetsAt: now - 1000 }]); assert.equal(short, unread);
     }
   } finally { setLocale('en'); }
 });

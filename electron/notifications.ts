@@ -2,9 +2,11 @@ import { randomUUID } from 'node:crypto';
 import type { Account, AccountNotification, AppState } from '../shared/types';
 import { codexAccessBlockReason } from '../shared/codex-access';
 import { claudeUsageFailure } from '../shared/operation-error';
+import { shownSchedule } from '../shared/schedule-change';
 
 /** A start keeps its copy of a failed Claude check until it retries, but the account already shows the result of its last check. */
-function scheduleMessage({ schedule, usage }: Account) {
+function scheduleMessage(account: Account) {
+  const { usage } = account, schedule = shownSchedule(account);
   // Limits from running work hide that failure on the account, so only the start reports it.
   const shown = usage.error || usage.source !== 'claude-work';
   return shown && claudeUsageFailure(schedule.error) ? undefined : schedule.error;

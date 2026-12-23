@@ -8,7 +8,7 @@ const selection: Selection = {
   attachment: { type: true, prompt: textContent },
   message: { content: textContent, stop_reason: true },
   // An empty selection keeps only that the error is present, not its text.
-  payload: { type: true, turn_id: true, client_id: true, message: true, error: {}, item: { type: true, client_id: true, content: textContent } },
+  payload: { type: true, cwd: true, turn_id: true, client_id: true, message: true, error: {}, item: { type: true, client_id: true, content: textContent } },
 };
 type Frame = { kind: 'object' | 'array'; state: 'key' | 'colon' | 'value' | 'comma'; empty: boolean; selection?: Selection; key?: string; value?: any; };
 type Token = { kind: 'string'; key: boolean; capture: boolean; raw?: string; escape: boolean; unicode: number } |

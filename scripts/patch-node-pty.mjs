@@ -28,9 +28,10 @@ if (process.platform === 'darwin') {
   if (require(manifest).version !== '1.1.0') throw new Error('Verify the pinned node-pty patches before updating node-pty.');
   const root = dirname(manifest);
   // Backport the macOS descriptor cleanup from microsoft/node-pty#882 and #931.
+  // Also keep the last output of a process while the app is too busy to read it.
   applyPinnedPatch(join(root, 'src/unix/pty.cc'), 'node-pty-1.1.0-darwin.patch',
     '5e1005d6bdcfbe97b486ee415419fe7adae99035047f07340fbad36419e0bae6',
-    '8197f60a031e07a8075660479cf4805e2196733f0f13695d6485dfa203dfd94f');
+    'ec3caae66835c0946378ac263a3fd1fe99f60df67b54028fe57261c2d044e147');
   // Darwin's linker debug map records absolute source and object paths in shipped binaries.
   applyPinnedPatch(join(root, 'binding.gyp'), 'node-pty-1.1.0-darwin-release.patch',
     '2e6fdfd713f8b3485dd4e2f4efe93bf5436a5ff4eec4deb45533b09b6932efff',

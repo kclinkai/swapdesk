@@ -152,7 +152,7 @@ test("Claude public refresh preserves A's last quota when its login changes whil
   const { c, a, file, sequence, usageReads } = claudeRecovery(t), before = structuredClone(a.usage), cli = join(c.store.directory, 'claude');
   // Somebody signs in to B in a terminal while the report is on its way.
   writeFileSync(cli, `#!${process.execPath}
-if (process.argv.includes('/usage')) require('node:fs').writeFileSync(${JSON.stringify(file)}, 'fixture-other-login');
+if (process.argv.includes('-p')) require('node:fs').writeFileSync(${JSON.stringify(file)}, 'fixture-other-login');
 import(${JSON.stringify(pathToFileURL(resolve('tests/fixtures/fake-cli.mjs')).href)});
 `, { mode: 0o700 });
   c.store.state.settings.claudePath = cli;

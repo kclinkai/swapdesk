@@ -23,6 +23,10 @@ export type WorkspaceReconnect = WorkspaceDetachStatus & { altered: AlteredFolde
 export type RetainedCodexWorkspace = { root: StableDirectoryIdentity; profiles: Map<string, string>; unverifiedProfiles?: string[] };
 type ProfileLocation = Pick<Account, 'id' | 'provider' | 'directory' | 'owned' | 'slug'>;
 const originalsFolder = '.swapdesk-workspace-originals-';
+const unreadVolume = /^lsof: WARNING: can't stat\(\) .+ file system .+\n +Output information may be incomplete\.\n +assuming "dev=([0-9a-f]+)" from mount table$/gm;
+/** lsof warns about every mounted volume that it cannot read. Another device holds none of these folders. */
+export const writerCheckProblem = (stderr: string, roots: Pick<DirectoryIdentity, 'dev'>[]) =>
+  stderr.replace(unreadVolume, (warning, dev: string) => roots.some(root => root.dev === String(BigInt(`0x${dev}`))) ? warning : '').trim();
 const separatelyLinked = (folder: string) => new Error(`별도로 연결한 ${folder} 폴더를 보존했습니다. 공통 작업 공간에 연결할 수 없습니다.`);
 const pin = ({ requested, path, volume, ino }: StableDirectoryIdentity): WorkspacePin => ({ requested, path, volume, ino });
 export type RestoredWorkspace = ReturnType<SharedWorkspace['inspectRestored']>;
@@ -681,9 +685,10 @@ export class SharedWorkspace extends WorkspaceLinks {
         throw new Error(`다른 프로세스(PID ${pid})가 공통 폴더의 파일을 쓰기용으로 열었습니다. 해당 CLI 또는 편집기를 닫은 뒤 다시 시도하세요: ${paths.join(', ')}`);
       }
     }
+    const problem = writerCheckProblem(result.stderr, roots);
     // lsof also exits 1 when its selection contains no open files.
-    if ((result.code !== 0 && result.code !== 1) || result.stderr.trim() || unknownMode)
-      throw unavailable(new Error(`lsof exit ${result.code}${unknownMode ? `, unknown access mode (PID ${unknownMode})` : ''}: ${result.stderr.trim()}`));
+    if ((result.code !== 0 && result.code !== 1) || problem || unknownMode)
+      throw unavailable(new Error(`lsof exit ${result.code}${unknownMode ? `, unknown access mode (PID ${unknownMode})` : ''}: ${problem}`));
     for (const root of roots) verifyDirectory(root);
   }
   async inspectDetach(accounts: Account[], portableSqliteAccountIds?: Set<string>): Promise<WorkspaceDetachInspection> {

@@ -430,6 +430,20 @@ test('known Claude UUID discovery finds both ends of a 6001-file project and ref
   assert.equal(readFileSync(firstPath, 'utf8').includes(first), true); assert.equal(readFileSync(lastPath, 'utf8').includes(last), true);
 });
 
+test('looking for a Claude conversation adds two file checks for each project folder without it', t => {
+  const home = temporary(t), a = account(home), id = randomUUID();
+  const checks = () => {
+    const calls = t.mock.method(fs, 'lstatSync'); syncBuiltinESMExports();
+    try { assert.deepEqual(claudeSessionFiles(a.directory, id), []); return calls.mock.callCount(); }
+    finally { calls.mock.restore(); syncBuiltinESMExports(); }
+  };
+  transcript(a.directory, randomUUID(), '', '-project-0'); const one = checks();
+  for (let index = 1; index <= 20; index++) transcript(a.directory, randomUUID(), '', `-project-${index}`);
+  assert.equal(checks() - one, 40);
+  const path = transcript(a.directory, id, '', '-project-7'); assert.deepEqual(claudeSessionFiles(a.directory, id), [path]);
+  const moved = transcript(a.directory, id, '', '-project-new'); assert.deepEqual(claudeSessionFiles(a.directory, id).sort(), [path, moved].sort());
+});
+
 test('Claude resume locates registered account history, follows its longest ancestor and refuses conflicting IDs', t => {
   const home = temporary(t), a = account(home), b = account(home), id = randomUUID();
   const original = transcript(a.directory, id), next = transcript(b.directory, id, '{"type":"system","sessionId":"' + id + '"}\n');

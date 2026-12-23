@@ -7,7 +7,7 @@ import { mountedSessionIds, reconcileSessionConfirmation, sessionSearchText, Ses
 import { ActivityPanel } from '../src/ActivityPanel';
 import { LoginSession } from '../src/LoginSession';
 import { isWorkMarker, sessionDisplayName, sessionLabel, workIdMatcher, workMarkerIds, workMarkers } from '../src/session-label';
-import { displayPath, projectChoices, setShownHome } from '../src/display-path';
+import { displayPath, projectChoices, setShownHome } from '../shared/display-path';
 import { Onboarding } from '../src/Onboarding';
 import { SwitchPanel } from '../src/SwitchPanel';
 import { UnfinishedSwitches } from '../src/DashboardOverview';

@@ -395,7 +395,7 @@ test('Claude identity and limit checks probe their own CLI contracts', async t =
   const usage = '--print --model --input-format --output-format --verbose --no-session-persistence --strict-mcp-config --mcp-config --tools --safe-mode --setting-sources --settings';
   help = usage.replace('--safe-mode', '');
   assert.match((await probe('claude-usage')).reason!, /--safe-mode/);
-  // An older Claude Code could send `/usage` to the model as a message.
+  // An older Claude Code was not checked to report limits this way.
   help = usage;
   for (version of ['fixture', '1.9.999 (Claude Code)', '2.0.400 (Claude Code)', '2.1.272 (Claude Code)']) {
     const status = await probe('claude-usage');

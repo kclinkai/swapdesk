@@ -10,7 +10,7 @@ import {
   type LocaleCatalog,
   type MessageValues,
 } from '../../shared/localization-runtime';
-import { displayPaths } from '../display-path';
+import { displayPaths } from '../../shared/display-path';
 
 let language: Locale = 'en';
 let revision = 0;

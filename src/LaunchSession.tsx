@@ -7,7 +7,7 @@ import { accountPageSize } from './AccountPages';
 import { chooseCli } from './choose-cli';
 import { defaultLoginCommand } from './default-login';
 import { LaunchAccounts, LaunchQuota, LaunchTarget, launchAlternatives, remainingLimits, useAccountChoiceFocus } from './LaunchAccounts';
-import { displayPath, projectChoices } from './display-path';
+import { displayPath, projectChoices } from '../shared/display-path';
 import { folderAccount } from './folder-account';
 import { displayMessage, t } from './i18n';
 import { Icon, ProviderMark } from './icons';
@@ -164,7 +164,7 @@ export function LaunchSession({ accounts, initial, suggested, initialFolder, vis
   if (typeof step === 'string') return <LaunchAccounts
     accounts={step === 'compare' ? accounts : alternatives?.peers ?? []}
     alternatives={step === 'alternatives' ? { selected, limits: alternatives?.current } : undefined}
-    labels={labels} cli={cli} now={now} current={id} home={home}
+    labels={labels} cli={cli} now={now} current={id} home={home} visible={visible}
     cancel={() => setStep({ focus: step, changed: false })} choose={choose}/>;
   const many = accounts.length > accountPageSize;
   if (step?.changed && !selected) setStep({ ...step, changed: false });

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { chmodSync, fsyncSync, fstatSync, renameSync, mkdirSync, writeFileSync, realpathSync, readFileSync, symlinkSync, rmSync, appendFileSync, existsSync, readdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { basename, dirname, join, relative, resolve } from 'node:path';
@@ -22,7 +24,7 @@ import { CliSettings } from '../electron/cli-settings';
 import { UsageLedger, ledgerBusy } from '../electron/usage-ledger';
 import type { Account, ManagedSession, AppState, AppEvent, SwitchOperation } from '../shared/types';
 import { account as fixtureAccount, temporary, profileGuard } from './helpers';
-import { HEADER_CHUNK, readCodexHeader, newCodexBinding } from '../electron/codex-binding';
+import { CodexTranscripts, HEADER_CHUNK, readCodexHeader, newCodexBinding } from '../electron/codex-binding';
 import { prepareFilePublication, readFileSnapshot, invalidatePublication } from '../electron/file-publication';
 import { terminalBufferLimit } from '../shared/terminal-control';
 import { parseAppEvent } from '../shared/response-schema';
@@ -178,6 +180,271 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} work whos
   await sessions.restart(session.id);
   await until(() => !!sessions.buffers.get(session.id)?.includes('Conversation resumed.'));
   assert.deepEqual([session.nativeId, session.transcript, session.error], [nativeId, transcript, undefined]);
+});
+
+function claudeFolders(t: Parameters<typeof temporary>[0], mode = '') {
+  const context = fixture(t, mode, 'claude'), { sessions, root, a } = context;
+  const [project, other] = ['project', 'other'].map(name => { const path = join(root, name); mkdirSync(path); return path; });
+  const output = (s: ManagedSession) => sessions.buffers.get(s.id) ?? '';
+  const opened = async (name: string) => { const s = await sessions.start(a, project, name); await until(() => /TEST TERMINAL/.test(output(s))); return s; };
+  const say = async (s: ManagedSession, text: string) => { sessions.input(s.id, `${text}\r`); await until(async () => { await sessions.poll(); return s.state === 'idle' && !!sessions['activities'].get(s.id)?.safe && !!s.transcript && readFileSync(s.transcript, 'utf8').includes(text); }); };
+  const cd = async (s: ManagedSession, folder: string) => { const seen = output(s).split('FOLDER CHANGED').length; sessions.input(s.id, `/cd ${folder}\r`); await until(() => output(s).split('FOLDER CHANGED').length > seen); };
+  const starts = () => readFileSync(join(a.directory, '.fixture-session-starts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  return { ...context, project, other, output, opened, say, cd, starts };
+}
+
+test('Claude work follows /cd into another folder and reconnects there', async t => {
+  const { sessions, store, a, root, project, other, output, opened, say, cd, starts } = claudeFolders(t), target = account(root, { provider: 'claude' }); store.state.accounts.push(target);
+  writeFileSync(join(a.directory, '.fixture-token-usage.json'), JSON.stringify({ model: 'claude-opus-5-6', input: 10, output: 1, cacheRead: 0 }));
+  const s = await opened('moves'); await say(s, 'first topic'); const first = { id: s.nativeId, transcript: s.transcript! };
+  await cd(s, other); await sessions.poll();
+  assert.equal(existsSync(first.transcript), false); assert.equal(s.nativeId, first.id); assert.match(readFileSync(s.transcript!, 'utf8'), /first topic/);
+  assert.equal(s.cwd, other); assert.equal(s.error, undefined); assert.equal(readState(store).sessions[0].cwd, other);
+  await say(s, 'second topic'); assert.equal((await sessions.switchPreview(target, [s.id])).sessions[0].reason, undefined);
+  await sessions.stop(s.id); assert.equal(s.state, 'stopped'); assert.equal(s.error, undefined);
+  await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s)));
+  assert.equal(starts().at(-1).cwd, other); await say(s, 'third topic'); assert.equal(s.nativeId, first.id); await sessions.stop(s.id);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close());
+  const executions = ledger.executions().filter(value => value.workId === s.id).sort((x, y) => x.startedAt - y.startedAt);
+  assert.deepEqual(executions.map(value => [value.nativeId, value.project]), [[first.id, basename(project)], [first.id, basename(other)], [first.id, basename(other)]]);
+  assert.ok(executions.every(value => value.endedAt !== null));
+});
+
+test('Claude work that ends right after /cd keeps its conversation and the new folder', async t => {
+  const { sessions, other, output, opened, say, cd, starts } = claudeFolders(t);
+  const s = await opened('quick end'); await say(s, 'first topic'); await cd(s, other);
+  await sessions.stop(s.id); assert.equal(s.state, 'stopped'); assert.equal(s.error, undefined); assert.equal(s.cwd, other);
+  await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s))); assert.equal(starts().at(-1).cwd, other);
+});
+
+test('Claude work follows /cd before the first request of a conversation', async t => {
+  const { sessions, project, other, opened, say, cd } = claudeFolders(t, 'unsaved');
+  const s = await opened('unused'); await cd(s, other); await until(async () => { await sessions.poll(); return s.cwd === other; });
+  await say(s, 'first topic'); assert.equal(s.cwd, other); assert.equal(s.error, undefined);
+  sessions.input(s.id, '/clear\r'); await until(async () => { await sessions.poll(); return !readFileSync(s.transcript!, 'utf8').includes('first topic'); });
+  await cd(s, project); await until(async () => { await sessions.poll(); return s.cwd === project; }); await say(s, 'second topic');
+});
+
+test('Claude work follows /cd between folders that keep their conversations in one place', async t => {
+  const { sessions, root, output, opened, say, cd, starts } = claudeFolders(t), folders = ['결제', '주문'].map(name => { const path = join(root, name); mkdirSync(path); return path; });
+  const s = await opened('names'); await say(s, 'first topic'); await cd(s, folders[0]); await until(async () => { await sessions.poll(); return s.cwd === folders[0]; });
+  const { transcript } = s; await cd(s, folders[1]); await until(async () => { await sessions.poll(); return s.cwd === folders[1]; });
+  assert.equal(s.transcript, transcript); await sessions.stop(s.id); await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s))); assert.equal(starts().at(-1).cwd, folders[1]);
+});
+
+test('Claude work that ends right after /cd between folders that keep their conversations in one place reconnects in the last one', async t => {
+  const { sessions, root, output, opened, say, cd, starts } = claudeFolders(t), folders = ['결제', '주문', '배송'].map(name => { const path = join(root, name); mkdirSync(path); return path; });
+  const s = await opened('quick names'); await say(s, 'first topic'); await cd(s, folders[0]); await until(async () => { await sessions.poll(); return s.cwd === folders[0]; });
+  const { transcript } = s; await cd(s, folders[1]); await sessions.stop(s.id);
+  assert.equal(s.state, 'stopped'); assert.equal(s.error, undefined); assert.equal(s.transcript, transcript); assert.equal(s.cwd, folders[1]);
+  await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s))); assert.equal(starts().at(-1).cwd, folders[1]); await sessions.stop(s.id);
+  // Claude does not record a folder that the app started it in, so the last one in the file is from before.
+  await sessions.restart(s.id, sessionProjectDirectory(folders[2]), undefined, undefined, true); await until(() => /Conversation resumed/.test(output(s)));
+  await say(s, 'second topic'); await sessions.stop(s.id); assert.equal(s.transcript, transcript); assert.equal(s.cwd, folders[2]);
+});
+
+test('Claude work that enters a worktree keeps its project folder and conversation', async t => {
+  const { sessions, project, output, opened, say, starts } = claudeFolders(t);
+  const s = await opened('worktree'); await say(s, 'first topic'); const first = { id: s.nativeId, transcript: s.transcript };
+  await say(s, 'Use a worktree'); assert.notEqual(s.transcript, first.transcript);
+  for (let n = 0; n < 3; n++) await sessions.poll();
+  assert.equal(s.cwd, project); assert.equal(s.error, undefined); await say(s, 'second topic');
+  await sessions.stop(s.id); assert.equal(s.state, 'stopped'); assert.equal(s.cwd, project);
+  await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s)));
+  assert.equal(starts().at(-1).cwd, project); assert.equal(s.nativeId, first.id); await say(s, 'third topic'); assert.equal(s.cwd, project);
+});
+
+test('Claude work whose saved file is gone names every copy of its conversation instead of choosing one', async t => {
+  const { sessions, a, other, opened, say } = claudeFolders(t), s = await opened('copies'); await say(s, 'first topic');
+  const { transcript } = s, copies = ['one', 'two'].map(name => { const path = join(a.directory, 'projects', name, basename(transcript!)); mkdirSync(dirname(path)); writeFileSync(path, readFileSync(transcript!)); return path; });
+  rmSync(transcript!); let failure = ''; await assert.rejects(sessions.poll(), (error: Error) => { failure = error.message; return true; });
+  assert.equal(s.transcript, transcript); assert.notEqual(s.cwd, other);
+  for (const path of copies) assert.ok(failure.includes(path), failure);
+  assert.doesNotMatch(localizeMessage(failure, 'en'), /[가-힣]/); assert.doesNotMatch(localizeMessage(failure, 'zh-CN'), /[가-힣]/);
+  rmSync(copies[0]); await sessions.poll(); assert.equal(s.transcript, copies[1], 'the only file left is the conversation');
+});
+
+test('Claude work that opened the conversation of another work keeps its own and names the other one', async t => {
+  const { sessions, store, root, output, opened, say, starts } = claudeFolders(t), target = account(root, { provider: 'claude' }); store.state.accounts.push(target);
+  const one = await opened('one'); await say(one, 'one topic'); const saved = { nativeId: one.nativeId, transcript: one.transcript, error: one.error };
+  const two = await opened('two'); await say(two, 'two topic'); const own = two.nativeId!, reason = async () => (await sessions.switchPreview(target, [two.id])).sessions[0].reason;
+  const resume = async (id: string) => { const seen = output(two).split('CONVERSATION RESUMED').length; sessions.input(two.id, `/resume ${id}\r`); await until(() => output(two).split('CONVERSATION RESUMED').length > seen); };
+  await resume(one.nativeId!); await sessions.poll(); assert.equal(two.nativeId, own); assert.match(two.error!, /다른 작업 ‘one’의 대화/);
+  sessions.input(two.id, 'asked in one\r'); await until(() => readFileSync(one.transcript!, 'utf8').includes('asked in one'));
+  for (let n = 0; n < 3; n++) await sessions.poll();
+  assert.equal(two.nativeId, own); assert.equal(await reason(), two.error); assert.match(two.error!, /‘one’/); assert.deepEqual({ nativeId: one.nativeId, transcript: one.transcript, error: one.error }, saved);
+  await resume(own); await sessions.poll(); assert.equal(two.error, undefined); await say(two, 'two again'); assert.equal(await reason(), undefined, 'the requests kept by the other work do not hold this one');
+  // No regular check runs between the request and the end.
+  await resume(one.nativeId!); sessions.input(two.id, 'last in one\r'); await until(() => readFileSync(one.transcript!, 'utf8').includes('last in one'));
+  sessions.input(two.id, '\x03'); await until(() => two.state === 'stopped');
+  assert.equal(two.nativeId, own); assert.match(two.error!, /‘one’/); assert.equal(readState(store).sessions.find(item => item.id === two.id)!.error, two.error);
+  await sessions.restart(two.id); await until(() => /Conversation resumed/.test(output(two))); assert.equal(starts().at(-1).args[1], two.transcript); assert.equal(two.nativeId, own); assert.equal(two.error, undefined);
+  await resume(one.nativeId!); await sessions.poll(); assert.match(two.error!, /‘one’/);
+  sessions.input(two.id, '/clear\r'); await until(async () => { await sessions.poll(); return two.nativeId !== own; }); assert.notEqual(two.nativeId, one.nativeId); assert.equal(two.error, undefined); await say(two, 'new topic');
+  await sessions.stop(two.id); await sessions.stop(one.id);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close());
+  assert.ok(ledger.executions().every(value => value.endedAt !== null));
+});
+
+for (const [background, asks] of [['runs', true], ['runs', false], ['has ended', true]] as const) test(`Claude work that went back to the conversation from before the background stays there while the background process ${background}${asks ? '' : ' and nothing was asked'}`, async t => {
+  const { sessions, a, output, opened, say, starts } = claudeFolders(t), s = await opened('back'); await say(s, 'first topic'); const first = s.nativeId!;
+  sessions.input(s.id, '\x1b[D'); await until(() => /MOVED TO THE BACKGROUND/.test(output(s))); await say(s, 'in background'); const copy = s.nativeId!; assert.notEqual(copy, first);
+  sessions.input(s.id, `/resume ${first}\r`); await until(async () => { await sessions.poll(); return s.nativeId === first; }); if (asks) await say(s, 'back in the first');
+  const jobs = readdirSync(join(a.directory, 'sessions')).map(name => join(a.directory, 'sessions', name)).filter(path => JSON.parse(readFileSync(path, 'utf8')).kind === 'bg'); assert.equal(jobs.length, 1);
+  if (background === 'has ended') rmSync(jobs[0]);
+  sessions.input(s.id, '\x03'); await until(() => s.state === 'stopped'); assert.equal(s.nativeId, first); assert.equal(s.error, undefined);
+  await sessions.restart(s.id); await until(() => /Conversation (?:resumed|attached)/.test(output(s))); assert.equal(s.nativeId, first);
+  assert.deepEqual(starts().at(-1).args.slice(0, 2), background === 'runs' ? ['attach', copy.slice(0, 8)] : ['--resume', s.transcript]);
+  await say(s, 'last topic'); assert.equal(s.nativeId, first); assert.equal(readFileSync(s.transcript!, 'utf8').includes('back in the first'), asks);
+});
+
+test('Claude work that opened the conversation of another work keeps its own folder', async t => {
+  const { sessions, store, project, other, output, opened, say, cd, starts } = claudeFolders(t);
+  const one = await opened('one'); await say(one, 'one topic'); await sessions.stop(one.id); const two = await opened('two'); await say(two, 'two topic'); const own = two.nativeId;
+  sessions.input(two.id, `/resume ${one.nativeId}\r`); await until(() => /CONVERSATION RESUMED/.test(output(two))); await cd(two, other);
+  for (let n = 0; n < 4; n++) { await sessions.poll(); assert.equal(two.cwd, project); }
+  assert.equal(two.nativeId, own); assert.match(two.error!, /‘one’/); await sessions.stop(two.id);
+  assert.equal(two.cwd, project); assert.equal(readState(store).sessions.find(item => item.id === two.id)!.cwd, project);
+  await sessions.restart(two.id); await until(() => /Conversation resumed/.test(output(two))); assert.equal(starts().at(-1).cwd, project); assert.equal(starts().at(-1).args[1], two.transcript);
+  await sessions.restart(one.id); await until(() => /Conversation resumed/.test(output(one))); assert.equal(starts().at(-1).cwd, other); assert.equal(one.cwd, other);
+});
+
+test('Claude work that ends right after a request in its own conversation no longer names the other one', async t => {
+  const { sessions, store, output, opened, say } = claudeFolders(t), one = await opened('one'); await say(one, 'one topic'); await sessions.stop(one.id);
+  const two = await opened('two'); await say(two, 'two topic'); const own = two.nativeId!;
+  const resume = async (id: string) => { const seen = output(two).split('CONVERSATION RESUMED').length; sessions.input(two.id, `/resume ${id}\r`); await until(() => output(two).split('CONVERSATION RESUMED').length > seen); };
+  await resume(one.nativeId!); await sessions.poll(); assert.match(two.error!, /‘one’/);
+  // No regular check runs between the return and the end.
+  await resume(own); sessions.input(two.id, 'two again\r'); await until(() => readFileSync(two.transcript!, 'utf8').includes('two again'));
+  sessions.input(two.id, '\x03'); await until(() => two.state === 'stopped'); assert.equal(two.nativeId, own); assert.equal(two.error, undefined);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close());
+  assert.deepEqual(ledger.executions().filter(value => value.workId === two.id).sort((x, y) => x.startedAt - y.startedAt).map(value => value.nativeId), [own, one.nativeId, own]);
+});
+
+test('Claude work whose background process stays in the folder before the move says how to bring it along', async t => {
+  const { sessions, store, root, project, output, opened, say, cd } = claudeFolders(t), moved = join(root, 'moved');
+  const s = await opened('moved'); await say(s, 'first topic');
+  sessions.input(s.id, '/background second topic\r'); await until(() => s.state === 'stopped'); const { nativeId } = s;
+  renameSync(project, moved); await assert.rejects(sessions.restart(s.id), /기존 프로젝트 폴더/);
+  const reconnect = async () => { await sessions.restart(s.id, sessionProjectDirectory(moved), undefined, undefined, true); await until(() => /Conversation attached/.test(output(s))); };
+  await reconnect(); assert.match(s.error!, /\/cd ~\/moved$/); for (const language of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(s.error!, language), /[가-힣]/);
+  for (let n = 0; n < 4; n++) await sessions.poll();
+  assert.equal(s.cwd, moved, 'the folder that the user chose stays'); assert.match(s.error!, /\/cd ~\/moved$/); assert.equal(readState(store).sessions[0].error, s.error);
+  await sessions.stop(s.id); assert.equal(s.error, undefined, 'a later reconnection checks the process again'); await reconnect(); assert.match(s.error!, /\/cd ~\/moved$/);
+  await cd(s, moved); await until(async () => { await sessions.poll(); return !s.error; }); assert.equal(s.cwd, moved); assert.equal(s.nativeId, nativeId); assert.match(readFileSync(s.transcript!, 'utf8'), /second topic/);
+  await say(s, 'third topic'); await sessions.stop(s.id); await sessions.restart(s.id); await until(() => /Conversation attached/.test(output(s)));
+  for (let n = 0; n < 3; n++) await sessions.poll(); assert.equal(s.error, undefined); assert.equal(s.cwd, moved);
+});
+
+for (const choice of ['saved folder', 'chosen folder'] as const) test(`Claude work moved by /cd while the app was closed reconnects in the ${choice === 'saved folder' ? 'folder of its conversation' : 'folder that the user chose'}`, async t => {
+  const { sessions, root, project, other, output, opened, say, starts } = claudeFolders(t), s = await opened('outside'); await say(s, 'first topic'); await sessions.stop(s.id);
+  const chosen = join(root, 'chosen'); mkdirSync(chosen);
+  const moved = join(dirname(dirname(s.transcript!)), other.replace(/[^a-zA-Z0-9-]/g, '-'), basename(s.transcript!)); mkdirSync(dirname(moved)); renameSync(s.transcript!, moved);
+  appendFileSync(moved, JSON.stringify({ type: 'relocated', sessionId: s.nativeId, relocatedCwd: other }) + '\n');
+  if (choice === 'saved folder') await sessions.restart(s.id); else { renameSync(project, `${project}-moved`); await sessions.restart(s.id, sessionProjectDirectory(chosen), undefined, undefined, true); }
+  await until(() => /Conversation resumed/.test(output(s)));
+  assert.equal(s.transcript, moved); assert.equal(s.cwd, choice === 'saved folder' ? other : chosen); assert.equal(starts().at(-1).cwd, s.cwd);
+  await sessions.poll(); await sessions.poll(); assert.equal(s.cwd, starts().at(-1).cwd);
+});
+
+function codexFolders(t: Parameters<typeof temporary>[0], mode = '') {
+  const context = fixture(t, mode), { sessions, root, a } = context;
+  const [project, other] = ['project', 'other'].map(name => { const path = join(root, name); mkdirSync(path); return path; });
+  const output = (s: ManagedSession) => sessions.buffers.get(s.id) ?? '', text = (s: ManagedSession) => s.transcript ? readFileSync(s.transcript, 'utf8') : '';
+  const opened = async (name: string) => { const s = await sessions.start(a, project, name); await until(() => /TEST TERMINAL/.test(output(s))); return s; };
+  const say = async (s: ManagedSession, request: string) => { sessions.input(s.id, `${request}\r`); await until(async () => { await sessions.poll(); return s.state === 'idle' && !!sessions['activities'].get(s.id)?.safe && text(s).includes(request); }); };
+  const command = async (s: ManagedSession, line: string) => { const pattern = /NEW CONVERSATION|CONVERSATION RESUMED/g, seen = output(s).match(pattern)?.length ?? 0; sessions.input(s.id, `${line}\r`); await until(() => (output(s).match(pattern)?.length ?? 0) > seen); };
+  const starts = () => readFileSync(join(a.directory, '.fixture-session-starts.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line));
+  const translated = (message: string) => { for (const language of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(message, language).replace(/[‘“「].*?[’”」]/g, ''), /[가-힣]/); };
+  return { ...context, project, other, output, text, opened, say, command, starts, translated };
+}
+
+test('Codex work follows /cd into the new conversation and its folder', async t => {
+  const { sessions, store, root, project, other, output, opened, say, command, starts } = codexFolders(t), target = account(root, { provider: 'codex' }); store.state.accounts.push(target);
+  const s = await opened('moves'); await say(s, 'first topic'); const first = s.nativeId!;
+  await command(s, `/cd ${other}`); await sessions.poll(); assert.equal(s.nativeId, first, 'an unused conversation has no file to resume'); assert.equal(s.error, undefined);
+  await say(s, 'second topic'); assert.notEqual(s.nativeId, first); assert.equal(s.codexBinding?.status, 'verified'); assert.equal(s.error, undefined);
+  await sessions.poll(); assert.equal(s.cwd, other); assert.equal(readState(store).sessions[0].cwd, other);
+  assert.equal((await sessions.switchPreview(target, [s.id])).sessions[0].reason, undefined);
+  const second = s.nativeId!; await sessions.stop(s.id); await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s)));
+  const { args, cwd } = starts().at(-1); assert.deepEqual(args.slice(0, 2), ['resume', second]); assert.equal(args[args.indexOf('-C') + 1], other); assert.equal(cwd, other);
+  // Codex keeps its current folder here, although the header of this conversation names the first one.
+  await command(s, `/resume ${first}`); await say(s, 'third topic'); assert.equal(s.nativeId, first); assert.equal(s.cwd, other);
+  await sessions.stop(s.id);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close());
+  const last = ledger.executions().filter(value => value.workId === s.id).sort((x, y) => x.startedAt - y.startedAt);
+  assert.deepEqual(last.map(value => value.nativeId).filter((id, n, all) => id !== all[n - 1]), [first, second, first]);
+  assert.equal(last[0].project, basename(project)); assert.equal(last.at(-1)!.project, basename(other)); assert.ok(last.every(value => value.endedAt !== null));
+});
+
+test('Codex work follows /cd before its first request', async t => {
+  const { sessions, other, opened, say, command } = codexFolders(t), s = await opened('unused');
+  await command(s, `/cd ${other}`); await say(s, 'first topic'); await sessions.poll();
+  assert.equal(s.codexBinding?.status, 'verified'); assert.equal(s.error, undefined); assert.equal(s.cwd, other);
+});
+
+test('Codex work that ends right after the first request in another folder reconnects there', async t => {
+  const { sessions, a, other, output, text, opened, say, command, starts } = codexFolders(t), s = await opened('quick end');
+  await say(s, 'first topic'); const first = s.nativeId; await command(s, `/cd ${other}`); sessions.input(s.id, 'second topic\r');
+  // No regular check runs between the request and the end.
+  await until(() => readdirSync(join(a.directory, 'sessions')).some(name => /second topic/.test(readFileSync(join(a.directory, 'sessions', name), 'utf8'))));
+  await sessions.stop(s.id); assert.notEqual(s.nativeId, first); assert.match(text(s), /second topic/); assert.equal(s.cwd, other); assert.equal(s.error, undefined);
+  await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s))); assert.equal(starts().at(-1).cwd, other);
+});
+
+test('Codex work that opened the conversation of another work keeps its own and names the other one', async t => {
+  const { sessions, store, root, a, output, text, opened, say, command, starts, translated } = codexFolders(t), target = account(root, { provider: 'codex' }); store.state.accounts.push(target);
+  const one = await opened('one'); await say(one, 'one topic'); await sessions.stop(one.id); const saved = structuredClone(one);
+  const two = await opened('two'); await say(two, 'two topic'); const own = two.nativeId!, reason = async () => (await sessions.switchPreview(target, [two.id])).sessions[0].reason;
+  await command(two, `/resume ${one.nativeId}`); await until(async () => { await sessions.poll(); return !!two.error; });
+  assert.match(two.error!, /다른 작업 ‘one’의 대화/); translated(two.error!);
+  sessions.input(two.id, 'asked in one\r'); await until(() => text(one).includes('asked in one'));
+  for (let n = 0; n < 3; n++) await sessions.poll();
+  assert.equal(two.nativeId, own); assert.equal(await reason(), two.error); assert.match(two.error!, /‘one’/); assert.deepEqual(one, saved);
+  await command(two, `/resume ${own}`); await until(async () => { await sessions.poll(); return !two.error; });
+  await sessions.poll(); assert.equal(await reason(), undefined, 'the requests kept by the other work do not hold this one');
+  await say(two, 'two again'); assert.equal(await reason(), undefined); assert.equal(sessions.workHistoryError, undefined);
+  await command(two, `/resume ${one.nativeId}`); await sessions.stop(two.id);
+  assert.equal(two.state, 'stopped'); assert.equal(two.nativeId, own); assert.match(two.error!, /‘one’/); assert.equal(readState(store).sessions.find(item => item.id === two.id)!.error, two.error);
+  await sessions.restart(two.id); await until(() => /Conversation resumed/.test(output(two))); assert.deepEqual(starts().at(-1).args.slice(0, 2), ['resume', own]); assert.equal(two.error, undefined);
+  await command(two, `/resume ${one.nativeId}`); await until(async () => { await sessions.poll(); return !!two.error; });
+  await command(two, '/new'); await until(async () => { await sessions.poll(); return !two.error; }); await say(two, 'new topic'); assert.notEqual(two.nativeId, own); assert.notEqual(two.nativeId, one.nativeId);
+  await sessions.stop(two.id);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close()); const executions = ledger.executions();
+  assert.ok(executions.every(value => value.endedAt !== null));
+  assert.deepEqual(executions.filter(value => value.workId === two.id).sort((x, y) => x.startedAt - y.startedAt).slice(0, 4).map(value => value.nativeId), [own, one.nativeId, own, one.nativeId]);
+  const requests = readdirSync(join(a.directory, 'sessions')).filter(name => name.endsWith('.jsonl')).flatMap(name => readFileSync(join(a.directory, 'sessions', name), 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter((row, _, [header]) => { row.nativeId = header.payload.id; return row.payload.type === 'user_message'; }));
+  assert.deepEqual(requests.map(row => row.payload.message).sort(), ['asked in one', 'new topic', 'one topic', 'two again', 'two topic']);
+  for (const { nativeId, timestamp, payload } of requests)
+    assert.equal(ledger.resolve({ provider: 'codex', nativeId, parentNativeId: null, at: Date.parse(timestamp), attribution: 'unknown', project: '' } as unknown as Parameters<UsageLedger['resolve']>[0]).workId, payload.message === 'one topic' ? one.id : two.id, payload.message);
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} work that opened the conversation of another work names it as it is now`, async t => {
+  const { sessions, output, opened, say } = provider === 'claude' ? claudeFolders(t) : codexFolders(t), one = await opened('one'); await say(one, 'one topic'); await sessions.stop(one.id);
+  const two = await opened('two'); await say(two, 'two topic'); const own = two.nativeId, checked = async () => { for (let n = 0; n < 3; n++) await sessions.poll(); };
+  sessions.input(two.id, `/resume ${one.nativeId}\r`); await until(() => /CONVERSATION RESUMED/.test(output(two))); await until(async () => { await sessions.poll(); return !!two.error; });
+  sessions.rename(one.id, '결제 정리'); await checked(); assert.match(two.error!, /다른 작업 ‘결제 정리’의 대화/); assert.equal(two.nativeId, own);
+  sessions.remove(one.id); await checked();
+  // Claude work follows a conversation that no other work holds. Codex work needs its own execution marker in it.
+  if (provider === 'claude') { assert.equal(two.nativeId, one.nativeId); assert.equal(two.error, undefined); }
+  else { assert.equal(two.nativeId, own); assert.match(two.error!, /이 작업에서 시작하지 않은 대화/); }
+});
+
+test('Codex work without a conversation of its own says why the one it opened is not connected', async t => {
+  const { sessions, store, text, opened, say, command, translated } = codexFolders(t, 'unsaved'), one = await opened('one'); await say(one, 'one topic'); await sessions.stop(one.id);
+  const two = await opened('two'); await command(two, `/resume ${one.nativeId}`); sessions.input(two.id, 'asked in one\r'); await until(() => text(one).includes('asked in one'));
+  for (let n = 0; n < 3; n++) { await sessions.poll(); assert.match(two.error ?? '', /다른 작업 ‘one’의 대화/); }
+  await until(async () => { await sessions.poll(); return two.state === 'idle'; });
+  assert.equal(two.nativeId, null); await sessions.stop(two.id); assert.match(two.error!, /‘one’/); translated(two.error!);
+  await assert.rejects(sessions.restart(two.id), /다른 작업 ‘one’의 대화/); assert.match(readState(store).sessions.find(item => item.id === two.id)!.error!, /‘one’/);
+});
+
+test('Codex work that opened a conversation from outside the app says how to continue it', async t => {
+  const { sessions, a, project, opened, say, command, translated } = codexFolders(t), id = randomUUID();
+  const s = await opened('own'); await say(s, 'own topic'); const own = s.nativeId;
+  writeFileSync(join(a.directory, 'sessions', `rollout-${id}.jsonl`), JSON.stringify({ type: 'session_meta', payload: { id, cwd: project, source: 'cli', originator: 'codex_cli_rs' } }) + '\n');
+  await command(s, `/resume ${id}`); await until(async () => { await sessions.poll(); return !!s.error; });
+  assert.equal(s.nativeId, own); assert.match(s.error!, /이 작업에서 시작하지 않은 대화.*대화 이어가기 명령 복사/); translated(s.error!);
 });
 
 test('Codex work continued in a moved folder follows /new there', async t => {
@@ -1075,6 +1342,47 @@ test('more than six thousand directory entries still find the owned conversation
   const { session, sessions, a, rollout } = setup(t); rollout();
   for (let i = 0; i < 6001; i++) writeFileSync(join(a.directory, 'sessions', `other-${i}.txt`), '');
   await sessions.discover(session, a); assert.equal(session.codexBinding?.status, 'verified');
+});
+
+test('Codex folders are read again only after a change, and the next check finds every change', async t => {
+  const root = realpathSync(temporary(t)), profile = join(root, '.codex-a'), december = join(profile, 'sessions', '2026', '12'), { originator } = newCodexBinding();
+  const line = (id: string, marker: string) => `${JSON.stringify({ type: 'session_meta', payload: { id, cwd: root, source: 'cli', originator: marker } })}\n`;
+  const write = (day: string, marker = 'codex_cli_rs') => {
+    const id = randomUUID(), path = join(december, day, `rollout-${id}.jsonl`);
+    mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, line(id, marker)); return path;
+  };
+  const created = Date.now(), clock = Date.now, others = ['01', '02'].flatMap(day => Array.from({ length: 20 }, () => write(day)));
+  let now = () => created; t.mock.method(Date, 'now', () => now());
+  const calls = (['open', 'readdir', 'lstat', 'realpath'] as const).map(name => t.mock.method(fsp, name).mock); syncBuiltinESMExports();
+  t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
+  const transcripts = new CodexTranscripts();
+  const check = async () => {
+    for (const call of calls) call.resetCalls();
+    const { candidates, incomplete } = await transcripts.scan(profile, originator), [open, readdir, lstat, realpath] = calls.map(call => call.callCount());
+    const own = candidates.filter(({ header }) => header.kind === 'complete' && header.meta.originator === originator).map(({ path }) => path).sort();
+    return { own, incomplete, count: candidates.length, open, readdir, all: open + readdir + lstat + realpath };
+  };
+  await check();
+  assert.equal((await check()).readdir, 5, 'a change in the same step of a coarse clock would not show in the times of a folder that changed just now');
+  now = () => clock() + 10_000; await check();
+  const quiet = await check();
+  assert.equal(quiet.count, others.length); assert.equal(quiet.incomplete, false);
+  assert.deepEqual([quiet.open, quiet.readdir], [0, 0]);
+  assert.ok(quiet.all <= 5, `${quiet.all} file calls for ${others.length} unchanged conversations in 5 folders`);
+
+  const first = write('01', originator); assert.deepEqual((await check()).own, [first]);
+  assert.deepEqual((await check()).own, [first]);
+  const nextDay = write('03', originator); assert.deepEqual((await check()).own, [first, nextDay].sort());
+  const moved = `${others[0]}.new`; writeFileSync(moved, line(randomUUID(), originator)); renameSync(moved, others[0]);
+  assert.deepEqual((await check()).own, [first, nextDay, others[0]].sort());
+  rmSync(first); rmSync(others[0]); assert.deepEqual((await check()).own, [nextDay]);
+  // Adding or rewriting lines leaves the folder as it was.
+  const started = join(december, '02', 'rollout-started.jsonl'), whole = line(randomUUID(), originator);
+  writeFileSync(started, whole.slice(0, 40)); assert.deepEqual((await check()).own, [nextDay]); assert.deepEqual((await check()).own, [nextDay]);
+  appendFileSync(started, whole.slice(40)); assert.deepEqual((await check()).own, [nextDay, started].sort());
+  writeFileSync(started, line(randomUUID(), 'codex_cli_rs')); assert.deepEqual((await check()).own, [nextDay]);
+  const outside = join(root, 'outside'); renameSync(join(december, '03'), outside); symlinkSync(outside, join(december, '03'));
+  for (let round = 0; round < 2; round++) { const linked = await check(); assert.deepEqual(linked.own, []); assert.equal(linked.incomplete, true); }
 });
 
 test('pending and legacy persisted sessions refuse restart without spawning or erasing history', async t => {
@@ -3243,6 +3551,22 @@ test('Codex work reconnects to the file that Codex saved as current, not to one 
   codexState(a.directory, s.nativeId!, other); await sessions.stop(s.id); await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, other); await say('fourth');
   codexState(a.directory, s.nativeId!, kept); await sessions.stop(s.id); await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, kept);
   codexState(a.directory, s.nativeId!, join(dirname(kept), 'removed.jsonl')); await sessions.stop(s.id); await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, other);
+});
+
+test('Codex work with several files reconnects and changes accounts when a state database is damaged', async t => {
+  const { sessions, store, a, root } = fixture(t), b = account(root, { provider: 'codex' }); store.state.accounts.push(b);
+  const s = await sessions.start(a, root, 'damaged'), settled = async () => { await sessions.poll(); return !!sessions['activities'].get(s.id)?.safe; };
+  const say = async (text: string) => { sessions.input(s.id, `${text}\r`); await until(settled); assert.ok(readFileSync(s.transcript!, 'utf8').includes(text)); };
+  await until(() => /TEST TERMINAL/.test(sessions.buffers.get(s.id) ?? '')); await say('first');
+  const kept = s.transcript!, header = JSON.parse(readFileSync(kept, 'utf8').split('\n', 1)[0]), newest = join(dirname(kept), `rollout-${s.nativeId}_ffffffff-0000-7000-8000-000000000001.jsonl`);
+  writeFileSync(newest, JSON.stringify({ ...header, payload: { ...header.payload, history_base: { thread_id: s.nativeId, end_ordinal_exclusive: 1, end_byte_offset: 1 } } }) + '\n');
+  await sessions.stop(s.id); for (const { directory } of [a, b]) writeFileSync(join(directory, 'state_5.sqlite'), Buffer.alloc(8192, 0x41));
+  const early = await sessions.switchPreview(b, [s.id]); assert.equal(early.sessions[0].reason, undefined);
+  // Codex rebuilds the database and opens the newest file.
+  await sessions.restart(s.id); await until(settled); assert.equal(s.transcript, newest); await say('second');
+  const preview = await sessions.switchPreview(b, [s.id]); assert.equal(preview.sessions[0].reason, undefined);
+  assert.equal((await sessions.switchExecute(preview.id, preview.revision))?.status, 'complete'); await until(settled);
+  assert.equal(s.accountId, b.id); assert.equal(basename(s.transcript!), basename(newest)); await say('third'); await sessions.stop(s.id);
 });
 
 test('a switch is refused when Codex in the selected account would open an earlier file of the conversation', async t => {

@@ -766,6 +766,8 @@ input::placeholder { color: var(--dos-text-muted); }
 .terminal-toolbar[data-live]:has(~ [role=group] > .terminal-canvas:only-child:focus-within) { box-shadow: inset var(--dos-space-1) 0 var(--dos-accent-solid); }
 /* FitAddon measures the computed size of this element as usable terminal space. */
 .terminal-canvas { box-sizing: content-box; height: clamp(calc(var(--dos-space-15) * 1.75), calc(100vh - var(--dos-space-15) * 2.4), calc(var(--relay-terminal-height) - 2 * var(--dos-space-5))); padding: var(--dos-space-5); overflow: hidden; }
+/* xterm places its own thumb. Scroll anchoring would put back an earlier place when the terminal gets lower. */
+.terminal-canvas .xterm-viewport { overflow-anchor: none; }
 .terminal-footer { display: flex; flex-wrap: wrap; gap: var(--dos-space-2) var(--dos-space-4); overflow-wrap: break-word; align-items: center; padding: var(--dos-space-3) var(--dos-space-5); border-top: 1px solid var(--dos-border-hairline); font-size: var(--dos-text-micro); color: var(--dos-text-muted); }
 .terminal-footer:is(:lang(ko), :lang(zh)) { font-size: var(--dos-text-xs); }
 .terminal-footer .icon { width: var(--dos-space-5); --relay-icon-stroke: 2.05; }

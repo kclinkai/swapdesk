@@ -144,8 +144,10 @@ test('exhausted Date-bound resets keep automatic and manual execution waiting an
     assert.equal(readStoredState(root).accounts[0].schedule.state, a.schedule.state);
     reset = Date.now() + 60000; await assert.rejects(scheduler.execute(a, true), /리셋/);
     assert.equal(a.schedule.state, 'scheduled'); assert.equal(a.schedule.nextRunAt, reset + 3000); assert.equal(sends, 0);
-    a.schedule.enabled = false; reset = maximum; await assert.rejects(scheduler.execute(a, true), /리셋/);
-    assert.equal(a.schedule.state, 'off'); assert.equal(a.schedule.nextRunAt, null);
+    Object.assign(a.schedule, { enabled: false, state: 'off', nextRunAt: null }); delete a.schedule.error; const off = structuredClone(a.schedule);
+    reset = maximum; await assert.rejects(scheduler.execute(a, true), /소진된 한도가 있어 메시지를 보내지 않았습니다/); assert.deepEqual(a.schedule, off);
+    // Older versions saved the reason of such a refusal.
+    a.schedule.error = '소진된 한도의 리셋까지 자동 개시를 기다립니다.'; scheduler.reconcileReadback(a); assert.deepEqual(a.schedule, off);
   }
 });
 
@@ -560,6 +562,35 @@ test('a failed manual read never advances a future automatic reservation', async
     await scheduler.tick(now + 10000);
     assert.deepEqual(a.schedule, before); assert.equal(sends, 0); assert.equal(reads, 1);
   }
+});
+
+test('a Codex week that no message opened keeps its start instead of moving a week away on every read', async t => {
+  const week = 7 * 24 * 60 * 60_000, minute = 60_000, first = Date.parse('2026-10-01T00:00:00Z'); let now = first; t.mock.method(Date, 'now', () => now);
+  const free = () => 0, blocked = (at: number) => at < 10 * minute ? 100 : 0;
+  for (const { name, reads, short = free, denied = () => false, opened, sent } of [
+    { name: 'read within the reset grace', reads: [1000, 4000], sent: 4000 },
+    { name: '5-hour limit exhausted at the reset', reads: [-30 * minute, 2 * minute, 12 * minute], short: blocked, sent: 12 * minute },
+    { name: '5-hour limit found exhausted by the start', reads: [4000, 5 * minute, 12 * minute], short: blocked, sent: 12 * minute },
+    { name: 'use denied once after the reset', reads: [4000, 5 * minute], denied: (at: number) => at >= 0 && at < minute, sent: 5 * minute },
+    { name: 'week that ends early', reads: [-3 * week / 7, -minute, 4000], early: true, sent: 4000 },
+    { name: 'week that ordinary work opened', reads: [1000, 5 * minute], opened: 2000, sent: undefined },
+  ] as { name: string; reads: number[]; short?: (at: number) => number; denied?: (at: number) => boolean; opened?: number; sent?: number }[]) await t.test(name, async t => {
+    const root = temporary(t), store = new Store(root), a = account(root, { provider: 'codex' }), reset = first + week, ended = name === 'week that ends early' ? reset - 3 * week / 7 : reset;
+    const sends: number[] = [];
+    const read = () => {
+      const at = now - reset, worked = opened !== undefined && at >= opened, start = sends[0] ?? (worked ? reset + opened : now);
+      a.usage = { ...a.usage, updatedAt: now, codexAccess: { accountId: null, ordinaryUsageAllowed: !denied(at), spendControlReached: null, rateLimitReachedType: null }, windows: [
+        { key: 'codex:primary:300', label: '', usedPercent: short(at), resetsAt: reset + 10 * minute },
+        { key: 'codex:secondary:10080', label: '', usedPercent: now < ended ? 60 : worked ? 1 : 0, resetsAt: now < ended ? reset : start + week },
+      ] };
+    };
+    now = first + minute; read(); scheduleReadback(a); store.commit({ accounts: [a] }); assert.equal(a.schedule.nextRunAt! >= reset + 3000, true);
+    const scheduler = new Scheduler(store, { refresh: async () => read(), send: async (_account, beforeSend) => { beforeSend(); sends.push(now); } }, () => {});
+    for (const at of reads) { now = reset + at; const previous = structuredClone(a); read(); scheduler.reconcileReadback(a, now, previous); await scheduler.tick(); }
+    assert.deepEqual(sends, sent === undefined ? [] : [reset + sent]);
+    now += 5 * minute; const previous = structuredClone(a); read(); scheduler.reconcileReadback(a, now, previous); await scheduler.tick();
+    assert.equal(sends.length, sent === undefined ? 0 : 1); assert.equal(a.schedule.state, 'scheduled'); assert.equal(a.schedule.nextRunAt, (sends[0] ?? reset + opened!) + week + 3000);
+  });
 });
 
 test('a refused manual kickoff cannot advance the automatic target to an earlier secondary reset', async t => {

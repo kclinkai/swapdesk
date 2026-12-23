@@ -72,28 +72,42 @@ if (args.includes('status')) {
   if (existsSync(identityFile)) { const result = JSON.parse(readFileSync(identityFile, 'utf8')); process.stdout.write(result.stdout); process.exit(result.code); }
   console.log(JSON.stringify({ loggedIn: existsSync(auth), authMethod: existsSync(auth) ? 'claude.ai' : 'none', email: existsSync(auth) ? `${basename(home)}@example.test` : null })); process.exit(existsSync(auth) ? 0 : 1);
 }
-// Claude answers `/usage` from its own login, without a request to the model.
+// Claude reports limits from its own login, without a request to the model.
 if (process.env.CLAUDE_CONFIG_DIR && args.includes('-p') && args.includes('--no-session-persistence')) {
-  const streamed = args.includes('--input-format');
-  const prompts = streamed ? readFileSync(0, 'utf8').trim().split('\n').map(line => JSON.parse(line).message.content) : [args[args.indexOf('-p') + 1]];
-  const print = value => console.log(JSON.stringify(value));
-  for (const prompt of prompts) {
-    if (prompt === '/usage') {
-      // A start knows its own new window, while a separate check can still answer from an older copy.
-      const started = join(home, '.fixture-started-usage.json'), file = streamed && existsSync(started) ? started : join(home, '.fixture-usage.json'), hours = value => new Date(Date.now() + value * 3600000).toISOString();
-      const rate_limits = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { limits: [
-        { kind: 'session', group: 'session', percent: 12, resets_at: hours(3), scope: null, severity: 'normal', is_active: true },
-        { kind: 'weekly_all', group: 'weekly', percent: 34, resets_at: hours(72), scope: null, severity: 'normal', is_active: false },
-      ], extra_usage: null };
-      appendFileSync(join(home, '.fixture-usage-reads.jsonl'), JSON.stringify({ args, cwd: process.cwd() }) + '\n');
-      print({ type: 'assistant', message: { content: [{ type: 'text', text: 'Fixture usage' }] }, usage_report: { session: {}, rate_limits } });
-    } else {
-      appendFileSync(join(home, '.fixture-kickoff-starts.jsonl'), JSON.stringify({ at: Date.now(), args, prompt }) + '\n');
+  const print = value => console.log(JSON.stringify(value)), save = (name, value) => appendFileSync(join(home, name), JSON.stringify(value) + '\n');
+  const entries = path => existsSync(path) ? readdirSync(path).map(name => join(path, name)) : [];
+  // Claude Code reads local conversations for `/usage`, also in a subagents folder that links to another disk.
+  const readConversations = () => { for (const project of entries(join(home, 'projects'))) for (const session of entries(project)) for (const file of entries(join(session, 'subagents'))) readFileSync(file); };
+  let replied = false;
+  const limits = request => {
+    if (!request?.skip_behaviors) readConversations();
+    // A start knows its own new window, while a separate check can still answer from an older copy.
+    const started = join(home, '.fixture-started-usage.json'), file = replied && existsSync(started) ? started : join(home, '.fixture-usage.json'), hours = value => new Date(Date.now() + value * 3600000).toISOString();
+    const rate_limits = existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : { limits: [
+      { kind: 'session', group: 'session', percent: 12, resets_at: hours(3), scope: null, severity: 'normal', is_active: true },
+      { kind: 'weekly_all', group: 'weekly', percent: 34, resets_at: hours(72), scope: null, severity: 'normal', is_active: false },
+    ], extra_usage: null };
+    save('.fixture-usage-reads.jsonl', { args, cwd: process.cwd(), request });
+    return { session: {}, rate_limits };
+  };
+  const answer = async prompt => {
+    if (prompt === '/usage') print({ type: 'assistant', message: { content: [{ type: 'text', text: 'Fixture usage' }] }, usage_report: limits() });
+    else {
+      save('.fixture-kickoff-starts.jsonl', { at: Date.now(), args, prompt });
       if (existsSync(join(home, '.fixture-kickoff-error'))) { console.error('Fixture lost response after submission'); process.exit(2); }
+      await new Promise(resolve => setTimeout(resolve, 50)); replied = true;
     }
     print({ type: 'result', subtype: 'success', is_error: false, result: 'OK' });
+  };
+  let answers = Promise.resolve();
+  if (!args.includes('--input-format')) await answer(args[args.indexOf('-p') + 1]);
+  // A control request is answered at once, even while a message still waits for its reply.
+  else for await (const line of createInterface({ input: process.stdin })) {
+    const { type, message, request, request_id } = JSON.parse(line);
+    if (type === 'control_request') print({ type: 'control_response', response: { subtype: 'success', request_id, response: { ...limits(request), rate_limits_available: true, behaviors: null } } });
+    else answers = answers.then(() => answer(message.content));
   }
-  process.exit(0);
+  await answers; process.exit(0);
 }
 if (args[0] === 'app-server') {
   const weekly = Math.floor(Date.now() / 1000) + 7 * 86400;
@@ -143,10 +157,12 @@ if (args[0] === 'app-server') {
   if (existsSync(join(home, '.fixture-kickoff-error'))) { console.error('Fixture lost response after submission'); process.exit(2); }
   console.log(JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 1, output_tokens: 1 } }));
 } else {
-  appendFileSync(join(home, '.fixture-session-starts.jsonl'), JSON.stringify({ pid: process.pid, args, originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, cols: process.stdout.columns, rows: process.stdout.rows }) + '\n');
+  appendFileSync(join(home, '.fixture-session-starts.jsonl'), JSON.stringify({ pid: process.pid, cwd: process.cwd(), args, originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE, cols: process.stdout.columns, rows: process.stdout.rows }) + '\n');
   const modeFile = join(home, '.fixture-session-mode'), mode = existsSync(modeFile) ? readFileSync(modeFile, 'utf8') : '';
   const claude = !!process.env.CLAUDE_CONFIG_DIR && !process.env.CODEX_HOME;
-  const root = claude ? join(home, 'projects', process.cwd().replace(/[^a-zA-Z0-9-]/g, '-')) : join(home, 'sessions'); mkdirSync(root, { recursive: true });
+  // Claude names the folder of its conversations after the project, so folders with the same number of Hangul letters share one.
+  const conversations = folder => { const path = claude ? join(home, 'projects', folder.replace(/[^a-zA-Z0-9-]/g, '-')) : join(home, 'sessions'); mkdirSync(path, { recursive: true }); return path; };
+  let cwd = process.cwd(), root = conversations(cwd);
   const resume = ['resume', '--resume'].includes(args[0]) ? args[1] : null;
   let nativeId = resume ?? (args.includes('--session-id') ? args[args.indexOf('--session-id') + 1] : randomUUID()), file;
   // The official CLI can hand its conversation to a background process, which copies it to a new one and outlives the terminal.
@@ -158,14 +174,19 @@ if (args[0] === 'app-server') {
   if (job) {
     const held = jobs().find(record => record.jobId === job);
     if (!held) { console.error(`No background session ${job}`); process.exit(1); }
-    nativeId = held.sessionId; file = join(root, `${nativeId}.jsonl`);
+    nativeId = held.sessionId; cwd = held.cwd; root = conversations(cwd); file = join(root, `${nativeId}.jsonl`);
   } else if (claude && resume?.startsWith('/')) {
     file = resume;
     nativeId = readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).find(row => row.sessionId)?.sessionId;
   } else if (resume) {
-    // The official Codex opens the file saved in its database, and the newest one without that record.
-    const state = join(home, 'state_5.sqlite'), db = !claude && existsSync(state) ? new DatabaseSync(state, { readOnly: true }) : undefined;
-    const saved = db?.prepare('SELECT rollout_path FROM threads WHERE id=?').get(resume)?.rollout_path; db?.close();
+    // The official Codex opens the file saved in its database, and the newest one without that record. It moves a damaged database aside and starts a new one.
+    const state = join(home, 'state_5.sqlite'); let saved;
+    if (!claude && existsSync(state)) {
+      const db = new DatabaseSync(state, { readOnly: true });
+      try { saved = db.prepare('SELECT rollout_path FROM threads WHERE id=?').get(resume)?.rollout_path; }
+      catch (error) { if (error.errcode !== 26) throw error; renameSync(state, `${state}.damaged`); }
+      finally { db.close(); }
+    }
     const name = readdirSync(root).filter(name => name.includes(resume)).sort().at(-1);
     if (saved && existsSync(saved)) file = saved;
     else if (name) file = join(root, name);
@@ -179,30 +200,39 @@ if (args[0] === 'app-server') {
   const begin = () => {
     if (existsSync(file)) return;
     if (original && existsSync(original)) writeFileSync(file, readFileSync(original, 'utf8').split('\n').filter(line => line && !line.includes('"continued-in"')).map(line => JSON.stringify({ ...JSON.parse(line), sessionId: nativeId }) + '\n').join(''));
-    else event(claude ? { type: 'system', subtype: 'fixture_init', sessionId: nativeId } : { type: 'session_meta', payload: { id: nativeId, cwd: process.cwd(), source: 'cli', history_mode: 'paginated', originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? 'codex_cli_rs', base_instructions: mode === 'long' ? '가'.repeat(24000) : '' } });
+    else event(claude ? { type: 'system', subtype: 'fixture_init', sessionId: nativeId } : { type: 'session_meta', payload: { id: nativeId, cwd, source: 'cli', history_mode: 'paginated', originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? 'codex_cli_rs', base_instructions: mode === 'long' ? '가'.repeat(24000) : '' } });
   };
   // The official Claude creates the file with the first request.
   if (mode !== 'unsaved') begin();
   // The official CLI keeps the conversation of each running process here and replaces it on /clear.
   const startedAt = Date.now(), registry = join(home, 'sessions', `${process.pid}.json`), attached = !!job;
-  const register = moved => {
+  let since;
+  const register = (moved = since) => {
+    since = moved;
     if (!claude) return;
     mkdirSync(join(home, 'sessions'), { recursive: true });
     const held = job && jobs().find(record => record.jobId === job);
-    if (held) writeFileSync(join(home, 'sessions', `${held.pid}.json`), JSON.stringify({ ...held, sessionId: nativeId, sessionSince: moved }));
-    else writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId: nativeId, startedAt, kind: 'interactive', ...(moved ? { sessionSince: moved } : {}) }));
+    if (held) writeFileSync(join(home, 'sessions', `${held.pid}.json`), JSON.stringify({ ...held, cwd, sessionId: nativeId, ...(moved ? { sessionSince: moved } : {}) }));
+    else writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId: nativeId, cwd, startedAt, kind: 'interactive', ...(moved ? { sessionSince: moved } : {}) }));
   };
   if (!attached) register(); process.on('exit', () => { if (claude) rmSync(registry, { force: true }); });
+  // Claude moves the file of its conversation to the project folder it continues in and then records the folder.
+  const relocate = folder => {
+    cwd = folder; root = conversations(cwd); register();
+    const moved = join(root, basename(file)), saved = existsSync(file);
+    if (saved && moved !== file) renameSync(file, moved);
+    file = moved; if (saved) appendFileSync(file, JSON.stringify({ type: 'relocated', sessionId: nativeId, relocatedCwd: cwd }) + '\n');
+  };
   const background = () => {
     original = file; nativeId = randomUUID(); job = nativeId.slice(0, 8); file = join(root, `${nativeId}.jsonl`);
-    const state = join(home, 'jobs', job, 'state.json'), record = { state: 'working', sessionId: nativeId, cwd: process.cwd(), createdAt: new Date().toISOString() };
+    const state = join(home, 'jobs', job, 'state.json'), record = { state: 'working', sessionId: nativeId, cwd, createdAt: new Date().toISOString() };
     mkdirSync(join(home, 'jobs', job), { recursive: true }); writeFileSync(`${state}.next`, JSON.stringify(record));
     writeFileSync(state, JSON.stringify({ ...record, movedFromSessionId: basename(original, '.jsonl') }));
     if (existsSync(original)) appendFileSync(original, JSON.stringify({ type: 'continued-in', timestamp: new Date().toISOString(), sessionId: basename(original, '.jsonl'), continuedInSessionId: nativeId }) + '\n');
     // Its first turn drops the origin from the job's record and creates the file of a conversation that was never saved.
     // This process ends with its record, so removing the test directory leaves nothing running.
     const { pid } = spawn('/bin/sh', ['-c', 'sleep 1; for next in "$@"; do [ -e "$next.next" ] && mv "$next.next" "$next"; done; while [ -e "$0/$$.json" ]; do sleep 0.1; done', join(home, 'sessions'), file, state], { detached: true, stdio: 'ignore' });
-    writeFileSync(join(home, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId: nativeId, startedAt: Date.now(), kind: 'bg', jobId: job }));
+    writeFileSync(join(home, 'sessions', `${pid}.json`), JSON.stringify({ pid, sessionId: nativeId, cwd, startedAt: Date.now(), kind: 'bg', jobId: job }));
     writeFileSync(registry, JSON.stringify({ ...JSON.parse(readFileSync(registry, 'utf8')), parkedJobId: job }));
   };
   const title = value => process.stdout.write(`\x1b]0;${value}${args.some(arg => arg.includes('"thread-id"')) ? ` | ${nativeId.slice(0, 29)}...` : ''}\x07`);
@@ -261,6 +291,11 @@ if (args[0] === 'app-server') {
           event({ type: 'user', uuid: randomUUID(), rowSource: 'local', message: { role: 'user', content: '<command-name>/clear</command-name>\n<command-message>clear</command-message>\n<command-args></command-args>' } });
           console.log('\r\nNEW CONVERSATION'); input = ''; continue;
         }
+        if (claude && dispatchText.startsWith('/cd ')) {
+          relocate(dispatchText.slice(4));
+          event({ type: 'user', uuid: randomUUID(), rowSource: 'local', message: { role: 'user', content: `<command-name>/cd</command-name>\n<command-message>cd</command-message>\n<command-args>${cwd}</command-args>` } });
+          console.log('\r\nFOLDER CHANGED'); input = ''; continue;
+        }
         if (claude && job && dispatchText === '/stop') {
           event({ type: 'user', uuid: randomUUID(), rowSource: 'local', message: { role: 'user', content: '<command-name>/stop</command-name>\n<command-message>stop</command-message>\n<command-args></command-args>' } });
           rmSync(join(home, 'sessions', `${jobs().find(record => record.jobId === job).pid}.json`)); console.log('\r\nBACKGROUND STOPPED'); input = ''; continue;
@@ -278,9 +313,15 @@ if (args[0] === 'app-server') {
           console.log('\r\nCONVERSATION RESUMED'); input = ''; continue;
         }
         // Codex names the new conversation at once but creates its file with the first request.
-        if (!claude && ['/new', '/clear'].includes(dispatchText)) {
+        if (!claude && (['/new', '/clear'].includes(dispatchText) || dispatchText.startsWith('/cd '))) {
+          if (dispatchText.startsWith('/cd ')) cwd = dispatchText.slice(4);
           nativeId = randomUUID(); file = join(root, `rollout-${nativeId}.jsonl`); title('Ready');
           console.log('\r\nNEW CONVERSATION'); input = ''; continue;
+        }
+        // Codex stays in its current folder when it resumes a conversation from another one.
+        if (!claude && dispatchText.startsWith('/resume ')) {
+          nativeId = dispatchText.slice(8); file = join(root, readdirSync(root).filter(name => name.includes(nativeId)).sort().at(-1)); title('Ready');
+          console.log('\r\nCONVERSATION RESUMED'); input = ''; continue;
         }
         begin();
         const submitted = claude ? input : dispatchText, turnId = randomUUID(); activeTurn = turnId;
@@ -289,8 +330,14 @@ if (args[0] === 'app-server') {
           if (claude) event({ type: 'user', uuid: turnId, message: { role: 'user', content: submitted } });
           else {
             event({ type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } });
+            event({ type: 'turn_context', payload: { turn_id: turnId, cwd } });
             if (mode !== 'modern') event({ type: 'event_msg', payload: { type: 'user_message', client_id: turnId, message: submitted } });
             if (mode === 'modern' || mode === 'mixed') event({ type: 'event_msg', payload: { type: 'item_completed', turn_id: turnId, item: { type: 'UserMessage', client_id: turnId, content: [{ type: 'text', text: submitted }] } } });
+          }
+          // The official Claude enters a worktree with a tool while it answers.
+          if (submitted === 'Use a worktree') {
+            const project = cwd, worktree = join(project, '.claude/worktrees/fixture'); mkdirSync(worktree, { recursive: true }); relocate(worktree);
+            appendFileSync(file, JSON.stringify({ type: 'worktree-state', sessionId: nativeId, worktreeSession: { originalCwd: project, preEnterOriginalCwd: project, worktreePath: worktree } }) + '\n');
           }
           const finish = () => {
             const usageFile=join(home,'.fixture-token-usage.json'),usage=existsSync(usageFile)?JSON.parse(readFileSync(usageFile,'utf8')):null;

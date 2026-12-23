@@ -374,16 +374,22 @@ function load<A extends Profile>(account: A, entry: string, owner: StateFileWrit
   return { path, snapshot, original, value, own, copied: Object.keys(copied[marketplaces] ?? {}), selected: splitProxy(shared) };
 }
 const preferenceKeys = ['theme', 'editorMode', 'verbose', 'autoCompactEnabled', 'preferredNotifChannel'];
-function readPreferences(account: Profile) {
+type Shared = { state: Ledger; before: z.infer<typeof baselines> };
+const defaultTheme = 'dark';
+function readPreferences(account: Profile, { state, before }: Shared) {
   const root = directoryIdentity(usesDefaultClaudeProfile(account) ? dirname(account.directory) : account.directory);
   const path = join(root.path, '.claude.json'), snapshot = readFileSnapshot(root.path, path, true, preferenceLimit);
   let value: unknown;
   try { value = snapshot ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : {}; }
   catch { throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.'); }
   if (!object(value)) throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.');
-  return { root, path, snapshot, value, selected: pick(value, preferenceKeys) };
+  const selected: Config = pick(value, preferenceKeys), common = state.defaults.claude, prior = before[account.id];
+  // Claude removes its default theme from this file when it starts. That is not an edit, and an account
+  // that joins or had another theme may name the default when the shared settings have none.
+  if (common?.theme !== undefined && selected.theme === undefined && prior?.theme === fingerprint(defaultTheme)) selected.theme = defaultTheme;
+  else if (common && common.theme === undefined && selected.theme === defaultTheme && (!prior || prior.theme)) delete selected.theme;
+  return { root, path, snapshot, value, selected };
 }
-type Shared = { state: Ledger; before: z.infer<typeof baselines> };
 type Observed = Pick<ReturnType<typeof load>, 'original' | 'value' | 'own' | 'selected'>;
 // An account that returns still has the exceptions it left.
 const exceptionsOf = ({ before }: Shared, account: Profile) => exceptions(before[account.id] ?? before[formerId(account)]);
@@ -464,7 +470,7 @@ export class SharedProfileSettings {
       const found = this.differences(this.ledger(this.writer, true), account, current).flatMap(({ names }) => names), files = found.length ? [current.path] : [];
       const preferences = this.ledger(this.preferences, true);
       if (preferences.state.defaults[account.provider]) {
-        const { path, selected } = readPreferences(account);
+        const { path, selected } = readPreferences(account, preferences);
         const names = this.differences(preferences, account, { ...preferencesOnly, selected }).flatMap(item => item.names);
         if (names.length) { found.push(...names); files.push(path); }
       }
@@ -493,7 +499,7 @@ export class SharedProfileSettings {
   }
   private open<A extends Profile>(writer: StateFileWriter, shared: Shared, account: A, verify: (account: A) => DirectoryIdentity): Observed & { path: string } {
     verifyDirectory(verify(account));
-    return writer === this.writer ? load(account, this.entry, writer, verify, separated(shared, account)) : { ...preferencesOnly, ...pick(readPreferences(account), ['path', 'selected']) as { path: string; selected: Config } };
+    return writer === this.writer ? load(account, this.entry, writer, verify, separated(shared, account)) : { ...preferencesOnly, ...pick(readPreferences(account, shared), ['path', 'selected']) as { path: string; selected: Config } };
   }
   // Every value that a stopped account can be given. The stamp also covers values that are not returned.
   // An account that cannot be compared is reported in `failures` and does not hide the others.
@@ -901,7 +907,7 @@ export class SharedProfileSettings {
     const profiles = accounts.filter(a => a.provider === 'claude').flatMap(a => {
       try {
         verify(a);
-        const { root, path, snapshot, selected } = readPreferences(a);
+        const { root, path, snapshot, selected } = readPreferences(a, { state, before });
         return [{ account: a, root, path, digest: snapshot?.digest, ...preferencesOnly, selected }];
       } catch(error) {if(a.id===account.id)throw error;return [];}
     });
@@ -938,7 +944,7 @@ export class SharedProfileSettings {
         const own = exceptions(before[item.account.id]), shared = without(common, own);
         if (!isDeepStrictEqual(without(item.selected, own), shared)) {
           verifyDirectory(verify(item.account)); verifyDirectory(item.root);
-          const { snapshot, value } = readPreferences(item.account);
+          const { snapshot, value } = readPreferences(item.account, { state, before });
           if (snapshot?.digest !== item.digest) throw new Error('확인 이후 CLI 설정이 변경되었습니다. 기존 파일을 보존했습니다. 다시 시도하세요.');
           for (const key of preferenceKeys) if (!own.includes(key)) { if (Object.hasOwn(common,key)) value[key] = common[key]; else delete value[key]; }
           const bytes = checkSettingsSize(Buffer.from(JSON.stringify(value,null,2)+'\n'), preferenceLimit);

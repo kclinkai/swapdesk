@@ -158,6 +158,7 @@ export type AppEvent =
  | { type: 'terminal'; id: string; data: string; sequence: number; generation?: number }
  | { type: 'visibility'; visible: boolean }
  | { type: 'show-expiring-credits' }
+ | { type: 'show-accounts' }
  | { type: 'open-settings' }
  | { type: 'open-quick-jump' }
  | { type: 'new-session' }

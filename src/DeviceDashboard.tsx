@@ -1,5 +1,5 @@
 import { formatShortDateTime, t, displayMessage } from './i18n';
-import { quotaWindow, quotaWindows } from '../shared/usage-windows';
+import { quotaWindow, quotaWindows, type QuotaKind } from '../shared/usage-windows';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefCallback } from 'react';
 import { deviceIsCurrent, type DeviceAccountMember, type DeviceQuota } from '../shared/device-usage';
 import type { DevicesSnapshot } from '../shared/devices';
@@ -8,7 +8,7 @@ import type { Account, AppState, Snapshot, TerminalIntegrationStatus } from '../
 import { workStartReason } from '../shared/work-availability';
 import { Icon, ProviderMark } from './icons';
 import { CreditCell, Quota } from './DashboardAccounts';
-import { FableHint, useNow } from './AccountUsage';
+import { FableHint, notOfferedLabel, useNow } from './AccountUsage';
 import { usageStatusLabel } from '../shared/usage-status';
 import { deviceCreditSummary, deviceDashboardGroups, nextDeviceUpdate, deviceLoginHints, deviceProfileGroups, localDeviceAccount, type DeviceProfileGroup } from './device-dashboard-model';
 import { ServiceFilter } from './ServiceFilter';
@@ -29,13 +29,14 @@ function quotaCells(provider: Account['provider'], quota: DeviceQuota, now: numb
   const short = quotaWindow(provider, quota.windows, 'short');
   const fable = quotaWindow(provider, quota.windows, 'fable');
   const notice = displayMessage(usageStatusLabel[quota.usageStatus === 'ready' ? 'unknown' : quota.usageStatus]);
+  const absent = (kind: QuotaKind) => quota.notOffered?.includes(kind) ? notOfferedLabel(kind, quota.windows.length > 0) : notice;
   const status = quota.usageStatus === 'failed' ? 'error' : quota.usageStatus === 'rate-limited' ? 'cooldown' : quota.usageStatus === 'ready' ? 'ready' : 'unknown';
   return {
     className: weekly && weekly.usedPercent >= 100 ? 'weekly-exhausted' : '',
     cells: <>
-      <td rowSpan={rowSpan}><Quota window={short} now={now} absent={notice} status={status} expectedLabel={t("5시간")}/></td>
-      <td rowSpan={rowSpan}><Quota window={weekly} now={now} absent={notice} status={status} expectedLabel={t("주간")}/></td>
-      <td rowSpan={rowSpan}><Quota window={fable} now={now} absent={provider === 'codex' ? t("해당 없음") : notice} status={provider === 'codex' ? 'unknown' : status} expectedLabel="Fable"/></td>
+      <td rowSpan={rowSpan}><Quota window={short} now={now} absent={absent('short')} status={status} expectedLabel={t("5시간")}/></td>
+      <td rowSpan={rowSpan}><Quota window={weekly} now={now} absent={absent('weekly')} status={status} expectedLabel={t("주간")}/></td>
+      <td rowSpan={rowSpan}><Quota window={fable} now={now} absent={provider === 'codex' ? t("해당 없음") : absent('fable')} status={provider === 'codex' ? 'unknown' : status} expectedLabel="Fable"/></td>
     </>,
   };
 }

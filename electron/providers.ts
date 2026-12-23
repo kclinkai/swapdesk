@@ -146,8 +146,10 @@ export function accountCredentialStamp(
 const identityText = z.string().nullable().optional();
 const CLAUDE_OUTPUT_BYTES = 2 * 1024 * 1024;
 const claudeIsolation = ['--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}', '--tools', '', '--safe-mode', '--settings', '{"disableAllHooks":true}'];
+// The `/usage` command also reads local conversations, through links to other disks too. macOS can hold such a read until somebody answers its permission question.
+const claudeUsageRequest = JSON.stringify({ type: 'control_request', request_id: 'usage', request: { subtype: 'get_usage', skip_behaviors: true } }) + '\n';
 const claudeMessage = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('assistant'), usage_report: z.object({ rate_limits: z.object({ limits: z.array(z.unknown()).nullable() }).passthrough().nullable() }).passthrough() }).passthrough(),
+  z.object({ type: z.literal('control_response'), response: z.object({ subtype: z.literal('success'), response: z.object({ rate_limits: z.object({ limits: z.array(z.unknown()).nullable() }).nullable() }) }) }),
   z.object({ type: z.literal('result'), subtype: z.string(), is_error: z.boolean() }).passthrough(),
 ]);
 function claudeMessages(stdout: string) {
@@ -155,9 +157,9 @@ function claudeMessages(stdout: string) {
     try { const message = claudeMessage.safeParse(JSON.parse(line)); return message.success ? [message.data] : []; } catch { return []; }
   });
 }
-/** Only the documented report counts. The text beside it can repeat older numbers when Claude could not get new ones. */
+/** Without an answer from the server, Claude Code can give an older copy. That copy has no `limits` and does not count. */
 function claudeReportedUsage(stdout: string) {
-  const limits = claudeMessages(stdout).flatMap(message => message.type === 'assistant' ? [message.usage_report.rate_limits?.limits] : []).at(-1);
+  const limits = claudeMessages(stdout).flatMap(message => message.type === 'control_response' ? [message.response.response.rate_limits?.limits] : []).at(-1);
   return limits ? normalizeClaudeUsage(limits) : undefined;
 }
 const claudeIdentity = z.object({ loggedIn: z.boolean(), authMethod: identityText, email: identityText, accountUuid: identityText, orgId: identityText, orgName: identityText, subscriptionType: identityText, configDirectory: identityText }).passthrough();
@@ -607,7 +609,7 @@ export class Providers {
     this.usageRequests.set(account.id, request);
     try { return await request; } finally { this.usageRequests.delete(account.id); }
   }
-  /** Asks the official CLI. It uses its own login and answers `/usage` without a message to the model. */
+  /** Asks the official CLI. It uses its own login and answers without a message to the model. */
   private async claudeUsage(account: Account, expected: Account): Promise<Usage> {
     const start = this.startUsage.get(account), age = start && Date.now() - start.at;
     let usage: Usage | undefined;
@@ -620,7 +622,7 @@ export class Providers {
       const env = { ...accountEnv(account, binary, this.home), DISABLE_TELEMETRY: '1', DISABLE_AUTOUPDATER: '1' };
       const cwd = mkdtempSync(join(tmpdir(), 'swapdesk-claude-usage-'));
       try {
-        usage = claudeReportedUsage((await run(binary, ['-p', '/usage', ...claudeIsolation, '--setting-sources', ''], env, { cwd, scope: this.scope, completeStdoutBytes: CLAUDE_OUTPUT_BYTES })).stdout);
+        usage = claudeReportedUsage((await run(binary, ['-p', '--input-format', 'stream-json', ...claudeIsolation, '--setting-sources', ''], env, { cwd, scope: this.scope, completeStdoutBytes: CLAUDE_OUTPUT_BYTES, input: claudeUsageRequest })).stdout);
       } catch (error) {
         if (!(error instanceof CliRunError)) throw error;
         await error.cleanup; this.scope.assertOpen();
@@ -721,10 +723,10 @@ export class Providers {
       const result = await run(binary, ['exec', '--ephemeral', '--json', '--skip-git-repo-check', '--ignore-user-config', ...disabled.flatMap(flag => ['--disable', flag]), '--model', model, '--sandbox', 'read-only', '-c', 'model_reasoning_effort="low"', '-c', 'web_search="disabled"', 'Do not use any tools. Reply with exactly OK.'], env, { cwd, timeout: 90000, scope: this.scope });
       if (result.code !== 0 || !result.stdout.split('\n').some(line => { try { return JSON.parse(line).type === 'turn.completed'; } catch { return false; } })) throw new Error('자동 개시 응답을 확인하지 못했습니다. 사용량을 확인한 뒤 다시 시도하세요.');
     } else {
-      // The process that sent the message is the one that knows the new window, so it also reports the limits.
-      const input = [{ content: 'Reply with exactly OK.' }, { content: '/usage', priority: 'later' }].map(({ content, ...options }) =>
-        JSON.stringify({ type: 'user', message: { role: 'user', content }, ...options }) + '\n').join('');
-      const { stdout } = await run(binary, ['-p', '--input-format', 'stream-json', '--model', model, ...claudeIsolation], env, { cwd, timeout: 90000, scope: this.scope, input });
+      // The process that sent the message is the one that knows the new window, so it also reports the limits. It answers that request at once, so the reply has to come first.
+      const input = JSON.stringify({ type: 'user', message: { role: 'user', content: 'Reply with exactly OK.' } }) + '\n';
+      const lastInput = (output: string) => claudeMessages(output).some(message => message.type === 'result') ? claudeUsageRequest : undefined;
+      const { stdout } = await run(binary, ['-p', '--input-format', 'stream-json', '--model', model, ...claudeIsolation], env, { cwd, timeout: 90000, scope: this.scope, input, lastInput });
       const reply = claudeMessages(stdout).find(message => message.type === 'result');
       if (!reply) throw new Error('Claude 자동 개시 결과를 확인하지 못했습니다.');
       if (reply.is_error || reply.subtype !== 'success') throw new Error('Claude 자동 개시가 완료되지 않았습니다. 로그인과 사용량을 확인하세요.');

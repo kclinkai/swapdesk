@@ -2,11 +2,14 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import fsp from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { backgroundWorkMenu } from '../electron/background-menu';
+import { openClaudeConversation } from '../electron/claude-process';
 import { Controller } from '../electron/controller';
 import { listBackgroundCommand, stopBackgroundCommand } from '../shared/background-work';
 import { unwrapCommandResult } from '../shared/response-schema';
@@ -59,6 +62,26 @@ test('only the Claude jobs that still run in the background are counted', async 
   assert.deepEqual((unwrapCommandResult({ type: 'snapshot' }, { ok: true, value: snapshot }) as Snapshot).backgroundWork, snapshot.backgroundWork);
   rmSync(join(work.directory, 'sessions'), { recursive: true });
   assert.deepEqual(await read(), []);
+});
+
+test('following work into the background reads the record of its job again, not every record of the account', async t => {
+  const { work, record } = fixture(t), [first, second, third] = Array.from({ length: 3 }, () => randomUUID()), ended = spawnSync('/usr/bin/true').pid;
+  const open = async () => (await openClaudeConversation(work.directory, ended, 0, 'aaaaaaaa'))?.moved?.nativeId;
+  for (let pid = 1; pid <= 40; pid++) record(work, { kind: 'interactive', jobId: undefined }, 5_000_000 + pid);
+  assert.equal(await open(), undefined);
+  record(work, { sessionId: first });
+  assert.equal(await open(), first);
+  record(work, { sessionId: second });
+  const reads = t.mock.method(fsp, 'readFile'); syncBuiltinESMExports();
+  try { assert.equal(await open(), second); assert.equal(reads.mock.callCount(), 2); }
+  finally { reads.mock.restore(); syncBuiltinESMExports(); }
+  record(work, { jobId: 'bbbbbbbb' });
+  assert.equal(await open(), undefined, 'the process runs another job now');
+  // The process that started this test stands in for the one that continues the job.
+  record(work, { sessionId: third }, process.ppid);
+  assert.equal(await open(), third);
+  record(work, { sessionId: third, startedAt: 1 }, process.ppid);
+  assert.equal(await open(), undefined, 'another program has the PID now');
 });
 
 test('an account that cannot be checked is not reported as having no background work', async t => {

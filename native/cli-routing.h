@@ -19,7 +19,7 @@ extern char **environ;
 
 typedef struct {
     char mode[16], binary[PATH_MAX];
-    bool discover, suspended, exists;
+    bool discover, suspended, unassigned, exists;
     struct stat identity;
 } Route;
 
@@ -98,8 +98,11 @@ static bool read_route(int root, const char *provider, Route *r) {
         }
         if (!strcmp(flag, "automatic") && !r->discover) {
             r->discover = true;
-        } else if (!strcmp(flag, "managed-on-restart") && !strcmp(mode, "native") && !r->suspended) {
+        } else if (!strcmp(mode, "native") && !r->suspended && !r->unassigned && !strcmp(flag, "managed-on-restart")) {
             r->suspended = true;
+        } else if (!strcmp(mode, "native") && !r->suspended && !r->unassigned &&
+                   !strcmp(flag, "managed-on-first-account")) {
+            r->unassigned = true;
         } else {
             return false;
         }
