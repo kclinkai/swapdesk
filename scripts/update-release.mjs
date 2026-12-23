@@ -19,10 +19,22 @@ export function signingQualifier(identity) {
   if (!match) throw new Error('Expected a full Developer ID Application identity with Team ID');
   return match[1];
 }
+/**
+ * An identity for the owner's own Macs. macOS then knows the next version as the same app and keeps the permissions it was given.
+ * Gatekeeper, notarization and automatic updates still need a Developer ID.
+ */
+export function developmentIdentity(identity) {
+  return /^Apple Development: [^\r\n]+ \([A-Z0-9]{10}\)$/.test(identity ?? '');
+}
 export function verifySigningIdentity(identity, metadata) {
+  const fields = metadata.split(/\r?\n/);
+  if (developmentIdentity(identity)) {
+    // The name of this certificate ends with the ID of the person, not of the team.
+    if (!fields.includes('Identifier=app.swapdesk') || !fields.includes('Authority=' + identity) || !/^TeamIdentifier=[A-Z0-9]{10}$/m.test(metadata)) throw new Error('Packaged signature does not match the selected Apple Development identity');
+    return;
+  }
   const qualifier = signingQualifier(identity);
   const team = qualifier.slice(-11, -1);
-  const fields = metadata.split(/\r?\n/);
   if (!fields.includes('Identifier=app.swapdesk') || !fields.includes('Authority=' + identity) || !fields.includes('TeamIdentifier=' + team) || !/^CodeDirectory .*flags=.*runtime/m.test(metadata)) throw new Error('Packaged signature does not match the selected Developer ID and hardened runtime');
 }
 export function updateBuildConfig({ repository, identity, notaryProfile, afterSign }) {

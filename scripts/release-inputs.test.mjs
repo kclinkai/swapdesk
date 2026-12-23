@@ -398,9 +398,12 @@ test('packaged native payload permits a valid replacement signature and rejects 
     writeFileSync('dist-electron/build-inputs.json', JSON.stringify(receipt));
     await finished(await createPackageWithOptions(source, join(resources, 'app.asar'), { unpack: '**/native/*' }));
     const packaged = join(resources, 'app.asar.unpacked/dist-electron/native/cli-exec');
-    const sign = () => execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', 'swapdesk.owned-test', packaged], { stdio: 'pipe' });
-    sign();
-    assert.equal(verifyPackagedBuild(app, receipt).inputs.digest, receipt.inputs.digest);
+    const sign = (identifier = 'swapdesk.owned-test') => execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', identifier, packaged], { stdio: 'pipe' });
+    // A certificate needs more room than the linker's signature and leaves a larger segment size behind.
+    for (const identifier of [undefined, 'swapdesk.' + 'x'.repeat(40_000)]) {
+      sign(identifier);
+      assert.equal(verifyPackagedBuild(app, receipt).inputs.digest, receipt.inputs.digest);
+    }
     writeFileSync(program, 'int main(void) { return 2; }'); compile(packaged); sign();
     assert.throws(() => verifyPackagedBuild(app, receipt), /product output differs/);
     execFileSync('/usr/bin/codesign', ['--remove-signature', packaged], { stdio: 'pipe' });

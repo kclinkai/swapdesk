@@ -88,15 +88,22 @@ test('update build configuration resolves through the real builder without secre
   const repository = 'Example/SwapDesk', identity = 'Developer ID Application: Example (ABCD123456)', notaryProfile = 'owned-test-keychain-profile';
   const config = updateBuildConfig({ repository, identity, notaryProfile, afterSign: join(process.cwd(), 'scripts/notarize-update.cjs') });
   assert.equal(config.mac.identity, 'Example (ABCD123456)');
-  const old = macCodeSign.findIdentityRawResult;
+  const own = 'Apple Development: Example (EFGH123456)', old = macCodeSign.findIdentityRawResult;
   try {
-    macCodeSign.findIdentityRawResult = Promise.resolve(['a'.repeat(40) + ' "' + identity + '"']);
+    macCodeSign.findIdentityRawResult = Promise.resolve([own, identity].map(name => 'a'.repeat(40) + ' "' + name + '"'));
     const selected = await MacTargetHelper.prototype.findSigningIdentity.call({}, false, false, config.mac.identity, null, config.mac);
     assert.equal(selected.name, identity);
+    assert.equal((await MacTargetHelper.prototype.findSigningIdentity.call({}, false, false, own, null, {})).name, own);
   } finally { macCodeSign.findIdentityRawResult = old; }
   const signature = `Identifier=app.swapdesk\nAuthority=${identity}\nTeamIdentifier=ABCD123456\nCodeDirectory flags=0x10000(runtime)`;
   verifySigningIdentity(identity, signature);
   assert.throws(() => verifySigningIdentity(identity, signature.replace('TeamIdentifier=ABCD123456', 'TeamIdentifier=XXXXXXXXXX')), /signature/);
+  // The owner's certificate signs an app for the owner's Macs, never an update for other people.
+  const ownSignature = `Identifier=app.swapdesk\nAuthority=${own}\nTeamIdentifier=ABCD123456\nCodeDirectory flags=0x0(none)`;
+  verifySigningIdentity(own, ownSignature);
+  for (const [from, to] of [[own, identity], ['ABCD123456', 'not set'], ['app.swapdesk', 'app.other']])
+    assert.throws(() => verifySigningIdentity(own, ownSignature.replace(from, to)), /signature/);
+  assert.throws(() => updateBuildConfig({ repository, identity: own, notaryProfile }), /Developer ID/);
   const base = JSON.parse(readFileSync('package.json')).build;
   const merged = { ...base, ...config, mac: { ...base.mac, ...config.mac } };
   await validateConfiguration(await getConfig(process.cwd(), null, merged));

@@ -2811,7 +2811,8 @@ async function similarAccounts(page, state) {
   const [korea, japan, third, fourth] = state.accounts;
   const cwd = join(state.home, 'dev/customer projects/checkout renewal/frontend repository/packages/web-application');
   const work = state.sessions.find(session => session.kind === 'work');
-  state.sessions = [korea, japan, third, fourth].map((account, index) => ({ ...work, id: randomUUID(), provider: 'claude', accountId: account.id, name: `Work ${index + 1}`, cwd, state: 'stopped', startedAt: Date.now() - index }));
+  const now = Date.now();
+  state.sessions = [korea, japan, third, fourth].map((account, index) => ({ ...work, id: randomUUID(), provider: 'claude', accountId: account.id, name: `Work ${index + 1}`, cwd, state: 'stopped', startedAt: now - index }));
   state.terminalGenerations = {}; state.switchOperations = []; state.active = { claude: japan.id }; state.folderAccounts = [];
   state.recentProjects = [{ cwd, lastUsedAt: Date.now() }]; state.settings.hideEmails = false; state.cli.claude = state.cli.codex;
   await publish();
@@ -4852,10 +4853,54 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
   await expect.poll(text).toContain('(1399)');
   await expect.poll(echo).toBe(prefix + draft + 'v한글x' + history);
 
+  // The wheel may still turn when a terminal opens. Its history arrives with a reset, and
+  // xterm has no row height from there to the next frame.
+  for (const task of tasks.slice(0, 4)) await pick(task);
+  await page.evaluate(() => {
+    const known = new Set(document.querySelectorAll('.xterm'));
+    window.turning = setInterval(() => {
+      const opened = [...document.querySelectorAll('.terminal-panel .xterm')].find(element => !known.has(element));
+      opened?.dispatchEvent(new WheelEvent('wheel', { bubbles: true, cancelable: true, deltaY: 8 }));
+    });
+  });
+  await page.locator('.session-item').filter({ hasText: session.name }).click();
+  await expect.poll(text).toContain('(1399)');
+  await page.evaluate(() => clearInterval(window.turning));
+  await panel.locator('.xterm-screen').hover();
+  await page.mouse.wheel(0, -600);
+  await expect.poll(text).not.toContain('(1399)');
+  await page.mouse.wheel(0, 6000);
+  await expect.poll(text).toContain('(1399)');
+
   // Deliver queued events in one turn without sending test output to the PTY.
   // Reuse one string to cross xterm's 50M limit without allocating 50M characters.
   await detachControllerEvents();
   const latest = await read();
+  // Leaving hides the terminal and the browser drops the place of its thumb. That is no
+  // scroll, so the work keeps its place on return and when the next output arrives.
+  let arrived = latest.sequence;
+  const top = () => viewport.evaluate(element => Math.round(element.scrollTop));
+  for (const reading of [false, true]) for (const leave of [() => pick(tasks[0]), () => page.locator('nav [aria-keyshortcuts="Meta+1"]').click()]) {
+    const place = await viewport.evaluate(async (element, reading) => {
+      const row = element.closest('.xterm').querySelector('.xterm-rows > div').clientHeight;
+      element.scrollTop = reading ? row * Math.floor(element.scrollHeight / row / 2) : element.scrollHeight;
+      await new Promise(resolve => setTimeout(resolve, 100));
+      return Math.round(element.scrollTop);
+    }, reading);
+    assert.ok(place > 0);
+    await leave();
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    await sessions.click();
+    await page.locator('.session-item').filter({ hasText: session.name }).click();
+    await expect.poll(top).toBe(place);
+    const shown = await text();
+    await page.evaluate(event => window.dispatchRelayEvent(event), { type: 'terminal', id: session.id, generation: latest.generation, sequence: ++arrived, data: '\r\nBACK' + arrived });
+    await expect.poll(height).toBeGreaterThan(place);
+    await page.waitForTimeout(100);
+    if (reading) assert.deepEqual([await top(), await text()], [place, shown]);
+    else await expect.poll(text).toContain('BACK' + arrived);
+  }
+  await viewport.evaluate(element => { element.scrollTop = element.scrollHeight; });
   // One jump up must hold while output arrives in every frame. xterm moves
   // the thumb back to its own row before Chromium reports the jump.
   const streamed = await viewport.evaluate(async (element, { id, generation, sequence }) => {
@@ -4869,7 +4914,7 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
     clearInterval(output);
     element.scrollTop = element.scrollHeight; await sleep(100);
     return { sequence, held };
-  }, { id: session.id, generation: latest.generation, sequence: latest.sequence });
+  }, { id: session.id, generation: latest.generation, sequence: arrived });
   assert.deepEqual(streamed.held, Array(5).fill(true));
   await hold('session.buffer');
   const packet = await page.evaluate(({ id, generation, sequence }) => {

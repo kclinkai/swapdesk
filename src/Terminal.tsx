@@ -213,7 +213,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     opened.current = terminal;
     const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(ref.current);
     const core = (terminal as unknown as { _core?: {
-      viewport?: { syncScrollArea?: (immediate?: boolean) => void; _innerRefresh?: () => void; getLinesScrolled?: (event: WheelEvent) => number };
+      viewport?: { syncScrollArea?: (immediate?: boolean) => void; _innerRefresh?: () => void; _currentRowHeight?: number; getLinesScrolled?: (event: WheelEvent) => number };
       coreService?: { onUserInput?: (listener: () => void) => { dispose(): void } };
       _coreBrowserService?: { _screenDprMonitor?: { dispose?(): void } };
     } })._core;
@@ -245,11 +245,12 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     // xterm 5.5 puts the thumb back on its own row at each refresh and ignores the next
     // scroll event. A user's scroll that Chromium has yet to report, or merges into that
     // event, would be lost. Follow every position that xterm did not set. A shorter
-    // scroll area moves the thumb to its end without the user.
-    let thumb = 0, userScrolls = 0;
+    // scroll area moves the thumb to its end without the user, and hiding the terminal
+    // drops the position until xterm redraws.
+    let thumb = 0, userScrolls = 0, background = !ref.current.clientWidth || !ref.current.clientHeight;
     function followThumb() {
       if (!scrollArea?.clientHeight) return;
-      const range = scrollArea.scrollHeight - scrollArea.clientHeight, moved = Math.abs(scrollArea.scrollTop - Math.min(thumb, range)) > 1;
+      const range = scrollArea.scrollHeight - scrollArea.clientHeight, moved = !background && Math.abs(scrollArea.scrollTop - Math.min(thumb, range)) > 1;
       thumb = scrollArea.scrollTop;
       const buffer = terminal.buffer.active;
       if (!moved || range <= 0 || buffer.type !== 'normal') return;
@@ -273,6 +274,8 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       const buffer = terminal.buffer.active;
       if (!viewport?.getLinesScrolled || buffer.type !== 'normal' || terminal.modes.mouseTrackingMode !== 'none' || !event.deltaY || event.shiftKey) return true;
       if (event.deltaY < 0 ? buffer.viewportY > 0 : buffer.viewportY < buffer.baseY) event.preventDefault();
+      // From a reset to its next frame xterm divides by a row height of 0, then keeps NaN for every later step.
+      if (viewport._currentRowHeight === 0) return false;
       userScrolls++;
       terminal.scrollLines(viewport.getLinesScrolled(event));
       return false;
@@ -493,7 +496,6 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
         droppedThrough = event.sequence; buffered = []; bufferedSize = 0;
       }
     };
-    let background = !ref.current.clientWidth || !ref.current.clientHeight;
     const subscribe = () => window.relay.subscribe(receive, { type: 'terminal', id, background });
     let unsubscribe = subscribe();
     let settle: ReturnType<typeof setTimeout> | undefined;
@@ -537,6 +539,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       if (disposed) return;
       const hidden = !entry.contentRect.width || !entry.contentRect.height;
       if (hidden !== background) {
+        if (!hidden) viewport?._innerRefresh?.();
         // Retain a continuous stream while changing delivery priority.
         background = hidden;
         const previous = unsubscribe;

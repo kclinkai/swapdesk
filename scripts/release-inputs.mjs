@@ -61,6 +61,8 @@ function nativePayload(bytes) {
   try {
     writeFileSync(path, bytes, { mode: 0o700 });
     execFileSync('/usr/bin/codesign', ['--verify', '--strict', path], { stdio: 'pipe' });
+    // The room for a removed signature stays in the segment size, so give both sides the same one first.
+    execFileSync('/usr/bin/codesign', ['--force', '--sign', '-', '--identifier', 'com.swapdesk.receipt', path], { stdio: 'pipe' });
     execFileSync('/usr/bin/codesign', ['--remove-signature', path], { stdio: 'pipe' });
     const payload = readFileSync(path);
     return { bytes: payload.length, sha256: createHash('sha256').update(payload).digest('hex') };
