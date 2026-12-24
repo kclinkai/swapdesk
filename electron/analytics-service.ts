@@ -5,9 +5,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
 import * as z from 'zod';
 import { AnalyticsPageReader, readPage } from './analytics-page';
-import { UsageLedger, usageKey, quotaSnapshot, migrationFailure, ledgerBusy, type LedgerIdentity } from './usage-ledger';
+import { UsageLedger, usageKey, quotaSnapshot, migrationFailure, ledgerBusy, ledgerDamaged, LedgerDamaged, namedDamage, keepDamagedLedger, type LedgerIdentity } from './usage-ledger';
 import { RemoteUsageLedger, readRemotes, type Remote } from './analytics-remote-ledger';
-import { liveProcessBirths } from './external-sessions';
 import type { UsageSource } from './usage-collector';
 import { explained } from './operation-error';
 import { safeError } from './runtime';
@@ -20,20 +19,17 @@ import { errorMessage } from './system-error';
 import type { PriceOverride } from '../shared/pricing';
 import { FORECAST_HISTORY, forecastQuotas } from '../shared/quota-forecast';
 
-const collectPrompt=z.object({sequence:z.number().int().positive(),kind:z.enum(['sources','observe-launches'])}).strict();
-const workerResult=z.discriminatedUnion('ok',[z.object({sequence:z.number().int().positive().optional(),ok:z.literal(true),collectedAt:z.number().int().nonnegative(),partial:z.boolean(),pending:z.boolean(),loss:z.boolean(),processed:z.number().int().nonnegative(),bytes:z.number().int().nonnegative(),problems:usageProblemsSchema}).strict(),z.object({sequence:z.number().int().positive().optional(),ok:z.literal(false),error:z.string().max(600)}).strict()]);
-const csvResult=z.discriminatedUnion('ok',[z.object({ok:z.literal(true),csv:z.string().max(32*1024*1024)}).strict(),z.object({ok:z.literal(false),error:z.string().max(600)}).strict()]);
-const reportResult=z.discriminatedUnion('ok',[z.object({sequence:z.number().int().positive(),ok:z.literal(true),report:analyticsReportSchema}).strict(),z.object({sequence:z.number().int().positive(),ok:z.literal(false),error:z.string().max(600)}).strict()]);
-const quotaResult=z.discriminatedUnion('ok',[z.object({ok:z.literal(true)}).strict(),z.object({ok:z.literal(false),error:z.string().max(600)}).strict()]);
-const quotaFailure='한도 조회 이력을 저장하지 못했습니다. 원장 상태를 확인하세요.';
+const collectPrompt=z.object({sequence:z.number().int().positive(),kind:z.literal('sources'),launchProblem:z.string().optional()}).strict();
+const workerResult=z.discriminatedUnion('ok',[z.object({sequence:z.number().int().positive().optional(),ok:z.literal(true),collectedAt:z.number().int().nonnegative(),partial:z.boolean(),pending:z.boolean(),loss:z.boolean(),processed:z.number().int().nonnegative(),bytes:z.number().int().nonnegative(),remaining:z.number().int().nonnegative(),unseen:z.boolean(),problems:usageProblemsSchema}).strict(),z.object({sequence:z.number().int().positive().optional(),ok:z.literal(false),error:z.string().max(600),damaged:z.boolean()}).strict()]);
+const csvResult=z.discriminatedUnion('ok',[z.object({ok:z.literal(true),csv:z.string().max(32*1024*1024)}).strict(),z.object({ok:z.literal(false),error:z.string().max(600),damaged:z.boolean()}).strict()]);
+const reportResult=z.discriminatedUnion('ok',[z.object({sequence:z.number().int().positive(),ok:z.literal(true),report:analyticsReportSchema}).strict(),z.object({sequence:z.number().int().positive(),ok:z.literal(false),error:z.string().max(600),damaged:z.boolean()}).strict()]);
+const quotaResult=z.discriminatedUnion('ok',[z.object({ok:z.literal(true)}).strict(),z.object({ok:z.literal(false),error:z.string().max(600),damaged:z.boolean()}).strict()]);
+const workerFailure=({error,damaged}:{error:string;damaged:boolean})=>damaged?new LedgerDamaged(error):new Error(error);
+const quotaFailure='한도 조회 이력을 저장하지 못했습니다. 사용량 기록 파일을 확인하세요.';
 const reason=(error:unknown)=>safeError(error).slice(0,400);
 const because=(message:string,error:unknown)=>explained(message,error).message.slice(0,600);
 const calculationFailure=(message:string,error:unknown)=>(error as NodeJS.ErrnoException|undefined)?.code==='ERR_WORKER_OUT_OF_MEMORY'
   ?new Error('계산할 기록이 많아 메모리가 부족합니다. 기간이나 필터를 좁히세요.',{cause:error}):explained(message,error);
-function ledgerFailure(error:unknown) {
-  const code=((error as {errcode?:number}|undefined)?.errcode??0)&0xff;
-  return explained(code===11||code===26?'사용량 원장 파일이 손상됐습니다. 원본을 보존한 뒤 확인하세요.':migrationFailure,error);
-}
 type PeerGrant={id:string;authorization?:string;grants?:string[];origin?:string|null};
 type AnalyticsTarget=PeerGrant&{name:string;online:boolean};
 // A device behind several relays has one grant for each route that is still allowed.
@@ -138,9 +134,9 @@ export function analyticsReport(directory:string,input:AnalyticsQuery,targets:Ar
         names.set(ledger.origin,'이 기기');
         const total=empty('total','전체'),projectsById:Rows=new Map(),accountsById:Rows=new Map(),modelsById:Rows=new Map(),devicesById:Rows=new Map(),daily:Rows=new Map();
         const comparisonDays=new Map<string,Rows>(),compare=query.comparison;
-        const dayOf=localDays(query.calendarZone);let unknownAttributionEvents=0,customPricedEvents=0,today=total;
+        const dayOf=localDays(query.calendarZone);let unknownAttributionEvents=0,customPricedEvents=0,today=total,impossible=false;
         const scopes=new Map<CountedEvent,{price:ReturnType<typeof requestRate>;rows:AnalyticsRow[];series:Rows|null}>();
-        for(const event of ledger.iterateEvents(query,-1,allowedOrigins)) {
+        for(const event of ledger.iterateEvents(query,allowedOrigins,()=>{impossible=true;})) {
           let scope=scopes.get(event);
           if(!scope) {
             const {provider}=event,device=names.get(event.origin)??event.origin;
@@ -178,8 +174,8 @@ export function analyticsReport(directory:string,input:AnalyticsQuery,targets:Ar
         }
         const executions=ledger.executionHistory(query),{rows:quotaSamples,truncated:quotaTruncated}=ledger.samples(query);
         const pending=ledger.metadata('collection-pending')==='true'||ledger.hasPendingReconciliation()||hasDeferred();
-        const report:AnalyticsReport={origin:ledger.origin,collectedAt:Number(ledger.metadata('collected-at'))||null,collecting:status.collecting,pending,loss:ledger.metadata('collection-loss')==='true',...(status.error?{error:status.error}:{}),...(status.problems?{problems:status.problems}:{}),
-          partial:pending||quotaTruncated||!!status.error||ledger.metadata('partial')==='true'||executions.length>100||projects.length>500||accounts.length>500||models.length>500||devices.length>128||!!query.allDevices&&(remotes.filter(r=>r.status!=='revoked').length>128||remotes.some(r=>r.status!=='ready'&&r.status!=='revoked')),
+        const report:AnalyticsReport={origin:ledger.origin,collectedAt:Number(ledger.metadata('collected-at'))||null,collecting:status.collecting,pending,loss:impossible||ledger.metadata('collection-loss')==='true',...(status.error?{error:status.error}:{}),...(status.problems?{problems:status.problems}:{}),
+          partial:pending||impossible||quotaTruncated||!!status.error||ledger.metadata('partial')==='true'||executions.length>100||projects.length>500||accounts.length>500||models.length>500||devices.length>128||!!query.allDevices&&(remotes.filter(r=>r.status!=='revoked').length>128||remotes.some(r=>r.status!=='ready'&&r.status!=='revoked')),
           total,projects:projects.slice(0,500),accounts:accounts.slice(0,500),models:models.slice(0,500),devices:devices.slice(0,128),days,...(comparison?{comparison}:{}),executions:executions.slice(0,100),quotaSamples,unknownAttributionEvents,
           activeWorkCosts,quotaTruncated,customPricedEvents,selectedOverrides:book.overrides,
           prices:PRICE_SOURCES,priceVersion:book.version,customModels:book.overrides.map(value=>`${value.provider}:${value.model}`),remote:peerSummary(remotes)};
@@ -190,7 +186,8 @@ export function analyticsReport(directory:string,input:AnalyticsQuery,targets:Ar
       });
     }finally{ledger.close();}
 }
-export function analyticsCsv(directory:string,input:AnalyticsQuery,targets:PeerGrant[]):string {
+/** `names` holds what the accounts are called now. The ledger keeps the name that each had at the time. */
+export function analyticsCsv(directory:string,input:AnalyticsQuery,targets:PeerGrant[],names:ReadonlyMap<string,string>):string {
   const query=isMainThread?parseAnalyticsQuery(input):input,ledger=new UsageLedger(directory);
   try{
     const book=indexed(new UsagePriceBook(ledger).read(query.priceVersion));
@@ -201,9 +198,9 @@ export function analyticsCsv(directory:string,input:AnalyticsQuery,targets:PeerG
       const header=['timestamp_utc','device_origin','provider','account','project','work_id','execution_id','model','input','output','cache_read','cache_write','cache_write_5m','cache_write_1h','cache_write_unknown','api_equivalent_usd','price_version','attribution','record_type','query_from_utc','query_to_utc_exclusive'];
       const bounds=[new Date(query.from).toISOString(),new Date(query.to).toISOString()];
       const lines=[encode(header)];
-      for(const e of ledger.iterateEvents(query,10001,origins)){
+      for(const e of ledger.iterateEvents(query,origins)){
         if(lines.length>10000)throw new Error('CSV는 한 번에 10,000개 기록까지 내보냅니다. 기간이나 필터를 좁히세요.');
-        lines.push(encode([new Date(e.at).toISOString(),e.origin,e.provider,e.accountName,e.project,e.workId,e.executionId,e.model,e.input,e.output,e.cacheRead,e.cacheWrite,e.cacheWrite5m,e.cacheWrite1h,e.cacheWriteUnknown,equivalentCost(e,book),book.version,e.attribution,'event',...bounds]));
+        lines.push(encode([new Date(e.at).toISOString(),e.origin,e.provider,e.accountId&&names.get(e.accountId)||e.accountName,e.project,e.workId,e.executionId,e.model,e.input,e.output,e.cacheRead,e.cacheWrite,e.cacheWrite5m,e.cacheWrite1h,e.cacheWriteUnknown,equivalentCost(e,book),book.version,e.attribution,'event',...bounds]));
       }
       if(lines.length===1){
         const metadata=header.map(()=> '');metadata[header.indexOf('price_version')]=book.version;
@@ -223,7 +220,9 @@ export class AnalyticsService {
   private worker:Worker|null=null;
   private collectIdle?:NodeJS.Timeout;
   private collectSequence=0;
-  private collectIdleMs=25000;
+  // Longer than the pause between quiet collections. A waiting thread holds 3 to 8 MB,
+  // while a new one every minute costs several times the collection it runs.
+  private collectIdleMs=90000;
   private readonly retiringWorkers=new Set<Worker>();
   private schemaReady?:LedgerIdentity;
   private migration?:Promise<void>;
@@ -242,6 +241,7 @@ export class AnalyticsService {
   private workOffset=0;
   private flight:Promise<void>|null=null;
   private sourcesSent=false;
+  private damaged?:LedgerIdentity&{collecting:boolean};
   private closed=false;
   private timer:NodeJS.Timeout|null=null;
   private started=false;
@@ -249,6 +249,11 @@ export class AnalyticsService {
   // previous runs before any collector advances the last observed timestamp.
   private startupBefore:number|undefined=Date.now();
   private collectionActive=false;
+  private terminalUntil=0;
+  private remaining=0;
+  private inventory:'continue'|'restart'='continue';
+  private unseen=false;
+  private backlogPause?:number;
   private nextCollectionAt=0;
   private devices?:DeviceConnector;
   private remoteFlight:Promise<void>|null=null;
@@ -410,9 +415,14 @@ export class AnalyticsService {
   }
   attachDevices(connector:DeviceConnector) {this.devices=connector;this.refreshRemoteGrants();}
   refreshRemoteGrants() {this.remoteLedger?.refreshGrants();}
-  prices(beforeRevision?: number) {const ledger=new UsageLedger(this.directory);try{return new UsagePriceBook(ledger).view(beforeRevision);}finally{ledger.close();}}
-  forecast(accountId: string) {const ledger=new UsageLedger(this.directory);try{return forecastQuotas(ledger.recentSamples(accountId,Date.now()-FORECAST_HISTORY));}finally{ledger.close();}}
-  updatePrices(values:PriceOverride[],expected:number) {this.reportLedgerCache=undefined;const ledger=new UsageLedger(this.directory);try{return new UsagePriceBook(ledger).update(values,expected);}finally{ledger.close();}}
+  /** Uses the ledger for one request. A request that meets damage shows the same notice as a collection. */
+  private withLedger<T>(task:(ledger:UsageLedger)=>T):T {
+    try{const ledger=new UsageLedger(this.directory);try{return task(ledger);}finally{ledger.close();}}
+    catch(error){throw this.noteDamage(error);}
+  }
+  prices(beforeRevision?: number) {return this.withLedger(ledger=>new UsagePriceBook(ledger).view(beforeRevision));}
+  forecast(accountId: string) {return this.withLedger(ledger=>forecastQuotas(ledger.recentSamples(accountId,Date.now()-FORECAST_HISTORY)));}
+  updatePrices(values:PriceOverride[],expected:number) {this.reportLedgerCache=undefined;return this.withLedger(ledger=>new UsagePriceBook(ledger).update(values,expected));}
   private targets() {return this.devices?.targets()??[];}
   private verifyGrants(targets:AnalyticsTarget[]) {
     const pinned=targets.map(({id,authorization,origin})=>({id,authorization,origin}));
@@ -423,7 +433,7 @@ export class AnalyticsService {
       const valid=pinned.every(({id,authorization})=>current.has(id)&&permits(current.get(id)!,authorization));
       const bindings=pinned.filter(target=>!!target.origin);
       let bound=true;
-      if(valid&&bindings.length){const ledger=new UsageLedger(this.directory);try{const remotes=readRemotes(ledger);bound=bindings.every(target=>remotes.some(remote=>allows(target,remote)));}finally{ledger.close();}}
+      if(valid&&bindings.length){const remotes=this.withLedger(readRemotes);bound=bindings.every(target=>remotes.some(remote=>allows(target,remote)));}
       if(!valid||!bound)throw new Error('기기 조회 권한이 변경됐습니다. 최신 조건으로 다시 시도하세요.');
     };
   }
@@ -431,10 +441,7 @@ export class AnalyticsService {
     if(!query.allDevices)return [];
     const targets=this.targets();
     if(!targets.length)return [];
-    const ledger=new UsageLedger(this.directory);
-    try{
-      return pin(targets,readRemotes(ledger)).filter(target=>!query.origin||target.origin===query.origin);
-    }finally{ledger.close();}
+    return pin(targets,this.withLedger(readRemotes)).filter(target=>!query.origin||target.origin===query.origin);
   }
   csvAuthorization(query:AnalyticsQuery) {return this.verifyGrants(this.csvTargets(parseAnalyticsQuery(query)));}
   collectRemote(input:AnalyticsQuery,force=false):Promise<void> {
@@ -469,7 +476,7 @@ export class AnalyticsService {
       let requests=0;
       let failure:string|undefined;
       try {
-        const {origin:localOrigin,offset,known}=await ledger.initial();
+        const {origin:localOrigin,offset,known,revisions}=await ledger.initial();
         const byId=new Map(known.map(remote=>[remote.id,remote]));
         const interrupted=new Map<number,Pick<Remote,'id'|'authorization'>>();
         const queue=Array.from({length:Math.min(targets.length,16)},(_,i)=>targets[(offset+i)%targets.length]);let index=0;
@@ -508,14 +515,16 @@ export class AnalyticsService {
             if(page.version!==1&&page.restart)requestCursor=null;
             if(!authorized())continue;
             if(page.deviceId!==target.id||page.origin===localOrigin||page.events.some((e,i)=>e.origin!==page.origin||requestCursor!==null&&e.id<=requestCursor||e.at<pageFrom||e.at>=pageTo||i>0&&e.id<=page.events[i-1].id)||page.next!==null&&(page.events.length===0||page.next!==page.events.at(-1)!.id||requestCursor!==null&&page.next<=requestCursor))throw new Error('기기 분석 응답 형식을 확인할 수 없습니다.');
-            if(old?.origin===page.origin&&(page.version<old.version||(page.version!==1&&page.revision<old.revision)))throw new Error('이전 버전의 기기 분석 응답입니다.');
+            if(old?.origin===page.origin&&(page.version<old.version||(page.version===2&&page.revision<old.revision)))throw new Error('이전 버전의 기기 분석 응답입니다.');
             if(page.version===3&&page.unchanged&&(!old?.completed||old.completed.origin!==page.origin||old.completed.revision!==page.revision||old.completed.from!==from||old.completed.to!==to||page.events.length||page.next||requestCursor!==null))throw new Error('기기 분석 범위를 확인할 수 없습니다.');
             const revision=page.version===1?0:page.revision;
             const segmentMore=page.next===null&&pageTo<to,partial=page.partial||page.collectedAt===null;
             const received:Remote={...next,authorization:target.authorization,name:page.name,origin:page.origin,revision,version:page.version,status:partial||page.next||segmentMore||next.segmentPartial?'partial':'ready',fetchedAt:Date.now(),collectedAt:page.collectedAt,cursor:page.next,segmentFrom:page.next?(pageFrom>from?pageFrom:undefined):segmentMore?pageTo:undefined,segmentPartial:segmentMore?partial||next.segmentPartial:page.next?next.segmentPartial:undefined,
               tracked:page.version===3,completed:page.version===3&&page.next===null&&!partial?{from,to,origin:page.origin,revision}:old?.completed};
-            await ledger.publish(received,authorized,target.origin,{page,from,to,requestCursor,partial});
+            await ledger.publish(received,authorized,target.origin,{page,from,to,requestCursor,partial,...(page.version===3?{askedAt:revisions.get(page.origin)}:{})});
           }catch(error){
+            // The device answered. This ledger cannot take the answer.
+            if(ledgerDamaged(error))throw error;
             if(changedGrant&&!kept||!authorized())continue;
             next.status=(error as {status?:number}).status===404?'unsupported':answered?'partial':'offline';
             if(next.status==='partial')failure??=because(`${target.name} 기기의 분석 기록을 확인하지 못했습니다.`,error);
@@ -533,7 +542,7 @@ export class AnalyticsService {
           this.remoteError=failure;
         }
       }finally{clearTimeout(timer);abort.abort();this.remoteAbort=undefined;this.remoteLedger=undefined;await ledger.close();}
-    })().catch(error=>{if(!this.closed)this.remoteError=because('연결 기기의 분석 기록을 확인하지 못했습니다.',error);}).finally(()=>{
+    })().catch(error=>{if(!this.closed)this.remoteError=ledgerDamaged(error)?reason(this.noteDamage(error)):because('연결 기기의 분석 기록을 확인하지 못했습니다.',error);}).finally(()=>{
       this.remoteFlight=null;
       const pending=this.remotePending;
       this.remotePending=undefined;
@@ -558,7 +567,7 @@ export class AnalyticsService {
     return this.pageReader.read(analyticsPageRequestSchema.parse(input),deviceId,name,!!this.error||!!this.sourceProblems().length);
   }
   constructor(readonly directory:string,private entry:string,private sources:()=>UsageSource[],private sessions:()=>ManagedSession[],private changed:()=>void,private sourceProblems:()=>string[]=()=>[],
-    private historicalWork?:(cursor:string)=>Pick<ManagedSession,'id'|'provider'|'nativeId'|'cwd'>[]|undefined) {}
+    private historicalWork?:(cursor:string)=>Pick<ManagedSession,'id'|'provider'|'nativeId'|'cwd'>[]|undefined,private accounts:()=>Pick<Account,'id'|'provider'|'directory'>[]=()=>[]) {}
   // An IPC request may reach the ledger before application startup finishes.
   // The first schema and older schemas share one worker across early requests.
   get pendingMigration() { return this.migration; }
@@ -570,7 +579,7 @@ export class AnalyticsService {
     if(this.migration)return this.migration;
     let schema;
     try{schema=UsageLedger.inspectSchema(this.directory,this.schemaReady,mode==='initialize');}
-    catch(error){return Promise.reject((error as NodeJS.ErrnoException).code==='ERR_SQLITE_ERROR'?ledgerFailure(error):error);}
+    catch(error){return Promise.reject((error as NodeJS.ErrnoException).code==='ERR_SQLITE_ERROR'?this.ledgerFailure(error):error);}
     if(!schema?.upgrade){this.schemaReady=schema?.file;return;}
     const {file}=schema;
     this.setConverting(!!schema.converts);
@@ -590,10 +599,11 @@ export class AnalyticsService {
       // A replacement cannot inherit the worker's successful initialization.
       UsageLedger.assertPrepared(this.directory,file);
       this.schemaReady=file;
-    },()=>{throw ledgerBusy(cause)?new LockedMigration(file):ledgerFailure(cause);})
+    },()=>{throw ledgerBusy(cause)?new LockedMigration(file):this.ledgerFailure(cause);})
       .finally(()=>{this.migrationWorker=undefined;this.migration=undefined;this.setConverting(false);});
     return this.migration;
   }
+  private ledgerFailure(error:unknown) {return ledgerDamaged(error)?this.noteDamage(error):explained(migrationFailure,error);}
   private setConverting(value:boolean) {
     if(this.converting===value)return;
     this.converting=value;
@@ -615,37 +625,22 @@ export class AnalyticsService {
     }catch{
       // A writer can own the startup lock. The collector must finish recovery
       // before it can attribute new records, without closing later app starts.
-      this.error='이전 실행 상태를 확인하지 못했습니다. 원장 상태를 확인하세요.';
+      this.error='이전 실행 상태를 확인하지 못했습니다. 사용량 기록 파일을 확인하세요.';
     }
   }
   private schedule() {
     if(this.closed||!this.started)return;
     if(this.timer)clearTimeout(this.timer);
-    const delay=this.collectionActive||this.sessions().some(session=>session.kind==='work'&&['starting','busy'].includes(session.state))?5000:60000;
+    const delay=this.backlogPause??(this.collectionActive||this.working()?5000:60000);
     this.nextCollectionAt=Date.now()+delay;
     this.timer=setTimeout(()=>{this.timer=null;void this.collect();},delay);this.timer.unref();
   }
+  private working() {return Date.now()<this.terminalUntil||this.sessions().some(session=>session.kind==='work'&&['starting','busy'].includes(session.state));}
+  /** A CLI in a terminal opens its conversation shortly after it starts, and a short run is over soon after. */
+  terminalStarted() {this.terminalUntil=Date.now()+60_000;this.wake();}
   wake() {
-    if(this.closed||!this.started||!this.timer||this.nextCollectionAt<=Date.now()+5000||!this.sessions().some(session=>session.kind==='work'&&['starting','busy'].includes(session.state)))return;
+    if(this.closed||!this.started||!this.timer||this.nextCollectionAt<=Date.now()+5000||!this.working())return;
     clearTimeout(this.timer);this.nextCollectionAt=Date.now();this.timer=setTimeout(()=>{this.timer=null;void this.collect();},0);this.timer.unref();
-  }
-  // Terminal launches replace the launcher with the CLI under the same PID; once that process
-  // is gone (or the PID belongs to a newer process), its attribution window ends.
-  private async closeFinishedLaunches():Promise<string|undefined> {
-    try {
-      const reader=new UsageLedger(this.directory,0);let open;try{open=reader.openExternal();}finally{reader.close();}
-      for(let index=0;!this.closed&&index<open.length;index+=100) {
-        const batch=open.slice(index,index+100),at=Date.now();
-        const live=await liveProcessBirths(batch.map(value=>value.process!.pid).join(',')),checkedAt=Date.now();
-        if(this.closed)return;
-        const writer=new UsageLedger(this.directory,0);
-        try{writer.observeExternal(batch,live,at,checkedAt);}finally{writer.close();}
-      }
-    }catch(error){
-      // A busy ledger or a slow process check keeps the launches open until the next collection.
-      if(ledgerBusy(error)||error instanceof Error&&/응답 시간이 초과/.test(error.message))return;
-      return because('터미널 실행이 끝났는지 확인하지 못했습니다.',error);
-    }
   }
   private trackRetiring(worker:Worker) {
     if(this.retiringWorkers.has(worker))return;
@@ -694,8 +689,8 @@ export class AnalyticsService {
   }
   collect():Promise<void> {
     if(this.closed)return Promise.resolve();if(this.flight)return this.flight;
-    if(this.timer)clearTimeout(this.timer);this.timer=null;this.collectionActive=false;
-    this.sourcesSent=false;
+    if(this.timer)clearTimeout(this.timer);this.timer=null;this.collectionActive=false;this.backlogPause=undefined;
+    this.sourcesSent=this.unseen=false;
     this.flight=(async()=>{
       try {
         const migration=this.prepareLedger('initialize');
@@ -707,8 +702,8 @@ export class AnalyticsService {
           const worker=this.collectThread(this.workerPath());
           const sequence=++this.collectSequence;
           let launchProblem:string|undefined;
-          let preparing:Promise<void>|undefined,transmitted:number|undefined,failure:Error|undefined;
-          let completed=false,settled=false,exited=false;
+          let transmitted:number|undefined,failure:Error|undefined;
+          let completed=false,settled=false;
           const budget=15000,started=performance.now();
           let timeout:NodeJS.Timeout|undefined;
           const settle=(err?:Error)=>{
@@ -724,16 +719,11 @@ export class AnalyticsService {
             failure??=err;
             clearTimeout(timeout);
             if(this.worker===worker){clearTimeout(this.collectIdle);this.collectIdle=undefined;this.worker=null;}
-            void this.terminateWorker(worker).finally(async()=>{
-              await preparing;
-              settle(failure);
-            });
+            void this.terminateWorker(worker).finally(()=>{settle(failure);});
           };
           const expire=()=>fail(new Error('사용량 수집 시간이 초과됐습니다. 다음 수집에서 이어갑니다.'));
           timeout=setTimeout(expire,budget);
-          const prepare=async(observe:boolean,remaining:number)=>{
-            if(observe)launchProblem=await this.closeFinishedLaunches();
-            if(this.closed||failure||exited)return;
+          const prepare=(remaining:number)=>{
             const sources=this.sources();
             if(!this.workBackfill){
               const ledger=new UsageLedger(this.directory,0);
@@ -745,34 +735,37 @@ export class AnalyticsService {
             const works=this.workBackfill.length?this.workBackfill.slice(this.workOffset,this.workOffset+256):undefined;
             const backfillComplete=!!works&&this.workOffset+works.length>=this.workBackfill.length;
             transmitted=works?.length??0;
-            if(this.closed||failure||exited)return;
             timeout=setTimeout(expire,remaining);
-            worker.postMessage({kind:'scan',sequence,sources,sourceIncomplete:this.sourceProblems().length>0,startupBefore,works,backfillComplete});
-            this.sourcesSent=true;
+            worker.postMessage({kind:'scan',sequence,restart:this.inventory==='restart',sources,sourceIncomplete:this.sourceProblems().length>0,startupBefore,works,backfillComplete});
+            this.sourcesSent=true;this.inventory='continue';
           };
           const onMessage=(raw:unknown)=>{
             if(this.closed||failure||completed)return;
-            const prompt=raw==='sources'||raw==='observe-launches'
-              ?{sequence,kind:raw}
-              :collectPrompt.safeParse(raw).data;
-            if(!preparing&&prompt){
+            const prompt=collectPrompt.safeParse(raw).data;
+            if(transmitted===undefined&&prompt){
               if(prompt.sequence!==sequence){fail(new Error('사용량 수집 작업을 시작하지 못했습니다.'));return;}
               // Keep the worker's original budget, excluding controller preparation.
               const remaining=budget-(performance.now()-started);
               clearTimeout(timeout);
               if(remaining<=0)return expire();
-              preparing=prepare(prompt.kind==='observe-launches',remaining).catch(error=>{fail(error instanceof Error?error:new Error('사용량 수집 작업을 시작하지 못했습니다.'));});
+              launchProblem=prompt.launchProblem;
+              try{prepare(remaining);}
+              catch(error){fail(error instanceof Error?error:new Error('사용량 수집 작업을 시작하지 못했습니다.'));}
               return;
             }
             try{
               const result=workerResult.parse(raw);
               if(result.sequence!==undefined&&result.sequence!==sequence)throw new Error('사용량 수집 작업을 시작하지 못했습니다.');
-              if(!result.ok)throw new Error(result.error);
+              if(!result.ok)throw workerFailure(result);
               if(transmitted===undefined)throw new Error('사용량 수집 작업을 시작하지 못했습니다.');
               if(startupBefore===this.startupBefore)this.startupBefore=undefined;
+              if(this.damaged?.collecting)this.damaged=undefined;
               this.workOffset+=transmitted;
               this.collectionActive=this.workOffset<this.workBackfill!.length||result.bytes>0||result.pending;
               if(this.workOffset>=this.workBackfill!.length){this.workBackfill=[];this.workOffset=0;}
+              this.remaining=result.remaining;this.unseen=result.unseen;
+              // Resting three times as long as the last round took keeps a backlog to a quarter of one core and of the disk time.
+              if(result.remaining&&result.bytes)this.backlogPause=Math.min(5000,Math.max(500,Math.round(3*(performance.now()-started))));
               this.problems=result.problems;
               this.error=[launchProblem,...this.sourceProblems()].filter(Boolean).join(' · ').slice(0,600)||undefined;
               completed=true;
@@ -781,20 +774,18 @@ export class AnalyticsService {
             }catch(error){fail(error as Error);}
           };
           const onError=(error:unknown)=>{fail(explained('사용량 수집 작업을 시작하지 못했습니다.',error));};
-          const onExit=async(code:number)=>{
-            exited=true;
+          const onExit=(code:number)=>{
             clearTimeout(timeout);
-            await preparing;
             if(completed)return;
             settle(failure??new Error(`사용량 수집이 중단됐습니다 (${code}).`));
           };
           worker.on('message',onMessage);
           worker.once('error',onError);
           worker.once('exit',onExit);
-          try{worker.postMessage({kind:'start',sequence});}
+          try{worker.postMessage({kind:'start',sequence,homes:this.accounts().map(({id,provider,directory})=>[id,{provider,directory}])});}
           catch(error){fail(error instanceof Error?error:new Error('사용량 수집 작업을 시작하지 못했습니다.'));}
         });
-      }catch(error){if(this.startupBefore!==undefined)this.collectionActive=true;if(!this.closed)this.error=error instanceof Error?errorMessage(error).slice(0,600):'사용량 기록을 확인하지 못했습니다.';}
+      }catch(error){this.noteDamage(error,true);if(this.startupBefore!==undefined)this.collectionActive=true;if(!this.closed)this.error=error instanceof Error?errorMessage(error).slice(0,600):'사용량 기록을 확인하지 못했습니다.';}
     })().finally(()=>{this.flight=null;if(!this.closed){this.schedule();this.changed();}});return this.flight;
   }
   sample(account: Account, status: 'ready' | 'failed' | 'unknown') {
@@ -848,7 +839,7 @@ export class AnalyticsService {
       const exited = () => finish(new Error('한도 조회 이력을 저장하던 작업이 중단됐습니다.'));
       const done = (raw: unknown) => {
         const result = quotaResult.safeParse(raw);
-        finish(result.success ? result.data.ok ? undefined : new Error(result.data.error) : result.error);
+        finish(result.success ? result.data.ok ? undefined : workerFailure(result.data) : result.error);
       };
       const deadline = setTimeout(() => {
         detach();
@@ -889,6 +880,7 @@ export class AnalyticsService {
         const error = await this.writeSamples(batch).then(() => undefined, error => {
           // The next observation carries these again. The ledger keeps one copy of each.
           this.quotaUnsaved = [...this.quotaUnsaved, ...batch].slice(-32);
+          this.noteDamage(error);
           return because(quotaFailure, error);
         });
         if (error !== this.quotaError) {
@@ -924,12 +916,66 @@ export class AnalyticsService {
     // A manual collection can finish after a newer filter has reached the queue.
     const order=++this.reportOrder;
     if(mode==='collect'){
-      // The worker may already have enumerated the sources. Late requests
-      // share the next collection through collect() once this one exits.
-      const local=this.flight&&this.sourcesSent?this.flight.then(()=>this.collect()):this.collect();
-      return Promise.all([local,this.collectRemote(input,true)]).then(()=>this.queueReport(input,order));
+      return Promise.all([this.collectAll(),this.collectRemote(input,true)]).then(()=>this.withRemaining(this.queueReport(input,order)));
     }
-    return this.queueReport(input,order);
+    return this.withRemaining(this.queueReport(input,order));
+  }
+  // A round looks at 256 known files. Only a request waits until every file had its turn.
+  private async collectAll():Promise<void> {
+    // The worker may already have enumerated the sources. Late requests
+    // share the next collection through collect() once this one exits.
+    if(this.flight&&this.sourcesSent)await this.flight;
+    this.inventory='restart';
+    do await this.collect();while(this.unseen&&!this.closed);
+  }
+  private withRemaining(report:Promise<AnalyticsReport>):Promise<AnalyticsReport> {
+    const {remaining}=this;
+    return remaining?report.then(value=>({...value,remaining})):report;
+  }
+  private ledgerIdentity() {return lstatSync(join(this.directory,'usage.sqlite'),{throwIfNoEntry:false});}
+  private noteDamage(error:unknown,collecting=false) {
+    if(this.closed||!ledgerDamaged(error))return error;
+    const known=this.damaged,file=this.ledgerIdentity();
+    this.damaged=file&&{dev:file.dev,ino:file.ino,collecting:collecting||!!known?.collecting};
+    if(!known)this.changed();
+    return namedDamage(error);
+  }
+  /** SQLite found the present ledger broken. It stays so until another file takes its place or a collection succeeds again. */
+  get ledgerDamaged() {
+    const current=this.damaged&&this.ledgerIdentity();
+    if(!current||current.dev!==this.damaged!.dev||current.ino!==this.damaged!.ino)this.damaged=undefined;
+    return !!this.damaged;
+  }
+  /** Keeps the damaged ledger under another name and prepares a new one for the next collection. Unread says why CLIs in external terminals lost their account. */
+  async startOver():Promise<{file:string;unread?:unknown}|undefined> {
+    for(;;){
+      const running=[this.migration,this.flight,this.remoteFlight,this.reportActive?.promise,this.csvActive?.promise,this.quotaFlight].filter(task=>!!task);
+      if(!running.length)break;
+      await Promise.allSettled(running);
+    }
+    if(this.closed)throw new Error('사용량 분석이 종료되었습니다.');
+    if(!this.ledgerDamaged)return;
+    const {dev,ino}=this.damaged!;
+    let file='',running:ReturnType<typeof UsageLedger.runningTerminals>=[],unread:unknown;
+    // Every later request waits here, as it does for a new format.
+    const replaced=(async()=>{
+      const reader=this.pageReader;
+      this.pageReader=undefined;
+      this.closeReportReadDb();
+      await Promise.all([reader?.close(),this.stopQuotaWorker(),...[this.worker,this.reportWorker].map(worker=>worker&&this.terminateWorker(worker))]);
+      try{running=UsageLedger.runningTerminals(this.directory);}catch(error){unread=error;}
+      file=keepDamagedLedger(this.directory,{dev,ino});
+      this.damaged=this.schemaReady=this.workBackfill=this.error=this.quotaError=this.problems=this.cachedLocalRevision=undefined;
+      this.workOffset=this.remoteAt=this.remaining=0;this.reportCache.clear();
+    })().finally(()=>{this.migration=undefined;});
+    this.migration=replaced;
+    await replaced;
+    await this.prepareLedger('initialize');
+    if(running.length)try{
+      const ledger=new UsageLedger(this.directory);
+      try{ledger.continueTerminals(running);}finally{ledger.close();}
+    }catch(error){unread=error;}
+    return {file,unread};
   }
   private queueReport(input:AnalyticsQuery,order:number):Promise<AnalyticsReport> {
     if(this.closed)return Promise.reject(new Error('사용량 분석이 종료되었습니다.'));
@@ -938,7 +984,7 @@ export class AnalyticsService {
     if (this.quotaFlight || this.quotaQueue.length) return this.flushSamples().then(() => this.queueReport(input,order));
     const {query,error:deviceError}=this.reachable(parseAnalyticsQuery(input));
     let snapshot;
-    try{snapshot=this.reportKey(query,deviceError);}catch(error){return Promise.reject(error);}
+    try{snapshot=this.reportKey(query,deviceError);}catch(error){return Promise.reject(this.noteDamage(error));}
     if(snapshot.localRevision!==this.cachedLocalRevision){
       this.reportCache.clear();this.cachedLocalRevision=snapshot.localRevision;
     }
@@ -1057,7 +1103,7 @@ export class AnalyticsService {
         try{
           const result=reportResult.parse(raw);
           if(result.sequence!==sequence)throw new Error('사용량 보고서를 계산하지 못했습니다.');
-          if(!result.ok)throw new Error(result.error);
+          if(!result.ok)throw workerFailure(result);
           clearTimeout(timeout);
           worker.off('error',failed);
           worker.off('exit',interrupted);
@@ -1083,7 +1129,7 @@ export class AnalyticsService {
         while(this.reportCache.size>8)this.reportCache.delete(this.reportCache.keys().next().value!);
       }
       return report;
-    }).finally(()=>{
+    },error=>{throw this.noteDamage(error);}).finally(()=>{
       this.reportActive=null;const pending=this.reportPending;this.reportPending=null;
       if(pending) {
         try{this.queueReport(pending.query,pending.order).then(pending.resolve,pending.reject);}
@@ -1093,28 +1139,28 @@ export class AnalyticsService {
     this.reportActive={key,query,promise,collectedAt,collecting:status.collecting};return promise;
   }
   private workerPath() {return join(dirname(this.entry.replace(/\/app\.asar\//,'/app.asar.unpacked/')),'usage-worker.cjs');}
-  csv(query:AnalyticsQuery) {return analyticsCsv(this.directory,query,query.allDevices?this.targets():[]);}
-  csvInWorker(input:AnalyticsQuery):Promise<string> {
+  csv(query:AnalyticsQuery) {return analyticsCsv(this.directory,query,query.allDevices?this.targets():[],new Map());}
+  csvInWorker(input:AnalyticsQuery,names:ReadonlyMap<string,string>=new Map()):Promise<string> {
     if(this.closed)return Promise.reject(new Error('사용량 분석이 종료되었습니다.'));
     const migration=this.prepareLedger();
-    if(migration)return migration.then(()=>this.csvInWorker(input));
+    if(migration)return migration.then(()=>this.csvInWorker(input,names));
     const query=parseAnalyticsQuery(input),targets=this.csvTargets(query),verify=this.verifyGrants(targets);
-    if(!query.priceVersion){const ledger=new UsageLedger(this.directory);try{query.priceVersion=ledger.metadata('price-active')??PRICE_VERSION;}finally{ledger.close();}}
-    const key=JSON.stringify([query,targets.map(({id,authorization,origin})=>[id,authorization,origin]).sort()]);
+    query.priceVersion??=this.withLedger(ledger=>ledger.metadata('price-active'))??PRICE_VERSION;
+    const key=JSON.stringify([query,targets.map(({id,authorization,origin})=>[id,authorization,origin]).sort(),[...names]]);
     if(this.csvActive)return this.csvActive.key===key?this.csvActive.promise:Promise.reject(new Error('CSV를 내보내는 중입니다. 완료한 뒤 다시 시도하세요.'));
     if(!existsSync(this.workerPath()))return Promise.reject(new Error('CSV 작업 파일을 찾지 못했습니다. 앱을 다시 설치하세요.'));
     const calculation=new Promise<string>((resolve,reject)=>{
-      const worker=new Worker(this.workerPath(),{workerData:{task:'csv',directory:this.directory,query,targets:targets.map(({id,authorization,origin})=>({id,authorization,origin}))},resourceLimits:{maxOldGenerationSizeMb:256}});this.csvWorker=worker;
+      const worker=new Worker(this.workerPath(),{workerData:{task:'csv',directory:this.directory,query,names,targets:targets.map(({id,authorization,origin})=>({id,authorization,origin}))},resourceLimits:{maxOldGenerationSizeMb:256}});this.csvWorker=worker;
       let value:string|undefined,failure:Error|undefined;
       const timeout=setTimeout(()=>{failure=new Error('CSV 계산 시간이 초과됐습니다. 기간이나 필터를 좁히세요.');void this.terminateWorker(worker);},30000);
       timeout.unref();
-      worker.once('message',(raw:unknown)=>{try{const result=csvResult.parse(raw);if(!result.ok)throw new Error(result.error);value=result.csv;}catch(error){failure=error as Error;void this.terminateWorker(worker);}});
+      worker.once('message',(raw:unknown)=>{try{const result=csvResult.parse(raw);if(!result.ok)throw workerFailure(result);value=result.csv;}catch(error){failure=error as Error;void this.terminateWorker(worker);}});
       worker.once('error',error=>{failure=calculationFailure('CSV를 계산하지 못했습니다.',error);});
       worker.once('exit',code=>{
         clearTimeout(timeout);this.csvWorker=null;
         if(this.closed)failure=new Error('사용량 분석이 종료되었습니다.');
         else try{verify();}catch(error){failure=error as Error;}
-        if(failure||value===undefined||code!==0)reject(failure??new Error('CSV 계산이 중단되었습니다.'));else resolve(value);
+        if(failure||value===undefined||code!==0)reject(this.noteDamage(failure??new Error('CSV 계산이 중단되었습니다.')));else resolve(value);
       });
     });
     const promise=calculation.finally(()=>{this.csvActive=null;});this.csvActive={key,promise};return promise;

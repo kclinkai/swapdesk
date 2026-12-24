@@ -1,4 +1,4 @@
-import { DEVICE_MAX_AGE, deviceIsCurrent, deviceUsageStatus, groupDeviceAccounts, type DeviceAccountGroup, type DeviceAccountMember } from '../shared/device-usage';
+import { DEVICE_MAX_AGE, deviceIsCurrent, deviceUsageAt, deviceUsageStatus, groupDeviceAccounts, type DeviceAccountGroup, type DeviceAccountMember } from '../shared/device-usage';
 import type { DeviceView } from '../shared/devices';
 import { emailsHidden } from '../shared/email-display';
 import { USAGE_MAX_AGE } from '../shared/usage-status';
@@ -48,8 +48,9 @@ export function nextDeviceUpdate(devices:DeviceView[],now:number) {
     if(!deviceIsCurrent(device,now))continue;
     next=Math.min(next,device.fetchedAt+DEVICE_MAX_AGE);
     for(const account of device.data?.accounts??[]){
-      if(account.usageAt===null||deviceUsageStatus(device,account,now)!=='ready')continue;
-      next=Math.min(next,account.usageAt+USAGE_MAX_AGE+1);
+      const usageAt=deviceUsageAt(device,account);
+      if(usageAt===null||deviceUsageStatus(device,account,now)!=='ready')continue;
+      next=Math.min(next,usageAt+USAGE_MAX_AGE+1);
       for(const window of account.windows)if(window.resetsAt!==null&&window.resetsAt>now)next=Math.min(next,window.resetsAt);
     }
   }

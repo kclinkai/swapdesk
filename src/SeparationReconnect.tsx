@@ -42,7 +42,7 @@ export function SeparationReconnect({ state, disabled, act, onWorking }: { state
       <p>{scheduled > 0
         ? t("앱이 다시 시작되며, 자동 개시를 켠 계정 {0}개와 기기 연결은 분리하기 전 설정대로 다시 동작합니다.", [scheduled])
         : t("앱이 다시 시작되며, 기기 연결은 분리하기 전 설정대로 다시 동작합니다.")}</p>
-      <p>{t("터미널의 claude와 codex는 ‘터미널 기본 계정’을 고를 때까지 기본 CLI로 실행됩니다. ‘Mac 로그인 시 실행’은 꺼진 상태로 둡니다.")}</p>
+      <p>{t("터미널의 claude와 codex는 ‘터미널 기본 계정’을 고를 때까지 원래 CLI로 실행됩니다. ‘Mac 로그인 시 실행’은 꺼진 상태로 둡니다.")}</p>
       <div className="login-code-actions">
         <Button type="button" disabled={!!operation} onClick={() => setView(undefined)}>{t("취소")}</Button>
         <Button type="button" primary icon={operation === 'apply' ? 'refresh' : undefined} aria-busy={operation === 'apply' || undefined} disabled={disabled || !!operation}

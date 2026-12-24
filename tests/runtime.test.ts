@@ -55,7 +55,7 @@ test('CLI handoff preserves PID, arguments and account environment and reports e
   }
 });
 
-test('a locked usage ledger does not block the selected CLI and reports only a bounded error code', async t => {
+test('a locked usage ledger does not block the selected CLI, which reports only a start it could not keep', async t => {
   const home=temporary(t),a=account(home,{identity:'owned-print-account'}),store=new Store(join(home,'.swapdesk')),binary=join(home,'owned-print-cli');
   const trace = join(home, 'cli-runs.jsonl');
   const mark = (event: string) => `require('node:fs').appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ event: ${JSON.stringify(event)}, time: Date.now() }) + '\\n');`;
@@ -72,17 +72,26 @@ test('a locked usage ledger does not block the selected CLI and reports only a b
     try {
       const result = launch();
       assert.equal(result.status,0,result.stderr); assert.equal(result.signal,null); assert.ok(result.stdout.includes('OWNED CLI STARTED '+a.directory));
-      assert.match(result.stderr,/execution history error ERR_SQLITE_ERROR\/5/);
-      assert.doesNotMatch(result.stderr,/private-owned-prompt|Native stack trace/);
+      assert.equal(result.stderr,'');
       const observations = readFileSync(trace,'utf8').trim().split('\n').map(line => JSON.parse(line) as { event:string; time:number });
       const work = observations.at(-1)!, identity = observations.at(-2)!;
       assert.equal(identity.event,'identity'); assert.equal(work.event,'work');
       t.diagnostic(`locked ledger: ${work.time - identity.time}ms from final identity to the provider CLI`);
       assert.ok(work.time - identity.time < 3500, `Fixture waited ${work.time - identity.time}ms after verifying its account`);
       assert.equal(ledger.executions().length,before);
+      const queue=join(store.directory,'usage-starts.json'),kept=readFileSync(queue);
+      assert.equal(JSON.parse(kept.toString()).length,1);
+      writeFileSync(queue,'damaged');
+      const lost=launch();
+      assert.equal(lost.status,0,lost.stderr);assert.ok(lost.stdout.includes('OWNED CLI STARTED '+a.directory));
+      assert.match(lost.stderr,/execution history error ERR_SQLITE_ERROR\/5/);
+      assert.doesNotMatch(lost.stderr,/private-owned-prompt|Native stack trace/);
+      writeFileSync(queue,kept);
     } finally { ledger.db.exec('ROLLBACK'); }
-    const next = launch(); assert.equal(next.status,0,next.stderr); assert.doesNotMatch(next.stderr,/execution history error/);
+    assert.equal(ledger.recoverStarts().length,1);
     assert.equal(ledger.executions().length,before+1);
+    const next = launch(); assert.equal(next.status,0,next.stderr); assert.doesNotMatch(next.stderr,/execution history error/);
+    assert.equal(ledger.executions().length,before+2);
   } finally { ledger.close(); }
 
 });
@@ -192,7 +201,7 @@ const fixtureArgs =`), { mode: 0o700 });
   const first = launch(); assert.equal(first.status, 0, first.stderr); assert.match(first.stdout, /STARTED AS owner-id/);
   writeFileSync(other, '');
   const replaced = launch();
-  assert.doesNotMatch(replaced.stdout, /STARTED/); assert.notEqual(replaced.status, 0); assert.match(replaced.stderr, /이메일\(owner@example\.test\)은 같지만 계정 ID나 작업 공간이 등록한 계정과 다릅니다/);
+  assert.doesNotMatch(replaced.stdout, /STARTED/); assert.notEqual(replaced.status, 0); assert.match(replaced.stderr, /이메일\(owner@example\.test\)은 같지만 계정 ID나 작업 공간이 추가한 계정과 다릅니다/);
 });
 
 test('standalone launcher refuses a replaced registered profile before exec', async t => {
@@ -373,7 +382,7 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} fresh ext
   rmSync(marker);
   const id = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
   const resume = launch(provider === 'codex' ? ['resume', id] : ['--resume', id]);
-  assert.notEqual(resume.status, 0); assert.match(resume.stderr, /프로필 폴더가 변경/); assert.equal(existsSync(marker), false);
+  assert.notEqual(resume.status, 0); assert.match(resume.stderr, /계정 폴더가 변경/); assert.equal(existsSync(marker), false);
 });
 
 for (const provider of ['claude', 'codex'] as const) test(`${provider} shared exact-source resume survives unrelated broken profiles and refuses missing or divergent chosen history`, async t => {

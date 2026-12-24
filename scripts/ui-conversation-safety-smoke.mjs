@@ -122,7 +122,7 @@ try {
   await launch(); await invoke({ type: 'settings.update', settings: { claudePath: fixture, codexPath: fixture, sharedSkills: false } });
   const a = await invoke({ type: 'account.add', provider: 'codex', name: 'G Source' }), b = await invoke({ type: 'account.add', provider: 'codex', name: 'G Other' });
   for (const account of [a, b]) { writeFileSync(join(account.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: account.id }); }
-  await page.locator('header').getByRole('button', { name: '터미널 연동', exact: true }).click(); await page.getByRole('button', { name: '터미널 연동 켜기', exact: true }).click(); await expect(page.getByRole('button', { name: '셸 연동만 제거', exact: true })).toBeVisible(); await page.getByRole('button', { name: '닫기', exact: true }).click();
+  await page.locator('header').getByRole('button', { name: '터미널 연동', exact: true }).click(); await page.getByRole('button', { name: '터미널 연동 켜기', exact: true }).click(); await expect(page.getByRole('button', { name: '현재 터미널 설정 명령 복사', exact: true })).toBeVisible(); await page.getByRole('button', { name: '닫기', exact: true }).click();
   entry = JSON.parse(readFileSync(join(root, '.swapdesk/terminal.json'), 'utf8')).entry;
   for (const provider of ['codex', 'claude']) {
     const account = provider === 'codex' ? a : await invoke({ type: 'account.add', provider, name: 'G Claude' });
@@ -137,8 +137,8 @@ try {
   finally { rmSync(data, { recursive: true }); renameSync(data + '-original', data); }
   await page.getByRole('dialog').getByRole('button', { name: '설정 저장', exact: true }).click(); await expect(page.getByRole('dialog')).toHaveCount(0);
   await page.getByRole('button', { name: /^설정 v/, exact: true }).click(); await app.evaluate(({ app }) => { app.setLoginItemSettings = () => { throw new Error('Owned native setup failure'); }; });
-  await page.getByRole('checkbox', { name: 'Mac 로그인 시 실행', exact: true }).check(); await page.getByRole('button', { name: '설정 저장', exact: true }).click();
-  const general = page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 연결', exact: true }) });
+  await page.getByRole('switch', { name: 'Mac 로그인 시 실행', exact: true }).check();
+  const general = page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: '실행과 연결', exact: true }) });
   await expect(general.getByRole('alert').filter({ hasText: 'Owned native setup failure' })).toBeVisible();
   await expect(general.getByRole('button', { name: '저장한 설정 다시 적용', exact: true })).toBeEnabled();
   const savedSettings = await snapshot(), persistedSettings = JSON.parse(readFileSync(join(root, '.swapdesk/state.json'), 'utf8'));
@@ -201,7 +201,7 @@ try {
     await delay(2100); await release(); assert.equal((await resume).status, 'complete'); await expect.poll(async () => (await sessionNow(session.id)).state).toBe('idle'); await invoke({ type: 'session.stop', id: session.id }); const current = await sessionNow(session.id); assert.equal(current.nativeId, session.nativeId); assert.equal(realpathSync(current.transcript), realpathSync(source)); assert.equal(await digest(current.transcript, statSync(source).size), await digest(source)); assert.deepEqual(readFileSync(privateGoalPath), privateGoalBytes); const goal = new DatabaseSync(join(sharedCodexRoot, 'goals_1.sqlite'), { readOnly: true }); try { const saved = goal.prepare('SELECT status,tokens_used,time_used_seconds FROM thread_goals WHERE thread_id=?').get(session.nativeId); assert.equal(saved.status, 'paused'); assert.equal(saved.tokens_used, 23456); assert.equal(saved.time_used_seconds, 345); assert.equal(goal.prepare('SELECT count(*) n FROM thread_goal_continuation_deferrals WHERE thread_id=?').get(session.nativeId).n, 1); } finally { goal.close(); }
   }
   await page.locator('nav').getByRole('button', { name: /작업 세션/ }).click(); await page.locator('.session-list button').filter({ has: page.getByText(session.name, { exact: true }) }).click(); await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea')).toBeAttached();
-  await invoke((await prepareAccountRemoval(await snapshot(), a.id)).command); await expect(page.getByRole('button', { name: '새 작업 시작', exact: true })).toBeVisible(); await expect(page.getByText('목록에서 작업을 선택해 주세요.', { exact: true })).toBeVisible(); assert.match(await rejected({ type: 'session.buffer', id: session.id }), /작업을 찾을 수 없/); await overview(); await expect(page.getByRole('row', { name: 'Retained candidate Codex', exact: true })).toHaveCount(0); assert.ok(existsSync(a.directory));
+  await invoke((await prepareAccountRemoval(await snapshot(), a.id)).command); await expect(page.getByRole('button', { name: '새 작업 시작', exact: true })).toBeVisible(); await expect(page.getByText('작업을 시작하면 터미널이 여기에 표시됩니다.', { exact: true })).toBeVisible(); assert.match(await rejected({ type: 'session.buffer', id: session.id }), /작업을 찾을 수 없/); await overview(); await expect(page.getByRole('row', { name: 'Retained candidate Codex', exact: true })).toHaveCount(0); assert.ok(existsSync(a.directory));
   const claude = (await snapshot()).accounts.find(account => account.provider === 'claude'), claudeTarget = await invoke({ type: 'account.add', provider: 'claude', name: 'G Claude target' });
   for (const account of [claude, claudeTarget]) { writeFileSync(join(account.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: account.id }); }
   const claudeWork = await invoke({ type: 'session.start', id: claude.id, cwd: root, name: 'Large Claude UI' });
@@ -277,6 +277,11 @@ try {
       } finally { writeFileSync(join(receiver.directory, '.fixture-identity-release'), 'continue'); }
       await expect.poll(async () => (await commands())[0]?.settled, { timeout: 30000 }).toBe(true);
       assert.deepEqual((await commands()).map(row => row.status), ['fulfilled']);
+      // The work opens as after the first switch, instead of a line above the records.
+      await expect(page.locator('.toast')).toContainText('전환 완료 · Crash receiver');
+      await expect(page.locator(`.session-item[data-session-id="${work.id}"]`)).toHaveAttribute('aria-pressed', 'true');
+      await expect(page.locator('.terminal-panel > div:not([hidden]) .xterm-helper-textarea')).toBeFocused();
+      await page.screenshot({ animations: 'disabled', path: join(output, 'resumed-switch.png') });
       await expect.poll(async () => (await snapshot()).switchOperations.find(item => item.id === operation.id)?.status,
         { timeout: 30000 }).toBe('complete');
       await expect.poll(async () => (await sessionNow(work.id)).state, { timeout: 30000 }).toBe('idle');

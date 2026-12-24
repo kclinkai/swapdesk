@@ -10,7 +10,7 @@ import type { Account, ManagedSession } from '../shared/types';
 
 const company = { orgId: '11111111-1111-4111-8111-111111111111', orgName: 'Company Team', subscriptionType: 'team' };
 const personal = { orgId: '22222222-2222-4222-8222-222222222222', orgName: 'Personal', subscriptionType: 'max' };
-const refusal = '이메일은 같지만 등록한 조직(Company Team)이 아니라 다른 조직(Personal)으로 로그인했습니다. 등록한 조직으로 다시 로그인하세요. 다른 조직을 쓰려면 새 계정으로 등록하세요.';
+const refusal = '이메일은 같지만 원래 조직(Company Team)이 아니라 다른 조직(Personal)으로 로그인했습니다. 원래 조직으로 다시 로그인하세요. 다른 조직을 쓰려면 새 계정으로 추가하세요.';
 
 function setup(t: TestContext) {
   const controllers: Controller[] = [];

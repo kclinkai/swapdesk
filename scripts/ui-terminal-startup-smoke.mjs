@@ -42,10 +42,10 @@ for (const { damaged, detached } of [
     assert.equal(status.nativeCommands, undefined); assert.equal(status.nativeDisableCommand, undefined);
     await window.locator('header').getByRole('button', { name: '터미널 연동', exact: true }).click();
     await expect(window.getByText(status.error, { exact: true })).toBeVisible();
-    await window.getByText('앱 없이 기본 CLI 실행', { exact: true }).click();
+    await window.getByText('앱 없이 원래 CLI 실행', { exact: true }).click();
     await expect(window.getByRole('button', { name: 'Codex 원본 실행 경로 복사' })).toBeVisible();
     assert.equal((await snapshot()).cli.codex.path, binary);
-    await expect(window.getByRole('button', { name: 'Codex 기본 실행 명령 복사' })).toHaveCount(0);
+    await expect(window.getByRole('button', { name: '원래 Codex 실행 명령 복사' })).toHaveCount(0);
     await assert.rejects(window.evaluate(() => window.relay.invoke({ type: 'terminal.install', shell: 'zsh' })));
     assert.equal(existsSync(join(home, '.zshrc')), false);
     assert.equal(lstatSync(file).ino, inode); assert.deepEqual(readFileSync(file), bytes);

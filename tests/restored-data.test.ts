@@ -10,7 +10,7 @@ import { removeAccount, temporary } from './helpers';
 
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' };
 const fake = resolve('tests/fixtures/fake-cli.mjs');
-const reconnectHint = /로그인 폴더 다시 연결/;
+const reconnectHint = /계정 폴더 다시 연결/;
 
 async function until(ready: () => boolean, what: string) {
   const end = Date.now() + 15_000;

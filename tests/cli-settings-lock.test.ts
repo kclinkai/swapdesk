@@ -38,7 +38,7 @@ test('reading and applying an unchanged CLI profile need no new lock or settings
   assert.equal(existsSync(lock), false);
   assert.equal(existsSync(file), false);
   writeFileSync(file, '');
-  assert.match(owner.inspect(accounts, verify).accounts[0].error!, /읽을 수/);
+  assert.match(owner.inspect(accounts, verify).accounts[0].error!, /settings\.json 파일의 형식이 잘못되어/);
   assert.equal(statSync(file).size, 0);
   assert.equal(existsSync(lock), false);
 });
@@ -63,13 +63,40 @@ test('keeping current profile values as overrides does not authorize a later ove
   assert.equal(edited, true);
   assert.equal(saved.accounts[0].applied, false);
   assert.match(saved.accounts[0].error!, /직접 변경/);
-  assert.throws(() => other.prepareShared(accounts, a, verify), /직접 변경/);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).model, 'newer');
+  // The later edit is the exception of the account now, and no start replaces it.
+  other.prepareShared(accounts, a, verify);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).model, 'newer');
   const again = other.inspect(accounts, verify);
   const kept = other.update(accounts, 'claude', {}, again.revision, verify, undefined, false, a.id, true, again.observations);
   assert.equal(kept.accounts[0].applied, true);
   assert.deepEqual(kept.accounts[0].overrides, { model: 'newer' });
   assert.deepEqual(kept.defaults.claude, { model: 'shared' });
+});
+
+for (const { name, values, only = false, applyAll = false, files, applied = false, conflict = false, started } of [
+  { name: 'another common value', values: { model: 'shared', effort: 'high' }, files: [{ model: 'mine', effortLevel: 'high' }, { model: 'shared', effortLevel: 'high' }], started: 'mine' },
+  { name: 'an exception for another item', values: { effort: 'low' }, only: true, files: [{ model: 'mine', effortLevel: 'low' }, { model: 'shared' }], started: 'mine' },
+  { name: 'an exception for the same item', values: { model: 'chosen' }, only: true, files: [{ model: 'chosen' }, { model: 'shared' }], applied: true, started: 'shared' },
+  { name: 'the same item for every account', values: { model: 'next' }, applyAll: true, files: [{ model: 'next' }, { model: 'next' }], applied: true, started: 'next' },
+  { name: 'a different common value for the same item', values: { model: 'next' }, files: [{ model: 'mine' }, { model: 'next' }], conflict: true, started: undefined },
+]) test(`saving ${name} keeps or replaces a value edited in one account's file as the user asked`, t => {
+  const { owner, other, home, a, file } = setup(t);
+  const b = account(home), profiles = [a, b], root = (item: typeof a) => directoryIdentity(item.directory);
+  const read = () => profiles.map(item => JSON.parse(readFileSync(join(item.directory, 'settings.json'), 'utf8')) as Record<string, unknown>);
+  writeFileSync(file, '{"model":"shared"}'); owner.prepareShared(profiles, a, root);
+  writeFileSync(file, '{"model":"mine"}');
+  assert.equal(owner.refreshShared(profiles, {}, root).failures.size, 0);
+  const view = owner.inspect(profiles, root);
+  const saved = owner.update(profiles, 'claude', values, view.revision, root, undefined, applyAll, only ? a.id : undefined, false, view.observations);
+  assert.deepEqual(read(), files);
+  assert.deepEqual(saved.accounts.map(row => row.applied), [applied, true]);
+  if (!applied) assert.match(saved.accounts[0].error!, conflict ? /사용할 값을 고르세요/ : /작업을 시작하면 공통값/);
+  assert.equal(saved.conflicts!.length, conflict ? 1 : 0);
+  const launch = (item: typeof a) => other.prepareShared(profiles, item, root, { selectedOnly: true });
+  if (conflict) { assert.throws(() => launch(a), /다르게 편집/); assert.deepEqual(read(), files); return; }
+  launch(a); launch(b);
+  assert.deepEqual(read(), files.map((value, index) => index ? { ...value, model: started } : value));
 });
 
 test('first sharing and common edits leave a changed explicit exception for its owner', t => {
@@ -307,7 +334,7 @@ test('a changed peer between matching groups is applied before inspecting the ne
   });
   assert.equal(write.mock.calls.filter(call => call.this instanceof StateFileWriter && call.this.file === ledger).length, 4);
   assert.equal(JSON.parse(readFileSync(peerFile, 'utf8')).model, 'external');
-  assert.equal(other.refreshShared(profiles, {}, root).failures.size, 0);
+  other.prepareShared(profiles, peer, root);
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).model, 'external');
 });
 
@@ -354,6 +381,8 @@ test('a late edit of the selected account survives first sharing and the next re
     return root(profile);
   }), /직접 변경/);
   assert.equal(other.refreshShared(profiles, { claude: a.id }, root).failures.size, 0);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).model, 'external');
+  other.prepareShared(profiles, a, root);
   assert.equal(other.effective(a).values.model, 'external');
   assert.equal(JSON.parse(readFileSync(file, 'utf8')).model, 'external');
 });

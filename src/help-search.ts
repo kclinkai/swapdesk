@@ -1,4 +1,4 @@
-import type { HelpEntry, HelpPage } from './help-content';
+import { helpTexts, type HelpEntry, type HelpPage } from './help-content';
 export type HelpScope = 'page' | 'all' | 'topics' | 'terms';
 const normalized = (value: string) => value.normalize('NFKC').toLocaleLowerCase('en-US').replace(/\s+/g, ' ').trim();
 
@@ -7,8 +7,7 @@ function searchable(entry: HelpEntry) {
   const cached = index.get(entry);
   if (cached) return cached;
   const titles = Object.values(entry.title).map(normalized), aliases = entry.aliases.map(normalized);
-  const body = entry.type === 'topic' ? [entry.summary, entry.steps, entry.result, entry.troubleshooting] : [entry.summary];
-  const text = [...titles, ...aliases, normalized(body.flatMap(field => Object.values(field)).join(' '))].join(' ');
+  const text = [...aliases, normalized(helpTexts(entry).flatMap(field => Object.values(field)).join(' '))].join(' ');
   const record = { titles, aliases, text };
   index.set(entry, record);
   return record;

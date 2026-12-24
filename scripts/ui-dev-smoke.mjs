@@ -14,7 +14,7 @@ try {
   await installOwnedClipboard(app); await installOwnedNetwork(app);
   const page = await app.firstWindow(), errors = []; page.on('pageerror', e => errors.push(e.message));
   await expect(page.getByRole('heading', { name: '대시보드.' })).toBeVisible();
-  await expect(page.getByRole('button', { name: '첫 계정 연결하기', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '첫 계정 추가하기', exact: true })).toBeVisible();
   if (errors.length) throw new Error(errors.join('\n'));
   console.log('PASS: loopback Vite development app loads with React refresh and the Electron bridge.');
 } catch (error) { failure = error; throw error; }

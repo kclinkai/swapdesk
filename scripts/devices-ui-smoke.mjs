@@ -22,7 +22,7 @@ mkdirSync('artifacts/ui', { recursive: true });
 const nodes = [], errors = [], pairingSecrets = new Set(); let terminal, failure;
 const deviceCacheFile = node => join(node.root, '.swapdesk/device-cache.json');
 const snapshot = page => page.evaluate(() => window.relay.invoke({ type: 'snapshot' }));
-const localSelection = (node, name, provider) => node.page.getByRole('button', { name: `${node.name} ${name} ${provider} CLI 계정 선택`, exact: true });
+const localSelection = (node, name, provider) => node.page.getByRole('button', { name: `${node.name} ${name} ${provider} · 터미널 기본 계정으로 선택`, exact: true });
 const freePort = () => new Promise(resolve => { const server = createServer(); server.listen(0, '127.0.0.1', () => { const port = server.address().port; server.close(() => resolve(port)); }); });
 async function launch(node) {
   const env = ownedUIEnvironment(node.root, {}, null);
@@ -67,7 +67,7 @@ async function configure(node) {
   await panel.getByLabel('연결 포트', { exact: true }).fill(String(node.port));
   await panel.getByRole('button', { name: '기기 설정 저장', exact: true }).click();
   await expect.poll(async () => (await snapshot(node.page)).devices.listening).toBe(true);
-  await expect(panel.getByRole('status')).toContainText(String(node.port));
+  await expect(panel.locator('#device-config-status')).toContainText(String(node.port));
 }
 async function assertDeviceAccountRows(page) {
   const table = page.getByRole('region', { name: '기기별 계정과 프로젝트', exact: true }).locator('table');
@@ -98,7 +98,8 @@ async function assertDeviceAccountRows(page) {
     assert.equal(row.lines, separate ? 3 : 2);
     assert.equal(row.reading, separate, `Unexpected profile timestamp for ${row.name}`);
     assert.ok(row.visible && row.aligned, `Clipped, overlapping or misaligned device row: ${row.name}`);
-    assert.ok(row.height <= 37 + (separate ? row.extra : 0), `Device row too tall: ${row.name} (${row.height}px)`);
+    // The padding and the limits are those of the table of this device. A narrow window puts the gauge on a line of its own.
+    assert.ok(row.height <= 58 + (separate ? row.extra : 0), `Device row too tall: ${row.name} (${row.height}px)`);
   }
 }
 async function deviceProfileSelection(node) {
@@ -134,12 +135,12 @@ async function deviceProfileSelection(node) {
   } finally { writeFileSync(release, 'resume'); }
   await expect(localSelection(node, spare.name, 'Claude')).toBeEnabled();
   for (const path of [wait, entered, release]) rmSync(path, { force: true });
-  await expect(unused().getByRole('button', { name: `${node.name} ${spare.name} Claude CLI 계정 선택`, exact: true })).toBeEnabled();
+  await expect(unused().getByRole('button', { name: `${node.name} ${spare.name} Claude · 터미널 기본 계정으로 선택`, exact: true })).toBeEnabled();
   const spareSelection = localSelection(node, spare.name, 'Claude');
   await spareSelection.press('Enter');
-  await expect(active().getByRole('button', { name: `${node.name} ${spare.name} Claude CLI 계정 선택`, exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(active().getByRole('button', { name: `${node.name} ${spare.name} Claude · 터미널 기본 계정으로 선택`, exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(spareSelection).toBeFocused();
-  await expect(unused().getByRole('button', { name: `${node.name} ${primary.name} Claude CLI 계정 선택`, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(unused().getByRole('button', { name: `${node.name} ${primary.name} Claude · 터미널 기본 계정으로 선택`, exact: true })).toHaveAttribute('aria-pressed', 'false');
   assert.deepEqual((await snapshot(node.page)).active, { codex, claude: spare.id });
   assert.deepEqual(JSON.parse(readFileSync(join(node.root, '.swapdesk/state.json'), 'utf8')).active, { codex, claude: spare.id });
   await node.app.close(); node.app = null; await launch(node);
@@ -148,9 +149,9 @@ async function deviceProfileSelection(node) {
   await expect(localSelection(node, spare.name, 'Claude')).toHaveAttribute('aria-pressed', 'true');
   await localSelection(node, primary.name, 'Claude').click();
   await expect(localSelection(node, primary.name, 'Claude')).toHaveAttribute('aria-pressed', 'true');
-  await active().getByRole('button', { name: `${node.name} ${shared.name} Codex CLI 계정 선택`, exact: true }).click();
+  await active().getByRole('button', { name: `${node.name} ${shared.name} Codex · 터미널 기본 계정으로 선택`, exact: true }).click();
   await expect(localSelection(node, shared.name, 'Codex')).toHaveAttribute('aria-pressed', 'true');
-  await expect(unused().getByRole('button', { name: `${node.name} ${other.name} Codex CLI 계정 선택`, exact: true })).toHaveAttribute('aria-pressed', 'false');
+  await expect(unused().getByRole('button', { name: `${node.name} ${other.name} Codex · 터미널 기본 계정으로 선택`, exact: true })).toHaveAttribute('aria-pressed', 'false');
   await localSelection(node, other.name, 'Codex').click();
   await expect(localSelection(node, other.name, 'Codex')).toHaveAttribute('aria-pressed', 'true');
   assert.deepEqual((await snapshot(node.page)).active, { codex, claude: primary.id });
@@ -406,7 +407,7 @@ try {
   await observer.page.getByRole('button', { name: '대시보드', exact: true }).click();
   await observer.page.getByRole('button', { name: '전체 기기', exact: true }).click();
   await expect(observer.page.locator('.device-table tbody')).toHaveCount(2);
-  await expect(observer.page.locator('.device-table').getByText(/이 기기 미등록/)).toHaveCount(2);
+  await expect(observer.page.locator('.device-table').getByText(/이 기기에 없음/)).toHaveCount(2);
   await expect(observer.page.locator('.device-table .table-cli button')).toHaveCount(0);
 
   // Install through the GUI, then launch from an independent terminal, not an app-managed session.
@@ -445,15 +446,15 @@ try {
   const setup = left.page.getByRole('dialog', { name: '터미널 연동', exact: true });
   await expect(setup).toBeVisible();
   await expect(setup.locator('.modal-feedback')).toContainText('개인 계정');
-  await expect(setup.locator('.modal-feedback')).toContainText('터미널 연동을 설치하세요.');
+  await expect(setup.locator('.modal-feedback')).toContainText('터미널 연동을 켜세요.');
   await setup.getByRole('button', { name: '닫기', exact: true }).click();
   await expect(left.page.locator('.toast')).toContainText('개인 계정');
-  await expect(left.page.locator('.toast')).toContainText('터미널 연동을 설치하세요.');
+  await expect(left.page.locator('.toast')).toContainText('터미널 연동을 켜세요.');
   const selection = await snapshot(left.page);
   assert.equal(selection.active.codex, selection.accounts.find(account => account.slug === 'shared' && account.provider === 'codex').id);
   assert.equal(selection.terminalIntegration.installed, false);
   await expect(personal).toHaveAttribute('aria-pressed', 'false');
-  await expect(personal).toHaveText('미적용');
+  await expect(personal).toHaveText('터미널에 적용');
   await expect(shared.locator('tr').filter({ hasText: '개인 계정' }).getByLabel('주간 9% 남음', { exact: true })).toBeVisible();
   await expect(shared.locator('tr').filter({ hasText: '업무 프로필' }).getByLabel('주간 60% 남음', { exact: true })).toBeVisible();
   await left.page.getByLabel('기기 상태 필터', { exact: true }).selectOption('low');
@@ -461,7 +462,7 @@ try {
   await expect(shared).toContainText('개인 계정');
   await left.page.getByLabel('기기 상태 필터', { exact: true }).selectOption('all');
   const other = left.page.locator('.device-table tbody').filter({ hasText: '.codex-other@example.test' });
-  await expect(other).toContainText('이 기기 미등록');
+  await expect(other).toContainText('이 기기에 없음');
   await expect(other.locator('.table-cli button')).toHaveCount(0);
   await expect(other.getByLabel('주간 79% 남음', { exact: true })).toBeVisible();
   const beforeFailure = (await snapshot(right.page)).accounts.find(a => a.slug === 'other');
@@ -496,7 +497,7 @@ try {
   await right.page.locator('header').getByRole('button', { name: '계정 추가', exact: true }).click();
   await right.page.getByRole('dialog').getByRole('button', { name: 'Codex', exact: true }).click();
   await right.page.getByLabel('계정 이름', { exact: true }).fill('Later');
-  await right.page.getByRole('button', { name: '계정 등록', exact: true }).click();
+  await right.page.getByRole('dialog').getByRole('button', { name: '계정 추가', exact: true }).click();
   await expect(right.page.getByRole('dialog')).toHaveCount(0);
   await right.page.getByRole('button', { name: '대시보드', exact: true }).click();
   await right.page.getByRole('button', { name: '전체 기기', exact: true }).click();
@@ -522,7 +523,7 @@ try {
   await expect(localSelection(right, 'Later', 'Codex')).toBeEnabled();
   await right.page.getByRole('button', { name: '이 기기', exact: true }).click();
   await syncGroup();
-  for (const node of [left, observer]) await expect(node.page.locator('.device-table tbody').filter({ hasText: '.codex-later@example.test' })).toContainText('이 기기 미등록');
+  for (const node of [left, observer]) await expect(node.page.locator('.device-table tbody').filter({ hasText: '.codex-later@example.test' })).toContainText('이 기기에 없음');
   assert.equal((await snapshot(left.page)).accounts.length, 1); assert.equal((await snapshot(observer.page)).accounts.length, 0);
   await observer.page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-group-empty-observer.png' });
 
@@ -555,7 +556,7 @@ try {
   await expect(left.page.locator('.device-table tbody tr')).toHaveCount(2);
   assert.deepEqual((await snapshot(left.page)).active, selectionBefore);
   await left.page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-devices-selected-only.png' });
-  await left.page.getByRole('button', { name: '기기 필터 초기화', exact: true }).click();
+  await left.page.getByRole('button', { name: '필터 초기화', exact: true }).click();
   await expect(selectedOnly()).toHaveAttribute('aria-pressed', 'false');
   await expect(left.page.locator('.device-table tbody tr')).toHaveCount(4);
 
@@ -565,7 +566,7 @@ try {
   await expect(left.page.locator('.device-table tbody .table-cli')).toHaveText('—');
   await left.page.getByLabel('기기 현황 검색', { exact: true }).fill('missing-project');
   await expect(left.page.getByText('표시할 계정이 없습니다. 기기 연결 상태와 필터를 확인하세요.', { exact: true })).toBeVisible();
-  await left.page.getByRole('button', { name: '기기 필터 초기화', exact: true }).click();
+  await left.page.getByRole('button', { name: '필터 초기화', exact: true }).click();
   await assertDeviceAccountRows(left.page);
   await left.page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-devices-dashboard.png' });
   await left.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 740));
@@ -573,7 +574,6 @@ try {
   await assertDeviceAccountRows(left.page);
   await left.page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-devices-compact.png' });
   await settings(left); await left.page.getByLabel('테마', { exact: true }).selectOption('light');
-  await left.page.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
   await expect.poll(() => left.page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe('light');
   await left.page.locator('.device-settings').scrollIntoViewIfNeeded();
   await left.page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-devices-settings-light.png' });
@@ -607,15 +607,15 @@ try {
   const activeProfiles = () => left.page.getByRole('region', { name: '기기별 사용 프로필', exact: true });
   const unusedProfiles = () => left.page.getByRole('region', { name: '기기별 미선택 프로필', exact: true });
   const profileRow = (region, device, name, provider) => region.getByRole('row', { name: `${device} ${name} ${provider}`, exact: true });
-  await expect(activeProfiles().getByRole('rowgroup', { name: 'Observer', exact: true })).toContainText('등록된 프로필이 없습니다.');
-  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개', '수동 1개']);
+  await expect(activeProfiles().getByRole('rowgroup', { name: 'Observer', exact: true })).toContainText('추가한 프로필이 없습니다.');
+  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개', '메모 1개']);
   await expect(profileRow(activeProfiles(), right.name, '업무 프로필', 'Codex')).toContainText('1개 실행 중');
   await expect(profileRow(activeProfiles(), right.name, '업무 프로필', 'Codex').locator('.table-cli button')).toHaveCount(0);
   await expect(profileRow(unusedProfiles(), right.name, 'Claude 보조', 'Claude').locator('.table-cli button')).toHaveCount(0);
-  await expect(profileRow(activeProfiles(), right.name, '업무 프로필', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개', '수동 1개']);
+  await expect(profileRow(activeProfiles(), right.name, '업무 프로필', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개', '메모 1개']);
   await expect(profileRow(activeProfiles(), left.name, '개인 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개']);
-  await expect(profileRow(activeProfiles(), right.name, 'Claude 기본', 'Claude').locator('.table-credits > span > span')).toHaveText(['수동 2개']);
-  await expect(profileRow(unusedProfiles(), right.name, 'Claude 보조', 'Claude').locator('.table-credits > span > span')).toHaveText(['수동 1개']);
+  await expect(profileRow(activeProfiles(), right.name, 'Claude 기본', 'Claude').locator('.table-credits > span > span')).toHaveText(['메모 2개']);
+  await expect(profileRow(unusedProfiles(), right.name, 'Claude 보조', 'Claude').locator('.table-credits > span > span')).toHaveText(['메모 1개']);
   await expect(profileRow(unusedProfiles(), right.name, 'Later', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개']);
   await expect(profileRow(activeProfiles(), left.name, '개인 계정', 'Codex').getByLabel('주간 9% 남음', { exact: true })).toBeVisible();
   await expect(profileRow(activeProfiles(), right.name, '업무 프로필', 'Codex').getByLabel('주간 60% 남음', { exact: true })).toBeVisible();
@@ -632,21 +632,21 @@ try {
   };
   writeFileSync(creditFile, JSON.stringify({ availableCount: 0, credits: null }));
   await refreshOther();
-  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['0개', '수동 1개']);
+  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['0개', '메모 1개']);
   writeFileSync(errorFile, '429'); await refreshOther();
-  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['—', '수동 1개']);
+  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['—', '메모 1개']);
   await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.quota-battery')).toHaveCount(0);
   rmSync(errorFile); rmSync(creditFile); await refreshOther();
-  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개', '수동 1개']);
+  await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits > span > span')).toHaveText(['3개', '메모 1개']);
   const activeBeforeView = (await snapshot(left.page)).active;
   await left.page.getByLabel('기기 필터', { exact: true }).selectOption((await snapshot(right.page)).devices.id);
   await expect(activeProfiles().locator('tbody')).toHaveCount(1); await expect(unusedProfiles().locator('tbody')).toHaveCount(1);
-  await left.page.getByRole('button', { name: '기기 필터 초기화', exact: true }).click();
+  await left.page.getByRole('button', { name: '필터 초기화', exact: true }).click();
   const deviceServiceFilter = left.page.getByRole('group', { name: '기기 서비스 필터', exact: true });
   await deviceServiceFilter.getByRole('button', { name: 'Claude Code', exact: true }).click();
   await expect(deviceServiceFilter.getByRole('button', { name: 'Claude Code', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await expect(activeProfiles().locator('tbody tr')).toHaveCount(1); await expect(unusedProfiles().locator('tbody tr')).toHaveCount(1);
-  await left.page.getByRole('button', { name: '기기 필터 초기화', exact: true }).click();
+  await left.page.getByRole('button', { name: '필터 초기화', exact: true }).click();
   await expect(deviceServiceFilter.getByRole('button', { name: '전체', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await selectedOnly().click();
   await expect(unusedProfiles()).toHaveCount(0);
@@ -656,7 +656,7 @@ try {
   await expect(activeProfiles().locator('tbody tr')).toHaveCount(1);
   await left.page.getByLabel('기기 현황 검색', { exact: true }).fill('missing-project');
   await expect(left.page.getByText('표시할 기기가 없습니다. 기기 연결 상태와 필터를 확인하세요.', { exact: true })).toBeVisible();
-  await left.page.getByRole('button', { name: '기기 필터 초기화', exact: true }).click();
+  await left.page.getByRole('button', { name: '필터 초기화', exact: true }).click();
   assert.deepEqual((await snapshot(left.page)).active, activeBeforeView);
   await left.app.close(); left.app = null; await launch(left); await syncGroup();
   await left.page.getByRole('button', { name: '전체 기기', exact: true }).click();
@@ -665,7 +665,6 @@ try {
   assert.deepEqual((await snapshot(left.page)).active, activeBeforeView);
   assert.equal((await snapshot(left.page)).accounts.length, 1); assert.equal((await snapshot(observer.page)).accounts.length, 0);
   await settings(left); await left.page.getByLabel('테마', { exact: true }).selectOption('dark');
-  await left.page.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
   await expect.poll(() => left.page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe('dark');
   await left.page.getByRole('button', { name: '대시보드', exact: true }).click();
   await left.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1440, 900));
@@ -674,14 +673,11 @@ try {
   await left.app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 740));
   await expect.poll(() => left.page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await left.page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-device-view-compact.png' });
-  await activeProfiles().focus();
-  for (let i = 0; i < 20; i++) await left.page.keyboard.press('ArrowRight', { delay: 50 });
-  await expect.poll(() => activeProfiles().evaluate(region => region.scrollLeft)).toBeGreaterThan(0);
+  // Every column fits in the smallest window, so nothing is left to scroll to.
+  await expect.poll(() => activeProfiles().evaluate(region => region.scrollWidth - region.clientWidth)).toBeLessThanOrEqual(0);
   await expect(profileRow(activeProfiles(), right.name, '보조 계정', 'Codex').locator('.table-credits')).toBeInViewport();
   await left.page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-device-view-compact-coupons.png' });
-  await activeProfiles().evaluate(region => { region.scrollLeft = 0; });
   await settings(left); await left.page.getByLabel('테마', { exact: true }).selectOption('light');
-  await left.page.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
   await expect.poll(() => left.page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe('light');
   await left.page.getByRole('button', { name: '대시보드', exact: true }).click();
   await left.page.getByRole('tab', { name: '기기별 보기', exact: true }).scrollIntoViewIfNeeded();
@@ -710,7 +706,7 @@ try {
   await expect(detachedRow.locator('.table-cli button')).toHaveCount(0);
   await right.page.getByRole('tab', { name: '계정별 보기', exact: true }).click();
   const detachedGroup = right.page.locator('.device-table tbody').filter({ hasText: '.codex-shared@example.test' });
-  await expect(detachedGroup).toContainText('이 기기 미등록');
+  await expect(detachedGroup).toContainText('이 기기에 없음');
   await expect(detachedGroup.locator('.table-cli button')).toHaveCount(0);
   terminal.write('\x03');
   await expect.poll(async () => { await right.page.evaluate(() => window.relay.invoke({ type: 'devices.refresh' })); return (await snapshot(right.page)).devices.devices[0].data.work.length; }).toBe(0); terminal = null;

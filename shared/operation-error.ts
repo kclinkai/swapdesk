@@ -1,6 +1,12 @@
 import type { OperationErrorCode, OperationErrorData } from './types';
 
-export const projectUnavailable = '기존 프로젝트 폴더가 원래 위치에 없습니다. 대화는 남아 있습니다. 디스크를 연결하거나 폴더를 복원한 뒤 다시 시도하세요. 폴더를 옮겼다면 종료된 작업에서 재접속이나 다른 계정으로 전환을 누른 뒤 ‘새 위치 고르기’로 새 폴더를 고르세요.';
+export const runningUnsaved = '작업은 실행 중이지만 상태 저장에 문제가 있습니다. 터미널과 저장 위치를 확인하세요.';
+export const projectUnavailable = '기존 프로젝트 폴더가 원래 위치에 없습니다. 대화는 남아 있습니다. 디스크를 연결하거나 폴더를 복원한 뒤 다시 시도하세요. 폴더를 옮겼다면 종료된 작업에서 ‘이어가기’나 ‘다른 계정으로 전환’을 누른 뒤 ‘새 위치 고르기’로 새 폴더를 고르세요.';
+
+export const projectMissing = '존재하는 프로젝트 폴더를 선택하세요.';
+export const projectUnreadable = (detail: string) => `프로젝트 폴더를 읽을 수 없습니다. 폴더 권한과 디스크 연결을 확인한 뒤 다시 시도하세요. (${detail})`;
+/** Opening a conversation that another program may be using could split its history. */
+export const conversationUseUnknown = '다른 터미널에서 쓰고 있는 대화인지 확인하지 못해 열지 않았습니다. 이 대화를 쓰는 터미널이 있으면 종료하고 다시 여세요.';
 
 export class OperationError extends Error {
   constructor(readonly code: OperationErrorCode, message: string, readonly retryable = false, cause?: unknown) { super(message, cause === undefined ? undefined : { cause }); }

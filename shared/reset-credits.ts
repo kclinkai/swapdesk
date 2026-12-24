@@ -5,6 +5,9 @@ export const pendingResetFolderMismatch = '이 폴더의 계정 또는 작업 �
 
 export const unconfirmedResetMessage = 'Codex 리셋 결과를 확인하지 못했습니다. 해당 계정의 ‘결과 확인 필요’ 카드에서 ‘계정만 조회’를 눌러 로그인 상태와 사용량을 확인하세요. 이전 요청은 미확인으로 남습니다.';
 
+/** The activity title of a reset without a confirmed result. */
+export const unconfirmedReset = '리셋권 사용 결과 확인이 필요합니다.';
+
 export const creditAvailable = (credit: Account['manualCredits'][number], now: number) => (credit.source === 'manual' || credit.resetType === 'codexRateLimits') && credit.status === 'available' && (credit.expiresAt === null || credit.expiresAt > now);
 export const CREDIT_REMINDER_WINDOW = 86_400_000;
 export function expiresWithinDay(credit: ResetCredit, now: number): credit is ResetCredit & { expiresAt: number } {
@@ -46,7 +49,7 @@ export function canStartCodexRedemption(account: Account, creditId?: string, now
 
 export function missingResetOwner(account: Account) {
   if (account.pendingRedemption && !account.identity?.trim() && !account.email?.trim())
-    return '이전 요청의 계정 ID와 이메일이 모두 없어 재전송할 수 없습니다. 앱 데이터와 로그인 폴더를 보존하고 제공자에게 사용 내역을 확인하세요. 내역 확인만으로 보류가 해제되지는 않습니다.';
+    return '이전 요청의 계정 ID와 이메일이 모두 없어 재전송할 수 없습니다. 앱 데이터와 계정 폴더를 보존하고 서비스에서 사용 내역을 확인하세요. 내역 확인만으로 보류가 해제되지는 않습니다.';
 }
 
 export function resetCredits(account: Account, now = Date.now()) {

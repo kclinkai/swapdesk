@@ -47,8 +47,8 @@ try {
   for(const name of pages){await page.locator('nav').getByRole('button',{name,exact:false}).click();await page.locator('.topbar').getByRole('button',{name:'도움말',exact:true}).click();await expect(dialog().getByRole('article')).toBeVisible();await expect(dialog().getByRole('button',{name:'이 페이지',exact:true})).toHaveAttribute('aria-pressed','true');await page.keyboard.press('Escape');}
   await page.getByRole('button',{name:/^설정 v/}).click();await page.locator('.topbar').getByRole('button',{name:'도움말',exact:true}).click();
   await dialog().getByRole('button',{name:'용어',exact:true}).click();await dialog().getByRole('searchbox').fill('ＣＡＣＨＥ');await expect(dialog().getByRole('list')).toContainText('캐시');
-  await dialog().getByRole('searchbox').fill('zzzz-no-such-feature');await expect(dialog().getByRole('heading',{name:'검색 결과가 없습니다.'})).toBeVisible();
-  await dialog().getByRole('button',{name:'전체 목록 보기',exact:true}).click();
+  await dialog().getByRole('searchbox').fill('zzzz-no-such-feature');await expect(dialog().getByText('검색 결과가 없습니다.',{exact:true})).toBeVisible();
+  await dialog().getByRole('button',{name:'전체 보기',exact:true}).click();
   const { helpEntries } = await tsImport('../src/help-content.ts', import.meta.url);
   const restored = dialog().getByRole('list').getByRole('button');
   await expect(restored).toHaveCount(helpEntries.length);
@@ -68,6 +68,10 @@ try {
   const article=dialog().getByRole('article'), results=dialog().getByRole('list').getByRole('button');
   await dialog().locator('.segmented').getByRole('button',{name:'Help',exact:true}).click();
   await results.filter({hasText:'Settings, CLI integration and devices'}).click();
+  // Only what has to be done in order is a list. Paragraphs stay whole.
+  const settings=helpEntries.find(entry=>entry.id==='settings');
+  assert.deepEqual(await article.getByRole('listitem').allTextContents(),settings.sections.flatMap(section=>(section.steps??[]).map(step=>step.en)));
+  assert.deepEqual(await article.getByRole('heading',{level:4}).allTextContents(),settings.sections.map(section=>section.title.en));
   await article.evaluate(element=>{element.scrollTop=500;});
   assert.ok(await article.evaluate(element=>element.scrollTop)>0);
   const usage=results.filter({hasText:'Usage, costs and charts'});

@@ -64,7 +64,7 @@ export function historySelection(home: string, sessionId: string) {
       };
       const longest = candidates[0];
       if (!resolution && candidates.every(record => extendsRecord(longest, record))) return candidates;
-      if (rolloutId !== sessionId) throw new Error(`대화가 참조하는 원본 기록 ${rolloutId}에 서로 다른 내용이 있습니다. 참조 기록은 선택하거나 덮어쓰지 않았습니다. 원본 계정에서 재개하세요.`);
+      if (rolloutId !== sessionId) throw new Error(`대화가 참조하는 원본 기록 ${rolloutId}에 서로 다른 내용이 있습니다. 참조 기록은 선택하거나 덮어쓰지 않았습니다. 원본 계정에서 이어가세요.`);
       if (!resolution) {
         const branches = candidates.filter((record, index) => !candidates.some((other, j) => j !== index && extendsRecord(other, record) && (other.snapshot.size > record.snapshot.size || j < index)));
         throw new CodexHistoryConflict(sessionId, rolloutId, branches.map(record => ({ path: record.path, profile: record.profile, timestamp: record.timestamp ?? null, replacesDestination: !!previous && !extendsRecord(record, previous) })), fingerprints);

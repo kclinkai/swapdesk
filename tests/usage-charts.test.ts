@@ -3,7 +3,7 @@ import test from 'node:test';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { analyticsReportSchema, type AnalyticsRow } from '../shared/analytics';
-import { UsageCharts, usageAmount, usageSummaryAmount } from '../src/UsageCharts';
+import { UsageCharts, usageAmount, usageExactAmount } from '../src/UsageCharts';
 import { setLocale, t } from '../src/i18n';
 
 const row = (key: string, costUsd: number | null): AnalyticsRow => ({
@@ -53,19 +53,21 @@ test('unpriced costs never become zero and the closed picker does not mount hund
   assert.equal((tokens.match(/type="range"[^>]*disabled/g) ?? []).length, 2);
 });
 
-test('known portions and sub-micro-dollar formatting survive locale changes', () => {
+test('amounts keep two decimals without showing a known cost as zero, and tooltips keep the precise value', () => {
   try {
     for (const locale of ['ko', 'en', 'zh-CN'] as const) {
       setLocale(locale);
-      const partial = { ...row('2026-10-25', 0.0000001), unknownCostEvents: 1 };
-      assert.equal(usageAmount(partial), t("최소 ") + '<$0.000001');
-      assert.equal(usageAmount(row('2026-10-25', 2)), '$2.00');
-      assert.equal(usageAmount(row('2026-10-25', null)), t("금액 미확인"));
-      assert.equal(usageSummaryAmount(row('2026-10-25', 19.584321)), '$19.58');
-      assert.equal(usageSummaryAmount(row('2026-10-25', 5.876)), '$5.88');
-      assert.equal(usageSummaryAmount(row('2026-10-25', 0.004523)), '$0.004523');
-      assert.equal(usageSummaryAmount(partial), t("최소 ") + '<$0.000001');
-      assert.equal(usageSummaryAmount(row('2026-10-25', null)), t("금액 미확인"));
+      const partial = { ...row('2026-10-25', 0.0000001), unknownCostEvents: 1 }, unknown = row('2026-10-25', null);
+      for (const [cost, shown, exact] of [[0, '$0.00', '$0.00'], [2, '$2.00', '$2.00'], [19.584321, '$19.58', '$19.584321'], [5.876, '$5.88', '$5.876'],
+        [0.004523, '<$0.01', '$0.004523'], [0.0099999, '<$0.01', '$0.01'], [1234.5, '$1,234.50', '$1,234.50']] as const) {
+        assert.equal(usageAmount(row('2026-10-25', cost)), shown);
+        assert.equal(usageExactAmount(row('2026-10-25', cost)), exact);
+      }
+      assert.equal(usageAmount(partial), t("최소 ") + '<$0.01');
+      assert.equal(usageExactAmount(partial), t("최소 ") + '<$0.000001');
+      assert.equal(usageAmount(unknown), t("금액 미확인"));
+      assert.equal(usageExactAmount(unknown), t("금액 미확인"));
+      assert.equal(usageAmount({ ...unknown, unknownCostEvents: 0 }), '$0.00');
     }
   } finally { setLocale('en'); }
 });

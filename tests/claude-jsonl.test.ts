@@ -69,10 +69,16 @@ test('Claude JSONL rejects malformed UTF-8 in ignored content even when sequence
   }
 });
 
-test('Claude JSONL requires complete newline-terminated history and a matching conversation record', () => {
-  for (const text of ['', conversation.trimEnd(), conversation + ' ', conversation + '{"value":', conversation + '{broken']) rejects(text, /작성 중|완전하지/);
-  for (const text of ['\n \t\r\n', '{}\n', '{"type":"system","sessionId":"' + id + '"}\n']) rejects(text, /아직 메시지를 보내지 않아/);
+test('Claude JSONL requires a matching conversation record', () => {
+  for (const text of ['', '\n \t\r\n', '{}\n', '{"type":"system","sessionId":"' + id + '"}\n']) rejects(text, /아직 메시지를 보내지 않아/);
+  for (const text of [conversation.slice(0, -2), conversation.slice(0, -2) + '\n{}\n']) rejects(text, /다 저장되지 않아/);
   rejects('{"type":"user","message":{"sessionId":"' + id + '"}}\n', /해당 세션을 확인하지 못/);
   rejects(conversation + '{"sessionId":"other"}\n', /세션 ID/);
   for (const size of chunkSizes) assert.doesNotThrow(() => scan(Buffer.from('{"type":"system","sessionId":"' + id + '"}\n'), size, false));
+});
+
+test('Claude JSONL reads a last row without its newline like any other row', () => {
+  for (const text of [conversation.trimEnd(), conversation + ' ', conversation + '{"type":"attachment"}']) accepts(text);
+  rejects(conversation + '{"sessionId":"other"}', /세션 ID/);
+  for (const tail of ['{broken', '{"type":"attachment"}}', '{"type":"attachment"}{"ty', 'text']) rejects(conversation + tail, /형식/);
 });

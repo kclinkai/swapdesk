@@ -85,7 +85,7 @@ export async function runConversationNative(binary: string, request: NativeReque
     };
     const timer = timeout > 0 ? setTimeout(abort, timeout) : undefined;
     signal?.addEventListener('abort', abort, { once: true });
-    child.once('error', () => finish(null, '파일 저장 도구 실행을 시작하지 못했습니다.'));
+    child.once('error', () => finish(null, '파일 저장 도구를 실행하지 못했습니다. SwapDesk를 다시 빌드하거나 설치해 주세요.'));
     child.once('close', status => { if (!timedOut) finish(status); });
     if (signal?.aborted) abort();
     const result = await closed;
@@ -270,7 +270,7 @@ export class ConversationJobs {
             return join(root.path, path) === argv[1] && (parents.test(path) || path === '.swapdesk-publications' || pending.job.action === 'workspace' && recoverableFolder(profile.provider, path.split('/')[0]));
           } catch { return false; }
         });
-        if (!root) throw new Error('대화 검사 대상이 요청한 프로필과 다릅니다.');
+        if (!root) throw new Error('대화 검사 대상이 요청한 계정과 다릅니다.');
         const directory = { requested: argv[1], path: argv[1], dev: argv[2], ino: argv[3] };
         verifyIdentity = () => {
           pending.guard(); if (Atomics.load(new Int32Array(pending.cancel), 0)) throw new Error('대화 준비가 취소됐습니다.');
@@ -294,7 +294,7 @@ export class ConversationJobs {
           && (argv[4].endsWith('.jsonl') || pending.job.workspaceChoices?.some(choice => choice.path === argv[4] && choice.use === 'original'));
         // The record command below also verifies ownership of this exact transaction and destination.
         const workspaceDestination = workspaceFolders[target.provider].includes(folder) && selectedWorkspaceFile || action === 'record' && recoverableFolder(target.provider, folder);
-        if (argv[1] !== target.root.path || argv[2] !== target.root.dev || argv[3] !== target.root.ino || !(destination.test(argv[4]) || workspaceDestination) || relativeConversationPath(target.root.path, join(target.root.path, argv[4])) !== argv[4]) throw new Error('대화 저장 대상이 요청한 프로필과 다릅니다.');
+        if (argv[1] !== target.root.path || argv[2] !== target.root.dev || argv[3] !== target.root.ino || !(destination.test(argv[4]) || workspaceDestination) || relativeConversationPath(target.root.path, join(target.root.path, argv[4])) !== argv[4]) throw new Error('대화 저장 대상이 요청한 계정과 다릅니다.');
         const identity = (dev: string, ino: string, digest: string) => dev === '-' && ino === '-' && digest === '-' || /^\d+$/.test(dev) && /^\d+$/.test(ino) && /^[a-f0-9]{64}$/.test(digest);
         if (!identity(argv[5], argv[6], argv[7]) || !/^[a-f0-9]{64}$/.test(argv[8]) || !/^[a-f0-9-]{36}$/.test(argv[9])) throw new Error('대화 저장 식별자가 올바르지 않습니다.');
         for (let i = 11; i < argv.length; i += 7) {

@@ -101,7 +101,7 @@ for (const failed of [false, true]) test(`work started, switched and reconnected
   if (failed) {
     const conversion = app.analytics.pendingMigration!;
     fixture.release();
-    await assert.rejects(conversion, /기존 원장 파일을 보존/);
+    await assert.rejects(conversion, /기존 기록 파일을 보존/);
     assert.equal(version(), 6);
     await app.invoke({ type: 'session.stop', id });
     fixture.sql(db => db.exec('DROP TABLE event_scopes'));

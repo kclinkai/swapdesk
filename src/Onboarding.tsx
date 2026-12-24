@@ -3,13 +3,15 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import type { Command, ManagedSession, Snapshot } from '../shared/types';
 import { workStartReason } from '../shared/work-availability';
 import { loginInProgress } from './session-label';
-import { chooseCli, cliPathKey } from './choose-cli';
+import { chooseCli, cliPathKey, installGuides } from './choose-cli';
 import { defaultLoginCommand } from './default-login';
 import { accountLabel } from '../shared/account-label';
 import { useNow } from './AccountUsage';
 import { Button } from './Button';
-import { Icon } from './icons';
+import { CliState } from './CliState';
 import { LaunchQuota } from './LaunchAccounts';
+import { Steps } from './Steps';
+import { Icon } from './icons';
 
 type Props = {
   state: Snapshot;
@@ -20,12 +22,18 @@ type Props = {
   inFlight: readonly Command[];
   act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>;
   launch: (id: string) => void;
+  openPast: (preferred: string) => void;
   close: () => void;
   openSession: (id: string) => void;
+  /** Only the next step on one line, for someone who already works with other accounts. */
+  brief?: boolean;
+  toggle?: () => void;
+  /** The page already has a filled button for its own first step. */
+  secondary?: boolean;
 };
 
 /** Account ownership follows the registration result, never the selected account. */
-export function Onboarding({ state, now: explicitNow, session, accountId, busy, inFlight, act, launch, close, openSession }: Props) {
+export function Onboarding({ state, now: explicitNow, session, accountId, busy, inFlight, act, launch, openPast, close, openSession, brief, toggle, secondary }: Props) {
   const now = useNow(explicitNow);
   const [error, setError] = useState('');
   const [pending, setPending] = useState<false | 'setup' | 'usage'>(false);
@@ -49,12 +57,12 @@ export function Onboarding({ state, now: explicitNow, session, accountId, busy, 
   useLayoutEffect(() => {
     if (!pending) return;
     scrolled.current = false;
-    const start = window.scrollY;
-    const moved = () => {
-      if (window.scrollY !== start) scrolled.current = true;
-    };
-    window.addEventListener('scroll', moved);
-    return () => window.removeEventListener('scroll', moved);
+    // Content that changes its height scrolls the window too. Only a scroll after the user's own input counts.
+    const waiting = new AbortController(), options = { signal: waiting.signal, passive: true };
+    let used = false;
+    for (const event of ['wheel', 'pointerdown', 'keydown']) window.addEventListener(event, () => { used = true; }, options);
+    window.addEventListener('scroll', () => { if (used) scrolled.current = true; }, options);
+    return () => waiting.abort();
   }, [pending]);
   useLayoutEffect(() => {
     // Registration can return before its snapshot. Keep any focus the user moved.
@@ -72,9 +80,7 @@ export function Onboarding({ state, now: explicitNow, session, accountId, busy, 
   const label = accountLabel(account, state.accounts);
   const cli = state.cli[account.provider];
   const provider = account.provider === 'claude' ? 'Claude Code' : 'Codex';
-  const installUrl = account.provider === 'claude'
-    ? 'https://code.claude.com/docs/en/setup'
-    : 'https://developers.openai.com/codex/cli/';
+  const installUrl = installGuides[account.provider];
   const login = state.sessions.find(s => s.accountId === account.id && loginInProgress(s));
   const retryInSession = account.owned && session?.kind === 'login' && !session.archivedAt &&
     (session.loginState === 'error' || session.loginState === 'cancelled');
@@ -112,43 +118,44 @@ export function Onboarding({ state, now: explicitNow, session, accountId, busy, 
       if (!scrolled.current) step.current.scrollIntoView({ block: 'nearest' });
     }
   };
-  return <section className="panel onboarding-panel" aria-label={t("{0} 시작 안내", [label])}>
-    <div className="section-heading"><h2>{label}{t(" · 첫 작업 준비")}</h2><button type="button" className="text-button" onClick={event => {
+  const lead = secondary ? { className: 'card-primary-action' } : { primary: true };
+  const next = !cli.available
+    ? <Button key="cli" type="button" {...lead} icon="refresh" aria-busy={pending === 'setup' || findingCli || undefined} disabled={disabled} onClick={() => void run(refreshCli)}>{t("CLI 다시 찾기")}</Button>
+    : login ? session?.id !== login.id && <Button key="login" type="button" {...lead} icon="arrow-right" onClick={() => openSession(login.id)}>{t("로그인 화면으로 이동")}</Button>
+    : connected ? <Button key="start" type="button" {...lead} icon="plus" disabled={disabled || !!accessReason} title={accessReason ? displayMessage(accessReason) : undefined} onClick={() => launch(account.id)}>{t("프로젝트 선택하고 작업 시작")}</Button>
+    : !retryInSession && <Button key="sign-in" type="button" {...lead} icon="link" disabled={disabled} onClick={() => void run(() => act({ type: account.owned ? 'account.login' : 'account.refresh', id: account.id }, undefined, true))}>{!account.owned ? t("계정 상태 다시 확인") : account.auth === 'error' ? t("다시 로그인") : t("로그인 연결")}</Button>;
+  const problem = cli.available && !login && displayMessage(connected ? accessReason : brief && account.auth !== 'error' ? undefined : account.authError);
+  return <section className={`panel onboarding-panel${brief ? ' is-brief' : ''}`} aria-label={t("{0} 시작 안내", [label])}>
+    <div className="section-heading"><h2>{label}{t(" · 첫 작업 준비")}</h2>{toggle && <button type="button" className="text-button" aria-expanded={!brief} onClick={toggle}>{brief ? t("안내 펼치기") : t("안내 접기")}</button>}<button type="button" className="text-button" onClick={event => {
       if (document.activeElement === event.currentTarget) document.querySelector<HTMLElement>('.page-heading h1')?.focus();
       close();
     }}>{t("나중에 하기")}</button></div>
-    <p ref={step} role="status" tabIndex={-1} data-focus="onboarding" className="onboarding-steps"
-      aria-label={t("{0} · 3단계 중 {1}단계 · {2}", [label, current + 1, steps[current]])}>
-      {steps.map((title, i) => <span key={i} aria-current={i === current ? 'step' : undefined} data-complete={i < current || undefined}>
-        <strong aria-hidden="true">{i < current ? <Icon name="check"/> : i + 1}</strong>{title}
-      </span>)}
-    </p>
+    <Steps ref={step} label={label} steps={steps} current={current} focus="onboarding"/>
     {(pending === 'setup' || findingCli) && !login && <p role="status">{t("처리 중…")}</p>}
-    {!cli.available ? <>
-      <p>{displayMessage(cli.reason) || t("CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.")}</p>
+    {brief ? <>{next}{!cli.available && <p><CliState cli={cli}/></p>}</> : !cli.available ? <>
+      <p><CliState cli={cli}/></p>
       <p><code>{installUrl}</code></p>
       <div className="row-controls">
-        <Button type="button" icon="copy" disabled={disabled} onClick={() => void run(() => act({ type: 'clipboard.copy', text: installUrl }, t("공식 설치 안내 주소를 복사했습니다."), true))}>{t("설치 안내 주소 복사")}</Button>
+        <Button type="button" icon="external" disabled={disabled} onClick={() => void run(() => act({ type: 'link.open', url: installUrl }, t("브라우저에서 설치 안내를 열었습니다."), true))}>{t("설치 안내 열기")}</Button>
+        <Button type="button" icon="copy" disabled={disabled} onClick={() => void run(() => act({ type: 'clipboard.copy', text: installUrl }, t("설치 안내 주소를 복사했습니다. 브라우저에 붙여넣으세요."), true))}>{t("설치 안내 주소 복사")}</Button>
         <Button type="button" icon="folder" disabled={disabled} onClick={() => void run(async () => {
           if (await chooseCli(act, account.provider, state.settings)) await refreshCli();
         })}>{t("실행 파일 선택")}</Button>
-        <Button type="button" primary icon="refresh" aria-busy={pending === 'setup' || findingCli || undefined} disabled={disabled} onClick={() => void run(refreshCli)}>{t("CLI 다시 찾기")}</Button>
+        {next}
       </div>
-      {cliCheck.done && !error && <p className="inline-error" role="alert">{t("CLI를 다시 확인했지만 사용할 수 없습니다. 설치나 업데이트가 끝났는지 확인하세요.")}</p>}
     </> : login ? <>
       <p role="status">{login.loginState === 'checking'
         ? displayMessage(login.error) || t("로그인 결과를 확인하고 있습니다.")
         : t("작업 세션의 로그인 터미널에서 인증을 완료하세요. 브라우저를 이용하는 경우 터미널에 표시된 주소를 여세요.")}</p>
-      {session?.id !== login.id && <Button type="button" primary icon="arrow-right" onClick={() => openSession(login.id)}>{t("로그인 화면으로 이동")}</Button>}
+      {next}
     </> : !connected && retryInSession ? <p role="status">{t("작업 세션에서 ‘다시 로그인’을 눌러 연결을 다시 시도하세요.")}</p>
     : !connected ? <>
-      <p>{!account.owned ? t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 아래 명령으로 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.") : t("이 계정의 독립된 로그인 폴더에 {0}를 연결합니다. 로그인 화면의 안내를 완료하세요.", [provider])}</p>
+      <p>{!account.owned ? t("이 계정은 원래 CLI에서 로그인합니다. 터미널에서 아래 명령으로 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.") : t("이 계정 전용 폴더에 {0}를 연결합니다. 로그인 화면의 안내를 완료하세요.", [provider])}</p>
       {!account.owned && <p><code>{loginCommand}</code></p>}
       <div className="row-controls">
         {!account.owned && <Button type="button" icon="copy" disabled={disabled} onClick={() => void run(() => act({ type: 'clipboard.copy', text: loginCommand }, t("로그인 명령을 복사했습니다. 터미널에 붙여넣으세요."), true))}>{t("로그인 명령 복사")}</Button>}
-        <Button type="button" primary icon="link" disabled={disabled} onClick={() => void run(() => act({ type: account.owned ? 'account.login' : 'account.refresh', id: account.id }, undefined, true))}>{!account.owned ? t("계정 상태 다시 확인") : account.auth === 'error' ? t("로그인 다시 연결") : t("로그인 시작")}</Button>
+        {next}
       </div>
-      {displayMessage(account.authError) && <p className="inline-error" role="status">{displayMessage(account.authError)}</p>}
     </> : <>
       <div className="onboarding-caption">
         {!accessReason && <p>{t("프로젝트 폴더를 선택한 뒤 ‘작업 시작’을 누르세요.")}</p>}
@@ -159,15 +166,16 @@ export function Onboarding({ state, now: explicitNow, session, accountId, busy, 
       </div>
       {!account.usage.error && <LaunchQuota account={account} now={now}/>}
       {account.usage.error && <p className="inline-error" role="status">{displayMessage(account.usage.error)}{t(" 사용량 조회 실패만으로 작업 시작이 차단되지는 않습니다.")}</p>}
-      {accessReason && <p className="inline-error" role="status">{displayMessage(accessReason)}</p>}
       <div className="row-controls">
         <Button type="button" icon="refresh" disabled={disabled || refreshing} aria-busy={refreshing || undefined}
           onKeyDown={e => { if (e.key === 'Enter' && e.repeat) e.preventDefault(); }} onClick={() => void run(refresh)}>{t("사용량 확인")}</Button>
-        <Button type="button" primary icon="folder" disabled={disabled || !!accessReason} title={accessReason ? displayMessage(accessReason) : undefined} onClick={() => launch(account.id)}>{t("프로젝트 선택하고 작업 시작")}</Button>
+        {next}
+        {!accessReason && <button type="button" className="text-button" aria-haspopup="dialog" disabled={disabled} onClick={() => openPast(account.id)}><Icon name="chat"/>{t("이전 대화 열기")}</button>}
       </div>
-      {!accessReason && <p className="form-help">{t("예전 대화를 이어가려면 그 대화를 하던 폴더에서 새 작업을 시작하고 터미널에 /resume을 입력하세요.")}</p>}
       <p className="form-help">{t("사용량을 확인해도 작업은 시작되지 않습니다. 자동 개시와 리셋권은 별도로 설정합니다.")}</p>
     </>}
+    {problem && <p className="inline-error" role="status">{problem}</p>}
+    {!cli.available && cliCheck.done && !error && <p className="inline-error" role="alert">{t("CLI를 다시 확인했지만 사용할 수 없습니다. 설치나 업데이트가 끝났는지 확인하세요.")}</p>}
     {error && <p className="inline-error" role="alert">{displayMessage(error)}</p>}
   </section>;
 }

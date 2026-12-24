@@ -1,7 +1,8 @@
 import type { Account } from '../shared/types';
 import { resetCredits } from '../shared/reset-credits';
 import { visibleUsageWindows } from '../shared/usage-status';
-import { quotaReading, relative, useNow } from './AccountUsage';
+import { relative, useNow } from './AccountUsage';
+import { quotaReading } from '../shared/usage-windows';
 import { displayMessage, formatShortDateTime, t } from './i18n';
 
 /** Only what the service reported. It names the kind of limit, not the windows a credit resets. */

@@ -1,4 +1,4 @@
-import { clickOwnedCommand, installOwnedNetwork, ownedUIEnvironment, observeOwnedCommands, captureOwnedUIFailure, openOwnedDetails, previewOwnedSwitch, sendOwnedInput } from './owned-ui-harness.mjs';
+import { clickOwnedCommand, installOwnedNetwork, ownedUIEnvironment, observeOwnedCommands, captureOwnedUIFailure, openOwnedDetails, ownedSwitchButton, previewOwnedSwitch, sendOwnedInput } from './owned-ui-harness.mjs';
 import { _electron as electron, expect } from '@playwright/test';
 import { installOwnedClipboard, cleanupOwnedResources } from './owned-clipboard.mjs';
 import assert from 'node:assert/strict';
@@ -54,7 +54,7 @@ try {
     const help = dialog.locator('.form-help').first();
     await expect(help).toContainText(provider === 'Codex' ? '별도 명령 허용 규칙 파일' : '허용·거부·확인 규칙');
     await help.scrollIntoViewIfNeeded(); await page.screenshot({ animations: 'disabled', path: join(output, provider === 'Codex' ? 'copy-codex.png' : 'copy-claude.png') });
-    await dialog.getByRole('button', { name: '계정 등록', exact: true }).click(); await expect(dialog).toHaveCount(0);
+    await dialog.getByRole('button', { name: '계정 추가', exact: true }).click(); await expect(dialog).toHaveCount(0);
   }
   const claude = (await snapshot()).accounts.find(a => a.provider === 'claude'), source = (await snapshot()).accounts.find(a => a.provider === 'codex');
   assert.deepEqual(JSON.parse(readFileSync(join(claude.directory, 'settings.json'), 'utf8')), { model: 'haiku', permissions: claudeSettings.permissions, sandbox: claudeSettings.sandbox });
@@ -90,7 +90,8 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   targetConfig = readFileSync(join(target.directory, 'config.toml'));
   await invoke({ type: 'account.refresh', id: source.id }); await overview();
   const accountRow = () => page.getByRole('row', { name: 'Codex Source Codex', exact: true });
-  const tableGeometry = () => accountRow().evaluate(row => ({ height: row.getBoundingClientRect().height, columns: Array.from(row.cells, cell => cell.getBoundingClientRect().width), scrollWidth: row.closest('.quota-scroll').scrollWidth }));
+  // The page slides in, and the bounds of a moving row carry rounding noise. The computed height is the laid out one.
+  const tableGeometry = () => accountRow().evaluate(row => ({ height: getComputedStyle(row).height, columns: Array.from(row.cells, cell => cell.getBoundingClientRect().width), scrollWidth: row.closest('.quota-scroll').scrollWidth }));
   const availableGeometry = await tableGeometry();
   await invoke({ type: 'settings.update', settings: { codexPath: readSupportedCli } });
   assert.equal((await snapshot()).cli.codex.unsupported, true);
@@ -107,20 +108,27 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   await expect(readableRow.getByRole('button', { name: '이어가기', exact: true })).toBeEnabled();
   const workHint = readableRow.getByRole('group', { name: '새 작업 · 안내', exact: true }), workTooltip = page.locator(`#work-reason-${source.id}`);
   const inlineGeometry = () => readableRow.evaluate(row => {
-    const box = element => { const bounds = element.getBoundingClientRect(); return { left: bounds.left, right: bounds.right, centerY: bounds.top + bounds.height / 2 }; };
+    const box = element => { const bounds = element.getBoundingClientRect(); return { left: bounds.left, right: bounds.right, top: bounds.top, bottom: bounds.bottom, centerY: bounds.top + bounds.height / 2 }; };
     const hint = row.querySelector('.table-work .blocked-action-hint');
     return { action: box(hint.querySelector('button')), warning: box(hint.querySelector('.blocked-action-mark')), resume: box(row.querySelector('.table-work .login-actions > button')), cell: box(row.querySelector('.table-work')) };
   });
-  const assertInline = geometry => {
-    assert.equal(geometry.action.centerY, geometry.warning.centerY); assert.equal(geometry.action.centerY, geometry.resume.centerY);
-    assert.ok(geometry.warning.left >= geometry.action.right); assert.ok(geometry.resume.left >= geometry.warning.right);
-    assert.ok(geometry.action.left >= geometry.cell.left && geometry.resume.right <= geometry.cell.right);
+  // In a narrow window the new work goes below the recent one, which leaves the width to the names of the accounts.
+  const assertPlaces = (geometry, stacked) => {
+    // The browser computes both centers from fractions of a pixel, so the last digits can differ.
+    const aligned = (a, b) => assert.ok(Math.abs(a.centerY - b.centerY) < 0.01, `${a.centerY} ${b.centerY}`);
+    aligned(geometry.action, geometry.warning);
+    if (stacked) assert.ok(geometry.action.top >= geometry.resume.bottom);
+    else { aligned(geometry.action, geometry.resume); assert.ok(geometry.action.left >= geometry.resume.right); }
+    assert.ok(geometry.warning.left >= geometry.action.right);
+    assert.ok(geometry.resume.left >= geometry.cell.left && geometry.action.left >= geometry.cell.left && geometry.warning.right <= geometry.cell.right);
   };
-  const blockedInlineGeometry = await inlineGeometry(); assertInline(blockedInlineGeometry);
+  const blockedInlineGeometry = await inlineGeometry(); assertPlaces(blockedInlineGeometry);
   await expect(workTooltip).toBeHidden(); await workHint.hover(); await expect(workTooltip).toBeVisible(); await expect(workTooltip).toHaveText(unavailableReason.replace(root + '/', '~/'));
   const blockedGeometry = await tableGeometry(); assert.deepEqual(blockedGeometry, availableGeometry);
   const tooltipBounds = await workTooltip.boundingBox(), viewport = await page.evaluate(() => ({ width: innerWidth, height: innerHeight }));
   assert.ok(tooltipBounds.x >= 0 && tooltipBounds.y >= 0 && tooltipBounds.x + tooltipBounds.width <= viewport.width && tooltipBounds.y + tooltipBounds.height <= viewport.height);
+  // A hint covers nothing, so the shortcuts keep working under it.
+  await page.keyboard.press('Meta+2'); await expect(page.locator('nav [aria-current="page"]')).toHaveText(/계정/); await overview();
   await page.mouse.move(0, 0); await expect(workTooltip).toBeHidden();
   await workHint.focus(); await expect(workTooltip).toBeVisible(); await expect(workHint).toBeFocused(); await page.keyboard.press('Escape'); await expect(workTooltip).toBeHidden(); await page.keyboard.press('Tab');
   const { mode, density, reduceMotion } = (await snapshot()).appearance;
@@ -130,7 +138,7 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   for (const mode of ['dark', 'light']) {
     await invoke({ type: 'appearance.update', appearance: { mode, density, reduceMotion } });
     await workHint.focus(); await expect(workTooltip).toBeVisible();
-    minimumInlineGeometry[mode] = await inlineGeometry(); assertInline(minimumInlineGeometry[mode]);
+    minimumInlineGeometry[mode] = await inlineGeometry(); assertPlaces(minimumInlineGeometry[mode], true);
     await page.screenshot({ animations: 'disabled', path: join(output, `compact-table-${mode}-minimum.png`) });
     await page.keyboard.press('Escape'); await page.keyboard.press('Tab');
   }
@@ -147,8 +155,8 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   await autoHint.focus(); await expect(page.locator(`#auto-reason-${target.id}`)).toBeVisible(); await page.keyboard.press('Escape'); await page.keyboard.press('Tab');
   await page.screenshot({ animations: 'disabled', path: join(output, 'codex-readable-usage.png') });
   writeFileSync(targetAuth, '{}'); await invoke({ type: 'account.refresh', id: target.id });
-  await accountPage(); await expect(card('Codex Source').getByRole('progressbar', { name: '1시간 남은 사용량', exact: true })).toHaveAttribute('aria-valuenow', '58');
-  await expect(card('Codex Source').getByRole('progressbar', { name: '24시간 남은 사용량', exact: true })).toHaveAttribute('aria-valuenow', '15');
+  await accountPage(); await expect(card('Codex Source').getByRole('progressbar', { name: '1시간 · 남은 한도', exact: true })).toHaveAttribute('aria-valuenow', '58');
+  await expect(card('Codex Source').getByRole('progressbar', { name: '24시간 · 남은 한도', exact: true })).toHaveAttribute('aria-valuenow', '15');
   assert.match(await rejected({ type: 'session.start', id: source.id, cwd: root, name: 'Unsupported interactive fixture' }), /지원하지/);
   assert.equal((await snapshot()).sessions.length, 1);
   await invoke({ type: 'session.remove', id: layoutSession.id }); assert.equal((await snapshot()).sessions.length, 0);
@@ -193,16 +201,17 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   await accountPage(); await card('Codex Target').getByRole('button', { name: '작업 가져오기', exact: true }).click();
   const blockedPreview = await previewOwnedSwitch(page);
   await expect(blockedPreview).toContainText('아직 전송하지 않은 입력');
-  await expect(blockedPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true })).toBeDisabled();
+  await expect(ownedSwitchButton(page)).toBeDisabled();
+  await expect(page.getByRole('dialog').getByRole('button', { name: '다시 확인', exact: true })).toBeEnabled();
   await page.getByRole('dialog').getByRole('button', { name: '닫기', exact: true }).last().click();
   assert.equal((await snapshot()).sessions.find(s => s.id === work.id).accountId, source.id); assert.deepEqual(readFileSync(starts), beforeStarts);
   assert.equal(existsSync(targetSessions), false); assert.equal(readFileSync(stateFile, 'utf8').includes(draft), false);
   await page.locator('nav').getByRole('button', { name: /작업 세션/ }).click(); await page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea').focus();
   for (const _ of draft) await page.keyboard.press('Backspace');
   await accountPage(); await card('Codex Target').getByRole('button', { name: '작업 가져오기', exact: true }).click();
-  const transferPreview = await previewOwnedSwitch(page);
+  await previewOwnedSwitch(page);
   const previousOperations = new Set(((await snapshot()).switchOperations ?? []).map(operation => operation.id));
-  await transferPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true }).click();
+  await ownedSwitchButton(page).click();
   // A finished switch closes the dialog and returns to the work's terminal.
   await expect(page.locator('.toast')).toContainText('전환 완료 · Codex Target');
   await expect(page.getByRole('dialog')).toHaveCount(0);
@@ -219,14 +228,15 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
 
   writeFileSync(join(root, '.zshrc'), '# owned user setting\n');
   await accountPage(); await page.locator('header').getByRole('button', { name: '터미널 연동', exact: true }).click(); await page.getByLabel('연동할 셸', { exact: true }).selectOption('zsh');
-  const installed = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000 });
+  const installed = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000, waitForEnabled: false });
   console.log(`terminal.install settled (${installed.status}) after ${installed.elapsedMs}ms`);
   assert.equal(installed.status, 'fulfilled', installed.message);
+  await openOwnedDetails(page, '터미널 연동 끄기');
   await expect(page.getByRole('button', { name: '셸 연동만 제거', exact: true })).toBeVisible();
   assert.equal(await app.evaluate(() => globalThis.__swapdeskOwnedCommands.filter(command => command.type === 'terminal.install').length), 1);
   const rc = join(root, '.zshrc'), goodRc = readFileSync(rc, 'utf8');
   const changedRc = goodRc.replace(/# >>> SwapDesk[^\n]*/, '$&\n# owned block edit') + '# concurrent user setting\n'; assert.notEqual(changedRc, goodRc); writeFileSync(rc, changedRc);
-  await page.getByRole('button', { name: '셸 연동만 제거', exact: true }).click(); await expect(page.getByRole('alert')).toContainText(/변경|수정/);
+  await page.getByRole('button', { name: '셸 연동만 제거', exact: true }).click(); await expect(page.getByRole('alert')).toContainText('~/.zshrc 2번째 줄에 있는 SwapDesk 연동 설정이 앱이 만든 내용과 달라 그대로 두었습니다.');
   assert.equal(readFileSync(rc, 'utf8'), changedRc);
   writeFileSync(rc, goodRc + '# concurrent user setting\n'); await page.getByRole('button', { name: '셸 연동만 제거', exact: true }).click();
   await expect.poll(async () => (await snapshot()).terminalIntegration.installed).toBe(false); assert.match(readFileSync(rc, 'utf8'), /concurrent user setting/);
@@ -256,13 +266,15 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true })).toContainText('10%');
   let cache = (await current(claude.id)).usage.windows;
   await openOwnedDetails(page, '필터 및 정렬');
-  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('low'); await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true })).toBeVisible();
+  await page.getByLabel('남은 한도 필터', { exact: true }).selectOption('low'); await expect(page.getByRole('row', { name: 'Claude Cache Claude', exact: true })).toBeVisible();
   await claudeReports(claude, false);
   const claudeRow = page.getByRole('row', { name: 'Claude Cache Claude', exact: true }); await expect(claudeRow).toHaveCount(0);
   await openOwnedDetails(page, '필터 및 정렬');
-  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('unknown'); await expect(claudeRow).toBeVisible(); await expect(claudeRow).not.toContainText('10%');
+  await page.getByLabel('남은 한도 필터', { exact: true }).selectOption('unknown'); await expect(claudeRow).toBeVisible();
+  // The last reading stays only with its time and without a gauge, so it cannot pass for the balance.
+  await expect(claudeRow).toContainText(/\d{1,2}:\d{2}에 10% 남음/); await expect(claudeRow).not.toContainText(/(?<!에 )\b10%/); await expect(claudeRow.locator('.quota-battery')).toHaveCount(0);
   await openOwnedDetails(page, '필터 및 정렬');
-  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('all'); await page.getByLabel('계정 정렬', { exact: true }).selectOption('weekly');
+  await page.getByLabel('남은 한도 필터', { exact: true }).selectOption('all'); await page.getByLabel('계정 정렬', { exact: true }).selectOption('weekly');
   const rows = await page.locator('tbody tr').all(); assert.equal(await rows.at(-1).getAttribute('aria-label'), 'Claude Cache Claude');
   await page.getByRole('button', { name: 'Claude Cache Claude 설정', exact: true }).click(); await expect(page.getByRole('dialog').getByRole('progressbar')).toHaveCount(0);
   await expect(page.getByRole('dialog')).toContainText(/에 확인한 값: .*10%/); await page.getByRole('button', { name: '닫기', exact: true }).click();
@@ -293,11 +305,11 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
     writeFileSync(path, JSON.stringify(receipt) + '\n');
   }
   const beforeReconnectSettings = readFileSync(join(claude.directory, 'settings.json'));
-  await launch(); await expect.poll(async () => (await current(claude.id)).authError).toMatch(/프로필 폴더가 변경/);
-  assert.equal((await current(claude.id)).auth, 'connected'); assert.match((await current(claude.id)).authError, /프로필 폴더가 변경/);
+  await launch(); await expect.poll(async () => (await current(claude.id)).authError).toMatch(/계정 폴더가 변경/);
+  assert.equal((await current(claude.id)).auth, 'connected'); assert.match((await current(claude.id)).authError, /계정 폴더가 변경/);
   await overview(); await page.getByRole('button', { name: 'Claude Cache Claude 설정', exact: true }).click();
   const reconnectDialog = page.getByRole('dialog');
-  await openOwnedDetails(page, '로그인 폴더 다시 연결');
+  await openOwnedDetails(page, '계정 폴더 다시 연결');
   await reconnectDialog.getByRole('button', { name: '연결 폴더 검사', exact: true }).click();
   await expect(reconnectDialog.getByRole('button', { name: '확인한 폴더 다시 연결', exact: true })).toBeVisible();
   await reconnectDialog.getByRole('button', { name: '확인한 폴더 다시 연결', exact: true }).click();
@@ -309,6 +321,8 @@ const child=cp.spawn(process.execPath,[fixture,...args],{env:process.env,stdio:'
   const beforeReconnectRestartUsage = (await current(claude.id)).usage.updatedAt;
   await app.close(); app = null; await launch();
   await expect.poll(async () => (await current(claude.id)).usage.updatedAt).toBeGreaterThan(beforeReconnectRestartUsage);
+  // The new value is shown just before its check ends, and another one is refused until then.
+  await expect.poll(async () => (await snapshot()).refreshingAccountIds).not.toContain(claude.id);
   assert.equal((await current(claude.id)).authError, undefined); assert.equal((await current(claude.id)).auth, 'connected');
   cache = (await current(claude.id)).usage.windows;
   await claudeReports(claude, false); await invoke({ type: 'devices.configure', enabled: true, name: 'Owned Mac', address: '127.0.0.1', port: await freePort() });

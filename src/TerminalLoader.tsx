@@ -1,8 +1,10 @@
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore, type ComponentProps, type MouseEvent } from 'react';
 import { boundedTerminalSize, type TerminalSize } from '../shared/terminal-size';
+import { keyboardTaken } from './action-focus';
 import { t } from './i18n';
 import { Icon } from './icons';
 import { focusPageHeading } from './Navigation';
+import { terminalFontSize } from './terminal-font';
 
 const INITIAL_MIN_COLS = 20;
 const INITIAL_MAX_COLS = 500;
@@ -21,7 +23,7 @@ function clampInitialSize(cols: number, rows: number): TerminalSize {
 export function estimateTerminalSize(container?: HTMLElement | null): TerminalSize {
   if (typeof window === 'undefined' || typeof document === 'undefined') return clampInitialSize(100, 30);
   const styles = getComputedStyle(document.documentElement);
-  const fontSize = parseInt(styles.getPropertyValue('--dos-text-sm'), 10) || 13;
+  const fontSize = terminalFontSize(parseInt(styles.getPropertyValue('--dos-text-sm'), 10) || 13);
   const cellWidth = Math.max(6, fontSize * 0.62);
   const cellHeight = Math.max(14, fontSize * 1.25 * 1.25);
   const target = container?.clientWidth && container.clientHeight
@@ -114,7 +116,7 @@ export function prefetchTerminal(): (() => void) | undefined {
 export function TerminalShortcut() {
   return <button type="button" className="terminal-shortcut" onClick={focusPageHeading}
     title={t("터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다.")} aria-keyshortcuts="Meta+Shift+K">
-    <kbd aria-hidden="true">⇧⌘K</kbd> {t("작업 메뉴")}
+    <kbd aria-hidden="true">⇧⌘K</kbd> {t("터미널 밖으로 이동")}
   </button>;
 }
 
@@ -142,7 +144,7 @@ export function TerminalLoader({ describedBy, ...props }: Omit<ComponentProps<Vi
   const takeInput = useRef<(() => boolean) | null>(null);
   function openInput() {
     if (opening?.id !== props.id || !panel.current?.getClientRects().length || !document.hasFocus() || document.hidden ||
-        document.querySelector('dialog[open], :popover-open') || document.activeElement?.matches('input, select, textarea') || !takeInput.current?.()) return;
+        keyboardTaken() || document.activeElement?.matches('input, select, textarea') || !takeInput.current?.()) return;
     endOpening();
   }
   useLayoutEffect(() => {
@@ -159,6 +161,7 @@ export function TerminalLoader({ describedBy, ...props }: Omit<ComponentProps<Vi
     return !!panel.current?.getClientRects().length && panel.current === document.activeElement && document.hasFocus() && !document.hidden;
   }
   return <div ref={panel} tabIndex={-1} role="group" aria-label={t("CLI 터미널")} aria-describedby={describedBy}>
+    {typeof Terminal === 'string' && props.beforeOutput}
     {typeof Terminal !== 'string' ? <Terminal {...props} takeInput={takeInput} resumeFocus={resumeFocus}/> :
       Terminal === 'unavailable' ? <div className="terminal-error" role="alert">{t("터미널 화면을 다시 불러오지 못했습니다. 앱을 다시 열면 실행 중인 작업이 끊길 수 있습니다. 변경 내용을 저장하고 작업을 마친 뒤 앱을 다시 열어 주세요.")}</div> :
       Terminal === 'failed' ? <div className="terminal-error" role="alert"><p>{t("터미널 화면을 불러오지 못했습니다.")}</p>

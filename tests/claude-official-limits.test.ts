@@ -90,9 +90,9 @@ test('a check and an automatic start finish while an external disk with old conv
   // Another tool moved part of a conversation and left a link. Opening a file there waits until the macOS question is answered.
   mkdirSync(session, { recursive: true }); symlinkSync(disk, join(session, 'subagents'));
   assert.equal(childProcess.spawnSync('/usr/bin/mkfifo', [join(disk, 'agent-1.jsonl')]).status, 0);
-  report(a, '.fixture-usage.json', [claudeLimit('session', 60, Date.now() - 5000)]); report(a, '.fixture-started-usage.json', [claudeLimit('session', 1, reset)]);
+  report(a, '.fixture-usage.json', [claudeLimit('session', 0)]); report(a, '.fixture-started-usage.json', [claudeLimit('session', 1, reset)]);
   await c.invoke({ type: 'account.refresh', id: a.id });
-  assert.equal(a.usage.error, undefined); assert.equal(a.usage.windows[0].usedPercent, 60);
+  assert.equal(a.usage.error, undefined); assert.equal(a.usage.windows[0].usedPercent, 0);
   await c.scheduler.tick();
   assert.equal(lines(a, '.fixture-kickoff-starts.jsonl').length, 1);
   assert.equal(a.schedule.state, 'scheduled'); assert.equal(a.schedule.nextRunAt, reset + 3000);
@@ -139,7 +139,7 @@ for (const enabled of [true, false]) test(`data of 0.3.31 with the usage check $
 });
 
 // 0.3.32 saves no setting and no Claude limits. It pauses every Claude start without changing its reservation.
-for (const [name, session, sends] of [['a window is still open', () => claudeLimit('session', 40, Date.now() + HOUR), 0], ['the window ended', () => claudeLimit('session', 60, Date.now() - 5000), 1]] as const)
+for (const [name, session, sends] of [['a window is still open', () => claudeLimit('session', 40, Date.now() + HOUR), 0], ['the window ended', () => claudeLimit('session', 0), 1]] as const)
   test(`a start kept by 0.3.32 continues from the limits that Claude Code reports: ${name}`, async t => {
     let c!: Controller;
     const root = temporary(t, () => c?.shutdown()), { directory, a } = savedBy0331(root, true), file = join(directory, 'state.json');
@@ -181,6 +181,26 @@ test('a check without a report keeps the last value as an old one and never inve
   assert.equal(a.usage.error, undefined); assert.deepEqual(a.usage.windows, []); assert.deepEqual(Object.values(accountQuotas(a, Date.now()).absent), ['Not provided', 'Not provided', 'Not provided']);
 });
 
+test('extra usage counts only while it is turned on and has some left, and stays known between checks', async t => {
+  const { c, a } = signedIn(t);
+  for (const [extra_usage, expected] of [
+    [{ is_enabled: true, monthly_limit: 50000, used_credits: 27140, utilization: 54, currency: 'USD' }, true], [{ is_enabled: true, monthly_limit: null, used_credits: 10, utilization: null }, true],
+    [{ is_enabled: true, monthly_limit: 50000, used_credits: 50000, utilization: 100 }, undefined], [{ is_enabled: false, monthly_limit: null, used_credits: null, utilization: null }, undefined], [null, undefined],
+  ] as const) {
+    writeFileSync(join(a.directory, '.fixture-usage.json'), JSON.stringify({ limits: [claudeLimit('session', 100)], extra_usage }));
+    await c.invoke({ type: 'account.refresh', id: a.id });
+    assert.equal(a.usage.windows[0].usedPercent, 100); assert.equal(a.usage.extraUsage, expected, JSON.stringify(extra_usage));
+  }
+  const limits = { five_hour: { used: 100, resetsAt: Date.now() + HOUR } };
+  for (const updatedAt of [Date.now(), 0]) assert.equal(sampledUsage({ ...a, usage: { ...a.usage, extraUsage: true, updatedAt } }, { at: Date.now() + 1000, limits }).extraUsage, true);
+});
+
+test('a report that does not mention extra usage still gives the limits', async t => {
+  const { c, a } = signedIn(t); writeFileSync(join(a.directory, '.fixture-usage.json'), JSON.stringify({ limits: [claudeLimit('session', 41)] }));
+  await c.invoke({ type: 'account.refresh', id: a.id });
+  assert.equal(a.usage.error, undefined); assert.equal(a.usage.windows[0]?.usedPercent, 41); assert.equal(a.usage.extraUsage, undefined);
+});
+
 test('limits from running work stay in use while Claude Code gives no report', async t => {
   const { c, a } = signedIn(t); writeFileSync(join(a.directory, '.fixture-usage.json'), 'null');
   a.usage = sampledUsage(a, { at: Date.now(), limits: { five_hour: { used: 41, resetsAt: Date.now() + HOUR } } }); c.store.save();
@@ -208,7 +228,7 @@ import(${JSON.stringify(pathToFileURL(fixture).href)});
 test('an automatic start sends one message and plans the next one from the limits of the same process', async t => {
   let now = Date.now(); t.mock.method(Date, 'now', () => now);
   const { c, a } = signedIn(t), reset = Math.floor(now / 1000) * 1000 + 5 * HOUR;
-  report(a, '.fixture-usage.json', [claudeLimit('session', 60, now - 5000), claudeLimit('weekly_all', 20, now + 48 * HOUR)]);
+  report(a, '.fixture-usage.json', [claudeLimit('session', 0), claudeLimit('weekly_all', 20, now + 48 * HOUR)]);
   report(a, '.fixture-started-usage.json', [claudeLimit('session', 1, reset), claudeLimit('weekly_all', 20, now + 48 * HOUR)]);
   await c.scheduler.tick(now);
   const [start, ...others] = lines(a, '.fixture-kickoff-starts.jsonl');
@@ -224,7 +244,7 @@ test('an automatic start sends one message and plans the next one from the limit
 
 test('a start whose CLI is gone at its time sends nothing and turns itself off', async t => {
   const cli = join(temporary(t), 'claude'); writeFileSync(cli, `#!${process.execPath}\nimport(${JSON.stringify(pathToFileURL(fixture).href)});\n`, { mode: 0o700 });
-  const { c, a } = signedIn(t, {}, cli); report(a, '.fixture-usage.json', [claudeLimit('session', 60, Date.now() - 5000)]);
+  const { c, a } = signedIn(t, {}, cli); report(a, '.fixture-usage.json', [claudeLimit('session', 0)]);
   await c.invoke({ type: 'cli.refresh' }); assert.equal(c.snapshot().cli.claude.available, true); assert.equal(a.schedule.enabled, true);
   unlinkSync(cli);
   await c.scheduler.tick();
@@ -233,7 +253,7 @@ test('a start whose CLI is gone at its time sends nothing and turns itself off',
 });
 
 test('a start whose next reset cannot be confirmed stops instead of sending again', async t => {
-  const { c, a } = signedIn(t); report(a, '.fixture-usage.json', [claudeLimit('session', 60, Date.now() - 5000)]); writeFileSync(join(a.directory, '.fixture-started-usage.json'), 'null');
+  const { c, a } = signedIn(t); report(a, '.fixture-usage.json', [claudeLimit('session', 0)]); writeFileSync(join(a.directory, '.fixture-started-usage.json'), 'null');
   await c.scheduler.tick();
   assert.equal(lines(a, '.fixture-kickoff-starts.jsonl').length, 1);
   assert.equal(a.schedule.state, 'uncertain'); assert.equal(a.schedule.enabled, false); assert.equal(a.schedule.nextRunAt, null);
@@ -295,8 +315,9 @@ test('a report without a 5-hour limit only hides a failed start and an unknown r
     const saved = () => { const { enabled, state, error, nextRunAt, lastRunAt } = app.current().schedule; return [enabled, state, error, nextRunAt, lastRunAt]; };
     const row = () => renderToStaticMarkup(createElement(AutomationAccounts, { accounts: [app.current()], busyAccount: () => false, details() {}, toggle() {} }));
     const warned = (expected: boolean) => {
-      assert.equal(notices().length, Number(expected)); assert.equal(scheduleNeedsReview(app.current()), expected); assert.equal(startSummary(app.current(), Date.now())?.warning ?? false, expected);
-      assert.equal(row().includes('inline-error'), expected);
+      assert.equal(notices().length, Number(expected)); assert.equal(scheduleNeedsReview(app.current()), expected); assert.equal(!!startSummary(app.current(), Date.now())?.tone, expected);
+      // A start that may have been sent is something to check, not a failure.
+      assert.equal(/inline-(?:error|warning)/.exec(row())?.[0], expected ? left.state === 'uncertain' ? 'inline-warning' : 'inline-error' : undefined);
     };
     // While the limit exists, the result still has to be checked.
     const known = () => report(app.current(), '.fixture-usage.json', [claudeLimit('session', 3, Date.now() + HOUR), ...weeklyOnly()]);
@@ -378,7 +399,7 @@ async function reserved(t: TestContext, options: { model?: string; limits?: obje
 async function unneeded(app: Awaited<ReturnType<typeof reserved>>, sent = 0) {
   const current = app.current(), reads = lines(current, '.fixture-usage-reads.jsonl').length, { enabled, state, error, sent: messages } = app.plan();
   assert.deepEqual([enabled, state, error, messages], [true, 'waiting', undefined, sent]);
-  assert.match(scheduleEnableReason(current), /5시간 한도가 없어/); assert.equal(startSummary(current, Date.now())!.warning, false); assert.ok(startSummary(current, Date.now())!.hint);
+  assert.match(scheduleEnableReason(current), /5시간 한도가 없어/); assert.equal(startSummary(current, Date.now())!.tone, undefined); assert.ok(startSummary(current, Date.now())!.hint);
   assert.equal(scheduleNeedsReview(current), false); assert.deepEqual(reservedStarts([current]), []); assert.deepEqual(app.app().store.state.notifications!.filter(item => item.kind === 'schedule'), []);
   await app.tick(); assert.equal(lines(current, '.fixture-usage-reads.jsonl').length, reads); assert.equal(starts(current), sent);
 }

@@ -1,6 +1,7 @@
 import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawnSync, execFileSync } from 'node:child_process';
+import { spawn, spawnSync, execFileSync } from 'node:child_process';
+import { once } from 'node:events';
 import fs, { appendFileSync, chmodSync, copyFileSync, linkSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync, symlinkSync, existsSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
@@ -333,6 +334,21 @@ test('explicit registry adoption pins immutable legacy receipts and original byt
   assert.throws(() => assertPublicationHistory(f.root, f.path), /변경/);
   assert.equal(readFileSync(f.path, 'utf8'), 'second\n');
 });
+test('a folder can be reconnected after its registry originals were deleted or its last registry save was stopped', t => {
+  for (const legacy of [true, false]) {
+    const f = legacyRegistry(t);
+    if (!legacy) for (const path of f.receipts) rmSync(path);
+    if (!legacy) prepareFilePublication(f.root, f.path, Buffer.from('third\n'), readFileSnapshot(f.root, f.path), [], undefined, 'config').publish();
+    for (const name of readdirSync(f.root).filter(name => name.includes('.swapdesk-backup-'))) rmSync(join(f.root, name));
+    const snapshot = readFileSnapshot(f.root, f.path)!;
+    rebindProfileRegistryPublicationHistory(snapshot);
+    prepareFilePublication(f.root, f.path, Buffer.from('reconnected\n'), snapshot, [], undefined, 'config').publish();
+    assert.equal(readFileSync(f.path, 'utf8'), 'reconnected\n');
+    const [last] = readdirSync(f.records).map(name => join(f.records, name)).filter(path => JSON.parse(readFileSync(path, 'utf8')).incoming?.ino === readFileSnapshot(f.root, f.path)!.ino);
+    writeFileSync(last, JSON.stringify({ ...JSON.parse(readFileSync(last, 'utf8')), phase: 'swapped' }));
+    rebindProfileRegistryPublicationHistory(readFileSnapshot(f.root, f.path)!); assertPublicationHistory(f.root, f.path);
+  }
+});
 test('registry adoption validates the complete history before creating pins and preserves changed originals', t => {
   const f = legacyRegistry(t), snapshot = readFileSnapshot(f.root, f.path)!;
   const receipt = f.receipts.map(path => JSON.parse(readFileSync(path, 'utf8'))).find(receipt => receipt.previous);
@@ -484,6 +500,61 @@ for (const action of ['replace-before', 'appear-before', 'exit-after']) test(`${
   if (action === 'exit-after') { assert.equal(readFileSync(join(path, 'mine'), 'utf8'), 'mine'); assert.equal(readlinkSync(join(root, 'prepared')), shared); return; }
   assert.equal(readFileSync(path, 'utf8'), action === 'replace-before' ? 'replacement\n' : 'appeared\n');
   assert.equal(readFileSync(join(root, 'prepared/mine'), 'utf8'), 'mine');
+});
+// Leaves settings.json and its record as a crash or a full disk leaves them in the middle of a save.
+function stoppedSettings(t: Parameters<typeof temporary>[0], phase: string, at: 'before-swap' | 'after-swap', original: string | null = '{"model":"first"}') {
+  const root = temporary(t), path = join(root, 'settings.json');
+  if (original !== null) writeFileSync(path, original);
+  prepareFilePublication(root, path, Buffer.from('{"model":"second"}'), readFileSnapshot(root, path, true), [], undefined, 'config').publish();
+  const records = join(root, '.swapdesk-publications'), record = join(records, readdirSync(records)[0]);
+  const saved = JSON.parse(readFileSync(record, 'utf8')), kept = join(root, saved.retained);
+  if (at === 'before-swap') {
+    const incoming = join(root, 'incoming'); renameSync(path, incoming);
+    if (original !== null) renameSync(kept, path);
+    renameSync(incoming, kept);
+  }
+  writeFileSync(record, JSON.stringify({ ...saved, phase }));
+  return { root, path, record, kept, read: () => readFileSync(path, 'utf8'), phase: () => JSON.parse(readFileSync(record, 'utf8')).phase,
+    save: (text: string) => prepareFilePublication(root, path, Buffer.from(text), readFileSnapshot(root, path, true), [], undefined, 'config').publish() };
+}
+for (const phase of ['prepared', 'swapped', 'conflict']) for (const at of ['before-swap', 'after-swap'] as const) for (const original of ['{"model":"first"}', null])
+  test(`a settings save stopped ${at} as ${phase} ${original ? 'over a file' : 'in a new account'} does not block the next save`, t => {
+    const f = stoppedSettings(t, phase, at, original);
+    assertPublicationHistory(f.root, f.path);
+    assert.equal(f.phase(), at === 'before-swap' ? 'aborted' : 'verified');
+    assert.equal(existsSync(f.path) ? f.read() : null, at === 'before-swap' ? original : '{"model":"second"}');
+    f.save('{"model":"third"}'); assert.equal(f.read(), '{"model":"third"}');
+  });
+test('settings edited by the CLI after a stopped save are kept and can be saved again', t => {
+  for (const at of ['before-swap', 'after-swap'] as const) {
+    const f = stoppedSettings(t, 'prepared', at), edited = join(f.root, 'edited');
+    writeFileSync(edited, '{"model":"by the CLI"}'); renameSync(edited, f.path);
+    assertPublicationHistory(f.root, f.path); assert.equal(f.read(), '{"model":"by the CLI"}');
+    f.save('{"model":"third"}'); assert.equal(f.read(), '{"model":"third"}');
+  }
+});
+test('a stopped settings save stays blocked when its preserved file holds other contents', t => {
+  const f = stoppedSettings(t, 'swapped', 'after-swap'); appendFileSync(f.kept, '\n{}');
+  assert.throws(() => assertPublicationHistory(f.root, f.path), /보존 파일을 지우면/);
+  assert.equal(f.phase(), 'swapped'); assert.equal(f.read(), '{"model":"second"}');
+  rmSync(f.kept); f.save('{"model":"third"}'); assert.equal(f.read(), '{"model":"third"}');
+});
+test('a settings save that is still running is not settled by another reader', async t => {
+  const f = stoppedSettings(t, 'prepared', 'before-swap');
+  const holder = spawn('/usr/bin/python3', ['-I', '-c', 'import fcntl,sys; f=open(sys.argv[1]); fcntl.flock(f,fcntl.LOCK_EX); print("held",flush=True); sys.stdin.read()', f.record], { stdio: ['pipe', 'pipe', 'inherit'] });
+  await once(holder.stdout, 'data');
+  assert.throws(() => assertPublicationHistory(f.root, f.path)); assert.equal(f.phase(), 'prepared');
+  const done = once(holder, 'exit'); holder.stdin.end(); await done;
+  assertPublicationHistory(f.root, f.path); assert.equal(f.phase(), 'aborted');
+});
+test('deleting the preserved file of a finished settings save does not block the account', t => {
+  const root = temporary(t), path = join(root, 'settings.json'); writeFileSync(path, '{"model":"first"}');
+  const save = (text: string) => prepareFilePublication(root, path, Buffer.from(text), readFileSnapshot(root, path), [], undefined, 'config').publish();
+  save('{"model":"second"}'); const [kept] = readdirSync(root).filter(name => name.includes('.swapdesk-backup-'));
+  rmSync(join(root, kept)); assertPublicationHistory(root, path);
+  save('{"model":"third"}'); assert.equal(readFileSync(path, 'utf8'), '{"model":"third"}');
+  const [newer] = readdirSync(root).filter(name => name.includes('.swapdesk-backup-'));
+  appendFileSync(join(root, newer), '\n'); assert.throws(() => assertPublicationHistory(root, path), /보존된 원본/);
 });
 test('unsupported filesystem stops before creating staging or receipt files', t => {
   const f = raced(t, 'unsupported'); assert.equal(readFileSync(f.path, 'utf8'), 'common\n'); assert.equal(existsSync(join(f.root, '.swapdesk-publications')), false);

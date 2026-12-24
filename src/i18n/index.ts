@@ -11,6 +11,7 @@ import {
   type MessageValues,
 } from '../../shared/localization-runtime';
 import { displayPaths } from '../../shared/display-path';
+import { dateTimeOptions, type DateTimeForm } from '../../shared/date-time';
 
 let language: Locale = 'en';
 let revision = 0;
@@ -193,90 +194,49 @@ export function cachedDateFormat(options?: Intl.DateTimeFormatOptions): Intl.Dat
   return formatter;
 }
 
-const COMPACT_RESET_OPTIONS_CJK: Intl.DateTimeFormatOptions = {
-  month: 'numeric',
-  day: 'numeric',
-  hour: '2-digit',
-  minute: '2-digit',
-  hourCycle: 'h23',
-};
-
-const COMPACT_RESET_OPTIONS_EN: Intl.DateTimeFormatOptions = {
-  month: 'short',
-  day: 'numeric',
-  hour: 'numeric',
-  minute: '2-digit',
-};
-
-const TODAY_OPTIONS_CJK: Intl.DateTimeFormatOptions = { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' };
-const TODAY_OPTIONS_EN: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' };
-const DAY_OPTIONS_CJK: Intl.DateTimeFormatOptions = { month: 'numeric', day: 'numeric' };
-const DAY_OPTIONS_EN: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' };
-const DATE_OPTIONS: Intl.DateTimeFormatOptions = { dateStyle: 'short' };
-
-const SHORT_DATETIME_OPTIONS: Intl.DateTimeFormatOptions = {
-  dateStyle: 'short',
-  timeStyle: 'short',
-};
-
-const FULL_DATETIME_OPTIONS: Intl.DateTimeFormatOptions = {
-  year: 'numeric',
-  month: 'numeric',
-  day: 'numeric',
-  hour: 'numeric',
-  minute: '2-digit',
-  second: '2-digit',
-};
-
-const CHART_DATE_OPTIONS_EN: Intl.DateTimeFormatOptions = {
-  month: 'short',
-  day: 'numeric',
-  timeZone: 'UTC',
-};
-
-const CHART_DATE_OPTIONS_CJK: Intl.DateTimeFormatOptions = {
-  month: 'numeric',
-  day: 'numeric',
-  timeZone: 'UTC',
-};
-
-const shortDateTimeByZone = new Map<string, Intl.DateTimeFormatOptions>();
-const fullDateTimeByZone = new Map<string, Intl.DateTimeFormatOptions>();
-function zonedDateOptions(
-  base: Intl.DateTimeFormatOptions,
-  cache: Map<string, Intl.DateTimeFormatOptions>,
-  timeZone: string,
-): Intl.DateTimeFormatOptions {
-  let opts = cache.get(timeZone);
+const zonedDateTimeOptions = new Map<string, Intl.DateTimeFormatOptions>();
+function zonedDateTime(form: DateTimeForm, timeZone: string): Intl.DateTimeFormatOptions {
+  const key = `${language}:${form}:${timeZone}`;
+  let opts = zonedDateTimeOptions.get(key);
   if (!opts) {
-    if (cache.size >= MAX_FAST_VARIANTS) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+    if (zonedDateTimeOptions.size >= MAX_FAST_VARIANTS) {
+      const oldest = zonedDateTimeOptions.keys().next().value;
+      if (oldest !== undefined) zonedDateTimeOptions.delete(oldest);
     }
-    opts = Object.freeze({ ...base, timeZone });
-    cache.set(timeZone, opts);
+    opts = Object.freeze({ ...dateTimeOptions(language, form), timeZone });
+    zonedDateTimeOptions.set(key, opts);
   }
   return opts;
 }
 
-export function formatCompactResetTime(ms: number): string {
-  return cachedDateFormat(language === 'en' ? COMPACT_RESET_OPTIONS_EN : COMPACT_RESET_OPTIONS_CJK).format(ms);
+export function formatCompactResetTime(ms: number, timeZone?: string): string {
+  return cachedDateFormat(timeZone ? zonedDateTime('compact', timeZone) : dateTimeOptions(language, 'compact')).format(ms);
 }
 
 /** The time for today, the day for this year, and the full date before that. */
 export function formatLastUsed(ms: number, now: number): string {
-  const at = new Date(ms), today = new Date(now), english = language === 'en';
-  const options = at.toDateString() === today.toDateString() ? english ? TODAY_OPTIONS_EN : TODAY_OPTIONS_CJK
-    : at.getFullYear() === today.getFullYear() ? english ? DAY_OPTIONS_EN : DAY_OPTIONS_CJK : DATE_OPTIONS;
-  return cachedDateFormat(options).format(ms);
+  const at = new Date(ms), today = new Date(now);
+  const form = at.toDateString() === today.toDateString() ? 'time' : at.getFullYear() === today.getFullYear() ? 'day' : 'date';
+  return cachedDateFormat(dateTimeOptions(language, form)).format(ms);
+}
+
+export function formatDate(ms: number, timeZone: string): string {
+  return cachedDateFormat(zonedDateTime('date', timeZone)).format(ms);
+}
+
+/** The days from `from` to `last`, both included, with their year if one of them is not in this year. */
+export function formatDayRange(from: number, last: number): string {
+  const year = new Date().getFullYear(), form = [from, last].every(at => new Date(at).getFullYear() === year) ? 'day' : 'date';
+  const [first, end] = [from, last].map(at => cachedDateFormat(dateTimeOptions(language, form)).format(at));
+  return first === end ? first : `${first} ${language === 'ko' ? '~' : '–'} ${end}`;
 }
 
 export function formatShortDateTime(ms: number, timeZone?: string): string {
-  return cachedDateFormat(timeZone ? zonedDateOptions(SHORT_DATETIME_OPTIONS, shortDateTimeByZone, timeZone) : SHORT_DATETIME_OPTIONS).format(ms);
+  return cachedDateFormat(timeZone ? zonedDateTime('short', timeZone) : dateTimeOptions(language, 'short')).format(ms);
 }
 
 export function formatFullDateTime(ms: number, timeZone?: string): string {
-  return cachedDateFormat(timeZone ? zonedDateOptions(FULL_DATETIME_OPTIONS, fullDateTimeByZone, timeZone) : FULL_DATETIME_OPTIONS).format(ms);
+  return cachedDateFormat(timeZone ? zonedDateTime('full', timeZone) : dateTimeOptions(language, 'full')).format(ms);
 }
 
 export function formatChartDate(isoDate: string): string {
@@ -284,7 +244,7 @@ export function formatChartDate(isoDate: string): string {
   if (!match) return isoDate;
   const ms = Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3]));
   if (!Number.isFinite(ms)) return isoDate;
-  return cachedDateFormat(language === 'en' ? CHART_DATE_OPTIONS_EN : CHART_DATE_OPTIONS_CJK).format(ms);
+  return cachedDateFormat(zonedDateTime('day', 'UTC')).format(ms);
 }
 
 const DEFAULT_COLLATOR_OPTIONS: Intl.CollatorOptions = Object.freeze({});

@@ -12,6 +12,7 @@ import { TerminalIntegration } from '../electron/terminal-integration';
 import { readLimitSample } from '../electron/limit-samples';
 import { Store } from '../electron/store';
 import type { Account } from '../shared/types';
+import { quotaReading } from '../shared/usage-windows';
 import { account, temporary, writeFileWithMode } from './helpers';
 import { statuslineTheme } from '../electron/terminal-colors';
 import { ClaudeSettingsOverlays } from '../electron/claude-settings';
@@ -460,6 +461,14 @@ test('native C --swapdesk-statusline matches formatStatusline byte-for-byte acro
     JSON.stringify({ rate_limits: { spend_limit: null } }),
     JSON.stringify({ rate_limits: { five_hour: { used_percentage: 25, resets_at: '2035-01-01' } } }),
   ];
+  // 6. What is left reads like in the app: never 0% while something is left, and never above or below a boundary it did not reach.
+  const amounts = [0, 0.04, 0.4, 10.4, 12.25, 12.75, 66.1, 79.96, 80, 80.04, 89.6, 99.01, 99.6, 99.99, 100, ...Array.from({ length: 40 }, (_, i) => i * 2.537)].filter(used => used <= 100);
+  for (const used of amounts) {
+    const raw = JSON.stringify({ context_window: { used_percentage: used }, rate_limits: { five_hour: { used_percentage: used, resets_at: futureReset }, seven_day: { used_percentage: used } } });
+    const shown = stripVTControlCharacters(runNative(raw, label, baseEnv)), { percent } = quotaReading(used);
+    assert.ok(shown.startsWith(`Claude · Context ${percent} left`) && shown.includes(`5hr ${percent} left`) && shown.includes(`Weekly ${percent} left`), `${used} → ${shown}`);
+    edgeInputs.push(raw, JSON.stringify({ context_window: { remaining_percentage: used } }));
+  }
   for (const raw of edgeInputs) {
     assert.equal(runNative(raw, label, baseEnv), runNode(raw, label, baseEnv), `Edge input mismatch: ${raw}`);
   }

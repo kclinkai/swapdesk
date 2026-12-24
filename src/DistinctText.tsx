@@ -12,7 +12,7 @@ export function distinctFrom(text: string, others: readonly string[]) {
   return word < 6 || at - word > 8 ? new Intl.Segmenter().segment(text).containing(at)!.index : word;
 }
 
-/** One line that is shortened before `from`, so that the part after it stays readable. */
-export function DistinctText({ text, from }: { text: string; from?: number }) {
-  return from && from > 0 ? <span className="distinct-text"><span>{text.slice(0, from)}</span><span>{text.slice(from)}</span></span> : text;
+/** One line that is shortened before `from`, so that the part after it stays readable. Shortening a few letters would not make room. */
+export function DistinctText({ text, from = 0 }: { text: string; from?: number }) {
+  return from >= 6 ? <span className="distinct-text"><span>{text.slice(0, from)}</span><span>{text.slice(from)}</span></span> : text;
 }

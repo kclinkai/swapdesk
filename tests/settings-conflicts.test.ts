@@ -1,12 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parse } from 'smol-toml';
 import { Controller } from '../electron/controller';
 import type { CliSettingsView, SettingsChoices } from '../shared/cli-settings';
 import { localizeMessage } from '../shared/localization';
+import { workStartBlock } from '../shared/work-availability';
+import { damagedCopy } from '../electron/state-file';
 import type { Account, ManagedSession, Provider } from '../shared/types';
 import { temporary } from './helpers';
 
@@ -74,6 +76,80 @@ for (const choice of ['shared', 'own', 'each'] as const) test(`a setting edited 
   // The value that was not chosen stays next to the file that lost it.
   const [loser, value] = choice === 'own' ? [a, 10] : [b, 20], backups = readdirSync(loser.directory).filter(name => name.startsWith('settings.json.swapdesk-backup-'));
   if (choice !== 'each') assert.ok(backups.some(name => (JSON.parse(readFileSync(join(loser.directory, name), 'utf8')) as Config).cleanupPeriodDays === value));
+});
+
+for (const provider of ['claude', 'codex'] as const) for (const keep of [true, false]) test(`a ${provider} model edited in one account's file ${keep ? 'can be kept for that account alone after opening the settings' : 'reaches the others once that account works'}`, async t => {
+  const { c, add, work, view, read, path } = controller(t), a = await add(provider, 'A'), b = await add(provider, 'B');
+  const set = (item: Account, model: string) => writeFileSync(path(item), provider === 'claude' ? JSON.stringify({ model }) : `model = "${model}"\n`);
+  set(a, 'first'); await work(a); await work(b);
+  set(a, 'mine');
+  const opened = await view(), row = (item: Account) => opened.accounts.find(({ id }) => id === item.id)!;
+  assert.deepEqual([read(a).model, read(b).model, opened.defaults[provider].model], ['mine', 'first', 'first']);
+  assert.deepEqual([row(a).applied, row(b).applied, opened.conflicts], [false, true, []]);
+  for (const text of ['model', '작업을 시작하면 공통값', '이 계정의 현재값을 예외로 유지']) assert.ok(row(a).error?.includes(text), row(a).error);
+  for (const language of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(row(a).error!, language), /[가-힣]/);
+  if (keep) {
+    const saved = await c.invoke({ type: 'cliSettings.account', provider, id: a.id, values: {}, expected: opened.revision, observations: opened.observations, adoptCurrent: true }) as CliSettingsView;
+    assert.ok(saved.accounts.every(({ applied }) => applied));
+  }
+  await work(a); await work(b); await view();
+  assert.deepEqual([read(a).model, read(b).model], keep ? ['mine', 'first'] : ['mine', 'mine']);
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`two ${provider} accounts with different edits: the settings name only the accounts that a start really stops`, async t => {
+  const { add, work, view, read, path, choose } = controller(t), a = await add(provider, 'A'), b = await add(provider, 'B');
+  const set = (item: Account, model: string) => writeFileSync(path(item), provider === 'claude' ? JSON.stringify({ model }) : `model = "${model}"\n`);
+  set(a, 'first'); await work(a); await work(b);
+  set(a, 'from-a'); set(b, 'from-b');
+  const stopped = (from: CliSettingsView) => from.conflicts!.flatMap(({ accounts }) => accounts.map(({ id }) => id)), row = (from: CliSettingsView, item: Account) => from.accounts.find(({ id }) => id === item.id)!;
+  const opened = await view();
+  assert.deepEqual(stopped(opened), []);
+  for (const item of [a, b]) assert.ok(row(opened, item).error?.includes('작업을 시작하면 공통값'), row(opened, item).error);
+  await work(a);
+  assert.deepEqual(stopped(await view()), [b.id]);
+  set(a, 'again-a');
+  assert.deepEqual(stopped(await view()), [b.id]);
+  await assert.rejects(work(b), /사용할 값을 고르세요/); await work(a);
+  assert.deepEqual([read(a).model, read(b).model], ['again-a', 'from-b']);
+  await choose(provider, () => b.id); await work(b); await work(a);
+  assert.deepEqual([read(a).model, read(b).model], ['from-b', 'from-b']);
+});
+
+for (const provider of ['claude', 'codex'] as const) for (const screenFirst of [true, false]) test(`a ${provider} exception edited in the CLI stays an exception ${screenFirst ? 'when the settings open' : 'when work starts'} and can be replaced there`, async t => {
+  const { c, add, work, view, read, path } = controller(t), a = await add(provider, 'A'), b = await add(provider, 'B');
+  const set = (item: Account, model: string) => writeFileSync(path(item), provider === 'claude' ? JSON.stringify({ model }) : `model = "${model}"\n`);
+  set(a, 'first'); await work(a); await work(b);
+  const save = async (model: string) => { const { revision, observations } = await view(); return await c.invoke({ type: 'cliSettings.account', provider, id: a.id, values: { model }, expected: revision, observations }) as CliSettingsView; };
+  await save('mine'); set(a, 'edited');
+  if (screenFirst) assert.deepEqual((await view()).accounts.filter(({ applied }) => applied).map(({ id, overrides }) => [id, overrides]), [[a.id, { model: 'edited' }], [b.id, {}]]);
+  else { await work(a); await work(b); }
+  assert.deepEqual([read(a).model, read(b).model], ['edited', 'first']);
+  const saved = await save('next');
+  assert.ok(saved.accounts.every(({ applied }) => applied));
+  assert.deepEqual([read(a).model, read(b).model], ['next', 'first']);
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`a ${provider} settings file that is a link is named with a way out and holds back only its own account`, async t => {
+  const { c, home, add, work, view, read, path } = controller(t), a = await add(provider, 'A'), b = await add(provider, 'B');
+  const text = (model: string) => provider === 'claude' ? JSON.stringify({ model }) : `model = "${model}"\n`;
+  writeFileSync(path(a), text('first')); await work(a); await work(b);
+  const original = join(home, 'dotfiles'); renameSync(path(a), original); symlinkSync(original, path(a));
+  const named = (message?: string) => {
+    for (const part of [path(a), '링크를 지우고 원본 파일을']) assert.ok(message?.includes(part), message);
+    for (const language of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(message!, language), /[가-힣]/);
+    return true;
+  };
+  const row = (from: CliSettingsView, item: Account) => from.accounts.find(({ id }) => id === item.id)!;
+  await assert.rejects(work(a), (error: Error) => named(error.message));
+  const opened = await view();
+  named(row(opened, a).error); assert.deepEqual([row(opened, b).applied, row(opened, b).error], [true, undefined]);
+  const save = { provider, values: { model: 'next' }, expected: opened.revision, observations: opened.observations };
+  const saved = await c.invoke({ type: 'cliSettings.update', ...save }) as CliSettingsView;
+  named(row(saved, a).error); assert.deepEqual([row(saved, a).applied, row(saved, b).applied, read(b).model], [false, true, 'next']);
+  await assert.rejects(c.invoke({ type: 'cliSettings.account', ...save, id: a.id, expected: saved.revision, observations: saved.observations }), (error: Error) => named(error.message));
+  assert.ok(lstatSync(path(a)).isSymbolicLink()); assert.equal(readFileSync(original, 'utf8'), text('first'));
+  unlinkSync(path(a)); copyFileSync(original, path(a)); await work(a);
+  assert.equal(read(a).model, 'next'); assert.equal(readFileSync(original, 'utf8'), text('first'));
 });
 
 test('an exception for one setting leaves the others shared until it ends', async t => {
@@ -182,8 +258,11 @@ test('an account that cannot be compared shows why and does not hide or stop the
 
   const reasons = async () => { const { accounts } = await view(); return (item: Account) => { const row = accounts.find(({ id }) => id === item.id)!; return row.workspaceError; }; };
   let reason = await reasons();
-  assert.match(reason(screen)!, /화면 설정을 읽을 수 없습니다/);
-  assert.match(reason(settings)!, /CLI 설정을 읽을 수 없습니다/); assert.match(reason(folder)!, /계정 폴더를 찾을 수 없습니다/); assert.equal(reason(a), undefined);
+  assert.match(reason(screen)!, /\.claude\.json 파일의 형식이 잘못되어/);
+  // The same mistake stops the values of this screen as well, so it is named once.
+  const mistaken = (await view()).accounts.find(({ id }) => id === settings.id)!;
+  assert.match(mistaken.error!, /settings\.json 파일의 형식이 잘못되어/); assert.equal(mistaken.workspaceError, undefined);
+  assert.match(reason(folder)!, /계정 폴더를 찾을 수 없습니다/); assert.equal(reason(a), undefined);
   assert.deepEqual(Object.keys(byId(await view())).sort(), ['claude:cli:model', 'claude:settings:cleanupPeriodDays']);
   assert.deepEqual((await choose('claude', () => b.id)).conflicts, []);
   await work(b); await work(a);
@@ -194,7 +273,78 @@ test('an account that cannot be compared shows why and does not hide or stop the
   for (const name of ['shared-claude-preferences.json', 'shared-profile-settings.json']) {
     const ledger = join(c.store.directory, name), saved = readFileSync(ledger);
     writeFileSync(ledger, '{ broken'); reason = await reasons();
-    for (const item of [a, b, screen]) assert.match(reason(item)!, /공통 설정 기록을 읽을 수 없습니다/, name);
+    for (const item of [a, b, screen]) assert.match(reason(item)!, /공통 설정 기록이 손상되었습니다/, name);
     writeFileSync(ledger, saved);
   }
+});
+
+for (const name of ['profile-roots.json', 'cli-settings.json', 'shared-claude-preferences.json', 'shared-profile-settings.json'] as const) test(`damaged ${name} is named, and starting it over lets every account work with its own values`, async t => {
+  const { c, add, work, view, read, edit, path, choose } = controller(t), a = await add('claude', 'A'), b = await add('claude', 'B');
+  const each = () => choose('claude', id => /:(enabledPlugins|permissions)$/.test(id) ? 'each' : 'shared');
+  await work(a); await work(b);
+  edit(a, { model: 'opus', enabledPlugins: { one: true }, permissions: { allow: ['Read'] } }); await work(a);
+  edit(b, { model: 'sonnet', enabledPlugins: { one: false }, permissions: { deny: ['Write'] } }); await each(); await work(b);
+  const values = () => [a, b].map(item => { const { model, enabledPlugins, permissions } = read(item); return { model, enabledPlugins, permissions }; }), before = values();
+  assert.deepEqual(before, [{ model: 'opus', enabledPlugins: { one: true }, permissions: { allow: ['Read'] } }, { model: 'opus', enabledPlugins: { one: false }, permissions: { deny: ['Write'] } }]);
+  const record = join(c.store.directory, name); writeFileSync(record, '{ broken');
+  await assert.rejects(work(a), (error: Error) => {
+    for (const language of ['ko', 'en', 'zh-CN'] as const) { const shown = localizeMessage(error.message, language); assert.ok(shown.includes(record), shown); assert.equal(/[가-힣]/.test(shown), language === 'ko', shown); }
+    return true;
+  });
+  assert.equal(readFileSync(record, 'utf8'), '{ broken');
+  // The damage stops every separate account and the screen counts none of them as ready.
+  const ready = () => { const { accounts, cli } = c.snapshot(); return accounts.filter(item => !workStartBlock(item, cli)).length; };
+  await c.invoke({ type: 'cli.refresh' });
+  assert.deepEqual([c.snapshot().recordProblems, ready()], [[{ record: name, problem: 'damaged' }], 0]);
+  const files = [a, b].flatMap(item => [path(item), path(item, '.claude.json')]).filter(file => existsSync(file)), contents = files.map(file => readFileSync(file));
+  for (let run = 0; run < 2; run++) assert.deepEqual(await c.invoke({ type: 'record.rebuild', record: name }), { unconfirmed: [] });
+  files.forEach((file, index) => assert.deepEqual(readFileSync(file), contents[index], file));
+  assert.equal(readFileSync(damagedCopy(record, Buffer.from('{ broken')), 'utf8'), '{ broken');
+  assert.deepEqual([c.snapshot().recordProblems, ready()], [undefined, 2]);
+  await add('claude', 'New');
+  // Without the choices of each account, its different values are asked for again and never replaced.
+  const asked = new Set((await view()).conflicts!.flatMap(({ accounts }) => accounts.map(({ id }) => id)));
+  for (const item of [a, b]) if (asked.has(item.id)) await assert.rejects(work(item), /사용할 값을 고르세요/);
+  assert.deepEqual(values(), before); if (asked.size) await each();
+  await work(a); await work(b); assert.deepEqual(values(), before);
+  assert.deepEqual((await view()).accounts.map(item => item.error ?? item.workspaceError), [undefined, undefined, undefined]);
+});
+
+for (const [name, own, shared] of [
+  ['cli-settings.json', { model: 'opus' }, { language: 'Korean' }],
+  ['shared-profile-settings.json', { permissions: { allow: ['Bash(rm:*)'] } }, { cleanupPeriodDays: 20 }],
+  ['shared-claude-preferences.json', { editorMode: 'vim' }, { theme: 'light' }],
+] as const) for (const kind of ['separate', 'default']) test(`starting ${name} over keeps what only the ${kind} account had out of the others`, async t => {
+  const { c, home, add, work, view, choose } = controller(t); mkdirSync(join(home, '.claude'));
+  const native = await add('claude'), a = await add('claude', 'A'), b = await add('claude', 'B'), owner = kind === 'default' ? native : a, others = [native, a, b].filter(item => item !== owner);
+  const file = (item: Account) => name !== 'shared-claude-preferences.json' ? join(item.directory, 'settings.json') : join(item.directory, '.claude.json');
+  const values = (item: Account) => { const all = existsSync(file(item)) ? JSON.parse(readFileSync(file(item), 'utf8')) as Config : {}; return Object.fromEntries(Object.keys({ ...own, ...shared }).filter(key => key in all).map(key => [key, all[key]])); };
+  const write = (value: Config) => writeFileSync(file(owner), JSON.stringify({ ...(existsSync(file(owner)) ? JSON.parse(readFileSync(file(owner), 'utf8')) as Config : {}), ...value }));
+  write(shared); await work(owner);
+  for (const item of others) { await work(item); assert.deepEqual(values(item), shared, item.name); }
+  write(own); writeFileSync(join(c.store.directory, name), '');
+  await c.invoke({ type: 'record.rebuild', record: name });
+  for (const item of others) { await work(item); assert.deepEqual(values(item), shared, item.name); }
+  await assert.rejects(work(owner), /사용할 값을 고르세요/); assert.deepEqual(values(owner), { ...own, ...shared });
+  assert.deepEqual((await view()).conflicts!.map(({ accounts }) => accounts.map(({ id }) => id)), [[owner.id]]);
+  await choose('claude', () => 'each'); await work(owner);
+  for (const item of others) { await work(item); assert.deepEqual(values(item), shared, item.name); }
+  assert.deepEqual(values(owner), { ...own, ...shared });
+});
+
+test('an account takes a display setting that another account shared after its last start', async t => {
+  const { c, home, add, read, edit } = controller(t), a = await add('claude', 'A'), b = await add('claude', 'B');
+  for (const item of [a, b]) {
+    edit(item, { theme: 'dark' }, '.claude.json'); writeFileSync(join(item.directory, '.fixture-auth.json'), JSON.stringify({ email: `${item.id}@example.test` }));
+    await c.invoke({ type: 'account.refresh', id: item.id });
+  }
+  const start = async (item: Account) => {
+    const session = await c.invoke({ type: 'session.start', id: item.id, cwd: home, name: 'Work' }) as ManagedSession;
+    for (const end = Date.now() + 15_000; !c.sessions.buffers.get(session.id)?.includes('TEST TERMINAL'); await delay(25)) assert.ok(Date.now() < end, 'work did not start');
+    await c.invoke({ type: 'session.stop', id: session.id });
+  };
+  // After the first starts the CLI leaves the folder of B as it is, so the app reuses what it prepared there.
+  for (const item of [a, b, b, b]) await start(item);
+  edit(a, { theme: 'light' }, '.claude.json'); await start(a); await start(b);
+  assert.equal(read(b, '.claude.json').theme, 'light');
 });

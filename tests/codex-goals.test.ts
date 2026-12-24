@@ -155,7 +155,7 @@ test('Codex Goal dry-run retains conflict and native continuation compatibility 
 test('a damaged Codex config stops the resume without repeating a line of it', t => {
   const home = temporary(t), { a, b, id } = fixture(home); goal(a.directory, id);
   writeFileSync(join(b.directory, 'config.toml'), 'experimental_bearer_token = "private-value\n');
-  assert.throws(() => prepareCodexResume(home, b, [a, b], ['resume', id]), { message: '프로필 설정을 읽을 수 없습니다. 기존 설정 파일을 확인하세요.' });
+  assert.throws(() => prepareCodexResume(home, b, [a, b], ['resume', id]), { message: `${join(b.directory, 'config.toml')} 파일의 형식이 잘못되어 사용할 수 없습니다. 파일을 고친 뒤 다시 시도하세요. 파일은 바꾸지 않았습니다.` });
 });
 
 test('Codex refusal recognizes every config spelling before creating history or Goal state', t => {

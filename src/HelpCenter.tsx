@@ -1,50 +1,17 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button } from './Button';
+import { NoResults } from './Empty';
 import { Modal } from './Modal';
 import { Icon } from './icons';
+import { Prose } from './Prose';
 import { t, useLocale } from './i18n';
 import { helpEntries, helpTopics, type HelpPage } from './help-content';
 import { searchHelp, type HelpScope } from './help-search';
 
-function splitSentences(text: string): string[] {
-  const parts: string[] = [];
-  let start = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === '。') {
-      const next = text[i + 1];
-      const end = next === '”' || next === '」' || next === ')' ? i + 2 : i + 1;
-      const chunk = text.slice(start, end).trim();
-      if (chunk) parts.push(chunk);
-      start = end;
-      i = end - 1;
-    } else if (ch === '.' || ch === '!' || ch === '?') {
-      let end = i + 1;
-      while (end < text.length && (text[end] === '”' || text[end] === '’' || text[end] === '"' || text[end] === ')')) end++;
-      if (end === text.length || /\s/.test(text[end])) {
-        const chunk = text.slice(start, end).trim();
-        if (chunk) parts.push(chunk);
-        start = end;
-        i = end - 1;
-      }
-    }
-  }
-  const rest = text.slice(start).trim();
-  if (rest) parts.push(rest);
-  return parts;
-}
-
-function HelpSectionBody({ text, ordered = false }: { text: string; ordered?: boolean }) {
-  const sentences = useMemo(() => splitSentences(text), [text]);
-  if (sentences.length <= 1) return <p>{text}</p>;
-  const List = ordered ? 'ol' : 'ul';
-  return <List className="help-list">{sentences.map((sentence, index) => <li key={index}>{sentence}</li>)}</List>;
-}
-
-export function HelpCenter({ page, close, navigate }: { page: HelpPage; close: () => void; navigate: (page: HelpPage) => void }) {
+export function HelpCenter({ page, initialQuery = '', close, navigate }: { page: HelpPage; initialQuery?: string; close: () => void; navigate: (page: HelpPage) => void }) {
   const language = useLocale(), searchId = useId();
   const input = useRef<HTMLInputElement>(null), list = useRef<HTMLUListElement>(null);
-  const [query, setQuery] = useState(''), [scope, setScope] = useState<HelpScope>('page'), [selectedId, setSelectedId] = useState<string | null>(null);
+  const [query, setQuery] = useState(initialQuery), [scope, setScope] = useState<HelpScope>(initialQuery ? 'all' : 'page'), [selectedId, setSelectedId] = useState<string | null>(null);
   const results = useMemo(() => searchHelp(helpEntries, query, scope, page), [query, scope, page]);
   const selected = selectedId === null ? results[0] : results.find(entry => entry.id === selectedId) ?? results[0];
   function search(value: string, nextScope: HelpScope) {
@@ -82,7 +49,9 @@ export function HelpCenter({ page, close, navigate }: { page: HelpPage; close: (
       </div>
       <p className="form-help" role="status">{t('검색 결과 {0}개', [results.length])}</p>
       {results.length ? <div className="help-layout"><ul ref={list} className="help-results" aria-label={t('도움말 목록')}>{results.map(entry => <li key={entry.id}><button type="button" className={selected?.id === entry.id ? 'selected' : ''} aria-pressed={selected?.id === entry.id} onClick={() => setSelectedId(entry.id)}><small>{entry.type === 'topic' ? t('도움말') : t('용어')}</small><strong>{entry.title[language]}</strong><span>{entry.summary[language]}</span></button></li>)}</ul>
-        {selected && <article key={selected.id} className="help-article" aria-label={selected.title[language]}><small>{selected.type === 'topic' ? t('이 페이지에서 할 수 있는 일') : t('용어 설명')}</small><h3>{selected.title[language]}</h3><p>{selected.summary[language]}</p>{selected.type === 'topic' && <><h4>{selected.orderedSteps ? t('사용 순서') : t('주요 기능')}</h4><HelpSectionBody ordered={!!selected.orderedSteps} text={selected.steps[language]}/><h4>{t('결과 확인')}</h4><HelpSectionBody text={selected.result[language]}/><h4>{t('문제 해결')}</h4><HelpSectionBody text={selected.troubleshooting[language]}/></>}<div className="help-related"><span>{t('관련 페이지')}: {related?.title[language]}</span>{selected.page !== page && <Button type="button" small icon="arrow-right" onClick={() => navigate(selected.page)}>{t('페이지 열기')}</Button>}</div></article>}
-      </div> : <div className="quiet-empty"><Icon name="search"/><h3>{t('검색 결과가 없습니다.')}</h3><p>{t('다른 검색어를 입력하거나 전체 목록을 확인하세요.')}</p><Button type="button" onClick={() => { search('', 'all'); input.current?.focus(); }}>{t('전체 목록 보기')}</Button></div>}
+        {selected && <article key={selected.id} className="help-article" aria-label={selected.title[language]}><small>{selected.type === 'topic' ? t('이 페이지에서 할 수 있는 일') : t('용어 설명')}</small><h3>{selected.title[language]}</h3><p><Prose>{selected.summary[language]}</Prose></p>{selected.type === 'topic' && selected.sections.map(section => <section key={section.title.en}><h4>{section.title[language]}</h4>
+          {section.steps && <ol className="help-list">{section.steps.map(step => <li key={step.en}><Prose>{step[language]}</Prose></li>)}</ol>}
+          {section.text?.map(paragraph => <p key={paragraph.en}><Prose>{paragraph[language]}</Prose></p>)}</section>)}<div className="help-related"><span>{t('관련 페이지')}: {related?.title[language]}</span>{selected.page !== page && <Button type="button" small icon="arrow-right" onClick={() => navigate(selected.page)}>{t('페이지 열기')}</Button>}</div></article>}
+      </div> : <NoResults showAll={() => { search('', 'all'); input.current?.focus(); }}>{t('검색 결과가 없습니다.')}</NoResults>}
   </Modal>;
 }

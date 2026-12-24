@@ -13,6 +13,7 @@ import { collectUsage, type UsageSource } from '../electron/usage-collector';
 import { directoryIdentity } from '../electron/file-publication';
 import { AnalyticsService } from '../electron/analytics-service';
 import { Controller } from '../electron/controller';
+import { processBirth } from '../electron/external-sessions';
 import { saveUsageCsv } from '../electron/usage-csv-file';
 import { WorkHistory } from '../electron/work-history';
 import { equivalentCost } from '../electron/usage-pricing';
@@ -231,8 +232,8 @@ test('an empty replacement cannot inherit a worker acknowledgement or be initial
     parentPort.postMessage(true);
   `);
   try {
-    await assert.rejects(service.prepareLedger('initialize')!,/기존 원장 파일을 보존/);
-    assert.throws(()=>new WorkHistory(root).bind(randomUUID(),randomUUID()),/기존 원장 파일을 보존/);
+    await assert.rejects(service.prepareLedger('initialize')!,/기존 기록 파일을 보존/);
+    assert.throws(()=>new WorkHistory(root).bind(randomUUID(),randomUUID()),/기존 기록 파일을 보존/);
     assert.equal(statSync(file).size,0);
     assert.equal(statSync(file+'.original').size,0);
   }finally{await service.close();}
@@ -248,6 +249,26 @@ test('CSV export keeps file paths out of save errors and preserves publication w
     await assert.rejects(save(),error=>error instanceof Error&&/쓰기 권한/.test(error.message)&&!error.message.includes(home));
     path=home;
     await assert.rejects(save(),/일반 파일/);
+  }finally{await app.shutdown();}
+});
+
+test('CSV export names each account as it is called now and tells repeated names apart without an email',async t=>{
+  const home=temporary(t),root=join(home,'.swapdesk');let csv='';
+  const app=new Controller(home,root,{openFolder:async()=>{},pickDirectory:async()=>null,setLaunchAtLogin(){},copyText:async()=>{},readText:async()=>'',
+    saveUsageCsv:async text=>{csv=text;return null;}},()=>{});
+  const first=account(home,{name:'Company',email:'one@example.com'}),second=account(home,{name:'Home',email:'two@example.com'});
+  const exported=async()=>{await app.invoke({type:'analytics.export',query:range});return csv.split('\r\n').slice(1).map(row=>row.split(',')[3].slice(1,-1));};
+  try{
+    app.store.commit({accounts:[first,second]});
+    const ledger=new UsageLedger(root);
+    // The ledger keeps the name of the time. The second name belonged to the other account then.
+    for(const [index,[owner,name]] of ([[first,'Work'],[first,'Home'],[second,'Company'],[account(home),'Removed']] as const).entries())
+      ledger.event(event(ledger.origin,{at:1500+index,accountId:owner.id,accountName:name}));
+    ledger.close();
+    assert.deepEqual(await exported(),['Company','Company','Home','Removed']);
+    app.store.commit({accounts:[first,{...second,name:'Company'}]});
+    const [one,,two]=await exported();
+    assert.notEqual(one,two);assert.match(one,/^Company \(/);assert.match(two,/^Company \(/);assert.doesNotMatch(csv,/example\.com/);
   }finally{await app.shutdown();}
 });
 
@@ -273,37 +294,21 @@ test('quiet usage collection checks current roots and keeps the recurring SQLite
   }finally{await service.close();}
 });
 
-test('the usage worker waits for launch observations before requesting sources and drains the check on close',async t=>{
-  const root=temporary(t),owner=account(root);
-  const ledger=new UsageLedger(root);
-  try{ledger.start({id:randomUUID(),provider:'claude',nativeId:null,cwd:root},owner,0,true,{pid:123,birth:'fixture'});}
-  finally{ledger.close();}
-  const order:string[]=[];
-  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>{order.push('sources');return [];},()=>[],()=>{});
-  let checked!:()=>void,finish!:()=>void;
-  const observed=new Promise<void>(resolve=>checked=resolve),blocked=new Promise<void>(resolve=>finish=resolve);
-  const checks=t.mock.method(service as unknown as {closeFinishedLaunches:()=>Promise<void>},'closeFinishedLaunches',async()=>{
-    order.push('observe');
-    if(order.length>1){checked();await blocked;}
-  });
+test('the usage worker closes finished launches before requesting sources and leaves the ledger alone on the main thread',async t=>{
+  const root=temporary(t),owner=account(root),id=randomUUID();
+  const ledger=new UsageLedger(root);t.after(()=>ledger.close());
+  ledger.start({id,provider:'claude',nativeId:null,cwd:root},owner,0,true,{pid:123,birth:'fixture'});
+  const states:string[]=[];
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>{states.push(ledger.executions(id)[0].state);return [];},()=>[],()=>{});
   try{
     await service.collect();
-    assert.equal(service.error,undefined);
-    assert.deepEqual(order,['observe','sources']);
-    const collection=service.collect();
-    await Promise.race([observed,collection.then(()=>assert.fail('launch check was skipped'))]);
-    const worker=(service as unknown as {worker:Worker}).worker;
-    const exited=new Promise<void>(resolve=>worker.once('exit',()=>resolve()));
-    let closed=false;
-    const closing=service.close().then(()=>{closed=true;});
-    await exited;
-    await new Promise<void>(resolve=>setImmediate(resolve));
-    assert.equal(closed,false);
-    finish();
-    await Promise.all([closing,collection]);
-    assert.equal(checks.mock.callCount(),2);
-    assert.deepEqual(order,['observe','sources','observe']);
-  }finally{finish();await service.close();}
+    assert.equal(service.error,undefined);assert.deepEqual(states,['stopped']);
+    ledger.start({id:randomUUID(),provider:'claude',nativeId:null,cwd:root},owner,0,true,{pid:process.pid,birth:processBirth(process.pid)});
+    const opened=t.mock.method(DatabaseSync.prototype,'exec');
+    await service.collect();
+    assert.equal(service.error,undefined);assert.equal(opened.mock.callCount(),0);
+    assert.equal(ledger.openExternal().length,1);
+  }finally{await service.close();}
 });
 
 test('a ledger conversion that outlasts any deadline commits instead of starting over',async t=>{
@@ -454,7 +459,7 @@ test('an accepted sample survives a transient migration lock through shutdown an
     assert.ok(migration);
     first.sample(owner,'unknown');
     const closing=first.close();
-    await assert.rejects(migration,/기존 원장 파일을 보존/);
+    await assert.rejects(migration,/기존 기록 파일을 보존/);
     ledger.db.exec('ROLLBACK');
     await closing;
     await second.prepareLedger();
@@ -471,7 +476,7 @@ test('a late migration failure rolls back copied events and a second worker can 
     ledger.db.exec(`CREATE TRIGGER stop_upgrade BEFORE INSERT ON metadata WHEN NEW.key='source-change-floor'
       BEGIN SELECT RAISE(ABORT,'metadata write failed'); END;`);
     first.start();await first.collect();
-    assert.match(first.error!,/기존 원장 파일을 보존/);
+    assert.match(first.error!,/기존 기록 파일을 보존/);
     assert.equal(version(),4);assert.deepEqual(rows(),before);
     assert.equal(ledger.db.prepare("SELECT name FROM sqlite_schema WHERE name='event_scopes'").get(),undefined);
     ledger.db.exec('DROP TRIGGER stop_upgrade');
@@ -489,7 +494,7 @@ test('closing an analytics worker waiting for a migration lock leaves a retryabl
   const first=service(),second=service(),third=service();
   try{
     ledger.db.exec('BEGIN IMMEDIATE');
-    const report=assert.rejects(first.reportInWorker(range),/원장|종료/);
+    const report=assert.rejects(first.reportInWorker(range),/사용량 기록|종료/);
     await first.close();await report;
     assert.equal(version(),4);assert.deepEqual(rows(),before);
     ledger.db.exec('ROLLBACK');
@@ -510,11 +515,11 @@ test('a newer WAL schema is left untouched by startup and analysis readers',asyn
     ledger.db.exec('PRAGMA user_version=99');
     const files=()=>[ledger.file,ledger.file+'-wal'].map(path=>readFileSync(path));
     const original=files();
-    assert.throws(()=>UsageLedger.startTerminal(root,account(root),null,'/project',1,{pid:123,birth:'fixture'}),/새로운 사용량 원장/);
+    assert.throws(()=>UsageLedger.startTerminal(root,account(root),null,'/project',1,{pid:123,birth:'fixture'}),/새로운 사용량 기록/);
     assert.equal(UsageLedger.hasDeferredStarts(root),false);
     reader.start();await reader.collect();
-    assert.match(reader.error!,/새로운 사용량 원장/);
-    await assert.rejects(reader.reportInWorker(range),/새로운 사용량 원장/);
+    assert.match(reader.error!,/새로운 사용량 기록/);
+    await assert.rejects(reader.reportInWorker(range),/새로운 사용량 기록/);
     assert.deepEqual(files(),original);assert.deepEqual(rows(),before);
   }finally{await reader.close();ledger.close();}
 });
@@ -619,6 +624,56 @@ test('the inventory progresses past 20,000 files without rescanning every file o
   assert.equal(last?.partial,false);assert.equal(opened,1);assert.ok(commits<=rounds*16);
   t.diagnostic(`${rounds} collections, ${opened} file content read, ${commits} explicit commits`);
   const ledger=new UsageLedger(root);assert.equal(ledger.events(range).length,1);assert.equal(ledger.db.prepare('SELECT COUNT(*) AS count FROM scan_files').get()!.count,20002);ledger.close();
+});
+
+test('collecting on request looks at every known conversation, while a timed round keeps its share',async t=>{
+  const root=temporary(t),a=account(root),folder=join(a.directory,'projects','p');mkdirSync(folder,{recursive:true});
+  const natives=Array.from({length:700},()=>randomUUID()),file=(native:string)=>join(folder,`${native}.jsonl`);
+  for(const native of natives)write(file(native),[claude(native,`first-${native}`)]);
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[source(a)],()=>[],()=>{});
+  try{
+    for(let round=0;round<20&&service.report(range).total.events<700;round++)await service.collect();
+    assert.equal(service.report(range).total.events,700);
+    // Files are looked at in the order of their stored IDs.
+    const order=natives.sort((x,y)=>{const id=(native:string)=>usageKey(`${a.id}:${join('projects','p',`${native}.jsonl`)}`);return id(x)<id(y)?-1:1;});
+    for(let pass=1;pass<=3;pass++){
+      // Every pass starts where another timed round left off.
+      if(pass>1)await service.collect();
+      for(const native of [order[0],order[350],order[699]])appendFileSync(file(native),JSON.stringify(claude(native,`later-${pass}-${native}`,1500+pass))+'\n');
+      assert.equal((await service.reportInWorker(range,'collect')).total.events,700+3*pass,`pass ${pass}`);
+    }
+  }finally{await service.close();}
+});
+
+test('collecting on request looks into every folder, also while a timed pass is between two folders',async t=>{
+  const root=temporary(t),accounts=[account(root),account(root)],natives:string[]=[];
+  // A conversation of Claude Code can have folders of its own, so an account has more folders than files.
+  const add=(a:ReturnType<typeof account>,project:string)=>{
+    const native=randomUUID(),folder=join(a.directory,'projects',project);natives.push(native);
+    mkdirSync(join(folder,native,'tool-results'),{recursive:true});write(join(folder,`${native}.jsonl`),[claude(native,`r-${native}`)]);
+  };
+  for(const a of accounts)for(let i=0;i<150;i++)add(a,`p${i%3}`);
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>accounts.map(source),()=>[],()=>{});
+  try{
+    for(let round=0;round<20&&service.report(range).total.events<300;round++)await service.collect();
+    for(let pass=1;pass<=5;pass++){
+      // Every pass starts where another timed round left off.
+      for(let round=1;round<pass;round++)await service.collect();
+      for(const a of accounts)for(const project of ['p0','p2'])add(a,project);
+      assert.equal((await service.reportInWorker(range,'collect')).total.events,natives.length,`pass ${pass}`);
+    }
+  }finally{await service.close();}
+});
+
+test('closing the app ends a collection on request between its rounds',async t=>{
+  const root=temporary(t),a=account(root),folder=join(a.directory,'projects','p');mkdirSync(folder,{recursive:true});
+  for(let i=0;i<700;i++)writeFileSync(join(folder,`${randomUUID()}.jsonl`),'');
+  const sources=t.mock.fn(()=>[source(a)]);
+  let closed:Promise<void>|undefined;
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),sources,()=>[],()=>{closed??=service.close();});
+  await assert.rejects(service.reportInWorker(range,'collect'),/종료/);
+  await closed;
+  assert.equal(sources.mock.callCount(),1);
 });
 
 test('one thousand events reuse the execution index and transaction guards instead of querying executions per event',t=>{

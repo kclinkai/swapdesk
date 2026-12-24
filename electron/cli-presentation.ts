@@ -29,7 +29,7 @@ export function codexChoiceLabels(home: string, accounts: Account[], language: L
   const defaults = join(realpathSync(home), '.codex');
   return (profile: string) => {
     const path = realpathSync(profile);
-    return labels.get(path) ?? (path === defaults ? localized(language, '기본 Codex', 'Default Codex', '默认 Codex') : terminalText(basename(path)));
+    return labels.get(path) ?? (path === defaults ? localized(language, '원래 Codex', 'Original Codex CLI', '原始 Codex CLI') : terminalText(basename(path)));
   };
 }
 export const commandKind = (provider: Provider, args: string[]) => provider === 'claude' ? parseClaudeArguments(args).kind : codexCommandKind(args);

@@ -1,6 +1,6 @@
 import { Worker, type MessagePort } from 'node:worker_threads';
 import * as z from 'zod';
-import { UsageLedger, ledgerBusy as usageLedgerBusy } from './usage-ledger';
+import { UsageLedger, LedgerDamaged, ledgerDamaged, ledgerBusy as usageLedgerBusy } from './usage-ledger';
 import { errorMessage } from './system-error';
 import type { AnalyticsPage } from '../shared/analytics';
 
@@ -31,8 +31,8 @@ export function readRemotes(ledger: UsageLedger): Remote[] {
   catch { throw new Error('기기별 분석 이력이 손상됐습니다. 원본을 보존하세요.'); }
 }
 
-type Initial = { origin: string; offset: number; known: Remote[] };
-type PageImport = { page: AnalyticsPage; from: number; to: number; requestCursor: string | null; partial: boolean };
+type Initial = { origin: string; offset: number; known: Remote[]; revisions: Map<string, number> };
+type PageImport = { page: AnalyticsPage; from: number; to: number; requestCursor: string | null; partial: boolean; askedAt?: number };
 type Interrupted = Pick<Remote,'id'|'authorization'>;
 type Operation =
   | { kind: 'initial' }
@@ -43,7 +43,7 @@ type Request = { id: number; operation: Operation } | { close: true };
 type Reply =
   | { id: number; grantCheck: Int32Array<SharedArrayBuffer> }
   | { id: number; ok: true; initial?: Initial }
-  | { id: number; ok: false; message: string };
+  | { id: number; ok: false; message: string; damaged: boolean };
 
 export class RemoteUsageLedger {
   private worker: Worker;
@@ -65,7 +65,7 @@ export class RemoteUsageLedger {
       this.worker.once('exit', () => {
         if (this.closeTimer) { clearTimeout(this.closeTimer); this.closeTimer = undefined; }
         this.signal.removeEventListener('abort', cancel);
-        this.failure ??= new Error('기기 분석 원장 작업이 종료됐습니다.');
+        this.failure ??= new Error('기기별 사용량 기록 작업이 종료됐습니다.');
         for (const task of this.pending.values()) task.reject(this.failure);
         this.pending.clear();
         resolve();
@@ -82,7 +82,7 @@ export class RemoteUsageLedger {
       if (!task) return;
       this.pending.delete(reply.id);
       if (reply.ok) task.resolve(reply.initial);
-      else task.reject(new Error(reply.message));
+      else task.reject(reply.damaged ? new LedgerDamaged(reply.message) : new Error(reply.message));
     });
   }
 
@@ -108,7 +108,7 @@ export class RemoteUsageLedger {
 
   async initial(): Promise<Initial> {
     const result = await this.run({ kind: 'initial' });
-    if (!result) throw new Error('기기 분석 원장의 현재 상태를 읽지 못했습니다.');
+    if (!result) throw new Error('기기별 사용량 기록의 현재 상태를 읽지 못했습니다.');
     return result;
   }
   publish(remote: Remote, authorized: () => boolean, boundOrigin?: string | null, batch?: PageImport) {
@@ -186,6 +186,7 @@ export function runRemoteLedger(port: MessagePort, directory: string) {
         initial = ledger.transaction(() => ({
           origin: ledger.origin,
           known: readRemotes(ledger),
+          revisions: ledger.peerRevisions(),
           offset: Number(ledger.metadata('remote-index')) || 0,
         }), true);
       } else if (operation.kind === 'rotate') {
@@ -215,9 +216,9 @@ export function runRemoteLedger(port: MessagePort, directory: string) {
           const current = readRemotes(ledger);
           if (boundOrigin && !current.some(value => value.id === remote.id && value.authorization === remote.authorization && value.origin === boundOrigin)) return;
           if (batch) {
-            const { page, from, to, requestCursor, partial } = batch;
+            const { page, from, to, requestCursor, partial, askedAt } = batch;
             const revision = page.version === 1 ? 0 : page.revision;
-            if (!ledger.importRemote(page.events, page.origin, revision, page.version, remote.id, current)) throw new Error('이전 기기 분석 보정 응답입니다.');
+            if (!ledger.importRemote(page.events, page.origin, revision, page.version, remote.id, current, askedAt)) throw new Error('이전 기기 분석 보정 응답입니다.');
             if (page.version === 3 && !page.unchanged) {
               const started = ledger.recordPeerPage(remote.id, page.origin, from, to, revision, requestCursor, page.events, page.next);
               if (started === null) {
@@ -232,7 +233,7 @@ export function runRemoteLedger(port: MessagePort, directory: string) {
       }
       port.postMessage({ id, ok: true, initial } satisfies Reply);
     } catch (error) {
-      port.postMessage({ id, ok: false, message: error instanceof Error ? errorMessage(error).slice(0, 600) : '기기 분석 원장에 저장하지 못했습니다.' } satisfies Reply);
+      port.postMessage({ id, ok: false, damaged: ledgerDamaged(error), message: error instanceof Error ? errorMessage(error).slice(0, 600) : '기기별 사용량 기록에 저장하지 못했습니다.' } satisfies Reply);
     }
   });
 }

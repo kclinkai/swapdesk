@@ -1606,12 +1606,26 @@ static bool sl_format_reset_date(double ts_ms, char *buf, size_t cap) {
     return true;
 }
 
-static void sl_format_left(bool has_val, double val, char *buf, size_t cap) {
+/* Keep in step with quotaReading in shared/usage-windows.ts, which the app uses for the same numbers. */
+static void sl_format_left(bool has_val, double used, char *buf, size_t cap) {
     if (!has_val) {
         strlcpy(buf, "\xe2\x80\x94", cap);
         return;
     }
-    snprintf(buf, cap, "%d%% left", (int)floor(val));
+    double remaining = 100.0 - used;
+    if (remaining > 0.0 && remaining < 1.0) {
+        strlcpy(buf, "<1% left", cap);
+        return;
+    }
+    /* toFixed rounds an exact half up, and only quarters can be one in binary. printf rounds it to even. */
+    char digits[32];
+    snprintf(digits, sizeof(digits), "%.1f", fmod(remaining * 4.0, 2.0) == 1.0 ? remaining + 0.01 : remaining);
+    size_t len = strlen(digits);
+    if (len > 2 && strcmp(digits + len - 2, ".0") == 0) {
+        digits[len - 2] = '\0';
+    }
+    const char *near = remaining > 20.0 && strcmp(digits, "20") == 0 ? ">" : remaining < 100.0 && strcmp(digits, "100") == 0 ? "<" : "";
+    snprintf(buf, cap, "%s%s%% left", near, digits);
 }
 
 static bool sl_append_quota(SlBuf *out, const SlJson *rate_limits, const char *key, const char *title, double now_ms,
@@ -1622,9 +1636,8 @@ static bool sl_append_quota(SlBuf *out, const SlJson *rate_limits, const char *k
     bool has_reset = win && win->type == SL_JSON_OBJECT && sl_reset_timestamp(sl_json_get(win, "resets_at"), &reset_ms);
     bool expired = has_reset && reset_ms <= now_ms;
     bool has_remaining = !expired && has_used;
-    double remaining = has_remaining ? (100.0 - used) : 0.0;
     char left_buf[32];
-    sl_format_left(has_remaining, remaining, left_buf, sizeof(left_buf));
+    sl_format_left(has_remaining, used, left_buf, sizeof(left_buf));
     char date_buf[64];
     if (expired || !has_reset || !sl_format_reset_date(reset_ms, date_buf, sizeof(date_buf))) {
         strlcpy(date_buf, "\xe2\x80\x94", sizeof(date_buf));
@@ -1775,7 +1788,7 @@ static int run_statusline(const char *encoded_label, const char *limits_path) {
     bool has_used_ctx = sl_percent(sl_json_get(ctx_obj, "used_percentage"), &used_ctx);
     bool has_rem_ctx = sl_percent(sl_json_get(ctx_obj, "remaining_percentage"), &rem_ctx);
     bool has_ctx = has_rem_ctx || has_used_ctx;
-    double ctx_val = has_rem_ctx ? rem_ctx : (has_used_ctx ? (100.0 - used_ctx) : 0.0);
+    double ctx_used = has_rem_ctx ? (100.0 - rem_ctx) : used_ctx;
 
     /* CWD: data.workspace?.current_dir ?? data.cwd */
     SlBuf cwd = {0};
@@ -1807,7 +1820,7 @@ static int run_statusline(const char *encoded_label, const char *limits_path) {
 
     sl_append_colored(&out, " \xc2\xb7 ", SL_ROLE_MUTED, theme);
     char ctx_left[32], ctx_seg[64];
-    sl_format_left(has_ctx, ctx_val, ctx_left, sizeof(ctx_left));
+    sl_format_left(has_ctx, ctx_used, ctx_left, sizeof(ctx_left));
     snprintf(ctx_seg, sizeof(ctx_seg), "Context %s", ctx_left);
     sl_append_colored(&out, ctx_seg, has_ctx ? SL_ROLE_CONTEXT : SL_ROLE_MUTED, theme);
 

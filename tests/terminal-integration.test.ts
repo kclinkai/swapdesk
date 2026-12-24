@@ -1,7 +1,7 @@
 // CLI regression fixtures explicitly use the existing Korean locale.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import fs, { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync, symlinkSync, linkSync, lstatSync, unlinkSync, renameSync, statSync, readdirSync } from 'node:fs';
+import fs, { readFileSync, writeFileSync, appendFileSync, existsSync, mkdirSync, realpathSync, symlinkSync, linkSync, lstatSync, unlinkSync, renameSync, rmSync, statSync, readdirSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join, resolve, dirname } from 'node:path';
 import childProcess, { spawnSync } from 'node:child_process';
@@ -29,6 +29,8 @@ import { exclusiveStagingLock } from '../electron/staging-files';
 import { TerminalRouting, terminalRoutingSelection } from '../electron/terminal-routing';
 import type { StateFileOperations } from '../electron/state-file';
 import type { Account, ManagedSession, Provider, Snapshot } from '../shared/types';
+import { localizeMessage } from '../shared/localization';
+import { projectUnavailable } from '../shared/operation-error';
 
 function terminal(...args: ConstructorParameters<typeof TerminalIntegration>) {
   const binary = process.env.SWAPDESK_TERMINAL_NATIVE_TEST;
@@ -173,6 +175,31 @@ test('CLI path application keeps failed terminal sync pending across restart and
   assert.equal(result.status, 0, result.stderr); assert.match(result.stdout, /SwapDesk test CLI/);
 });
 
+test('a copied conversation command starts in its project folder and is refused when that folder is gone', async t => {
+  t.after(() => controller.shutdown());
+  const home = temporary(t), directory = join(home, '.swapdesk'), nativeId = randomUUID(), a = account(home, { provider: 'codex', identity: 'owned', name: 'Owned' });
+  const binary = join(home, 'owned-cli.cjs');
+  writeFileSync(binary, identityCliFixture([a], 'console.log(JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd() }));'), { mode: 0o700 });
+  let copied = '';
+  const controller = new Controller(home, directory, { ...selectionHost, copyText: async text => { copied = text; } }, () => {});
+  controller.store.commit({ accounts: [a], settings: { ...controller.store.state.settings, codexPath: binary, claudePath: binary } });
+  const copy = (cwd: string) => controller.invoke({ type: 'terminal.copyCommand', id: a.id, resume: true, sourceId: a.id, nativeId, cwd });
+  for (const name of ['two words', `it's "$HOME" \`id\` & ; #1`, '-프로젝트 é', 'line\nbreak']) {
+    const folder = join(realpathSync(home), name); mkdirSync(folder);
+    await copy(folder);
+    // Only the folder change is checked here, so the CLI itself is left out.
+    const [change, rest] = copied.split(/ && (?=[^&]*--swapdesk-once)/);
+    assert.match(rest, new RegExp(`--swapdesk-source-account '${a.id}' resume '${nativeId}'$`));
+    const shown = spawnSync('/bin/sh', ['-c', `${change} && pwd`], { cwd: home, encoding: 'utf8' });
+    assert.equal(shown.stdout, folder + '\n', shown.stderr);
+  }
+  const gone = join(realpathSync(home), 'two words'); rmSync(gone, { recursive: true }); copied = '';
+  await assert.rejects(copy(gone), (error: Error) => error.message === projectUnavailable);
+  symlinkSync(home, gone); await assert.rejects(copy(gone), (error: Error) => error.message === projectUnavailable);
+  assert.equal(copied, '');
+  await assert.rejects(controller.invoke({ type: 'terminal.copyCommand', id: a.id, cwd: home }));
+});
+
 for (const provider of ['claude', 'codex'] as const) test(`public ${provider} account selection survives ordinary restart for bare and copied commands`, async t => {
   const home = temporary(t), directory = join(home, '.swapdesk'), rc = join(home, '.zshrc'), nativeDefault = join(home, 'native-default');
   mkdirSync(nativeDefault); writeFileWithMode(rc, '# owned shell settings\n', 0o640);
@@ -287,14 +314,14 @@ test('public account selection cannot expose managed routing before its durable 
   assert.equal(terminalRoutingSelection(directory, 'codex'), 'native');
 });
 
-test('account selection rechecks shell precedence and the launcher after the CLI probe', async t => {
+test('account selection rechecks the shell file and the launcher after the CLI probe', async t => {
   const { controller, home, directory, first, next } = await selectionFixture(t);
   const shell = join(home, '.zshrc'), launcher = join(directory, 'bin/codex');
   const validator = controller as unknown as { ensureCli: (account: typeof next) => Promise<string> };
   const probe = validator.ensureCli.bind(controller);
   for (const path of [shell, launcher]) {
     const original = readFileSync(path);
-    const edited = Buffer.concat([original, Buffer.from(path === shell ? 'export PATH="/custom/bin:$PATH"\n' : '# custom launcher\n')]);
+    const edited = path === shell ? Buffer.from(original.toString().replace('hash -r', 'rehash')) : Buffer.concat([original, Buffer.from('# custom launcher\n')]);
     const check = t.mock.method(validator, 'ensureCli', async (account: typeof next) => {
       const binary = await probe(account);
       writeFileSync(path, edited);
@@ -455,10 +482,10 @@ test('coexisting Bash login files preserve priority and lower files byte-for-byt
   for (const [name, bytes] of originals) assert.deepEqual(readFileSync(join(home, name)), bytes);
 });
 
-test('broken higher-priority Bash login link is refused without creating launchers', async t => {
+test('broken higher-priority Bash login link is refused with its path and without creating launchers', async t => {
   const home = temporary(t), path = join(home, '.bash_profile'), missing = join(home, 'missing'); symlinkSync(missing, path); writeFileSync(join(home, '.profile'), 'KEEP_PROFILE\n');
   const integration = terminal(home, join(home, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs'));
-  await assert.rejects(() => integration.install('bash', {})); assert.ok(lstatSync(path).isSymbolicLink());
+  await assert.rejects(() => integration.install('bash', {}), { message: `링크가 가리키는 파일이 없습니다: ${path}. 원본을 되돌리거나 링크를 지운 뒤 다시 시도하세요.` }); assert.ok(lstatSync(path).isSymbolicLink());
   assert.equal(readFileSync(join(home, '.profile'), 'utf8'), 'KEEP_PROFILE\n'); assert.ok(!existsSync(join(home, '.bashrc'))); assert.ok(!existsSync(join(integration.bin, 'claude')));
 });
 
@@ -527,12 +554,120 @@ test('inline marker text is ordinary user content and stays byte-identical', asy
   const integration = terminal(home, join(home, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs')); await integration.install('zsh', {}); await integration.uninstall(); assert.deepEqual(readFileSync(path), bytes);
 });
 
+test('executables that the app wrote are taken over without a record, and any other file stays and is named', async t => {
+  const home = temporary(t), directory = join(home, '.swapdesk'), rc = join(home, '.zshrc'), entry = resolve('dist-electron/launcher.cjs'); writeFileSync(rc, '# mine\n');
+  const integration = terminal(home, directory, process.execPath, entry), files = ['claude', 'codex'].map(name => join(integration.bin, name));
+  await integration.install('zsh', {}); const written = files.map(file => readFileSync(file, 'utf8'));
+  // An app in another place wrote the same lines with its own paths.
+  for (const contents of [written, written.map(text => text.replace(shellQuote(entry), shellQuote("/Applications/It's Old.app/launcher.cjs")))]) {
+    unlinkSync(integration.configFile); files.forEach((file, index) => writeFileSync(file, contents[index]));
+    await integration.install('zsh', {}); assert.equal((await integration.refreshStatus()).installed, true); assert.deepEqual(files.map(file => readFileSync(file, 'utf8')), written);
+  }
+  for (const recorded of [true, false]) {
+    if (!recorded) unlinkSync(integration.configFile);
+    const edited = written[1].replace('exit 126', 'exit 1'), before = readFileSync(rc); writeFileSync(files[1], edited);
+    await assert.rejects(integration.install('zsh', {}), (error: Error) => {
+      for (const language of ['ko', 'en', 'zh-CN'] as const) assert.ok(localizeMessage(error.message, language).includes(files[1]));
+      assert.doesNotMatch(localizeMessage(error.message, 'en'), /[가-힣]/); return true;
+    });
+    assert.equal(readFileSync(files[1], 'utf8'), edited); assert.deepEqual(readFileSync(rc), before);
+    renameSync(files[1], join(home, 'moved')); await integration.install('zsh', {}); assert.equal((await integration.refreshStatus()).installed, true);
+  }
+  await integration.uninstall(); assert.equal(readFileSync(rc, 'utf8'), '# mine\n');
+  symlinkSync(join(home, 'moved'), files[0]); await assert.rejects(integration.install('zsh', {}), new RegExp(`${files[0]} 파일이 SwapDesk가 만든 실행 파일과 달라`)); assert.ok(lstatSync(files[0]).isSymbolicLink());
+});
+
 for (const malformed of ['duplicate', 'incomplete', 'edited'] as const) test(`${malformed} managed block is preserved and refused before other writes`, async t => {
   const home = temporary(t), path = join(home, '.zshrc'), integration = terminal(home, join(home, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs')); await integration.install('zsh', {});
   const before = readFileSync(path), saved = readFileSync(integration.configFile), launcher = readFileSync(join(integration.bin, 'claude'));
   const bad = malformed === 'duplicate' ? Buffer.concat([before, before]) : Buffer.from(before.toString('utf8').replace(malformed === 'incomplete' ? '# <<< SwapDesk terminal integration <<<' : 'hash -r', malformed === 'incomplete' ? '# USER_CHANGED_END' : '# USER_CHANGED_COMMAND'));
-  writeFileSync(path, bad); await assert.rejects(() => integration.install('zsh', {}), /직접 변경/); await assert.rejects(() => integration.uninstall(), /직접 변경/);
+  writeFileSync(path, bad); await assert.rejects(() => integration.install('zsh', {}), /앱이 만든 내용과 달라/); await assert.rejects(() => integration.uninstall(), /앱이 만든 내용과 달라/);
   assert.deepEqual(readFileSync(path), bad); assert.deepEqual(readFileSync(integration.configFile), saved); assert.deepEqual(readFileSync(join(integration.bin, 'claude')), launcher);
+});
+
+// The lines that earlier versions wrote, for the home /Users/other.
+const other = '/Users/other/.swapdesk/bin', earlierLines = {
+  zsh: [
+    `export PATH='${other}':"$PATH"\nhash -r`,
+    `if '${other}/swapdesk-native' --path-needed 2>/dev/null; then\n  export PATH='${other}':"$PATH"\nelif [ -x '${other}/swapdesk-native' ] && _swapdesk_clean="$('${other}/swapdesk-native' --clean-path '${other}')"; then\n  export PATH="$_swapdesk_clean"\n  unset _swapdesk_clean\nfi\nhash -r`,
+    `if [ -x '${other}/swapdesk-native' ] && _swapdesk_path="$('${other}/swapdesk-native' --activation-path '${other}')"; then\n  export PATH="$_swapdesk_path"\n  unset _swapdesk_path\nfi\nhash -r`,
+  ],
+  fish: [
+    `fish_add_path --path --prepend --move '${other}'`,
+    `if '${other}/swapdesk-native' --path-needed 2>/dev/null\n  fish_add_path --path --prepend --move '${other}'\nelse if test -x '${other}/swapdesk-native'\n  set -l _swapdesk_clean ('${other}/swapdesk-native' --clean-path '${other}'); and set -gx PATH (string split -- : "$_swapdesk_clean")\nend`,
+    `if test -x '${other}/swapdesk-native'\n  set -l _swapdesk_path ('${other}/swapdesk-native' --activation-path '${other}'); and set -gx PATH (string split -- : "$_swapdesk_path")\nend`,
+  ],
+};
+const shellBlock = (lines: string) => `# >>> SwapDesk terminal integration >>>\n${lines}\n# <<< SwapDesk terminal integration <<<\n`;
+
+for (const shell of ['zsh', 'bash', 'fish'] as const) test(`${shell} lines that any version wrote for any home are taken over without a record`, async t => {
+  const home = temporary(t), directory = join(home, '.swapdesk'), open = () => terminal(home, directory, process.execPath, resolve('dist-electron/launcher.cjs'));
+  const first = open(), [path] = first.targets(shell); mkdirSync(dirname(path), { recursive: true });
+  const earlier = earlierLines[shell === 'fish' ? 'fish' : 'zsh'], own = first.activation(shell), moved = own.replaceAll(join(directory, 'bin'), other);
+  assert.notEqual(own, moved);
+  for (const [lines, eol] of [[own, '\n'], [own, '\r\n'], [moved, '\n'], ...earlier.flatMap(text => [[text, '\n'], [text.replaceAll(other, join(directory, 'bin')), '\r\n']])]) {
+    const integration = open(), before = `# before${eol}`, after = `# after${eol}`;
+    writeFileSync(path, before + shellBlock(lines).replaceAll('\n', eol) + after);
+    await integration.install(shell, {});
+    assert.deepEqual((await integration.refreshStatus()).shells, [shell]);
+    assert.equal(readFileSync(path, 'utf8'), before + shellBlock(own).trimEnd() + eol + after);
+    await integration.uninstall(); assert.equal(readFileSync(path, 'utf8'), before + after);
+    await integration.shutdown(); rmSync(directory, { recursive: true });
+  }
+});
+
+test('lines without a record that differ in one character stay, and the message names the file, the line and what to delete', async t => {
+  const home = temporary(t), path = join(home, '.zshrc'), integration = terminal(home, join(home, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs'));
+  const block = shellBlock(earlierLines.zsh[2]);
+  for (const text of [block.replace('  export', '\texport'), block.replace('hash -r', 'hash -r '), block.replace('# <<<', '#  <<<'), block + block, shellBlock(earlierLines.zsh[2].replaceAll(other, '/opt/tools/bin'))]) {
+    writeFileSync(path, `# one\n# two\n${text}`);
+    await assert.rejects(() => integration.install('zsh', {}), (error: Error) => {
+      for (const language of ['ko', 'en', 'zh-CN'] as const) {
+        const message = localizeMessage(error.message, language);
+        assert.ok(message.includes(path)); assert.match(message.replaceAll(path, ''), /3/);
+        assert.ok(message.includes('# >>> SwapDesk terminal integration >>>') && message.includes('# <<< SwapDesk terminal integration <<<'));
+        if (language !== 'ko') assert.doesNotMatch(message, /[가-힣]/);
+      }
+      return true;
+    });
+    assert.equal(readFileSync(path, 'utf8'), `# one\n# two\n${text}`); assert.equal(existsSync(join(integration.bin, 'claude')), false);
+  }
+  writeFileSync(path, '# one\n# two\n'); await integration.install('zsh', {}); assert.equal((await integration.refreshStatus()).installed, true);
+});
+
+test('a shell file shared between Macs follows the version of this Mac, and lines for another home wait until the integration is applied again', async t => {
+  const home = temporary(t), path = join(home, '.zshrc'), integration = terminal(home, join(home, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs'));
+  await integration.install('zsh', {}); const current = readFileSync(path, 'utf8');
+  for (const lines of earlierLines.zsh) {
+    writeFileSync(path, shellBlock(lines.replaceAll(other, integration.bin))); await integration.sync({});
+    assert.equal(readFileSync(path, 'utf8'), current); assert.equal((await integration.refreshStatus()).installed, true);
+  }
+  const shared = shellBlock(earlierLines.zsh[2]); writeFileSync(path, shared); await integration.sync({});
+  assert.equal(readFileSync(path, 'utf8'), shared);
+  const status = await integration.refreshStatus(); assert.equal(status.installed, false); assert.match(status.error!, /다시 적용/);
+  await integration.install('zsh', {}); assert.equal(readFileSync(path, 'utf8'), current); assert.equal((await integration.refreshStatus()).installed, true);
+  writeFileSync(path, shared); await integration.uninstall(); assert.equal(existsSync(path), false);
+});
+
+for (const moved of [false, true]) test(`a locked shell file keeps its earlier lines while the next start turns the integration on${moved ? ' for an app in another place' : ''}`, async t => {
+  const home = temporary(t), directory = join(home, '.swapdesk'), path = join(home, '.zshrc'), entry = resolve('dist-electron/launcher.cjs');
+  const integration = terminal(home, directory, process.execPath, entry); await integration.install('zsh', {}); await integration.install('bash', {}); await integration.shutdown();
+  const saved = JSON.parse(readFileSync(integration.configFile, 'utf8')), text = shellBlock(earlierLines.zsh[2].replaceAll(other, integration.bin));
+  for (const profile of saved.profiles) { writeFileSync(profile.path, text); profile.block = text.trimEnd(); }
+  writeFileSync(integration.configFile, JSON.stringify(saved));
+  const runtime = moved ? join(home, 'node') : process.execPath; if (moved) symlinkSync(process.execPath, runtime);
+  const flag = (value: string) => assert.equal(spawnSync('/usr/bin/chflags', [value, path]).status, 0);
+  flag('uchg');
+  try { for (let start = 0; start < 2; start++) {
+    const restarted = terminal(home, directory, runtime, entry);
+    await assert.rejects(() => restarted.sync({}), (error: Error) => { assert.ok(error.message.includes(path), error.message); return true; });
+    assert.equal(readFileSync(path, 'utf8'), text);
+    assert.deepEqual((await restarted.refreshStatus()).shells, ['zsh', 'bash']); assert.equal(restarted.status().routing, 'managed');
+    assert.ok(readFileSync(join(restarted.bin, 'claude'), 'utf8').includes(runtime));
+    await restarted.shutdown();
+  } } finally { flag('nouchg'); }
+  const unlocked = terminal(home, directory, runtime, entry); await unlocked.sync({});
+  assert.ok(readFileSync(path, 'utf8').includes(unlocked.activation('zsh'))); assert.equal(unlocked.status().routing, 'managed');
 });
 
 test('failed uninstall restores arbitrary rc bytes without encoding them', async t => {
@@ -811,16 +946,16 @@ test('foreign launchers and edited integration blocks are rejected before overwr
   const home = temporary(t), directory = join(home, '.swapdesk'), binary = join(directory, 'bin/claude');
   const integration = terminal(home, directory, process.execPath, resolve('dist-electron/launcher.cjs'));
   mkdirSync(join(directory, 'bin'), { recursive: true }); writeFileSync(binary, 'user script');
-  await assert.rejects(() => integration.install('zsh', {}), /덮어쓰지/); assert.equal(readFileSync(binary, 'utf8'), 'user script');
+  await assert.rejects(() => integration.install('zsh', {}), /실행 파일과 달라 그대로 두었습니다/); assert.equal(readFileSync(binary, 'utf8'), 'user script');
   assert.ok(!existsSync(join(home, '.zshrc')));
   const another = temporary(t), managed = terminal(another, join(another, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs'));
   await managed.install('zsh', {});
   const changed = readFileSync(join(another, '.zshrc'), 'utf8').replace('hash -r', 'hash -r # user customization'); writeFileSync(join(another, '.zshrc'), changed);
-  await assert.rejects(() => managed.uninstall(), /직접 변경/); assert.equal(readFileSync(join(another, '.zshrc'), 'utf8'), changed);
+  await assert.rejects(() => managed.uninstall(), /앱이 만든 내용과 달라/); assert.equal(readFileSync(join(another, '.zshrc'), 'utf8'), changed);
   const before = readFileSync(join(another, '.swapdesk/bin/claude'), 'utf8');
   writeFileSync(join(another, '.swapdesk/bin/codex'), 'custom edit');
   const moved = terminal(another, join(another, '.swapdesk'), process.execPath, resolve('dist-electron/main.cjs'));
-  await assert.rejects(() => moved.sync({}), /변경/); assert.equal(readFileSync(join(another, '.swapdesk/bin/claude'), 'utf8'), before);
+  await assert.rejects(() => moved.sync({}), /실행 파일과 달라 그대로 두었습니다/); assert.equal(readFileSync(join(another, '.swapdesk/bin/claude'), 'utf8'), before);
 });
 
 test('external commands follow saved selection, preserve arguments/cwd and can pin an account without changing the default', async t => {
@@ -1141,7 +1276,7 @@ test('generated shell shims invoke runtime directly without /usr/bin/env and mis
     const missing = spawnSync(join(integration.bin, provider), [], { cwd: home, encoding: 'utf8', env: { ...process.env, SWAPDESK_LANGUAGE: 'en' } });
     assert.equal(missing.status, 1);
     assert.ok(missing.stderr.includes(provider === 'claude' ? 'Claude Code' : 'Codex'), missing.stderr);
-    assert.match(missing.stderr, /Run default CLI directly:/);
+    assert.match(missing.stderr, /Run the original CLI directly:/);
     assert.doesNotMatch(missing.stderr, /Native CLI escape/);
   }
   // Corrupt terminal.json still honors saved state.json language before full config parsing.
@@ -1150,7 +1285,7 @@ test('generated shell shims invoke runtime directly without /usr/bin/env and mis
   delete envWithoutLang.SWAPDESK_LANGUAGE;
   const corrupt = spawnSync(process.execPath, [resolve('dist-electron/launcher.cjs'), integration.configFile, 'claude'], { cwd: home, encoding: 'utf8', env: envWithoutLang });
   assert.equal(corrupt.status, 1);
-  assert.match(corrupt.stderr, /Run default CLI directly:/);
+  assert.match(corrupt.stderr, /Run the original CLI directly:/);
   assert.doesNotMatch(corrupt.stderr, /Invalid terminal launcher configuration/);
 });
 

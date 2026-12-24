@@ -32,6 +32,20 @@ test('opening an account folder remains available during that account’s backgr
   } finally { allowFinish(); await reading; }
 });
 
+test('only a web address reaches the browser, as the address that was checked', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'swapdesk-user-actions-')), opened: string[] = [];
+  const controller = new Controller(home, join(home, '.swapdesk'), { ...host, openLink: async url => { opened.push(url); } }, () => {});
+  t.after(async () => { try { await controller.shutdown(); } finally { rmSync(home, { recursive: true, force: true }); } });
+  for (const url of ['file:///etc/passwd', 'javascript:alert(1)', 'vscode://file/etc/hosts', 'x-apple.systempreferences:', '/etc/passwd', '', `https://example.com/${'a'.repeat(8192)}`])
+    await assert.rejects(controller.invoke({ type: 'link.open', url }), url);
+  assert.deepEqual(opened, []);
+  await controller.invoke({ type: 'link.open', url: 'HTTPS://Example.com/a b' });
+  await controller.invoke({ type: 'link.open', url: 'http://localhost:3000' });
+  assert.deepEqual(opened, ['https://example.com/a%20b', 'http://localhost:3000/']);
+  // The address can hold a token, so nothing keeps it.
+  assert.ok(!JSON.stringify(controller.store.state).includes('localhost:3000'));
+});
+
 test('account web reports an immediately failing browser but accepts an existing-window handoff', async t => {
   const home = mkdtempSync(join(tmpdir(), 'swapdesk-user-actions-')), controller = new Controller(home, join(home, '.swapdesk'), host, () => {});
   t.after(async () => { try { await controller.shutdown(); } finally { rmSync(home, { recursive: true, force: true }); } });

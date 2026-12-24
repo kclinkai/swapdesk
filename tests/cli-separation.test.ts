@@ -1,6 +1,6 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -9,10 +9,12 @@ import { once } from 'node:events';
 import { storageExternal } from '../electron/codex-storage-external';
 import { processBirth } from '../electron/external-sessions';
 import { DatabaseSync } from 'node:sqlite';
+import { localizeMessage } from '../shared/localization';
 import { validateSnapshot } from '../shared/response-schema';
 import { Controller } from '../electron/controller';
 import { TerminalRouting, terminalRoutingSelection } from '../electron/terminal-routing';
 import { publicationBinary } from '../electron/file-publication';
+import { StateFileWriter } from '../electron/state-file';
 import type { Account, ManagedSession, CliReconnectInspection, CliSeparationInspection, Snapshot } from '../shared/types';
 import { account, readStoredState, temporary, removeAccount } from './helpers';
 
@@ -95,6 +97,16 @@ test('a transient first read does not skip managed startup or require a restart'
   assert.equal(sync.mock.callCount(), 1);
   assert.equal(c.snapshot().cliSeparation.status, 'connected');
   assert.equal(c.managedWorkEnabled, true);
+});
+
+test('workspace state that cannot be opened says why, in the app and in a refused command', async t => {
+  if (process.getuid?.() === 0) return t.skip('root can read every file');
+  const { c, directory } = setup(t), file = join(directory, 'shared-workspace.json');
+  writeFileSync(file, JSON.stringify({ version: 1, roots: {}, accounts: {} })); chmodSync(file, 0);
+  await c.init();
+  const { status, error } = c.snapshot().cliSeparation; assert.equal(status, 'unavailable'); assert.ok(error!.includes('권한이 없습니다') && error!.includes(file), error);
+  await assert.rejects(c.invoke({ type: 'accounts.refresh' }), { code: 'storage', message: error });
+  for (const language of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(error!, language), /[가-힣]/);
 });
 
 test('a replaced state folder blocks managed actions and recovers on the next read of the original before startup', async t => {
@@ -222,6 +234,23 @@ test('combined separation revision rejects changed settings without persisting m
   writeFileSync(join(a.directory, 'config.toml'), 'theme = "changed after preview"\n');
   await assert.rejects(c.invoke({ type: 'separation.apply', revision: preview.revision }), /변경/);
   assert.equal(c.store.state.cliDetachment, undefined); assert.equal(existsSync(work.directory), true);
+});
+
+for (const point of ['before the separation starts', 'while new launches are being held']) test(`a disk that was full ${point} blocks neither launches nor another separation once it has room`, async t => {
+  const { c, directory } = await shared(t), write = StateFileWriter.prototype.write; let full = false;
+  c.terminalIntegration.prepareNative({}, ['claude', 'codex']);
+  t.mock.method(StateFileWriter.prototype, 'write', function (this: StateFileWriter, ...args: Parameters<typeof write>) {
+    const holds = this.file.endsWith('terminal-separation') && args[0].length > 0;
+    if (!full || holds) write.apply(this, args);
+    if (full && (!holds || point.startsWith('while'))) throw Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+  });
+  const separate = async () => { const { revision } = await c.invoke({ type: 'separation.inspect' }) as CliSeparationInspection; await c.invoke({ type: 'separation.apply', revision }); };
+  const launch = () => new TerminalRouting(directory).admit('codex', true).release();
+  const refused = async () => { full = true; await assert.rejects(separate(), /디스크에 남은 공간이 없습니다|ENOSPC/); assert.throws(launch, /분리가 진행 중/); };
+  await refused(); await c.pollDevices(); assert.throws(launch, /분리가 진행 중/);
+  full = false; await c.pollDevices(); launch();
+  await refused(); full = false; await separate();
+  assert.equal(c.store.state.cliDetachment?.status, 'detached');
 });
 
 test('failed finalization keeps durable intent, startup skips resync, and a fresh preview can finish', async t => {

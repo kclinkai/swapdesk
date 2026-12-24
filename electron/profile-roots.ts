@@ -6,10 +6,12 @@ import type { Account, Provider } from '../shared/types';
 import { pendingResetFolderMismatch } from '../shared/reset-credits';
 import { authenticateProfileRegistryPublicationHistory, directoryIdentity, prepareFilePublication, readFileSnapshot, rebindLegacyProfilePublications, rebindProfileRegistryPublicationHistory, unchangedSnapshot, verifyDirectory, type DirectoryIdentity, type FileSnapshot } from './file-publication';
 import { inspectLegacyProfileVolumeRecovery, terminalFilesBinary } from './integration-files';
-import { directoryVolumeIdentity, filesystemIdentityMatches, stableDirectoryIdentity, volumeIdentitySchema, type StableDirectoryIdentity } from './volume-identity';
+import { directoryVolumeIdentity, filesystemIdentityMatches, volumeIdentitySchema, type StableDirectoryIdentity } from './volume-identity';
 import { identityCompatible, organizationChanged, sameResetEmail } from './domain';
 import { claudeKeychainService } from './runtime';
 import { errorMessage } from './system-error';
+import { parseRecord } from './state-records';
+import { replaceDamaged } from './state-file';
 
 const bindingFields = { provider: z.enum(['claude', 'codex']), slug: z.string(), requested: z.string(), path: z.string(), ino: z.string().regex(/^\d+$/) };
 const binding = z.union([
@@ -17,16 +19,22 @@ const binding = z.union([
   z.object({ ...bindingFields, volume: volumeIdentitySchema }).strict()
 ]);
 const registry = z.object({ version: z.literal(1), roots: z.record(z.string().uuid(), binding) }).strict();
-function parseRegistry(snapshot: FileSnapshot) {
-  try { return registry.parse(JSON.parse(snapshot.bytes.toString('utf8'))); }
-  catch { throw new Error('프로필 폴더 등록 기록이 손상되었습니다. 기록을 보존하고 새 프로필을 사용하세요.'); }
-}
+export const parseProfileRoots = (file: string, bytes: Uint8Array) => parseRecord(file, bytes, registry,
+  `계정 폴더 등록 기록이 손상되었습니다. SwapDesk 창 위쪽 안내에서 원본을 보관하고 다시 만드세요: ${file}`);
+const parseRegistry = (snapshot: FileSnapshot) => parseProfileRoots(join(snapshot.root.path, snapshot.relative), snapshot.bytes);
 type ProfileLocation = Pick<Account, 'id' | 'provider' | 'slug' | 'directory' | 'owned'>;
+// No folder has this identity. A record that was started over keeps it for each account that has not proved its folder yet.
+const unproven = { dev: '0', ino: '0' };
+export const unprovenProfile = (saved?: { ino: string }) => saved?.ino === unproven.ino;
+export const unprovenReason = (account: Pick<Account, 'identity' | 'email'>) => account.identity?.trim() || account.email?.trim()
+  ? '이 계정의 폴더인지 아직 확인하지 못했습니다. 계정 상세에서 ‘계정 폴더 다시 연결’을 열어 확인하세요.'
+  : '저장된 로그인 정보가 없어 이 계정의 폴더인지 확인하지 못했습니다. 계정을 목록에서 제거한 뒤 다시 추가하세요. 폴더는 그대로 남습니다.';
 function changedProfile(account: Account, saved: z.infer<typeof binding>, root: DirectoryIdentity) {
+  if (unprovenProfile(saved)) return new Error(unprovenReason(account));
   if ((account.identity?.trim() || account.email?.trim()) &&
       saved.provider === account.provider && saved.slug === account.slug && saved.requested === root.requested)
-    return new Error('등록한 프로필 폴더가 변경되었습니다. 원본을 보존하세요. 직접 복원한 폴더라면 계정 상세에서 ‘로그인 폴더 다시 연결’을 열어 확인하세요.');
-  return new Error('등록한 프로필 폴더가 변경되었습니다. 보존 원본을 확인하고 새 프로필을 사용하세요.');
+    return new Error('등록한 계정 폴더가 변경되었습니다. 원본을 보존하세요. 직접 복원한 폴더라면 계정 상세에서 ‘계정 폴더 다시 연결’을 열어 확인하세요.');
+  return new Error('등록한 계정 폴더가 변경되었습니다. 보존 원본을 확인하고 새 계정을 추가하세요.');
 }
 function profileDirectoryIdentity(account: ProfileLocation) {
   try { return directoryIdentity(account.directory); }
@@ -85,7 +93,7 @@ export class ProfileRoots {
       const snapshot = readFileSnapshot(this.directory, path)!;
       const value = parseRegistry(snapshot);
       const after = lstatSync(path, { bigint: true });
-      if (stamp !== `${after.dev}:${after.ino}:${after.size}:${after.mtimeNs}:${after.ctimeNs}:${after.mode}`) throw new Error('프로필 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
+      if (stamp !== `${after.dev}:${after.ino}:${after.size}:${after.mtimeNs}:${after.ctimeNs}:${after.mode}`) throw new Error('계정 폴더 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
       this.currentRegistry = { stamp, value };
     }
     this.assertRegistry();
@@ -103,7 +111,7 @@ export class ProfileRoots {
   constructor(readonly home: string, readonly directory: string, readonly entry: string, private readonly volumeBinary = terminalFilesBinary(entry)) { this.registryRoot = directoryIdentity(directory); }
   private assertRegistry() {
     const current = directoryIdentity(this.directory);
-    if (current.path !== this.registryRoot.path || current.dev !== this.registryRoot.dev || current.ino !== this.registryRoot.ino) throw new Error('프로필 등록 기록의 폴더가 변경되었습니다. 원본을 보존하고 앱을 다시 시작하세요.');
+    if (current.path !== this.registryRoot.path || current.dev !== this.registryRoot.dev || current.ino !== this.registryRoot.ino) throw new Error('계정 폴더 등록 기록이 있는 폴더가 변경되었습니다. 원본을 보존하고 앱을 다시 시작하세요.');
   }
   access(account: Account, accounts: Account[]): DirectoryIdentity {
     return this.accessProfile(account, accounts);
@@ -111,7 +119,7 @@ export class ProfileRoots {
   private accessProfile(account: Account, accounts: Account[], index?: AccessIndex): DirectoryIdentity {
     if (account.owned) return this.verifyProfile(account, accounts, index);
     this.assertCredentialNamespace(account, accounts, index?.services);
-    if (account.slug !== 'default' || resolve(account.directory) !== resolve(join(this.home, `.${account.provider}`))) throw new Error('연결한 기본 CLI 폴더를 확인할 수 없습니다. 계정 설정을 확인하세요.');
+    if (account.slug !== 'default' || resolve(account.directory) !== resolve(join(this.home, `.${account.provider}`))) throw new Error('추가한 원래 CLI 폴더를 확인할 수 없습니다. 계정 설정을 확인하세요.');
     return profileDirectoryIdentity(account);
   }
   verify(account: Account, accounts: Account[]): DirectoryIdentity {
@@ -211,11 +219,11 @@ export class ProfileRoots {
   }
   private verifyBinding(account: ProfileLocation, root: DirectoryIdentity, saved?: z.infer<typeof binding>) {
     if (!saved || saved.provider !== account.provider || saved.slug !== account.slug || saved.requested !== root.requested || saved.path !== root.path || saved.ino !== root.ino)
-      throw new Error('등록한 프로필 폴더가 변경되었습니다. 보존 원본을 확인하고 계정을 새로고침하세요.');
+      throw new Error('등록한 계정 폴더가 변경되었습니다. 보존 원본을 확인하고 계정을 새로고침하세요.');
     const current = 'volume' in saved ? { ...root, volume: directoryVolumeIdentity(root, this.volumeBinary) } : root;
     const binding = JSON.stringify(saved);
     if (!filesystemIdentityMatches(current, saved) || JSON.stringify(this.readCurrentRegistry().roots[account.id]) !== binding)
-      throw new Error('프로필 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
+      throw new Error('계정 폴더 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
     verifyDirectory(root);
     return binding;
   }
@@ -233,29 +241,29 @@ export class ProfileRoots {
   private readCurrentAccess(account: ProfileLocation, accounts: ProfileLocation[], index?: AccessIndex & { readRegistry: () => z.infer<typeof registry> }, displayRegistry?: z.infer<typeof registry>): DirectoryIdentity {
     this.assertCredentialNamespace(account, accounts, index?.services);
     if (!account.owned) {
-      if (account.slug !== 'default' || resolve(account.directory) !== resolve(join(this.home, `.${account.provider}`))) throw new Error('연결한 기본 CLI 폴더를 확인할 수 없습니다. 계정 설정을 확인하세요.');
+      if (account.slug !== 'default' || resolve(account.directory) !== resolve(join(this.home, `.${account.provider}`))) throw new Error('추가한 원래 CLI 폴더를 확인할 수 없습니다. 계정 설정을 확인하세요.');
       return profileDirectoryIdentity(account);
     }
     this.validate(account);
     if (!displayRegistry) this.assertRegistry();
     const root = profileDirectoryIdentity(account), confirmed = this.confirmedRoots.get(account.id);
     this.assertOwnership(account, accounts, root, index?.owners);
-    if (!confirmed || root.requested !== confirmed.requested || root.path !== confirmed.path || root.dev !== confirmed.dev || root.ino !== confirmed.ino) throw new Error('등록한 프로필 폴더를 다시 확인해야 합니다. 원본을 보존하고 계정을 새로고침하세요.');
+    if (!confirmed || root.requested !== confirmed.requested || root.path !== confirmed.path || root.dev !== confirmed.dev || root.ino !== confirmed.ino) throw new Error('등록한 계정 폴더를 다시 확인해야 합니다. 원본을 보존하고 계정을 새로고침하세요.');
     const saved = (displayRegistry ?? index?.readRegistry() ?? this.readCurrentRegistry()).roots[account.id];
-    if (JSON.stringify(saved) !== this.confirmedBindings.get(account.id)) throw new Error('프로필 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
-    if (!saved || saved.provider !== account.provider || saved.slug !== account.slug || saved.requested !== root.requested || saved.path !== root.path || saved.ino !== root.ino || ('dev' in saved && saved.dev !== root.dev)) throw new Error('프로필 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
+    if (JSON.stringify(saved) !== this.confirmedBindings.get(account.id)) throw new Error('계정 폴더 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
+    if (!saved || saved.provider !== account.provider || saved.slug !== account.slug || saved.requested !== root.requested || saved.path !== root.path || saved.ino !== root.ino || ('dev' in saved && saved.dev !== root.dev)) throw new Error('계정 폴더 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
     if (!displayRegistry) this.assertRegistry();
     verifyDirectory(root);
     return root;
   }
   validate(account: ProfileLocation): void {
-    if (!account.owned || !/^[\p{L}\p{N}_-]+$/u.test(account.slug) || resolve(account.directory) !== resolve(join(this.home, `.${account.provider}-${account.slug}`))) throw new Error('등록한 프로필 폴더를 확인할 수 없습니다. 새 프로필을 사용하세요.');
+    if (!account.owned || !/^[\p{L}\p{N}_-]+$/u.test(account.slug) || resolve(account.directory) !== resolve(join(this.home, `.${account.provider}-${account.slug}`))) throw new Error('등록한 계정 폴더를 확인할 수 없습니다. 새 계정을 추가하세요.');
   }
   hasBinding(account: Account): boolean {
     this.assertRegistry();
     const snapshot = readFileSnapshot(this.directory, join(this.directory, 'profile-roots.json'), true);
     this.assertRegistry();
-    return !!(snapshot && registry.parse(JSON.parse(snapshot.bytes.toString('utf8'))).roots[account.id]);
+    return !!(snapshot && parseRegistry(snapshot).roots[account.id]);
   }
   // True only for a folder at its registered path whose recorded identity no longer matches.
   moved(account: ProfileLocation) {
@@ -264,40 +272,52 @@ export class ProfileRoots {
     return !!saved && saved.requested === root.requested &&
       !filesystemIdentityMatches('volume' in saved ? { ...root, volume: directoryVolumeIdentity(root, this.volumeBinary) } : root, saved);
   }
-  inspectRebind(account: Account, accounts: Account[], confirmedFolder = false): { revision: string; root: StableDirectoryIdentity } {
+  // `damaged` holds the bytes of a record that can no longer say which folder was registered.
+  inspectRebind(account: Account, accounts: Account[], confirmedFolder = false, damaged?: Buffer): { revision: string; root: StableDirectoryIdentity } {
     this.validate(account);
     this.assertCredentialNamespace(account, accounts);
-    const root = stableDirectoryIdentity(account.directory, this.volumeBinary);
+    const found = profileDirectoryIdentity(account), root = { ...found, volume: directoryVolumeIdentity(found, this.volumeBinary) };
     this.assertOwnership(account, accounts, root);
     this.assertRegistry();
-    const snapshot = readFileSnapshot(this.directory, join(this.directory, 'profile-roots.json'))!;
-    let value: z.infer<typeof registry>;
-    try { value = registry.parse(JSON.parse(snapshot.bytes.toString('utf8'))); }
-    catch { throw new Error('프로필 폴더 등록 기록이 손상되었습니다. 기록을 보존하세요.'); }
-    const saved = value.roots[account.id];
-    if (!saved || saved.provider !== account.provider || saved.slug !== account.slug || saved.requested !== root.requested) throw new Error('원래 등록된 계정 폴더를 확인할 수 없습니다. 기록을 보존하세요.');
+    const snapshot = damaged ? undefined : readFileSnapshot(this.directory, join(this.directory, 'profile-roots.json'), true);
+    const bytes = damaged ?? snapshot?.bytes, saved = snapshot && parseRegistry(snapshot).roots[account.id];
+    if (!bytes || !damaged && !saved) throw new Error('이 계정의 폴더는 등록 기록에 없습니다. 계정을 새로고침하면 지금 폴더를 등록합니다.');
+    if (saved && (saved.provider !== account.provider || saved.slug !== account.slug || saved.requested !== root.requested)) throw new Error('원래 등록된 계정 폴더를 확인할 수 없습니다. 기록을 보존하세요.');
     if (!confirmedFolder && !account.identity && !account.email) throw new Error('저장된 로그인 식별자가 없어 같은 계정인지 확인할 수 없습니다. 원본 폴더를 복원하세요.');
     verifyDirectory(root); this.assertRegistry();
-    const revision = createHash('sha256').update(snapshot.bytes).update(JSON.stringify({ root, accountId: account.id, identity: account.identity, email: account.email })).digest('hex');
+    const revision = createHash('sha256').update(bytes).update(JSON.stringify({ root, accountId: account.id, identity: account.identity, email: account.email })).digest('hex');
     return { revision, root };
+  }
+  private bind(profiles: ProfileRebind[], accounts: Account[], roots: z.infer<typeof registry>['roots'], damaged?: Buffer) {
+    return profiles.map(({ account, revision, identity, confirmedFolder }) => {
+      const preview = this.inspectRebind(account, accounts, confirmedFolder, damaged);
+      if (rebindRevision(preview.revision, account, identity, confirmedFolder) !== revision) throw new Error('계정 폴더 연결을 확인한 뒤 폴더나 등록 정보가 변경됐습니다. 다시 확인하세요.');
+      roots[account.id] = this.stableBinding(account, preview.root);
+      return { account, root: preview.root };
+    });
   }
   // One publication binds every approved profile, so an interruption leaves all or none of them connected.
   rebind(profiles: ProfileRebind[], accounts: Account[]) {
     const path = join(this.directory, 'profile-roots.json'), snapshot = readFileSnapshot(this.directory, path)!;
-    const value = parseRegistry(snapshot);
-    const bound = profiles.map(({ account, revision, identity, confirmedFolder }) => {
-      const preview = this.inspectRebind(account, accounts, confirmedFolder);
-      if (rebindRevision(preview.revision, account, identity, confirmedFolder) !== revision) throw new Error('프로필 연결 확인 이후 폴더나 등록 정보가 변경됐습니다. 다시 확인하세요.');
-      value.roots[account.id] = this.stableBinding(account, preview.root);
-      return { account, root: preview.root };
-    });
+    const value = parseRegistry(snapshot), bound = this.bind(profiles, accounts, value.roots);
     const guard = () => { for (const { root } of bound) verifyDirectory(root); this.assertRegistry(); };
-    if (!unchangedSnapshot(snapshot)) throw new Error('프로필 등록 정보가 변경됐습니다. 다시 확인하세요.');
+    if (!unchangedSnapshot(snapshot)) throw new Error('계정 폴더 등록 정보가 변경됐습니다. 다시 확인하세요.');
     guard();
     rebindProfileRegistryPublicationHistory(snapshot, this.entry);
     guard();
     const publication = prepareFilePublication(this.directory, path, Buffer.from(JSON.stringify(value) + '\n'), snapshot, [], this.entry, 'config');
     guard(); publication.publish(); guard();
+    for (const { account, root } of bound) this.remember(account, root);
+  }
+  // Starts a damaged record over. Profiles without proof stay in it without a folder, because a missing entry would
+  // register whatever is there now.
+  rebuild(damaged: Buffer, profiles: ProfileRebind[], unprovenProfiles: ProfileLocation[], accounts: Account[]) {
+    const roots: z.infer<typeof registry>['roots'] = Object.fromEntries(unprovenProfiles.map(({ id, provider, slug, directory }) => [id, { provider, slug, requested: resolve(directory), path: resolve(directory), ...unproven }]));
+    const bound = this.bind(profiles, accounts, roots, damaged);
+    const guard = () => { for (const { root } of bound) verifyDirectory(root); this.assertRegistry(); };
+    guard();
+    replaceDamaged(join(this.directory, 'profile-roots.json'), damaged, JSON.stringify({ version: 1, roots }) + '\n', { beforeReplace: guard });
+    guard();
     for (const { account, root } of bound) this.remember(account, root);
   }
   private stableBinding(account: Account, root: StableDirectoryIdentity) {
@@ -319,14 +339,14 @@ export class ProfileRoots {
       const current = this.claudeNamespace(other);
       return current.path !== path && current.service === service;
     });
-    if (shared) throw new Error('다른 Claude 프로필과 키체인 저장소가 겹칩니다. 기존 로그인 정보와 폴더를 보존했습니다. 다른 이름의 새 프로필을 사용하세요.');
+    if (shared) throw new Error('다른 Claude 계정과 키체인 저장소가 겹칩니다. 기존 로그인 정보와 폴더를 보존했습니다. 다른 이름으로 새 계정을 추가하세요.');
   }
   private assertOwnership(account: ProfileLocation, accounts: ProfileLocation[], root: DirectoryIdentity, owners?: AccessIndex['owners']) {
     const defaults = join(this.home, `.${account.provider}`);
-    if (existsSync(defaults) && realpathSync(defaults) === root.path) throw new Error('기본 CLI 폴더의 권한은 직접 변경하세요.');
+    if (existsSync(defaults) && realpathSync(defaults) === root.path) throw new Error('원래 CLI 폴더의 권한은 직접 변경하세요.');
     if (owners) {
       const owner = owners.get(directoryKey(root));
-      if (owner?.id !== account.id || owner.directory !== account.directory || owners.has(root.path)) throw new Error('다른 계정과 같은 프로필 폴더이거나 현재 폴더가 변경되었습니다. 별도 프로필을 선택하세요.');
+      if (owner?.id !== account.id || owner.directory !== account.directory || owners.has(root.path)) throw new Error('다른 계정과 같은 계정 폴더이거나 현재 폴더가 변경되었습니다. 폴더가 다른 계정을 선택하세요.');
       return;
     }
     const dev = BigInt(root.dev), ino = BigInt(root.ino);
@@ -339,7 +359,7 @@ export class ProfileRoots {
       } catch { /* Fall through to the canonical path check. */ }
       let path: string;
       try { path = realpathSync(other.directory); } catch { continue; }
-      if (path === root.path) throw new Error('다른 계정과 같은 프로필 폴더입니다. 별도 프로필을 선택하세요.');
+      if (path === root.path) throw new Error('다른 계정과 같은 계정 폴더입니다. 폴더가 다른 계정을 선택하세요.');
     }
   }
   private recoverLegacyBinding(account: Account, root: DirectoryIdentity, snapshot: FileSnapshot, value: z.infer<typeof registry>, sourceDev: string) {
@@ -348,18 +368,18 @@ export class ProfileRoots {
     const guard = () => {
       verifyDirectory(root); this.assertRegistry();
       const current = inspectLegacyProfileVolumeRecovery(this.home, this.directory, sourceDev, this.volumeBinary);
-      if (!current || current.revision !== proof.revision || directoryVolumeIdentity(root, this.volumeBinary) !== proof.volume || !unchangedSnapshot(snapshot)) throw new Error('프로필 복구 근거가 변경되었습니다. 등록 기록과 보존 원본을 확인하세요.');
+      if (!current || current.revision !== proof.revision || directoryVolumeIdentity(root, this.volumeBinary) !== proof.volume || !unchangedSnapshot(snapshot)) throw new Error('계정 폴더 복구 근거가 변경되었습니다. 등록 기록과 보존 원본을 확인하세요.');
     };
     const history = authenticateProfileRegistryPublicationHistory(snapshot, proof, this.entry);
     guard();
-    if (authenticateProfileRegistryPublicationHistory(snapshot, proof, this.entry).revision !== history.revision) throw new Error('프로필 보존 기록이 변경되었습니다. 원본을 확인하세요.');
+    if (authenticateProfileRegistryPublicationHistory(snapshot, proof, this.entry).revision !== history.revision) throw new Error('계정 폴더 보존 기록이 변경되었습니다. 원본을 확인하세요.');
     rebindProfileRegistryPublicationHistory(snapshot, this.entry, undefined, guard);
     guard();
     const adopted = authenticateProfileRegistryPublicationHistory(snapshot, proof, this.entry);
     value.roots[account.id] = this.stableBinding(account, { ...root, volume: proof.volume });
     const publication = prepareFilePublication(this.directory, join(this.directory, 'profile-roots.json'), Buffer.from(JSON.stringify(value) + '\n'), snapshot, adopted.guards, this.entry, 'config');
     guard();
-    if (authenticateProfileRegistryPublicationHistory(snapshot, proof, this.entry).revision !== adopted.revision) throw new Error('프로필 보존 기록이 변경되었습니다. 원본을 확인하세요.');
+    if (authenticateProfileRegistryPublicationHistory(snapshot, proof, this.entry).revision !== adopted.revision) throw new Error('계정 폴더 보존 기록이 변경되었습니다. 원본을 확인하세요.');
     guard();
     publication.publish();
   }
@@ -381,7 +401,7 @@ export class ProfileRoots {
         if (index) this.assertOwnership(account, accounts, root);
         this.recoverLegacyBinding(account, root, snapshot!, value!, saved.dev);
       }
-      if (registered && JSON.stringify(this.readCurrentRegistry().roots[account.id]) !== JSON.stringify(saved)) throw new Error('프로필 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
+      if (registered && JSON.stringify(this.readCurrentRegistry().roots[account.id]) !== JSON.stringify(saved)) throw new Error('계정 폴더 등록 기록이 변경되었습니다. 계정을 새로고침하세요.');
     } else {
       if (index) this.assertOwnership(account, accounts, root);
       value ??= { version: 1, roots: {} };
@@ -397,7 +417,7 @@ export class ProfileRoots {
       return { volume: proof.volume, verify: () => {
         verifyDirectory(root); this.assertRegistry();
         const current = inspectLegacyProfileVolumeRecovery(this.home, this.directory, sourceDev, this.volumeBinary);
-        if (!current || current.revision !== proof.revision || directoryVolumeIdentity(root, this.volumeBinary) !== proof.volume) throw new Error('프로필 복구 근거가 변경되었습니다. 등록 기록과 보존 원본을 확인하세요.');
+        if (!current || current.revision !== proof.revision || directoryVolumeIdentity(root, this.volumeBinary) !== proof.volume) throw new Error('계정 폴더 복구 근거가 변경되었습니다. 등록 기록과 보존 원본을 확인하세요.');
       } };
     }, this.entry, undefined, index?.histories);
     return root;

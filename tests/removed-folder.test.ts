@@ -159,6 +159,24 @@ test('a reconnected folder keeps its own settings until the user settles a diffe
   assert.equal(controller().store.state.accounts.length, 2);
 });
 
+test('the folder of the original CLI is offered only while it can be added, and offering it changes nothing', async t => {
+  const { home, open, controller, add, folders } = setup(t), directory = join(home, '.claude');
+  await open();
+  const offered = async () => (await folders('claude')).original;
+  assert.equal(await offered(), undefined);
+  symlinkSync(join(home, 'project'), directory);
+  assert.equal(await offered(), undefined, 'a link cannot be added');
+  rmSync(directory);
+  await add('claude', 'Separate');
+  assert.deepEqual([existsSync(directory), await offered()], [true, undefined], 'shared skills made the folder');
+  writeFileSync(join(directory, '.credentials.json'), 'secret');
+  const before = readdirSync(directory), accounts = controller().store.state.accounts.length;
+  assert.equal(await offered(), true);
+  assert.deepEqual([readdirSync(directory), readFileSync(join(directory, '.credentials.json'), 'utf8'), controller().store.state.accounts.length], [before, 'secret', accounts]);
+  await add('claude', 'Original', { existing: true });
+  assert.equal(await offered(), undefined, 'it is an account now');
+});
+
 for (const provider of ['claude', 'codex'] as const) for (const native of [false, true]) for (const kept of ['a choice for each account', 'permissions and model'] as const) test(`${kept} of a ${native ? 'default' : 'separate'} ${provider} account stay there after it is removed and connected again`, async t => {
   const { home, open, controller, add, signIn, work, reconnect } = setup(t), claude = provider === 'claude';
   const c = await open(), file = ({ directory }: Pick<Account, 'directory'>) => join(directory, claude ? 'settings.json' : 'config.toml');

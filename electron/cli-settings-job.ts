@@ -71,7 +71,7 @@ export function workspaceStatus<A extends SettingsProfile>(workspace: WorkspaceL
   const accounts = new Map(profiles.map(a => [a.id, a])), access = workspace.currentAccessBatch(verify);
   let local: ReturnType<WorkspaceLinks['settings']['localAccounts']> | undefined;
   try { local = workspace.settings.localAccounts(); }
-  catch { for (const item of view.accounts) item.workspaceError ??= '공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.'; }
+  catch (error) { for (const item of view.accounts) item.workspaceError ??= safeError(error); }
   for (const item of view.accounts) {
     if (local?.permissions.has(item.id)) item.permissionsLocal = true;
     if (local?.hooks.has(item.id)) item.hooksLocal = true;

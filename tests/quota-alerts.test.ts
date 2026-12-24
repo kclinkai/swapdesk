@@ -2,6 +2,7 @@ import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { QuotaAlerts, quotaAlertText, type QuotaAlert } from '../electron/quota-alerts';
+import { formatDateTime } from '../shared/date-time';
 import { parseAppEvent } from '../shared/response-schema';
 import type { Account, Provider, UsageWindow } from '../shared/types';
 import { account, temporary } from './helpers';
@@ -16,7 +17,7 @@ function watch(t: TestContext, provider: Provider = 'claude') {
   const check = (now: number, shown = true) => {
     received.length = 0;
     alerts.check([a], now, shown ? (alert, undo) => { received.push(alert); undelivered = undo; } : undefined);
-    return received.map(({ low, reset }) => ({ low: low.map(limit => `${limit.kind} ${limit.remaining}`), reset: reset.map(limit => limit.kind) }));
+    return received.map(({ low, reset }) => ({ low: low.map(limit => `${limit.kind} ${limit.percent}`), reset: reset.map(limit => limit.kind) }));
   };
   const read = (now: number, windows: UsageWindow[], shown?: boolean) => { a.usage = { ...a.usage, source: provider === 'claude' ? 'claude' : 'codex', updatedAt: now, windows }; return check(now, shown); };
   return { a, alerts, read, check, refuse: () => undelivered() };
@@ -26,7 +27,7 @@ test('a limit is reported once when it runs low and once when a new reading conf
   const { read, check } = watch(t);
   assert.deepEqual(read(start, [five(50), week(20)]), []);
   assert.deepEqual(read(start + minute, [five(89), week(20)]), []);
-  assert.deepEqual(read(start + 2 * minute, [five(91), week(20)]), [{ low: ['short 9'], reset: [] }]);
+  assert.deepEqual(read(start + 2 * minute, [five(91), week(20)]), [{ low: ['short 9%'], reset: [] }]);
   assert.deepEqual(check(start + 3 * minute), []);
   // The reported reset moves a little between reads, and usage can round below the threshold again.
   assert.deepEqual(read(start + 4 * minute, [five(89, start + 5 * hour + 2000), week(20)]), []);
@@ -34,7 +35,7 @@ test('a limit is reported once when it runs low and once when a new reading conf
   assert.deepEqual(check(start + 5 * hour + minute), [], 'the reset time alone is not a confirmed reset');
   assert.deepEqual(read(start + 5 * hour + 2 * minute, [five(3, start + 10 * hour), week(20)]), [{ low: [], reset: ['short'] }]);
   assert.deepEqual(check(start + 5 * hour + 3 * minute), []);
-  assert.deepEqual(read(start + 6 * hour, [five(95, start + 10 * hour), week(20)]), [{ low: ['short 5'], reset: [] }]);
+  assert.deepEqual(read(start + 6 * hour, [five(95, start + 10 * hour), week(20)]), [{ low: ['short 5%'], reset: [] }]);
 });
 
 test('an idle limit without a reset time and an early reset both confirm that the limit is available again', t => {
@@ -42,9 +43,9 @@ test('an idle limit without a reset time and an early reset both confirm that th
   read(start, [five(50)]); read(start + minute, [five(97)]);
   assert.deepEqual(read(start + 5 * hour + minute, [five(0, null)]), [{ low: [], reset: ['short'] }]);
   assert.deepEqual(read(start + 5 * hour + 2 * minute, [five(1, start + 10 * hour)]), []);
-  assert.deepEqual(read(start + 6 * hour, [five(92, start + 10 * hour)]), [{ low: ['short 8'], reset: [] }]);
+  assert.deepEqual(read(start + 6 * hour, [five(92, start + 10 * hour)]), [{ low: ['short 8%'], reset: [] }]);
   assert.deepEqual(read(start + 7 * hour, [five(2, start + 12 * hour)]), [{ low: [], reset: ['short'] }]);
-  assert.deepEqual(read(start + 8 * hour, [five(100, start + 12 * hour)]), [{ low: ['short 0'], reset: [] }]);
+  assert.deepEqual(read(start + 8 * hour, [five(100, start + 12 * hour)]), [{ low: ['short 0%'], reset: [] }]);
   assert.deepEqual(read(start + 9 * hour, [five(100, null)]), [], 'an exhausted limit that loses its reset time has not been reset');
 });
 
@@ -61,7 +62,7 @@ test('unconfirmed readings neither alert nor forget what was reported', t => {
   assert.deepEqual(check(start + minute), []);
   delete a.usage.error; a.usage.updatedAt = start;
   assert.deepEqual(check(start + 10 * minute), [], 'a stale reading is not a confirmed one');
-  assert.deepEqual(read(start + 11 * minute, [five(95)]), [{ low: ['short 5'], reset: [] }]);
+  assert.deepEqual(read(start + 11 * minute, [five(95)]), [{ low: ['short 5%'], reset: [] }]);
   a.auth = 'error';
   assert.deepEqual(check(start + 12 * minute), []);
   a.auth = 'connected';
@@ -97,14 +98,14 @@ test('one check combines every changed limit, and a refused or failed notificati
   const { a, alerts, read, check, refuse } = watch(t);
   const fable = (usedPercent: number): UsageWindow => ({ key: 'weekly_scoped:fable', label: 'Fable', usedPercent, resetsAt: start + 100 * hour });
   read(start, [five(50), week(50), fable(50)]);
-  const alert = [{ low: ['short 5', 'fable 10'], reset: [] }];
+  const alert = [{ low: ['short 5%', 'fable 10%'], reset: [] }];
   assert.deepEqual(read(start + minute, [five(95), week(50), fable(90)]), alert);
   refuse();
   assert.deepEqual(check(start + 2 * minute), alert);
   assert.deepEqual(check(start + 3 * minute), []);
   a.usage = { ...a.usage, updatedAt: start + 4 * minute, windows: [five(95), week(99), fable(90)] };
   assert.throws(() => alerts.check([a], start + 4 * minute, () => { throw new Error('notification unavailable'); }), /unavailable/);
-  assert.deepEqual(check(start + 5 * minute), [{ low: ['weekly 1'], reset: [] }]);
+  assert.deepEqual(check(start + 5 * minute), [{ low: ['weekly 1%'], reset: [] }]);
 });
 
 test('changes while alerts are off are not reported when they are turned on', t => {
@@ -119,15 +120,24 @@ test('Codex limits use the main windows', t => {
   const other = (usedPercent: number): UsageWindow => ({ key: 'other:primary:300', label: '기타', usedPercent, resetsAt: start + 5 * hour });
   codex.read(start, [main(10), other(10)]);
   assert.deepEqual(codex.read(start + minute, [main(10), other(100)]), []);
-  assert.deepEqual(codex.read(start + 2 * minute, [main(93), other(100)]), [{ low: ['short 7'], reset: [] }]);
+  assert.deepEqual(codex.read(start + 2 * minute, [main(93), other(100)]), [{ low: ['short 7%'], reset: [] }]);
+});
+
+test('a small rest is reported as it is and only a balance of ten percent or less counts as low', t => {
+  const { a, alerts, read } = watch(t);
+  read(start, [five(50)]);
+  assert.deepEqual(read(start + minute, [five(89.6)]), []);
+  a.usage = { ...a.usage, updatedAt: start + 2 * minute, windows: [five(99.6)] };
+  const shown: string[] = [];
+  alerts.check([a], start + 2 * minute, alert => { shown.push(quotaAlertText(alert, 'ko').title, quotaAlertText(alert, 'en').title); });
+  assert.deepEqual(shown, [`${a.name} · 5시간 한도 <1% 남음`, `${a.name} · 5-hour limit: <1% left`]);
 });
 
 test('the notification names the account and limit in each language and never the email', () => {
-  const limit = (accountName: string, kind: QuotaAlert['low'][number]['kind'], remaining: number, resetsAt: number | null = start) => ({ accountId: accountName, accountName, kind, remaining, resetsAt });
-  const time = (locale: string) => new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', hour: 'numeric', minute: '2-digit' }).format(start);
-  assert.deepEqual(quotaAlertText({ low: [limit('회사', 'short', 8)], reset: [] }, 'ko'), { title: '회사 · 5시간 한도 8% 남음', body: `리셋 시각: ${time('ko-KR')}` });
+  const limit = (accountName: string, kind: QuotaAlert['low'][number]['kind'], remaining: number, resetsAt: number | null = start) => ({ accountId: accountName, accountName, kind, percent: `${remaining}%`, resetsAt });
+  assert.deepEqual(quotaAlertText({ low: [limit('회사', 'short', 8)], reset: [] }, 'ko'), { title: '회사 · 5시간 한도 8% 남음', body: `리셋 시각: ${formatDateTime('ko', 'compact', start)}` });
   assert.deepEqual(quotaAlertText({ low: [limit('Work', 'fable', 0, null)], reset: [] }, 'en'), { title: 'Work · Fable limit: 0% left', body: 'The reset time is unavailable.' });
-  assert.deepEqual(quotaAlertText({ low: [], reset: [limit('工作', 'weekly', 100)] }, 'zh-CN'), { title: '工作 · 每周限额已重置', body: '当前可用 100%。' });
+  assert.deepEqual(quotaAlertText({ low: [], reset: [limit('工作', 'weekly', 100)] }, 'zh-CN'), { title: '工作 · 每周额度已重置', body: '当前可用 100%。' });
   const many = quotaAlertText({ low: [limit('A', 'short', 8), limit('B', 'weekly', 3)], reset: [limit('C', 'short', 99), limit('D', 'short', 98)] }, 'ko');
   assert.deepEqual(many, { title: '한도 부족 2건 · 리셋 2건', body: 'A · 5시간 한도 8% 남음\nB · 주간 한도 3% 남음\nC · 5시간 한도 리셋됨\n그 밖에 1건' });
 });

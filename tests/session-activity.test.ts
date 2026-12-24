@@ -4,8 +4,9 @@ import { writeFileSync, appendFileSync, readFileSync, renameSync } from 'node:fs
 import { performance } from 'node:perf_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
-import { SessionActivity } from '../electron/session-activity';
-import { ActivityJSONL, activityText } from '../electron/session-activity-json';
+import { firstRequest, SessionActivity } from '../electron/session-activity';
+import { ActivityJSONL } from '../electron/session-activity-json';
+import { jsonlText } from '../electron/jsonl-string';
 import { temporary } from './helpers';
 
 function setup(t: Parameters<typeof temporary>[0], provider: 'codex' | 'claude' = 'codex') {
@@ -356,6 +357,22 @@ for (const provider of ['codex', 'claude'] as const) {
     await read(); assert.equal(activity.safe, true);
   });
 
+  test(`${provider} follows new requests below and beyond a row that its writer left unfinished`, async t => {
+    const row = Buffer.from('{"type":"assistant","message":{"content":"쓰다 만 답\\u00'), root = temporary(t), path = join(root, 'cut.jsonl');
+    const turn = (id: string) => (provider === 'claude' ? [{ type: 'user', uuid: id, message: { content: id } }, { type: 'assistant', uuid: `${id}-done`, parentUuid: id, message: { stop_reason: 'end_turn' } }]
+      : [{ type: 'event_msg', payload: { type: 'task_started', turn_id: id } }, { type: 'event_msg', payload: { type: 'user_message', message: id, client_id: id } }, { type: 'event_msg', payload: { type: 'task_complete', turn_id: id } }])
+      .map(value => JSON.stringify(value) + '\n').join('');
+    for (const cut of [1, 24, row.length - 9, row.length - 8, row.length]) {
+      writeFileSync(path, turn('old')); appendFileSync(path, row.subarray(0, cut));
+      const activity = new SessionActivity(provider, path), read = () => activity.read(root, path, () => true);
+      activity.output('\x1b]0;Ready\x07'); await read(); assert.equal(activity.safe, true);
+      activity.input('new\r'); appendFileSync(path, '\n' + turn('new')); await read(); assert.equal(activity.safe, true, `row cut at ${cut}`);
+      appendFileSync(path, row.subarray(0, cut)); await read(); assert.equal(activity.safe, false, 'the CLI may still be writing it');
+      activity.input('next\r'); appendFileSync(path, '\n' + turn('next')); await read(); assert.equal(activity.safe, true);
+      assert.equal(await firstRequest(provider, root, path), 'old');
+    }
+  });
+
   test(`${provider} rejects invalid syntax inside a skipped oversized tool payload`, async t => {
     const { path, activity, read } = setup(t, provider); activity.output('\x1b]0;Ready\x07'); await read();
     appendFileSync(path, '{"type":"ignored","payload":"' + 'x'.repeat(9 * 1024 * 1024) + '\\q"}\n');
@@ -435,7 +452,7 @@ test('activity JSON projection validates ignored grammar across every transport 
   const source = JSON.stringify({ type: 'event_msg', payload: { type: 'task_started', turn_id: '한글😀' }, ignored: [{ content: 'quote" slash\\ line\n 😀', number: -12.3e-4 }, null, false, true, 0] }) + '\n';
   for (let cut = 0; cut < Buffer.byteLength(source); cut++) {
     const parser = new ActivityJSONL(), bytes = Buffer.from(source);
-    const first = activityText(bytes.subarray(0, cut)), second = activityText(Buffer.concat([first.tail, bytes.subarray(cut)]));
+    const first = jsonlText(bytes.subarray(0, cut)), second = jsonlText(Buffer.concat([first.tail, bytes.subarray(cut)]));
     assert.equal(second.tail.length, 0);
     const events = [...parser.write(first.text), ...parser.write(second.text)];
     assert.equal(parser.complete, true);
@@ -443,8 +460,8 @@ test('activity JSON projection validates ignored grammar across every transport 
   }
   const bomRecord = '\uFEFF{"type":"x\uFEFFy"}\n', split = Buffer.byteLength('\uFEFF{"type":"x'), raw = Buffer.from(bomRecord);
   const bomParser = new ActivityJSONL();
-  bomParser.write(activityText(raw.subarray(0, split)).text);
-  assert.deepEqual(bomParser.write(activityText(raw.subarray(split)).text), [{ value: { type: 'x\uFEFFy' }, end: raw.length }]);
+  bomParser.write(jsonlText(raw.subarray(0, split)).text);
+  assert.deepEqual(bomParser.write(jsonlText(raw.subarray(split)).text), [{ value: { type: 'x\uFEFFy' }, end: raw.length }]);
   const blank = new ActivityJSONL(0, 'claude'), nonJsonSpace = '\u00a0\uFEFF';
   blank.write(nonJsonSpace);
   assert.throws(() => blank.clone().write(' {}\n'));
@@ -455,7 +472,7 @@ test('activity JSON projection validates ignored grammar across every transport 
   for (const ignored of ['[1,]', '{"a":1,}', '[01]', '[1.]', '[1e+]', '[truefalse]', '"bad\\q"', '"raw\nline"', '{"a" 1}', '[1 2]']) {
     const parser = new ActivityJSONL(); assert.throws(() => parser.write('{"ignored":' + ignored + '}\n'), ignored);
   }
-  assert.throws(() => activityText(Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x7d, 0x0a])));
+  assert.throws(() => jsonlText(Buffer.from([0x7b, 0x22, 0xff, 0x22, 0x7d, 0x0a])));
 });
 
 test('a replay proof indexes a large initial prefix over bounded reads before refusing an old UUID', async t => {

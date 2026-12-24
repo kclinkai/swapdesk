@@ -10,7 +10,7 @@ import { eventRows } from './legacy-ledger';
 import { UsageLedger, usageKey } from '../electron/usage-ledger';
 import { collectUsage, type UsageSource } from '../electron/usage-collector';
 import { parseUsage, type ParserState } from '../electron/usage-parser';
-import { equivalentCost, OFFICIAL_RATES } from '../electron/usage-pricing';
+import { equivalentCost, OFFICIAL_RATES, PRICE_VERSION } from '../electron/usage-pricing';
 import { AnalyticsService } from '../electron/analytics-service';
 import { directoryIdentity } from '../electron/file-publication';
 import { commandSchema } from '../electron/controller';
@@ -102,16 +102,23 @@ test('idle collection backs off, wakes for work, and resumes promptly when histo
   const sessions: import('../shared/types').ManagedSession[]=[],source:UsageSource={id:a.id,name:a.name,provider:'claude',root:directoryIdentity(a.directory)};
   let scans=0;const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>{scans++;return [source];},()=>sessions,()=>{});
   try {
+    const thread=()=>(service as unknown as {worker:object|null}).worker;
     service.start();await service.collect();assert.equal(scans,1);
+    const first=thread();assert.ok(first);
     t.mock.timers.tick(59999);assert.equal(scans,1);
     t.mock.timers.tick(1);await service.collect();assert.equal(scans,2);
+    assert.equal(thread(),first,'a quiet minute must not start another thread');
     sessions.push({id:randomUUID(),accountId:a.id,provider:'claude',kind:'work',name:'Work',cwd:root,nativeId:randomUUID(),transcript:null,startedAt:Date.now(),state:'busy'});
     service.wake();t.mock.timers.tick(0);await service.collect();assert.equal(scans,3);
     sessions[0].state='idle';writeFileSync(join(folder,'usage.jsonl'),JSON.stringify(claudeRow(randomUUID()))+'\n');
     await service.collect();assert.equal(scans,4);
     t.mock.timers.tick(4999);assert.equal(scans,4);t.mock.timers.tick(1);await service.collect();assert.equal(scans,5);
-    t.mock.timers.tick(59999);assert.equal(scans,5);
-    await service.close();t.mock.timers.tick(60001);assert.equal(scans,5);
+    t.mock.timers.tick(59999);assert.equal(scans,5);t.mock.timers.tick(1);await service.collect();assert.equal(scans,6);
+    // A terminal started a CLI: collect now, then every 5 seconds for a minute.
+    service.terminalStarted();t.mock.timers.tick(0);await service.collect();assert.equal(scans,7);
+    for(let n=8;n<=19;n++){t.mock.timers.tick(5000);await service.collect();assert.equal(scans,n);}
+    t.mock.timers.tick(59999);assert.equal(scans,19);
+    await service.close();t.mock.timers.tick(60001);assert.equal(scans,19);
   } finally {await service.close();t.mock.timers.reset();}
 });
 test('bounded background collection leaves the main event loop available and marks unfinished history',async t=>{
@@ -167,6 +174,16 @@ test('a price saved by an earlier release keeps its rates and prices the models 
   const restored=service.updatePrices([],1);
   assert.deepEqual(restored.savedRates,{});
   assert.deepEqual(modelCosts(service),{'claude-opus-5-5':4,'claude-opus-5-5:fast':8,'claude-opus-5-6':4,'claude-opus-4-8':5});
+});
+test('prices that were restored to the official ones follow the official list of a later release',t=>{
+  const {ledger,service}=pricedModels(t,'claude-opus-5-5'),version='user-usd-2-aaaaaaaaaaaa';
+  // An earlier release saved the list of its time when the last user price was removed.
+  ledger.setMetadata(`price-book:${version}`,JSON.stringify({version,createdAt:1,revision:2,rates:{...OFFICIAL_RATES,'claude-opus-5-5':{...OFFICIAL_RATES['claude-opus-5-5'],input:9}},overrides:[]}));
+  ledger.setMetadata('price-active',version);ledger.setMetadata('price-revision','2');ledger.close();
+  assert.deepEqual(modelCosts(service),{'claude-opus-5-5':4});
+  const view=service.prices();assert.equal(view.activeVersion,PRICE_VERSION);assert.deepEqual(view.savedRates,{});
+  assert.equal(service.report({...query,priceVersion:version}).total.costUsd,9);
+  assert.equal(service.updatePrices([],2).revision,3);
 });
 test('a saved price applies to fast mode only by the multiple that the official list confirms',t=>{
   const {ledger,service}=pricedModels(t,'claude-opus-5-5','claude-opus-5-5-20261001:fast','claude-opus-4-8','claude-opus-4-8:fast');ledger.close();
@@ -228,7 +245,8 @@ test('Claude limit and interruption notices are not counted as requests',t=>{
   assert.equal(report.total.events,1);assert.equal(report.total.unknownCostEvents,0);assert.equal(report.partial,false);
 });
 // Row shapes and order follow rollouts written by Codex 0.169.0, 0.177.3 and 0.179.0.
-const v7=(at:number)=>{const hex=(1_797_900_000_000+at).toString(16).padStart(12,'0');return `${hex.slice(0,8)}-${hex.slice(8)}-7${randomUUID().slice(15)}`;};
+// Codex stamps IDs and rows with one clock.
+const v7=(at:number)=>{const hex=at.toString(16).padStart(12,'0');return `${hex.slice(0,8)}-${hex.slice(8)}-7${randomUUID().slice(15)}`;};
 const codexUsage=(input:number)=>({input_tokens:input,cached_input_tokens:0,output_tokens:input/10,reasoning_output_tokens:0,total_tokens:input+input/10});
 const codexMeta=(id:string,at:number,extra={})=>({type:'session_meta',timestamp:iso(at),payload:{id,timestamp:iso(at),cwd:'/owned/project',...extra}});
 const codexCount=(at:number,total:number,last:number)=>({type:'event_msg',timestamp:iso(at),payload:{type:'token_count',info:{total_token_usage:codexUsage(total),last_token_usage:codexUsage(last)}}});
@@ -297,6 +315,19 @@ test('rows of an earlier file that a Codex conversation writes again are not cha
     writeFileSync(join(folder,`rollout-${second}.jsonl`),secondRows.map(row=>JSON.stringify(row)).join('\n')+'\n');
     assert.deepEqual(collect(),{partial:'false',input:{[id]:[1000,2000,500]}});
   }
+});
+test('new requests in a Codex file that went back to an older version are charged, and copied ones are not',t=>{
+  const id=v7(1000),turns=[v7(1100),v7(2000),v7(3000)],header=codexMeta(id,1000);
+  const first=[...codexRequest(id,1100,1000,1000,turns[0]),...codexRequest(id,2000,2020,1020,turns[1])],lost=codexRequest(id,3000,7050,5030,turns[2]);
+  // The totals go on from the older version: below, across and past those of the lost request.
+  const added=[...codexRequest(id,60000,2720,700),...codexRequest(id,61000,3530,810),...codexRequest(id,62000,12550,9020),...codexRequest(id,63000,12580,30)];
+  const {collect,folder}=codexTotals(t,{[id]:[header,...first,...lost]}),path=join(folder,`rollout-${id}.jsonl`),expected={partial:'false',input:{[id]:[1000,1020,5030,700,810,9020,30]}};
+  const replace=(rows:unknown[])=>{renameSync(path,path+'.retained');writeFileSync(path,rows.map(row=>JSON.stringify(row)).join('\n')+'\n');};
+  assert.deepEqual(collect(),{partial:'false',input:{[id]:[1000,1020,5030]}});
+  replace([header,...first,...added]);assert.deepEqual(collect(),expected);
+  replace([header,...first,...added]);assert.deepEqual(collect(),expected);
+  // A copy with new timestamps keeps the turns.
+  replace([header,...codexRequest(id,90000,1000,1000,turns[0]),...codexRequest(id,90010,2020,1020,turns[1])]);assert.deepEqual(collect(),expected);
 });
 test('Codex requests after a context overflow are charged once even when the file is read again',t=>{
   const native=v7(1000),rows=[codexMeta(native,1000),...codexRequest(native,1100,1000,1000),...codexRequest(native,2000,3000,2000),...codexTurn(3000),codexCount(3100,3000,2000),codexCount(3200,0,0),codexCount(3300,0,0),...codexRequest(native,4000,400,400),...codexRequest(native,5000,900,500)];
@@ -464,7 +495,8 @@ test('collection ends terminal launches whose process is gone or whose PID was r
   const root=temporary(t),a=account(root);let ledger=new UsageLedger(root);
   const reused=ledger.start({id:randomUUID(),provider:'claude',nativeId:null,cwd:root},a,1,true,{pid:process.pid,birth:'Thu Jan  1 00:00:00 1970'});
   const running=ledger.start({id:randomUUID(),provider:'claude',nativeId:null,cwd:root},a,1,true,{pid:process.pid,birth:processBirth(process.pid)});ledger.close();
-  await (new AnalyticsService(root,'',()=>[],()=>[],()=>{}) as unknown as {closeFinishedLaunches:()=>Promise<void>}).closeFinishedLaunches();
+  const service=new AnalyticsService(root,join(process.cwd(),'dist-electron/launcher.cjs'),()=>[],()=>[],()=>{});
+  try{await service.collect();assert.equal(service.error,undefined);}finally{await service.close();}
   ledger=new UsageLedger(root);t.after(()=>ledger.close());const states=Object.fromEntries(ledger.executions().map(value=>[value.id,value.state]));
   assert.equal(states[reused.id],'stopped');assert.equal(states[running.id],'running');
 });
@@ -497,6 +529,6 @@ test('CSV completion rejects revoked peer permissions and preserves worker failu
   const root=temporary(t),entry=join(root,'launcher.cjs'),peer=randomUUID(),targets=[{id:peer,name:'Peer',online:true}],service=new AnalyticsService(root,entry,()=>[],()=>[],()=>{});service.attachDevices({targets:()=>targets,fetch:async()=>{throw new Error('unused');}});
   writeFileSync(join(root,'usage-worker.cjs'),`const {parentPort}=require('node:worker_threads');setTimeout(()=>parentPort.postMessage({ok:true,csv:'private remote export'}),50);`);
   const pending=service.csvInWorker({...query,allDevices:true});targets.splice(0);await assert.rejects(pending,/권한/);
-  writeFileSync(join(root,'usage-worker.cjs'),`require('node:worker_threads').parentPort.postMessage({ok:false,error:'fixture CSV failure'});`);await assert.rejects(service.csvInWorker(query),/fixture CSV failure/);
+  writeFileSync(join(root,'usage-worker.cjs'),`require('node:worker_threads').parentPort.postMessage({ok:false,damaged:false,error:'fixture CSV failure'});`);await assert.rejects(service.csvInWorker(query),/fixture CSV failure/);
   writeFileSync(join(root,'usage-worker.cjs'),`setInterval(()=>{},1000);`);t.mock.timers.enable({apis:['setTimeout']});const timed=service.csvInWorker(query);const rejection=assert.rejects(timed,/초과/);t.mock.timers.tick(30000);await rejection;t.mock.timers.reset();await service.close();assert.equal((service as unknown as {csvWorker:unknown}).csvWorker,null);
 });

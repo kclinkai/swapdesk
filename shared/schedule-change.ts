@@ -27,6 +27,15 @@ export function startBlock({ provider, auth, subscription, schedule }: Pick<Acco
 export const firstSchedule = (state: Pick<AppState, 'accounts' | 'scheduleUsed'>) =>
   !state.scheduleUsed && !state.accounts.some(account => account.schedule.enabled);
 
+// Activity titles of a start whose message may have been sent.
+export const unconfirmedStart = '자동 개시 결과 확인이 필요합니다.';
+export const unreadStartReset = '자동 개시 후 다음 리셋 시각 확인이 필요합니다.';
+/** What to do about such a start. Some of them were stopped before the message was sent, so this does not say that it was. */
+export const unconfirmedStartStep = '사용량을 새로고침해 새 구간이 시작됐는지 먼저 확인하세요. 새로고침은 메시지를 보내지 않습니다.';
+/** The starts that "Pause all" turned off. Resuming sends messages, so a start that was turned on since, or whose result is unknown, needs its own decision. */
+export const pausedStarts = ({ accounts, pausedStarts: ids = [] }: Pick<AppState, 'accounts' | 'pausedStarts'>) =>
+  accounts.filter(({ id, schedule }) => ids.includes(id) && !schedule.enabled && schedule.state !== 'uncertain').map(account => account.id);
+
 export type ScheduleExpectation = Pick<Schedule, 'enabled' | 'model' | 'state' | 'nextRunAt' | 'lastRunAt' | 'lastWindow'>;
 export type ScheduleChange = { expected: ScheduleExpectation; enabled?: boolean; model?: string; acknowledgeUncertain?: true };
 

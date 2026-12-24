@@ -11,6 +11,9 @@ import { priceViewSchema } from './pricing';
 import { terminalBufferLimit } from './terminal-control';
 import type { AppEvent, Command, CommandResult, Snapshot } from './types';
 import { storageResponses } from './codex-storage';
+import { rebuildReportSchema, recordProblemSchema } from './state-records';
+import { conversationId } from './conversation-id';
+import { pastConversationsSchema } from './past-conversations';
 import { quotaForecastSchema } from './quota-forecast';
 
 const text = z.string();
@@ -33,7 +36,12 @@ const errorSchema = z.object({ code: z.enum(['auth', 'cli-unavailable', 'unsuppo
 const envelope = z.discriminatedUnion('ok', [z.object({ ok: z.literal(true), value: z.unknown() }).strict().refine(value => Object.hasOwn(value, 'value')), z.object({ ok: z.literal(false), error: errorSchema }).strict()]);
 const shell = z.enum(['zsh', 'bash', 'fish']);
 const separation = z.object({ status: z.enum(['connected', 'detaching', 'detached', 'unavailable']), portableRoots: z.array(z.object({ provider, directory: text.min(1) }).strict()).max(2), linkedAccounts: integer, error: text.optional(), warnings: z.array(z.object({ accountId: id, field: text.min(1) }).strict()).optional() }).strict();
-const devices = z.object({ configStatus: z.enum(['ready', 'invalid']), enabled: z.boolean(), id, name: text, address: text, port: integer.max(65535), addresses: z.array(text), listening: z.boolean(), error: text.optional(), omittedRoutes: integer.optional(), pendingPair: z.object({ attempt:id, requiresPairing:z.boolean(), address: text, port: integer.max(65535), expiresAt: time.nullable() }).strict().optional(), pairing: z.object({ code: text, expiresAt: time }).strict().nullable(), peers: z.array(z.object({ id, name: text, address: text, port: integer.max(65535), group: z.boolean().optional(), requiresPairing:z.boolean().optional() }).strict()), viewers: z.array(z.object({ id, name: text, createdAt: time,requiresPairing:z.boolean().optional() }).strict()), devices: z.array(z.object({ id, name: text, local: z.boolean(), online: z.boolean(), fetchedAt: time.nullable(), error: text.optional(), data: deviceWireSchema.optional(), via: text.optional() }).strict()) }).strict();
+const devices = z.object({ configStatus: z.enum(['ready', 'invalid']), enabled: z.boolean(), id, name: text, address: text, port: integer.max(65535), addresses: z.array(text), listening: z.boolean(), error: text.optional(), omittedRoutes: integer.optional(), pendingPair: z.object({ attempt:id, requiresPairing:z.boolean(), address: text, port: integer.max(65535), expiresAt: time.nullable() }).strict().optional(), pairing: z.object({ code: text, expiresAt: time }).strict().nullable(), pairingBlocked: z.literal(true).optional(), peers: z.array(z.object({ id, name: text, address: text, port: integer.max(65535), group: z.boolean().optional(), requiresPairing:z.boolean().optional() }).strict()), viewers: z.array(z.object({ id, name: text, createdAt: time,requiresPairing:z.boolean().optional() }).strict()), devices: z.array(z.object({ id, name: text, local: z.boolean(), online: z.boolean(), fetchedAt: time.nullable(), error: text.optional(), data: deviceWireSchema.optional(), via: text.optional() }).strict()) }).strict();
+const cliStatus = z.object({ available: z.boolean(), path: text, version: text.optional(), reason: text.optional(), unsupported: z.boolean().optional(), blocked: z.record(id, z.object({ kind: z.enum(['record', 'folder']), reason: text.min(1) }).strict()).optional() }).strict();
+const switchStage = z.union([
+  z.object({ kind: z.literal('waiting'), for: z.enum(['switch', 'schedule', 'account', 'work']), accountId: id.optional() }).strict(),
+  z.object({ kind: z.enum(['checking', 'moving']) }).strict(),
+]);
 const runtime = {
   sessionCache: z.object({
     id, size: integer.positive(), omitted: z.boolean(),
@@ -43,18 +51,19 @@ const runtime = {
     .refine(progress => progress.processed <= progress.total).optional(),
   updates: appUpdateSchema,
   appVersion: text.min(1), storageCapacity: z.object({ bytes: integer, maxBytes: integer.positive().nullable(), reservedBytes: integer, availableBytes: integer.nullable() }).strict(), storageError: text.optional(), devices,
-  cli: z.object({ claude: z.object({ available: z.boolean(), path: text, version: text.optional(), reason: text.optional(), unsupported: z.boolean().optional() }).strict(), codex: z.object({ available: z.boolean(), path: text, version: text.optional(), reason: text.optional(), unsupported: z.boolean().optional() }).strict() }).strict(), home: text, dataDirectory: text, earlierData: text.optional(),
+  recordProblems: z.array(recordProblemSchema).optional(), cli: z.object({ claude: cliStatus, codex: cliStatus }).strict(), home: text, dataDirectory: text, earlierData: text.optional(),
   appearance: z.object({ mode: z.enum(['dark', 'light', 'system']), density: z.enum(['compact', 'comfortable', 'spacious']), reduceMotion: z.boolean(), css: text, digest: text, error: text.optional(), recovery: z.enum(['save', 'restart']).optional(), savedWithWarning: z.boolean().optional() }).strict(),
-  terminalIntegration: z.object({ installed: z.boolean(), registered: z.boolean().optional(), shells: z.array(shell), pathConflicts: z.array(shell).optional(), defaultShell: shell, bin: text, error: text.optional(), recoveryRequired: z.boolean().optional(), checking: z.boolean().optional(), routing: z.enum(['managed', 'native', 'mixed']).optional(), routingByProvider: z.object({ claude: z.enum(['managed', 'native']), codex: z.enum(['managed', 'native']) }).strict().optional(), nativeCommands: z.object({ claude: text.optional(), codex: text.optional() }).strict().optional(), nativeDisableCommand: text.optional(), shellFiles: z.object({ zsh: z.array(text), bash: z.array(text), fish: z.array(text) }).strict().optional() }).strict(),
+  terminalIntegration: z.object({ installed: z.boolean(), registered: z.boolean().optional(), shells: z.array(shell), defaultShell: shell, bin: text, error: text.optional(), recoveryRequired: z.boolean().optional(), checking: z.boolean().optional(), routing: z.enum(['managed', 'native', 'mixed']).optional(), routingByProvider: z.object({ claude: z.enum(['managed', 'native']), codex: z.enum(['managed', 'native']) }).strict().optional(), nativeCommands: z.object({ claude: text.optional(), codex: text.optional() }).strict().optional(), nativeDisableCommand: text.optional(), shellFiles: z.object({ zsh: z.array(text), bash: z.array(text), fish: z.array(text) }).strict().optional() }).strict(),
   cliSeparation: separation,
   skillLinks: z.array(z.object({ accountId: id, checking: z.literal(true).optional(), status: z.enum(['shared', 'local', 'conflict']), error: text.optional(), backup: text.optional() }).strict()), terminalAccessibilitySupported: z.boolean(), terminalGenerations: z.record(id, integer.positive()).optional(), refreshingAccountIds: z.array(id),
+  switches: z.array(z.object({ id, kind: z.enum(['preview', 'move', 'restore']), targetId: id, sessionIds: z.array(id).max(64), stage: switchStage }).strict()).optional(),
   waitingSessions: z.array(id).optional(),
   emptySessions: z.array(id).optional(),
-  backgroundWork: z.array(z.object({ accountId: id, jobs: z.array(z.object({ id: text.min(1), nativeIds: z.array(id) }).strict()).optional() }).strict()).optional(),
+  backgroundWork: z.array(z.object({ accountId: id, jobs: z.array(z.object({ id: text.min(1), nativeIds: z.array(conversationId) }).strict()).optional() }).strict()).optional(),
   convertingUsage: z.literal(true).optional(),
   externalWork: z.array(deviceWorkSchema).max(DEVICE_LIMITS.work).optional(),
 };
-const stateKeys = ['version', 'accounts', 'sessions', 'active', 'activities', 'settings', 'settingsApplication', 'cliDetachment', 'notifications', 'switchOperations', 'recentProjects', 'folderAccounts', 'scheduleUsed'];
+const stateKeys = ['version', 'accounts', 'sessions', 'active', 'activities', 'settings', 'settingsApplication', 'cliDetachment', 'notifications', 'switchOperations', 'recentProjects', 'folderAccounts', 'scheduleUsed', 'pausedStarts', 'interruptedWork'];
 const runtimeSchema = z.object(runtime).strict();
 function record(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('invalid response');
@@ -107,26 +116,29 @@ export function unwrapCommandResult<C extends Command>(command: C, response: unk
       case 'analytics.get': case 'analytics.collect': analyticsReportSchema.parse(value); break;
       case 'analytics.export': text.max(4096).nullable().parse(value); break;
       case 'cliSettings.get': case 'cliSettings.update': case 'cliSettings.account': case 'cliSettings.resolve': case 'cliSettings.follow': cliSettingsViewSchema.parse(value); break;
-      case 'account.folders': z.object({ create: text.min(1).optional(), removed: z.array(z.object({ id, directory: text.min(1) }).strict()) }).strict().parse(value); break;
+      case 'account.folders': z.object({ original: z.literal(true).optional(), create: text.min(1).optional(), removed: z.array(z.object({ id, directory: text.min(1) }).strict()) }).strict().parse(value); break;
       case 'account.folders.inspect': z.object({ revision: text.regex(/^[a-f0-9]{64}$/), connected: z.boolean(), email: text.nullable(), organization: organizationSchema }).strict().parse(value); break;
       case 'account.add': {
-        const { settingsMissing, ...account } = record(value);
-        z.literal(true).optional().parse(settingsMissing); validateAccount(account); break;
+        const { settingsMissing, settingsReplaced, ...account } = record(value);
+        z.literal(true).optional().parse(settingsMissing); z.array(text).optional().parse(settingsReplaced); validateAccount(account); break;
       }
       case 'account.login': case 'session.start': case 'session.restart': validateSession(value); break;
       case 'session.switch.preview': z.object({ id, revision: text.min(1), targetId: id, expiresAt: time, sessions: z.array(z.object({ id, name: text, cwd: text, accountId: id, state: sessionState, eligible: z.boolean(), reason: text.optional() }).strict()).max(64) }).strict().parse(value); break;
       case 'session.switch.execute': case 'session.switch.retry': case 'session.switch.recover': operation.nullable().parse(value); break;
+      case 'session.switch.cancel': z.boolean().parse(value); break;
       case 'accounts.refresh': refreshReport.parse(value); break;
+      case 'record.rebuild': rebuildReportSchema.parse(value); break;
       case 'account.permissions.preview': z.object({ revision: text.min(1), summary: z.array(text) }).strict().parse(value); break;
       case 'account.workspace.inspect': z.object({ revision: text.regex(/^[a-f0-9]{64}$/), incomplete: z.boolean().optional(), originals: text.min(1).optional(), conflicts: z.array(z.object({ path: text.min(1), original: text.min(1), shared: text.min(1), missingShared: z.boolean().optional(), kind: z.enum(['file', 'transcript', 'goal']).optional(), goal: workspaceGoalSidesSchema.optional(), copies: workspaceCopySidesSchema.optional() }).strict()) }).strict().parse(value); break;
       case 'account.reconnect.preview': z.object({ revision: text.min(1), directory: text, identity: text, backup: z.object({ directory: text.min(1), files: z.number().int().nonnegative(), differences: z.number().int().nonnegative() }).strict().optional(), shared: z.array(z.object({ directory: text.min(1), conversations: integer, missing: integer }).strict()).optional(), accounts: z.array(z.object({ name: text, error: text.optional() }).strict()).optional(), terminal: z.literal(true).optional() }).strict().parse(value); break;
       case 'directory.pick': case 'folder.resolve': case 'cli.choose': case 'account.webProfile': text.nullable().parse(value); break;
       case 'clipboard.read': text.parse(value); break;
+      case 'conversation.list': pastConversationsSchema.parse(value); break;
       case 'session.buffer': terminalBuffer.parse(value); break;
       case 'terminal.recovery.inspect': recovery.parse(value); break;
       case 'separation.inspect': separation.extend({ revision: text.regex(/^[a-f0-9]{64}$/) }).parse(value); break;
       case 'separation.reconnect.preview': separation.extend({ revision: text.regex(/^[a-f0-9]{64}$/), altered: z.array(z.object({ directory: text.min(1), reason: text.min(1) }).strict()) }).parse(value); break;
-      case 'separation.reconnect.apply': case 'app.restart': case 'clipboard.copy': case 'terminal.nativeQuit': case 'terminal.copyActivation': case 'terminal.copyCommand': case 'separation.copyCommand': case 'session.input': case 'session.resize': case 'session.loginCode': case 'session.folder': z.null().parse(value); break;
+      case 'separation.reconnect.apply': case 'app.restart': case 'conversation.close': case 'link.open': case 'clipboard.copy': case 'terminal.nativeQuit': case 'terminal.copyActivation': case 'terminal.copyCommand': case 'separation.copyCommand': case 'session.input': case 'session.resize': case 'session.loginCode': case 'session.folder': case 'session.prepare': z.null().parse(value); break;
       default: {
         validateSnapshot(value);
         const cache = (value as Snapshot).sessionCache;

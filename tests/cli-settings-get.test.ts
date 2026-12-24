@@ -8,6 +8,7 @@ import { Controller } from '../electron/controller';
 import { directoryIdentity, prepareFilePublication } from '../electron/file-publication';
 import { stableDirectoryIdentity } from '../electron/volume-identity';
 import { StateFileWriter } from '../electron/state-file';
+import { readStoredState } from './helpers';
 import { workspaceReadError } from '../shared/settings-availability';
 import type { Account } from '../shared/types';
 import type { CliSettingsView, CliSettingsState } from '../shared/cli-settings';
@@ -38,7 +39,12 @@ function setup(t: TestContext, count = 26, missing = false) {
   writeFileSync(join(dir, 'profile-roots.json'), JSON.stringify({ version: 1, roots }) + '\n', { mode: 0o600 });
   c.store.commit({ accounts, active: { claude: accounts[0].id } });
   const get = () => c.invoke({ type: 'cliSettings.get' }) as Promise<CliSettingsView>;
-  return { c, accounts, state, ledger, persist, get };
+  // The common value changed. Only the first account already has it, so the next inspection has to write.
+  const commonChanged = () => {
+    state.defaults.claude = { model: 'outside' }; persist();
+    writeFileSync(file(accounts[0]), '{"model":"outside"}');
+  };
+  return { c, accounts, state, ledger, persist, get, commonChanged };
 }
 
 test('large settings inspection admits terminal input and queues the next profile change without losing the original view', async t => {
@@ -144,10 +150,10 @@ for (const change of ['legacy format', 'new directory']) {
   });
 }
 
-test('read-only settings cannot reconcile an external edit or create a publication lock', async t => {
-  const { c, accounts, get, ledger } = setup(t);
+test('read-only settings cannot apply a changed common value or create a publication lock', async t => {
+  const { c, accounts, get, ledger, commonChanged } = setup(t);
+  commonChanged();
   const [first, next] = accounts, before = readFileSync(ledger);
-  writeFileSync(file(first), '{"model":"outside"}');
   c.store.storageError = '읽기 전용 상태';
   const result = await get();
   assert.equal(result.revision, 7);
@@ -159,9 +165,9 @@ test('read-only settings cannot reconcile an external edit or create a publicati
 });
 
 test('even a two-profile inspection defers a real reconciliation and remembers its new revision before saving', async t => {
-  const { c, accounts, get, ledger } = setup(t, 2);
-  const [first, peer] = accounts;
-  writeFileSync(file(first), '{"model":"outside"}');
+  const { c, accounts, get, ledger, commonChanged } = setup(t, 2);
+  const peer = accounts[1];
+  commonChanged();
   const before = readFileSync(ledger);
   const pending = get();
   const save = c.invoke({ type: 'cliSettings.update', provider: 'claude', values: { model: 'stale' }, expected: 7 });
@@ -206,9 +212,9 @@ test('a changed folder stays isolated during worker inspection and cannot become
 });
 
 for (const reason of ['separation', 'shutdown']) {
-  test('a pending external edit remains intact when ' + reason + ' begins before worker verification', async t => {
-    const { c, accounts, get, ledger } = setup(t, 2);
-    writeFileSync(file(accounts[0]), '{"model":"outside"}');
+  test('every settings file stays as it is when ' + reason + ' begins before worker verification', async t => {
+    const { c, accounts, get, ledger, commonChanged } = setup(t, 2);
+    commonChanged();
     const before = readFileSync(ledger), pending = get();
     if (reason === 'shutdown') await Promise.all([assert.rejects(pending, /종료/), c.shutdown()]);
     else {
@@ -221,11 +227,24 @@ for (const reason of ['separation', 'shutdown']) {
   });
 }
 
+test('quitting during a save of shared settings leaves a record of what was not saved', async t => {
+  const { c, accounts, ledger } = setup(t, 2);
+  await c.invoke({ type: 'cliSettings.get' });
+  const before = readFileSync(ledger), titles = () => c.store.state.activities.map(item => item.title);
+  const save = c.invoke({ type: 'cliSettings.update', provider: 'claude', values: { model: 'later' }, expected: 7 });
+  const rejected = assert.rejects(save, /종료/);
+  while (!(c as unknown as { cliSettingsFlight?: unknown }).cliSettingsFlight) await new Promise(resolve => setImmediate(resolve));
+  await Promise.all([rejected, c.shutdown()]);
+  assert.equal(read(accounts[0]).model, 'base'); assert.deepEqual(readFileSync(ledger), before);
+  assert.deepEqual(titles(), ['앱을 종료해 CLI 설정 저장이 중단됐습니다. 설정에서 값을 확인한 뒤 필요하면 다시 저장하세요.']);
+  assert.equal(readStoredState(c.dataDirectory).activities.length, 1, 'the record is on disk before the app is gone');
+});
+
 for (const when of ['startup', 'profile verification']) {
   test('a separation published on disk during worker ' + when + ' supersedes the connected display', async t => {
-    const { c, accounts, get, ledger } = setup(t);
+    const { c, accounts, get, ledger, commonChanged } = setup(t);
     assert.equal(c.workspace.status().status, 'connected');
-    writeFileSync(file(accounts[0]), '{"model":"outside"}');
+    commonChanged();
     const before = readFileSync(ledger);
     const publish = () => writeFileSync(join(dirname(ledger), 'shared-workspace.json'), JSON.stringify({
       version: 1, roots: {}, accounts: {}, detach: { phase: 'preparing', providers: {} },
@@ -248,10 +267,10 @@ for (const when of ['startup', 'profile verification']) {
 }
 
 test('a workspace that becomes unreadable during a settings inspection blocks reconciliation without reporting separation', async t => {
-  const { c, accounts, get, ledger } = setup(t, 2);
+  const { c, accounts, get, ledger, commonChanged } = setup(t, 2);
   const workspace = join(dirname(ledger), 'shared-workspace.json'), invalid = '{invalid workspace';
   assert.equal(c.workspace.status().status, 'connected');
-  writeFileSync(file(accounts[0]), '{"model":"outside"}');
+  commonChanged();
   const before = readFileSync(ledger), pending = get();
   writeFileSync(workspace, invalid);
   await assert.rejects(pending, { code: 'storage', message: workspaceReadError });
@@ -266,9 +285,9 @@ test('a workspace that becomes unreadable during a settings inspection blocks re
   assert.equal(read(accounts[1]).model, 'outside');
 });
 
-test('a busy common ledger reports the provider conflict without discarding an external edit', async t => {
-  const { accounts, get, ledger } = setup(t, 2);
-  writeFileSync(file(accounts[0]), '{"model":"outside"}');
+test('a busy common ledger reports the provider conflict and the next inspection applies the common value', async t => {
+  const { accounts, get, ledger, commonChanged } = setup(t, 2);
+  commonChanged();
   const request = new StateFileWriter(ledger).withFileLockSync(lock => { lock(); return { pending: get() }; });
   const view = await request.pending;
   assert.ok(view.accounts.every(item => !item.applied && item.error?.includes('다른 프로세스')));

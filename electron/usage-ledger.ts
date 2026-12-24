@@ -1,22 +1,25 @@
 import { DatabaseSync } from 'node:sqlite';
-import { constants, openSync, closeSync, lstatSync, realpathSync, chmodSync, statfsSync, type Stats } from 'node:fs';
+import { constants, openSync, closeSync, fsyncSync, lstatSync, realpathSync, renameSync, chmodSync, statfsSync, type Stats } from 'node:fs';
 import { join, basename } from 'node:path';
 import { hash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import * as z from 'zod';
-import { StateFileBusyError, StateFileWriter, StatePublicationError, STATE_FILE_MAX_BYTES } from './state-file';
+import { StateFileWriter, StatePublicationError, STATE_FILE_MAX_BYTES } from './state-file';
 import { stableDirectoryIdentity } from './volume-identity';
+import { explained } from './operation-error';
+import { sqliteDamaged } from './sqlite-readonly';
 import { isNativeUuid, nativeKey } from './usage-parser';
 import type { Account, ManagedSession } from '../shared/types';
+import type { OpenConversations, Visit } from './external-conversations';
 import type { AnalyticsQuery } from '../shared/analytics-query';
-import { usageEventSchema, executionSchema, quotaSampleSchema, type UsageEvent, type CountedEvent, type WorkExecution, type QuotaSample } from '../shared/analytics';
+import { responseTokenLimit, usageEventSchema, executionSchema, quotaSampleSchema, type UsageEvent, type CountedEvent, type WorkExecution, type QuotaSample } from '../shared/analytics';
 
 export const usageKey = (value: string) => hash('sha256', value);
 const entry = (path: string) => { try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; } };
 export type LedgerIdentity = Pick<Stats,'dev'|'ino'>;
 const same = (a: LedgerIdentity, b: LedgerIdentity) => a.dev === b.dev && a.ino === b.ino;
 const currentVersion = 7;
-export const migrationFailure = '사용량 원장을 업데이트하지 못했습니다. 기존 원장 파일을 보존하고 저장 공간과 잠금 상태를 확인한 뒤 다시 시도하세요.';
+export const migrationFailure = '사용량 기록을 새 형식으로 바꾸지 못했습니다. 기존 기록 파일을 보존하고 저장 공간과 잠금 상태를 확인한 뒤 다시 시도하세요.';
 export class MigrationRequired extends Error {
   constructor(readonly version:number){super(migrationFailure);}
 }
@@ -24,9 +27,33 @@ export function ledgerBusy(error:unknown) {
   const code=((error as {errcode?:number}|undefined)?.errcode??0)&0xff;
   return code===5||code===6;
 }
+export const damagedLedger='사용량 기록 파일이 손상되었습니다. SwapDesk 창 위쪽 안내에서 원본을 보관하고 다시 만드세요.';
+export class LedgerDamaged extends Error {}
+export function ledgerDamaged(error:unknown):boolean {
+  return sqliteDamaged(error)||error instanceof LedgerDamaged||error instanceof Error&&ledgerDamaged(error.cause);
+}
+/** Damage names the way out before the reason. Every other error stays as it is. */
+export const namedDamage=(error:unknown)=>ledgerDamaged(error)&&!(error as Error).message.startsWith(damagedLedger)?explained(damagedLedger,error):error;
+/** Keeps a damaged database under another name, with its log for recovery tools. The log moves first, because SQLite would write a leftover one into the next database. */
+export function keepDamagedLedger(directory:string,damaged:LedgerIdentity,name:'usage'|'codex-goals'='usage') {
+  const root=realpathSync(directory),file=join(root,`${name}.sqlite`),current=ledgerFile(file);
+  if(!current||!same(current,damaged))throw new Error('확인하는 동안 파일이 바뀌어 다시 만들지 않았습니다. 바뀐 파일은 그대로 두었습니다. 다시 시도하세요.');
+  const target=(suffix:string)=>{
+    for(let copy=1;;copy++){const path=join(root,`${name}-damaged-${current.ino}${copy>1?`-${copy}`:''}.sqlite${suffix}`);if(!entry(path))return path;}
+  };
+  const sync=()=>{const fd=openSync(root,constants.O_RDONLY);try{fsyncSync(fd);}finally{closeSync(fd);}};
+  const keepLog=()=>{for(const suffix of ['-wal','-shm','-journal'])if(sidecar(file+suffix))renameSync(file+suffix,target(suffix));};
+  keepLog();sync();
+  const kept=target('');
+  renameSync(file,kept);
+  // Another process can have opened the damaged ledger in between.
+  if(!entry(file))keepLog();
+  sync();
+  return kept;
+}
 function ledgerVersion(db:DatabaseSync) {
   const version=Number(db.prepare('PRAGMA user_version').get()!.user_version);
-  if(version>currentVersion)throw new Error('이 앱보다 새로운 사용량 원장입니다. 앱을 업데이트하세요.');
+  if(version>currentVersion)throw new Error('이 앱보다 새로운 사용량 기록입니다. 앱을 업데이트하세요.');
   return version;
 }
 // Unused space worth returning to the disk: only a conversion leaves most of a large file empty.
@@ -38,14 +65,14 @@ function emptyBytes(db:DatabaseSync) {
 function freeSpace(root:string) {const {bavail,bsize}=statfsSync(root);return bavail*bsize;}
 function ledgerFile(file:string) {
   const before=entry(file);
-  if(before&&(!before.isFile()||before.nlink!==1))throw new Error('사용량 원장 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
+  if(before&&(!before.isFile()||before.nlink!==1))throw new Error('사용량 기록 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
   return before;
 }
 function reserveFile(file:string) {
   try { closeSync(openSync(file,constants.O_CREAT|constants.O_EXCL|constants.O_WRONLY|constants.O_NOFOLLOW,0o600)); }
   catch(error){if((error as NodeJS.ErrnoException).code!=='EEXIST')throw error;}
   const reserved=ledgerFile(file);
-  if(!reserved)throw new Error('사용량 원장 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
+  if(!reserved)throw new Error('사용량 기록 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
   return reserved;
 }
 // SQLite can unlink a sidecar as another connection finishes closing. A zero-link
@@ -53,7 +80,7 @@ function reserveFile(file:string) {
 function sidecar(path:string) {
   let current=entry(path);
   if(current?.isFile()&&current.nlink===0)current=entry(path);
-  if(current&&(!current.isFile()||current.nlink!==1))throw new Error('사용량 원장의 보조 파일이 변경되었습니다.');
+  if(current&&(!current.isFile()||current.nlink!==1))throw new Error('사용량 기록의 보조 파일이 변경되었습니다.');
   return current;
 }
 const endSchema=z.object({id:z.string().uuid(),state:z.enum(['stopped','interrupted']),at:z.number().int().nonnegative().safe()}).strict();
@@ -83,9 +110,10 @@ function readHistory(file:StateFileWriter) {
     }
   }
 }
+const projectFields=(origin:string,cwd:string)=>({projectId:usageKey(`${origin}:${cwd}`),project:basename(cwd).slice(0,160)});
 function startFields(origin:string,account:Account,nativeId:string|null,cwd:string,revision:number) {
   return {provider:account.provider,accountId:account.id,accountName:account.name,nativeId:nativeId&&nativeKey(nativeId),
-    projectId:usageKey(`${origin}:${cwd}`),project:basename(cwd).slice(0,160),settingsRevision:revision};
+    ...projectFields(origin,cwd),settingsRevision:revision};
 }
 const codexStorageScope=z.union([z.literal('profile'),z.string().refine(isNativeUuid).transform(nativeKey)]);
 const terminalStart = executionSchema.omit({workId:true,endedAt:true,state:true,external:true}).extend({
@@ -113,28 +141,25 @@ function appendStart(file:StateFileWriter,record:z.infer<typeof terminalStart>) 
   const next=Buffer.from(JSON.stringify(pendingStarts.parse([...records,record])));
   return next.length<=maxStartBytes&&{next,bytes};
 }
+// Terminals that start together and the collection that takes their starts over change this file one after another.
 function deferStart(directory:string,record:z.infer<typeof terminalStart>) {
   const file=new StateFileWriter(join(directory,'usage-starts.json'));
-  for(let attempt=0;;attempt++){
-    try{
-      const change=appendStart(file,record);
-      if(typeof change==='boolean')return change;
-      file.write(change.next,change.bytes,{beforeReplace:()=>UsageLedger.assertPrepared(directory,record)});
-      return true;
-    }catch(error){if(attempt===2)throw error;}
-  }
+  return file.withFileLockSync(()=>{
+    const change=appendStart(file,record);
+    if(typeof change==='boolean')return change;
+    file.write(change.next,change.bytes,{beforeReplace:()=>UsageLedger.assertPrepared(directory,record)});
+    return true;
+  },true);
 }
 // The app answers a waiting terminal from its main thread, so its disk syncs run elsewhere.
 async function deferStartAsync(directory:string,record:z.infer<typeof terminalStart>) {
   const file=new StateFileWriter(join(directory,'usage-starts.json'));
-  for(let attempt=0;;attempt++){
-    try{
-      const change=appendStart(file,record);
-      if(typeof change==='boolean')return change;
-      await file.writeAsync(change.next,change.bytes,{beforeReplace:()=>UsageLedger.assertPrepared(directory,record)});
-      return true;
-    }catch(error){if(attempt===2)throw error;}
-  }
+  return file.inTurn(async()=>{
+    const change=appendStart(file,record);
+    if(typeof change==='boolean')return change;
+    await file.writeAsync(change.next,change.bytes,{beforeReplace:()=>UsageLedger.assertPrepared(directory,record)});
+    return true;
+  });
 }
 // Requests of one conversation repeat the same names and owners. Each distinct
 // combination is stored once. A stored scope is never changed or removed. Its
@@ -183,7 +208,7 @@ const eventFields=Object.keys(usageEventSchema.shape) as Array<keyof UsageEvent>
 const sameEvent=(a:UsageEvent,b:UsageEvent)=>eventFields.every(key=>a[key]===b[key]);
 type Candidate=WorkExecution & {confirmedThrough?:number};
 type Boundary={at:number;execution:Candidate|null};
-type Candidates={rows:Candidate[];timeline?:Boundary[]};
+type Candidates={rows:Candidate[];visits:Omit<Visit,'seen'>[];timeline?:Boundary[]};
 // A conversation can survive many restarts. Build its attribution boundaries
 // once per execution revision. The last observed millisecond is inclusive.
 function executionBoundaries(rows:Candidate[]) {
@@ -268,9 +293,9 @@ export class UsageLedger {
     const migration=options?.source;
     this.requested = directory; this.root = realpathSync(directory); this.rootIdentity = lstatSync(this.root); this.file = join(this.root, 'usage.sqlite');
     const before = ledgerFile(this.file);
-    if(migration&&(!before||!same(migration,before)))throw new Error('사용량 원장의 저장 위치가 변경되었습니다. 원본을 보존하고 앱을 다시 시작하세요.');
+    if(migration&&(!before||!same(migration,before)))throw new Error('사용량 기록의 저장 위치가 변경되었습니다. 원본을 보존하고 앱을 다시 시작하세요.');
     this.fileIdentity = before ? lstatSync(this.file) : reserveFile(this.file);
-    if(!this.fileIdentity.isFile()||this.fileIdentity.nlink!==1||migration&&!same(migration,this.fileIdentity))throw new Error('사용량 원장 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
+    if(!this.fileIdentity.isFile()||this.fileIdentity.nlink!==1||migration&&!same(migration,this.fileIdentity))throw new Error('사용량 기록 파일이 변경되었습니다. 원본을 보존한 뒤 확인하세요.');
     this.check(); this.db = new DatabaseSync(this.file);
     try {
       this.db.exec(`PRAGMA busy_timeout=${Math.max(0, Math.floor(busyTimeout))}`);
@@ -369,7 +394,7 @@ export class UsageLedger {
       for (const file of [this.file, this.file+'-wal', this.file+'-shm']) {
         const current = file===this.file?lstatSync(file):sidecar(file);
         if(!current)continue;
-        if(!current.isFile() || current.nlink !== 1) throw new Error('사용량 원장의 보조 파일이 변경되었습니다.');
+        if(!current.isFile() || current.nlink !== 1) throw new Error('사용량 기록의 보조 파일이 변경되었습니다.');
         if((current.mode&0o777)!==0o600){
           try{chmodSync(file,0o600);}catch(error){if(file===this.file||(error as NodeJS.ErrnoException).code!=='ENOENT'||sidecar(file))throw error;}
         }
@@ -378,7 +403,7 @@ export class UsageLedger {
     } catch (error) { this.db.close(); throw error; }
   }
   guard() {
-    if (realpathSync(this.requested) !== this.root || realpathSync(this.root) !== this.root || !same(lstatSync(this.root), this.rootIdentity) || !same(lstatSync(this.file), this.fileIdentity)) throw new Error('사용량 원장의 저장 위치가 변경되었습니다. 원본을 보존하고 앱을 다시 시작하세요.');
+    if (realpathSync(this.requested) !== this.root || this.requested !== this.root && realpathSync(this.root) !== this.root || !same(lstatSync(this.root), this.rootIdentity) || !same(lstatSync(this.file), this.fileIdentity)) throw new Error('사용량 기록의 저장 위치가 변경되었습니다. 원본을 보존하고 앱을 다시 시작하세요.');
     sidecar(this.file+'-wal');sidecar(this.file+'-shm');
   }
   close() { this.db.close(); }
@@ -499,7 +524,7 @@ export class UsageLedger {
     let scope=this.scopes.get(id);
     if(!scope){
       const row=this.sql('SELECT * FROM event_scopes WHERE id=?').get(id);
-      if(!row)throw new Error('사용량 원장 파일이 손상됐습니다. 원본을 보존한 뒤 확인하세요.');
+      if(!row)throw new LedgerDamaged(damagedLedger);
       scope={...Object.fromEntries(scopeFields.map(field=>[field,row[scopeColumns[field]]])) as Pick<UsageEvent,keyof typeof scopeColumns>,
         remote:row.remote===1,transcript:row.transcript===null?null:[String(row.transcript),String(row.transcript_name)]};
       this.scopes.set(id,scope);
@@ -660,9 +685,25 @@ export class UsageLedger {
       }
       ledger.saveStart({...start(ledger.origin),workId:workId||randomUUID(),external:true,state:'running',endedAt:null},directoryCwd,protect);
     } catch(error) {
-      if(ledgerBusy(error))defer();
-      throw error;
+      // The next collection imports a queued start, so nothing was lost.
+      if(!ledgerBusy(error)||!defer())throw error;
     } finally {ledger?.close();}
+  }
+  /** The CLIs in external terminals that a ledger still names as running. No other record knows their accounts. */
+  static runningTerminals(directory:string) {
+    const db=new DatabaseSync(join(directory,'usage.sqlite'),{readOnly:true});
+    try{
+      return db.prepare(`SELECT e.data,w.cwd,m.value AS protect FROM executions e LEFT JOIN works w ON w.id=e.work
+        LEFT JOIN metadata m ON m.key='codex-storage:'||e.id WHERE e.ended IS NULL`).all().flatMap(row=>{
+        const run=executionSchema.parse(JSON.parse(String(row.data)));
+        return run.external&&run.process?[{run,cwd:String(row.cwd??''),protect:row.protect===null?undefined:String(row.protect)}]:[];
+      });
+    }finally{db.close();}
+  }
+  /** Goes on with the CLIs that the replaced ledger named, so their later requests keep their account. A project is named after the origin of its ledger. */
+  continueTerminals(running:ReturnType<typeof UsageLedger.runningTerminals>) {
+    this.transaction(()=>{for(const {run,cwd,protect} of running)
+      this.saveStart({...run,projectId:cwd?usageKey(`${this.origin}:${cwd}`):run.projectId},cwd,protect);});
   }
   static hasDeferredStarts(directory:string) {return (entry(join(directory,'usage-starts.json'))?.size??0)>2;}
   // A cleanup pass must not create, migrate or recover the usage ledger. Keep
@@ -756,7 +797,7 @@ export class UsageLedger {
   startsFailure?:unknown;
   recoverStarts():WorkExecution[] {
     if(!UsageLedger.hasDeferredStarts(this.root))return [];
-    const {file,bytes,records,pending}=this.pendingStarts();
+    const {file,pending}=this.pendingStarts();
     if(!pending.length)return [];
     if(this.depth)throw new Error('터미널 실행 이력의 복구를 다시 시도하세요.');
     // The execution ID survives a crash between SQL commit and acknowledgement.
@@ -770,17 +811,17 @@ export class UsageLedger {
       }
     });
     this.startsFailure=undefined;
-    try {file.write(JSON.stringify(records.filter(item=>!pending.includes(item))),bytes,{beforeReplace:()=>this.guard()});}
-    catch(error) {
-      // A concurrent publication stays intact for the next collection. Anything else keeps these starts pending.
-      const concurrent=error instanceof StatePublicationError&&error.publication==='not-published'&&
-        (error.cause instanceof StateFileBusyError||!readStarts(file).bytes?.equals(bytes!));
-      if(!concurrent)this.startsFailure=error;
-    }
+    const taken=new Set(pending.map(item=>item.id));
+    // Starts queued during the save above stay. After a failure these are found again and not opened twice.
+    try {file.withFileLockSync(()=>{
+      const {bytes,records}=readStarts(file);
+      file.write(JSON.stringify(records.filter(item=>!taken.has(item.id))),bytes,{beforeReplace:()=>this.guard()});
+    },true);}
+    catch(error) {this.startsFailure=error;}
     return restored;
   }
   // Changed execution windows can invalidate previously confirmed rows as well.
-  private windowsChanged(values:WorkExecution[],observation=false) {
+  private windowsChanged(values:Pick<WorkExecution,'provider'|'nativeId'|'startedAt'|'endedAt'>[],observation=false) {
     this.candidateCache=null;
     this.setMetadata('execution-revision',String((Number(this.metadata('execution-revision'))||0)+1));
     if(!observation)this.changed();
@@ -920,24 +961,52 @@ export class UsageLedger {
       }
     });
   }
-  observeExternal(open:WorkExecution[],live:ReadonlyMap<number,string>,at:number,checkedAt=at) {
+  /** `at` precedes every check. `found` holds what the CLIs record as open, so an absent conversation was left. */
+  observeExternal(open:WorkExecution[],live:ReadonlyMap<number,string>,at:number,checkedAt=at,found:readonly OpenConversations[]=[]) {
     this.transaction(()=>{
-      const windows:WorkExecution[]=[];
+      const windows:WorkExecution[]=[],left:WorkExecution[]=[],waiting=new Map<number,WorkExecution>();
+      const processes=new Map(found.map(item=>[item.process.pid,item]));
       const previous=new Map(this.sql(`SELECT e.id,coalesce(o.at,e.started) AS at FROM executions e
         LEFT JOIN external_observation o ON o.id=e.id WHERE e.ended IS NULL AND e.id IN (SELECT value FROM json_each(?))`)
         .all(JSON.stringify(open.map(value=>value.id))).map(r=>[r.id,Number(r.at)]));
       for(const value of open) {
         const last=previous.get(value.id);
         if(last===undefined||last>at)continue;
-        if(!value.process||live.get(value.process.pid)!==value.process.birth) {
+        const named=({conversations}:OpenConversations)=>conversations.find(item=>item.nativeId===value.nativeId);
+        const alive=!!value.process&&live.get(value.process.pid)===value.process.birth,holder=alive?processes.get(value.process!.pid):undefined;
+        const held=holder&&named(holder),until=held?.until??at,startedAt=last===value.startedAt?last:last+1;
+        if(!alive||holder&&value.nativeId&&!held) {
           this.end(value.id,'stopped',last);
           // After closure the row records the first observed absence. The gap
           // can rule out a competing attribution, never prove this one.
-          if(value.nativeId)this.sql('INSERT INTO external_observation VALUES(?,?)').run(value.id,Math.max(at,checkedAt));
-          continue;
+          // A server that still has the conversation shows what was written in the gap.
+          if(value.nativeId&&!found.some(item=>item.server&&item.run.accountId===value.accountId&&named(item)))
+            this.sql('INSERT INTO external_observation VALUES(?,?)').run(value.id,Math.max(at,checkedAt));
+        }else {
+          // Codex also holds back the cleanup of the folder by its launch row, so only Claude names it later.
+          if(!value.nativeId&&value.provider==='claude')waiting.set(value.process!.pid,value);
+          if(last<until)windows.push({...value,startedAt,endedAt:until});
+          if(until===at)continue;
+          this.end(value.id,'stopped',until);
         }
-        if(last>=at)continue;
-        windows.push({...value,startedAt:last===value.startedAt?last:last+1,endedAt:at});
+        if(alive&&!holder?.server)left.push(value);
+      }
+      for(const {run,process,conversations} of found)for(const {nativeId,startedAt,cwd,until:last=at} of conversations){
+        const own=this.sql('SELECT max(ended) AS ended,min(CASE WHEN ended IS NULL THEN started END) AS open FROM executions WHERE lower(native)=? AND account=?').get(nativeId,run.accountId)!;
+        // Another run of the account that opened the conversation later has it from there on.
+        const from=Math.max(startedAt,Number(own.ended??-1)+1),until=own.open===null?last:Math.min(last,Number(own.open)-1);
+        if(from>until)continue;
+        const launch=waiting.get(process.pid);
+        if(launch){waiting.delete(process.pid);this.sql('DELETE FROM executions WHERE id=?').run(launch.id);}
+        const value=this.saveStart({...run,...(cwd?projectFields(this.origin,cwd):{}),process,nativeId,startedAt:from,
+          id:launch?.id??randomUUID(),workId:this.workFor(run.provider,nativeId)?.id??launch?.workId??randomUUID()},cwd??this.workFolder(run));
+        if(until!==at)this.end(value.id,'stopped',until);
+        windows.push({...value,endedAt:until});
+      }
+      // A running terminal keeps one open row, which cleanup and later checks find it by.
+      for(const value of left){
+        if(this.sql("SELECT 1 FROM executions WHERE ended IS NULL AND data->'process'->>'pid'=?").get(value.process!.pid))continue;
+        this.saveStart({...value,id:randomUUID(),workId:randomUUID(),nativeId:null,startedAt:at},this.workFolder(value));
       }
       if(windows.length){
         this.sql('INSERT OR REPLACE INTO external_observation SELECT id,? FROM executions WHERE ended IS NULL AND id IN (SELECT value FROM json_each(?))')
@@ -946,6 +1015,33 @@ export class UsageLedger {
       }
     });
   }
+  visitsCheckedAt() {return Number(this.metadata('visits-checked')??this.metadata('collected-at')??0);}
+  /** Conversations with a run in which something after `since` can be confirmed. */
+  conversationsSince(since:number) {
+    return this.sql(`SELECT DISTINCT data->>'provider' AS provider,account AS accountId,lower(native) AS nativeId FROM executions
+      WHERE native IS NOT NULL AND (ended IS NULL OR ended>=?)`).all(since) as Pick<Visit,'provider'|'accountId'|'nativeId'>[];
+  }
+  /** Takes away the proof of other accounts for the time of a visit. It never gives the account of the visit any usage. */
+  contest(visits:readonly Visit[],checkedAt:number) {
+    this.transaction(()=>{
+      const windows=[];
+      for(const {provider,accountId,nativeId,from,seen,until} of visits){
+        // A run of the same account already shows how long the account could write there, also after a switch.
+        if(this.sql(`SELECT 1 FROM executions e LEFT JOIN external_observation o ON o.id=e.id
+          WHERE lower(e.native)=? AND e.account=? AND e.started<=? AND (e.ended IS NULL OR max(e.ended,coalesce(o.at,0))>=?)`).get(nativeId,accountId,seen,from))continue;
+        const key=`visit:${provider}:${nativeId??''}:${accountId}:${from}`,known=this.metadata(key);
+        const startedAt=known===null?from:Number(known)+1;
+        const others=startedAt>until?[]:this.sql(`SELECT DISTINCT native AS nativeId FROM executions WHERE native IS NOT NULL AND data->>'provider'=? AND account<>?
+          AND lower(native)=coalesce(?,lower(native)) AND started<=? AND (ended IS NULL OR ended>=?)`).all(provider,accountId,nativeId,until,startedAt);
+        if(!others.length)continue;
+        this.setMetadata(key,String(until));
+        for(const row of others)windows.push({provider,nativeId:String(row.nativeId),startedAt,endedAt:until});
+      }
+      if(windows.length)this.windowsChanged(windows,true);
+      this.setMetadata('visits-checked',String(checkedAt));
+    });
+  }
+  private workFolder(run:WorkExecution) {return String(this.sql('SELECT cwd FROM works WHERE id=?').get(run.workId)?.cwd??'');}
   /** Terminal launches still recorded as running, with the process identity that started them. */
   openExternal() {this.check();return this.sql('SELECT data FROM executions WHERE ended IS NULL').all().map(row=>executionSchema.parse(JSON.parse(row.data as string))).filter(value=>value.external&&value.process);}
   executions(workId?: string): WorkExecution[] { this.check();const rows=workId?this.sql('SELECT data FROM executions WHERE work=? ORDER BY started DESC LIMIT 100').all(workId):this.sql('SELECT data FROM executions ORDER BY started DESC LIMIT 100').all();return rows.map(row=>executionSchema.parse(JSON.parse(row.data as string))); }
@@ -970,9 +1066,11 @@ export class UsageLedger {
     if(!this.candidateCache?.has(key))this.loadCandidates([nativeId]);
     const candidates=this.candidateCache!.get(key);
     if(!candidates?.rows.length)return null;
+    const proven=(run:Candidate)=>(run.confirmedThrough===undefined||at<=run.confirmedThrough)&&
+      !candidates.visits.some(visit=>visit.accountId!==run.accountId&&visit.from<=at&&at<=visit.until);
     if(candidates.rows.length===1){
       const run=candidates.rows[0];
-      return run.startedAt<=at&&(run.endedAt===null||run.endedAt>=at)&&(run.confirmedThrough===undefined||at<=run.confirmedThrough)?run:null;
+      return run.startedAt<=at&&(run.endedAt===null||run.endedAt>=at)&&proven(run)?run:null;
     }
     const timeline=candidates.timeline??=executionBoundaries(candidates.rows);
     let lo=0,hi=timeline.length;
@@ -981,7 +1079,7 @@ export class UsageLedger {
       if(timeline[mid].at<=at)lo=mid+1;else hi=mid;
     }
     const run=timeline[lo-1]?.execution;
-    return run&&(run.confirmedThrough===undefined||at<=run.confirmedThrough)?run:null;
+    return run&&proven(run)?run:null;
   }
   private loadCandidates(nativeIds:string[]) {
     const cache=this.candidateCache??=new Map<string,Candidates>();
@@ -991,7 +1089,7 @@ export class UsageLedger {
       if(!cache.has(`claude:${key}`))missing.add(key);
     }
     if(!missing.size)return;
-    for(const key of missing){cache.set(`claude:${key}`,{rows:[]});cache.set(`codex:${key}`,{rows:[]});}
+    for(const key of missing){cache.set(`claude:${key}`,{rows:[],visits:[]});cache.set(`codex:${key}`,{rows:[],visits:[]});}
     const rows=this.sql(`SELECT data,(SELECT at FROM external_observation o WHERE o.id=executions.id) AS seen
       FROM executions WHERE native IS NOT NULL AND verified=1 AND lower(native) IN (SELECT lower(value) FROM json_each(?))`)
       .all(JSON.stringify([...missing]));
@@ -1006,6 +1104,10 @@ export class UsageLedger {
       }
       const native=nativeKey(value.nativeId!);
       if(missing.has(native))cache.get(`${value.provider}:${native}`)!.rows.push(value);
+    }
+    for(const {key,value} of this.sql("SELECT key,value FROM metadata WHERE key GLOB 'visit:*'").all()){
+      const [,provider,nativeId,accountId,from]=String(key).split(':'),visit={provider,nativeId,accountId,from:Number(from),until:Number(value)} as Omit<Visit,'seen'>;
+      for(const native of nativeId?[nativeId]:missing)if(missing.has(native))cache.get(`${provider}:${native}`)!.visits.push(visit);
     }
   }
   resolve(value:UsageEvent):UsageEvent {
@@ -1027,7 +1129,8 @@ export class UsageLedger {
   }
   private recordContentChange(times:number[],count:number) {
     if (!count) return;
-    const content=Number(this.metadata('content-revision')||0)+count;
+    // A ledger restored from a backup records this change under a number above all those it gave out before.
+    const content=Math.max(Number(this.metadata('content-revision')||0)+count,Date.now()-this.revision());
     this.setMetadata('content-revision',String(content));
     // Both sides of a corrected timestamp must invalidate a reader's in-progress range.
     this.sql('INSERT OR REPLACE INTO source_changes SELECT value,? FROM json_each(?)')
@@ -1259,13 +1362,18 @@ export class UsageLedger {
     const correction = (!remote && previous?.origin === parsed.origin && (previous.executionId !== parsed.executionId || previous.attribution !== parsed.attribution));
     return { value: parsed, correction };
   }
-  importRemote(values:UsageEvent[],origin:string,revision:number,version:number,deviceId:string,knownPeers:ReadonlyArray<{id:string;origin:string|null}>=[]) {
+  peerRevisions() {
+    return new Map(this.sql("SELECT substr(key,15) AS origin,value FROM metadata WHERE key GLOB 'peer-revision:*'").all().map(row=>[String(row.origin),Number(row.value)]));
+  }
+  // The peer was asked while its stored revision was askedAt. If that is still the stored one, a lower
+  // revision comes from a ledger that went back to a backup. Otherwise the reply is late.
+  importRemote(values:UsageEvent[],origin:string,revision:number,version:number,deviceId:string,knownPeers:ReadonlyArray<{id:string;origin:string|null}>=[],askedAt?:number) {
     return this.transaction(()=>{
       if(origin===this.origin)throw new Error('원격 기기가 이 기기의 분석 원본을 사용할 수 없습니다.');
       const key = `peer-revision:${origin}`, versionKey = `peer-version:${origin}`;
       const storedRevision = this.metadata(key), storedVersion = this.metadata(versionKey);
       const previous = Number(storedRevision) || 0, knownVersion = Number(storedVersion) || 1;
-      if(revision<previous||version<knownVersion)return false;
+      if(revision<previous&&previous!==askedAt||version<knownVersion)return false;
       const ownerKey=`peer-owner:${origin}`,owner=this.metadata(ownerKey);
       if(owner!==null&&owner!==deviceId||knownPeers.some(peer=>peer.origin===origin&&peer.id!==deviceId))throw new Error('다른 기기의 분석 원본을 사용할 수 없습니다.');
       if(owner===null&&(storedRevision!==null||storedVersion!==null)&&!knownPeers.some(peer=>peer.id===deviceId&&peer.origin===origin))throw new Error('기존 분석 원본의 소유 기기를 확인할 수 없습니다. 원본을 보존하세요.');
@@ -1334,13 +1442,15 @@ export class UsageLedger {
     return this.sql(`SELECT e.* ${range} ORDER BY e.at,e.id LIMIT ?`).all(...args,limit).map(row=>this.stored(row as unknown as EventRow).value);
   }
   // Every event of a scope arrives in the same object with new counters, so a
-  // caller can prepare each scope once. Copy it to keep it. A negative limit reads every row.
-  *iterateEvents(query: AnalyticsQuery,limit:number,allowedOrigins?:string[]): Generator<CountedEvent> {
+  // caller can prepare each scope once. Copy it to keep it. Earlier versions stored counts that
+  // no response can have, and still send them. They stay in the ledger but out of every total.
+  *iterateEvents(query: AnalyticsQuery,allowedOrigins?:string[],leftOut?:()=>void): Generator<CountedEvent> {
     const {range,args}=this.eventRange(query,allowedOrigins);
-    const statement=this.sql(`SELECT e.scope,e.at,e.input,e.output,e.cache_read,e.cache_write,e.cache_write_5m,e.cache_write_1h,e.cache_write_unknown,e.context ${range} ORDER BY e.at,e.n LIMIT ?`);
+    const statement=this.sql(`SELECT e.scope,e.at,e.input,e.output,e.cache_read,e.cache_write,e.cache_write_5m,e.cache_write_1h,e.cache_write_unknown,e.context ${range} ORDER BY e.at,e.n`);
     statement.setReturnArrays(true);
     const events=new Map<number,CountedEvent>();
-    for(const row of statement.iterate(...args,limit) as unknown as Iterable<number[]>) {
+    for(const row of statement.iterate(...args) as unknown as Iterable<number[]>) {
+      if(Math.max(row[2],row[3],row[4],row[5],row[6],row[7],row[8])>responseTokenLimit){leftOut?.();continue;}
       let event=events.get(row[0]);
       if(!event){
         const {remote,transcript,...scope}=this.scope(row[0]);

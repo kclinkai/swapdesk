@@ -11,7 +11,7 @@ import { readStorageIndex, verifyStorageThread } from '../electron/codex-storage
 import { directoryIdentity } from '../electron/file-publication';
 import type { StorageCommand, StorageResult } from '../shared/codex-storage';
 import { storageFixture } from './fixtures/storage-home';
-import { temporary } from './helpers';
+import { account, temporary } from './helpers';
 
 const day = 86_400_000;
 const iso = (age: number) => new Date(Date.now() - day * age).toISOString();
@@ -254,6 +254,92 @@ test('an automatic run rechecks the clock after its final provider read without 
   await c.storageTick();
   assert.equal(reads, 2);
   assert.equal(readFileSync(join(home, 'requested'), 'utf8').trim(), file.id);
+});
+
+/** Moves the clock of this Mac and reads usage as the provider reports it at the actual time. */
+function movedClock(t: TestContext, c: Controller) {
+  const actual = Date.now;
+  let ahead = 0;
+  t.mock.method(Date, 'now', () => actual() + ahead);
+  return {
+    move(by: number) { ahead += by; },
+    read(at = actual()) {
+      c.store.state.accounts = [account(c.store.directory, { usage: { source: 'claude', updatedAt: Date.now(), resetCount: null, credits: [],
+        windows: [{ key: 'seven_day', label: '주간', usedPercent: 20, resetsAt: at + 5 * day }] } })];
+    },
+  };
+}
+
+test('a clock that is far ahead deletes no recent conversation and the location says why', async t => {
+  const { make, c, call } = fixture(t), clock = movedClock(t, c);
+  const old = make(60), recent = [make(1), make(7, { archived: true })];
+  const locations = async () => (await call({ type: 'codexStorage.locations' })).locations;
+  const [location] = await locations();
+  const list = await call({ type: 'codexStorage.scan', location: location.id });
+  await call({ type: 'codexStorage.policy', location: location.id, days: 30, expected: null });
+  await call({ type: 'codexStorage.release', scan: list.scan });
+  await c.storageTick();
+  assert(!existsSync(old.path) && recent.every(file => existsSync(file.path)));
+  const [checked] = await locations();
+  assert.equal(checked.clockIssue, undefined);
+  clock.move(40 * day);
+  await c.storageTick();
+  assert(recent.every(file => existsSync(file.path)));
+  assert.equal((await locations())[0].clockIssue, 'unconfirmed');
+  for (let i = 0; i < 2; i++) {
+    clock.move(60_000);
+    clock.read();
+    await c.storageTick();
+    assert.equal((await locations())[0].clockIssue, 'ahead');
+  }
+  assert(recent.every(file => existsSync(file.path)));
+  assert.deepEqual((await locations())[0].rule, checked.rule);
+  assert.equal(c.snapshot().activities.filter(event => event.detail?.includes('날짜')).length, 1);
+});
+
+test('automatic cleanup continues after the Mac was off for weeks, once a provider confirms the date', async t => {
+  const { make, c, call } = fixture(t), clock = movedClock(t, c);
+  const file = make(10);
+  const [location] = (await call({ type: 'codexStorage.locations' })).locations;
+  const list = await call({ type: 'codexStorage.scan', location: location.id });
+  await call({ type: 'codexStorage.policy', location: location.id, days: 30, expected: null });
+  await call({ type: 'codexStorage.release', scan: list.scan });
+  await c.storageTick();
+  clock.move(35 * day);
+  const recent = make(1);
+  await c.storageTick();
+  assert(existsSync(file.path));
+  clock.move(60_000);
+  clock.read(Date.now());
+  await c.storageTick();
+  assert(!existsSync(file.path) && existsSync(recent.path));
+  assert.equal((await call({ type: 'codexStorage.locations' })).locations[0].clockIssue, undefined);
+});
+
+test('a corrected clock resumes daily cleanup at once, also in the running app', async t => {
+  const { make, c, call } = fixture(t), clock = movedClock(t, c);
+  const [location] = (await call({ type: 'codexStorage.locations' })).locations;
+  const checked = async () => (await call({ type: 'codexStorage.locations' })).locations[0].rule!.last!.at;
+  const list = await call({ type: 'codexStorage.scan', location: location.id });
+  clock.move(3 * day);
+  await call({ type: 'codexStorage.policy', location: location.id, days: 30, expected: null });
+  await call({ type: 'codexStorage.release', scan: list.scan });
+  await c.storageTick();
+  const ahead = await checked();
+  // The next pass finds nothing to do and plans the following check with the wrong clock.
+  await c.storageTick();
+  clock.move(-3 * day);
+  const old = make(60);
+  await c.storageTick();
+  assert(!existsSync(old.path));
+  assert(await checked() < ahead - 2 * day);
+  const later = make(60);
+  clock.move(day - 60_000);
+  await c.storageTick();
+  assert(existsSync(later.path));
+  clock.move(60_000);
+  await c.storageTick();
+  assert(!existsSync(later.path));
 });
 
 test('ISO event fractions beyond the millisecond cutoff are recent, even with trailing zeros', async t => {

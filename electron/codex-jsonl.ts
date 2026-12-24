@@ -1,7 +1,7 @@
 import { iso } from 'zod';
-import { JsonlString } from './jsonl-string';
+import { JsonlString, jsonlText } from './jsonl-string';
 
-const malformed = () => new Error('Codex 대화 기록의 형식이 올바르지 않습니다. 원본은 변경하지 않았습니다.');
+const malformed = () => new Error('Codex 대화 기록의 형식이 올바르지 않습니다. 원본은 변경하지 않았습니다. ‘이전 대화 열기’에서 다른 대화를 찾거나 새 작업을 시작하세요.');
 
 type Context = { kind: 'object' | 'array'; phase: 'keyOrEnd' | 'key' | 'colon' | 'valueOrEnd' | 'value' | 'commaOrEnd'; path: 'root' | 'payload' | 'base' | 'relation' | 'other'; key: string; target?: Record<string, unknown>; keys?: Set<string> };
 type Field = 'key' | 'type' | 'timestamp' | 'payloadType' | null;
@@ -55,9 +55,10 @@ export function codexRelationName(key: string) {
   if (/^(?:source|subagent|id|historybase)$|(?:thread|session)id$|^(?:threadspawn|parent|fork|attached|sidechat)/.test(name)) return name;
 }
 
-/** Validate JSONL without retaining its rows, including large tool-result strings. */
+/** Validate JSONL without retaining its rows, including large tool-result strings.
+ *  Like the official CLI, skip a row that its writer left unfinished. The modes that decide on deletion refuse it. */
 export class CodexJsonlScanner {
-  private readonly decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+  private tail: Buffer = Buffer.alloc(0);
   private contexts: Context[] = [];
   private root: 'value' | 'done' = 'value';
   private token: 'string' | 'number' | 'literal' | null = null;
@@ -83,14 +84,21 @@ export class CodexJsonlScanner {
   constructor(private readonly mode?: 'inventory' | 'age') {}
 
   push(bytes: Buffer) {
-    let value: string;
-    try { value = this.decoder.decode(bytes, { stream: true }); } catch { throw malformed(); }
+    let text: string;
+    try { ({ text, tail: this.tail } = jsonlText(this.tail.length ? Buffer.concat([this.tail, bytes]) : bytes)); } catch { throw malformed(); }
+    this.scan(text);
+  }
+
+  private scan(value: string) {
     for (let offset = 0; offset < value.length; offset++) {
-      const c = value[offset], code = value.charCodeAt(offset);
       this.ended = false;
       if (this.token === 'string') {
         offset = this.string.scan(value, offset);
         if (offset < 0) break;
+      }
+      const c = value[offset], code = value.charCodeAt(offset);
+      if (c === '\n') { this.endRow(); continue; }
+      if (this.token === 'string') {
         const parsed = this.string.value();
         if (this.field === 'key') {
           const context = this.contexts.at(-1)!;
@@ -125,21 +133,8 @@ export class CodexJsonlScanner {
         if ((this.number === 'zero' || this.number === 'integer' || this.number === 'fraction') && (c === 'e' || c === 'E')) { this.number = 'exponentStart'; continue; }
         if (this.number === 'exponentStart' && (c === '+' || c === '-')) { this.number = 'exponentSign'; continue; }
         if ((this.number === 'exponentStart' || this.number === 'exponentSign') && digit) { this.number = 'exponent'; continue; }
-        if (!['zero', 'integer', 'fraction', 'exponent'].includes(this.number) || !(c === '\n' || c === '\r' || c === '\t' || c === ' ' || c === ',' || c === ']' || c === '}')) throw malformed();
+        if (!['zero', 'integer', 'fraction', 'exponent'].includes(this.number) || !(c === '\r' || c === '\t' || c === ' ' || c === ',' || c === ']' || c === '}')) throw malformed();
         this.captureValue(Number(this.numberText)); this.token = null; this.completeValue();
-      }
-      if (c === '\n') {
-        if (this.root !== 'done' || this.contexts.length || !this.rowType) throw malformed();
-        if (this.mode === 'age') {
-          // Restored and merged rollouts can have out-of-order timestamps.
-          const at = codexEventTime(this.rowTimestamp);
-          if (at === undefined) throw malformed();
-          this.latestEventAt = Math.max(this.latestEventAt, at);
-        } else if (this.rowType === 'response_item' || this.rowType === 'compacted' || this.rowType === 'event_msg' && ['user_message', 'agent_message', 'item_completed'].includes(this.payloadType ?? '')) {
-          if (this.rowTimestamp && /^\d{4}-\d\d-\d\dT/.test(this.rowTimestamp) && Number.isFinite(Date.parse(this.rowTimestamp))) this.timestamp = this.rowTimestamp;
-        }
-        this.firstRow ??= this.row;
-        this.root = 'value'; this.rowType = this.rowTimestamp = this.payloadType = undefined; this.ended = true; continue;
       }
       if (c === ' ' || c === '\t' || c === '\r') continue;
       const context = this.contexts.at(-1);
@@ -193,8 +188,26 @@ export class CodexJsonlScanner {
   }
 
   finish() {
-    try { this.decoder.decode(); } catch { throw malformed(); }
-    if (!this.ended || this.token || this.contexts.length || this.root !== 'value') throw new Error('대화 기록이 작성 중이거나 완전하지 않습니다. 기존 CLI를 종료한 뒤 다시 실행하세요.');
+    if (!this.tail.length && this.ended) return;
+    if (this.mode) throw malformed();
+    this.push(Buffer.from('\n'));
+  }
+
+  private endRow() {
+    if (this.root === 'done') {
+      if (!this.rowType) throw malformed();
+      if (this.mode === 'age') {
+        // Restored and merged rollouts can have out-of-order timestamps.
+        const at = codexEventTime(this.rowTimestamp);
+        if (at === undefined) throw malformed();
+        this.latestEventAt = Math.max(this.latestEventAt, at);
+      } else if (this.rowType === 'response_item' || this.rowType === 'compacted' || this.rowType === 'event_msg' && ['user_message', 'agent_message', 'item_completed'].includes(this.payloadType ?? '')) {
+        if (this.rowTimestamp && /^\d{4}-\d\d-\d\dT/.test(this.rowTimestamp) && Number.isFinite(Date.parse(this.rowTimestamp))) this.timestamp = this.rowTimestamp;
+      }
+      this.firstRow ??= this.row;
+    } else if (this.mode || !this.contexts.length) throw malformed();
+    this.contexts = []; this.token = null; this.valueTarget = undefined; this.root = 'value';
+    this.rowType = this.rowTimestamp = this.payloadType = undefined; this.ended = true;
   }
 
   private startString(field: Field, capture: boolean) { this.token = 'string'; this.field = field; this.string.start(capture); }

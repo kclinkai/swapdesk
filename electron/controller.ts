@@ -1,29 +1,31 @@
+import { noticeAccountName } from '../shared/account-label';
 import { accountRemoved, accountRemovalRecords, accountRemovalScope, removalIssues, removalNotice } from '../shared/account-removal';
 import { stopBackgroundCommand } from '../shared/background-work';
+import { conversationId } from '../shared/conversation-id';
 import { isRunning } from '../shared/running-work';
 import { initialAppUpdate, updateUnavailableMessages, type UpdateBlocker } from '../shared/app-updates';
 import type { AppUpdatesPort } from './app-updates';
 import { randomUUID, createHash } from 'node:crypto';
-import { setTimeout as nextTurn } from 'node:timers/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { TerminalRouting, nativeCliExecutor, terminalRoutingSelection } from './terminal-routing';
+import { TerminalRouting, nativeCliExecutor, noteOriginalAccount, terminalRoutingSelection } from './terminal-routing';
 import { OperationError, StateValidationError } from '../shared/operation-error';
 import { explained, failureDetail, operationError } from './operation-error';
 import { volumeAddonFailure } from './native-volume';
 import { currentCliStatus, resolveCliCapabilities, type CliCapability, type CliStatus } from './cli-capabilities';
 import { TerminalIntegration, shellQuote } from './terminal-integration';
-import { existsSync, mkdirSync, lstatSync, rmdirSync } from 'node:fs';
+import { existsSync, mkdirSync, lstatSync, readdirSync, rmdirSync } from 'node:fs';
 import { realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { spawn } from 'node:child_process';
 import * as z from 'zod';
 import { storageCommands, type StorageCommand } from '../shared/codex-storage';
 import { CodexStorage } from './codex-storage';
-import type { BackgroundWork, SwitchOperation, Account, Usage, Command, AppEvent, Snapshot, Provider, ManagedSession, RefreshReport, Settings, CliSeparationView, CliSeparationInspection, CliReconnectInspection, ProfileReconnect, SkillLink } from '../shared/types';
+import type { BackgroundWork, SwitchOperation, SwitchProgress, SwitchStage, Account, Usage, Command, AppEvent, Snapshot, Provider, ManagedSession, RefreshReport, Settings, CliSeparationView, CliSeparationInspection, CliReconnectInspection, ProfileReconnect, SkillLink } from '../shared/types';
 import { pendingLogin, Store } from './store';
 import { identityCompatible, blankUsage, slugify, assertSubscription, assertNewCodexRedemption, scheduleReadback, mergeUsageReadback, sampledUsage, codexAccessBlockReason } from './domain';
 import type { LimitSample } from './limit-samples';
-import { Providers, ProviderReadUnavailableError, ClaudeIdentityUnavailableError, CodexUsageConflict, SignedOutError, loginMismatch, type ProviderAccountRead } from './providers';
+import { Providers, RECENT_CHECK_MS, ProviderReadUnavailableError, ClaudeIdentityUnavailableError, CodexUsageConflict, SignedOutError, loginMismatch, type ProviderAccountRead } from './providers';
 import { Sessions, sessionProjectDirectory } from './sessions';
 import { backgroundClaudeJobs } from './claude-process';
 import { Scheduler } from './scheduler';
@@ -37,14 +39,18 @@ import { ExternalSessions } from './external-sessions';
 import { inheritClaudeOnboarding } from './claude-onboarding';
 import { initialProfileSettings, profilePermissionChange } from './profile-settings';
 import { localDevicePayload } from './device-local';
-import { ProfileRoots, rebindRevision, type ProfileGuard, type ProfileRebind } from './profile-roots';
+import { ProfileRoots, rebindRevision, unprovenReason, type ProfileGuard, type ProfileRebind } from './profile-roots';
 import { prepareFilePublication, rebindRestoredPublications, verifyDirectory, directoryIdentity } from './file-publication';
 import { rebindConversationRecords } from './conversation-job-records';
-import { scheduleMatches, shortResetRefusal, type ScheduleChange } from '../shared/schedule-change';
-import { resetTarget, resetTargetMatches } from '../shared/reset-credits';
+import { ConversationList } from './conversation-list';
+import { scheduleMatches, shortResetRefusal, unconfirmedStart, type ScheduleChange } from '../shared/schedule-change';
+import { resetTarget, resetTargetMatches, unconfirmedReset } from '../shared/reset-credits';
 import { usageStatus } from '../shared/usage-status';
 import { timeSchema, parseProviderIdentity, parseProviderUsage } from './state-schema';
-import { StateFileBusyError, StatePublicationError } from './state-file';
+import { damagedCopy, StateFileBusyError, StateFileWriter, StatePublicationError } from './state-file';
+import { StateRecords } from './record-recovery';
+import { stateRecordSchema, type RebuildReport, type StateRecord } from '../shared/state-records';
+import { displayPath } from '../shared/display-path';
 import { systemErrorMessage } from './system-error';
 import { publicWorkName } from '../shared/work-name';
 import type { DirectoryIdentity } from './file-publication';
@@ -59,9 +65,11 @@ import { cliObservations, settingsChoices, type CliSettingsView } from '../share
 import { cliValuesSchema } from '../shared/cli-values';
 import { analyticsQuerySchema } from '../shared/analytics-query';
 import { AnalyticsService, markValidatedAnalyticsQuery } from './analytics-service';
-import { analyticsSources } from './analytics-sources';
+import { keepDamagedLedger, namedDamage } from './usage-ledger';
+import { analyticsSources, cliHomes } from './analytics-sources';
 import { priceOverridesSchema } from '../shared/pricing';
 import { localeSchema, type Locale } from '../shared/locale';
+import { pastConversationLimit, pastConversationTime } from '../shared/past-conversations';
 import { DEFAULT_CLAUDE_AUTOMATION_MODEL, DEFAULT_CODEX_AUTOMATION_MODEL } from '../shared/provider-defaults';
 import { LauncherDaemon } from './launcher-daemon';
 import { saveUsageCsv } from './usage-csv-file';
@@ -107,10 +115,32 @@ function newAccount({ id, provider, slug, directory, owned }: Pick<Account, 'id'
 function storageCommand(command: Command): command is StorageCommand {
   return command.type.startsWith('codexStorage.');
 }
+/** `provider` marks a change that reaches files or records of the other accounts of the same provider. */
+type AccountLock = 'read' | 'account' | 'provider';
+type SwitchRequest = {
+  kind: 'preview' | 'move' | 'restore'; sessionIds: string[];
+  /** The account chosen for the switch, when the work returns to its original account instead. */
+  targetId?: string;
+  command?: Extract<Command, { type: 'session.switch.execute' | 'session.switch.retry' }>;
+};
+type ActiveSwitch = SwitchProgress & { provider: Provider; account: Account; stop: AbortController };
+const sharedAccountCommands = new Set<Command['type']>(['account.workspace.resolve', 'account.reconnect.apply', 'account.permissions.apply', 'account.remove', 'account.login']);
+/** The work continues without the result. An official CLI is not stopped, because it can be saving a renewed login. */
+async function unlessAborted<T>(signal: AbortSignal, work: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+    work().then(resolve, reject).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+function limitsJustRead({ provider, usage, authError }: Account, now = Date.now()) {
+  return usage.source === provider && !usage.error && !authError && usage.updatedAt !== null && usage.updatedAt <= now && now - usage.updatedAt <= RECENT_CHECK_MS;
+}
 const profileCommands = new Set<Command['type']>([
   'account.add', 'account.remove', 'account.update', 'account.reconnect.apply', 'account.permissions.apply',
   'account.workspace.resolve', 'account.login', 'separation.apply', 'separation.reconnect.apply', 'session.start', 'session.restart',
-  'session.switch.execute', 'session.switch.retry', 'session.switch.recover', 'cli.refresh',
+  'session.switch.execute', 'session.switch.retry', 'session.switch.recover', 'cli.refresh', 'record.rebuild',
 ]);
 const skillLinksInvalidatingCommands = new Set<Command['type']>([
   'account.add', 'account.remove', 'account.update', 'account.reconnect.apply', 'account.permissions.apply',
@@ -119,7 +149,7 @@ const skillLinksInvalidatingCommands = new Set<Command['type']>([
   'cliSettings.update', 'cliSettings.account', 'cliSettings.resolve', 'cliSettings.follow',
   'separation.apply', 'separation.reconnect.apply',
   'terminal.install', 'terminal.uninstall', 'terminal.native', 'terminal.nativeQuit', 'terminal.recovery.resolve', 'terminal.select',
-  'cli.refresh',
+  'cli.refresh', 'record.rebuild',
 ]);
 const name = z.string().trim().min(1).max(80);
 const folderPath = z.string().min(1).max(4096);
@@ -145,10 +175,16 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('cliSettings.resolve'), provider: z.enum(['claude', 'codex']), revision: z.string().regex(/^[a-f0-9]{64}$/), choices: settingsChoices }).strict(),
   z.object({ type: z.literal('cliSettings.follow'), provider: z.enum(['claude', 'codex']), id }).strict(),
   z.object({ type: z.literal('snapshot') }).strict(),
+  z.object({ type: z.literal('conversation.list'), query: z.object({
+    text: z.string().max(200), provider: z.enum(['claude', 'codex']).optional(), since: pastConversationTime.optional(), until: pastConversationTime.optional(),
+    limit: z.number().int().min(1).max(pastConversationLimit), fresh: z.literal(true).optional(),
+  }).strict() }).strict(),
+  z.object({ type: z.literal('conversation.close') }).strict(),
   z.object({ type: z.literal('storage.folder') }).strict(),
+  z.object({ type: z.literal('record.rebuild'), record: stateRecordSchema }).strict(),
   z.object({ type: z.literal('app.restart') }).strict(),
   ...(['updates.check', 'updates.download', 'updates.cancel', 'updates.install'] as const).map(type => z.object({ type: z.literal(type) }).strict()),
-  z.object({ type: z.literal('accounts.refresh') }).strict(),
+  z.object({ type: z.literal('accounts.refresh'), first: z.array(id).max(64).optional() }).strict(),
   z.object({ type: z.literal('cli.refresh') }).strict(),
   z.object({ type: z.literal('cli.choose'), provider: z.enum(['claude', 'codex']) }).strict(),
   z.object({ type: z.literal('account.reconnect.preview'), id }).strict(),
@@ -165,6 +201,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('session.switch.preview'), targetId: id, sessionIds: z.array(id).max(64).refine(ids => new Set(ids).size === ids.length) }).strict(),
   z.object({ type: z.literal('session.switch.execute'), previewId: id, revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   z.object({ type: z.literal('session.switch.retry'), operationId: id, sessionIds: z.array(id).min(1).max(64).refine(ids => new Set(ids).size === ids.length), revision: z.number().int().nonnegative() }).strict(),
+  z.object({ type: z.literal('session.switch.cancel'), id }).strict(),
   z.object({ type: z.literal('session.switch.recover'), operationId: id, sessionId: id, action: z.enum(['source', 'target']), revision: z.number().int().nonnegative() }).strict(),
   z.object({ type: z.literal('notifications.read'), ids: z.array(id).min(1).max(32768) }).strict(),
   z.object({ type: z.literal('notifications.dismiss'), ids: z.array(id).min(1).max(32768) }).strict(),
@@ -178,6 +215,7 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('devices.revoke'), id }).strict(),
   z.object({ type: z.literal('directory.pick') }).strict(),
   z.object({ type: z.literal('clipboard.copy'), text: z.string().min(1).max(32768) }).strict(),
+  z.object({ type: z.literal('link.open'), url: z.url({ protocol: /^https?$/ }).max(8192) }).strict(),
   z.object({ type: z.literal('clipboard.read') }).strict(),
   z.object({ type: z.literal('terminal.install'), shell: z.enum(['zsh', 'bash', 'fish']) }).strict(),
   z.object({ type: z.literal('terminal.uninstall') }).strict(),
@@ -192,11 +230,11 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('terminal.recovery.resolve'), id, revision: z.string().regex(/^[a-f0-9]{64}$/), action: z.enum(['restore-original', 'keep-current']) }).strict(),
   z.object({ type: z.literal('terminal.copyActivation'), shell: z.enum(['zsh', 'bash', 'fish']) }).strict(),
   z.object({ type: z.literal('terminal.select'), id }).strict(),
-  z.object({ type: z.literal('terminal.copyCommand'), id, resume: z.boolean().optional(), sourceId: id.optional(), nativeId: id.optional() }).strict().refine(value => value.sourceId === undefined && value.nativeId === undefined || value.resume === true && value.sourceId !== undefined && value.nativeId !== undefined),
+  z.object({ type: z.literal('terminal.copyCommand'), id, resume: z.boolean().optional(), sourceId: id.optional(), nativeId: conversationId.optional(), cwd: folderPath.optional() }).strict().refine(value => value.sourceId === undefined && value.nativeId === undefined && value.cwd === undefined || value.resume === true && value.sourceId !== undefined && value.nativeId !== undefined),
   z.object({ type: z.literal('session.loginCode'), id, generation: z.number().int().positive(), code: z.string().trim().min(1).max(4096).regex(/^[^\x00-\x20\x7f]+$/) }).strict(),
-  z.object({ type: z.literal('appearance.update'), appearance: z.object({ mode: z.enum(['dark', 'light', 'system']), density: z.enum(['compact', 'comfortable', 'spacious']), reduceMotion: z.boolean() }).strict() }).strict(),
+  z.object({ type: z.literal('appearance.update'), appearance: z.object({ mode: z.enum(['dark', 'light', 'system']), density: z.enum(['compact', 'comfortable', 'spacious']), reduceMotion: z.boolean() }).partial().strict() }).strict(),
   z.object({ type: z.literal('account.remove'), id, revision: z.string().regex(/^[a-f0-9]{64}$/), nextDefault: id.optional() }).strict(),
-  ...(['account.refresh', 'account.login', 'account.folder', 'account.webProfile', 'account.usagePage', 'session.stop', 'session.buffer'] as const).map(type => z.object({ type: z.literal(type), id }).strict()),
+  ...(['account.refresh', 'account.login', 'account.folder', 'account.webProfile', 'account.usagePage', 'session.prepare', 'session.stop', 'session.buffer'] as const).map(type => z.object({ type: z.literal(type), id }).strict()),
   z.object({ type: z.literal('account.folders'), provider: z.enum(['claude', 'codex']), name: name.optional() }).strict(),
   z.object({ type: z.literal('account.folders.inspect'), id }).strict(),
   z.object({ type: z.literal('account.add'), provider: z.enum(['claude', 'codex']), name, existing: z.boolean().optional(), settingsSource: z.union([z.literal('default'), id]).optional(), directory: folderPath.optional(), removed: z.object({ id, revision: z.string().regex(/^[a-f0-9]{64}$/) }).strict().optional() }).strict(),
@@ -212,7 +250,9 @@ export const commandSchema = z.discriminatedUnion('type', [
     expected: z.object({ createdAt: timeSchema, name: z.string(), renewalAt: timestamp }).strict().optional(),
     schedule: z.object(scheduleFields).strict().optional(),
   }).strict(),
-  z.object({ type: z.literal('schedule.update'), id, ...scheduleFields }).strict(),
+  z.object({ type: z.literal('schedule.update'), id, ...scheduleFields, paused: z.literal(true).optional() }).strict(),
+  z.object({ type: z.literal('schedule.adoptPaused'), ids: z.array(id).min(1) }).strict(),
+  z.object({ type: z.literal('session.leaveClosed'), ids: z.array(id).min(1) }).strict(),
   z.object({ type: z.literal('schedule.run'), id, expected: scheduleFields.expected.optional(), acknowledgeUncertain: scheduleFields.acknowledgeUncertain }).strict(),
   z.object({
     type: z.literal('reset.use'), id, creditId: z.string().min(1).optional(), expectedKey: z.string().min(1).optional(),
@@ -221,14 +261,14 @@ export const commandSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('reset.add'), id, title: z.string().trim().min(1).max(100), expiresAt: timestamp }).strict(),
   z.object({ type: z.literal('reset.update'), id, creditId: z.string().min(1).max(500), title: z.string().trim().min(1).max(100), expiresAt: timestamp }).strict(),
   z.object({ type: z.literal('reset.remove'), id, creditId: z.string().min(1).max(500) }).strict(),
-  z.object({ type: z.literal('reset.mark'), id, creditId: z.string().min(1).max(500) }).strict(),
-  z.object({ type: z.literal('session.start'), id, cwd: folderPath, typedCwd: z.literal(true).optional(), name, cols: initialCols, rows: initialRows }).strict().refine(value => (value.cols === undefined) === (value.rows === undefined)),
+  z.object({ type: z.literal('reset.mark'), id, creditId: z.string().min(1).max(500), undo: z.literal(true).optional() }).strict(),
+  z.object({ type: z.literal('session.start'), id, cwd: folderPath, typedCwd: z.literal(true).optional(), name, nativeId: conversationId.optional(), cols: initialCols, rows: initialRows }).strict().refine(value => (value.cols === undefined) === (value.rows === undefined)),
   z.object({ type: z.literal('session.restart'), id, cwd: folderPath.optional(), cols: initialCols, rows: initialRows }).strict().refine(value => (value.cols === undefined) === (value.rows === undefined)),
   z.object({ type: z.literal('session.input'), id, data: z.string().max(50000), generation: z.number().int().positive(), plainMultiline: z.boolean().optional() }).strict(),
   z.object({ type: z.literal('session.resize'), id, cols: z.number().int().min(TERMINAL_MIN_DIMENSION).max(TERMINAL_MAX_DIMENSION), rows: z.number().int().min(TERMINAL_MIN_DIMENSION).max(TERMINAL_MAX_DIMENSION) }).strict(),
   z.object({ type: z.literal('settings.update'), settings: settingsPatch, expected: settingsPatch.optional() }).strict(),
 ]);
-export interface Host { updates?: AppUpdatesPort; appVersion?: string; pickExecutable?(provider: Provider): Promise<string | null>; openFolder(path: string): Promise<void>; showItemInFolder?(path: string): void | Promise<void>; pickDirectory(): Promise<string | null>; setLaunchAtLogin(enabled: boolean): void; launchAtLoginStatus?(): string; copyText(text: string): Promise<void>; readText(): Promise<string>; launcherEntry?: string; deviceTestLoopback?: boolean; terminalAccessibilitySupported?: () => boolean }
+export interface Host { updates?: AppUpdatesPort; openLink?(url: string): Promise<void>; appVersion?: string; pickExecutable?(provider: Provider): Promise<string | null>; openFolder(path: string): Promise<void>; showItemInFolder?(path: string): void | Promise<void>; pickDirectory(): Promise<string | null>; setLaunchAtLogin(enabled: boolean): void; launchAtLoginStatus?(): string; copyText(text: string): Promise<void>; readText(): Promise<string>; launcherEntry?: string; deviceTestLoopback?: boolean; terminalAccessibilitySupported?: () => boolean }
 export interface Host { firstLanguage?: Locale; codexHome?: string; pickUsageCsvPath?(): Promise<string | null>; saveUsageCsv?(text: string, verify: () => void): Promise<string | null>; quit?(): void; isDarkMode?: () => boolean; appearanceResolve?: typeof run }
 type CliCheck = { setting: string; result: Promise<CliStatus> };
 type CliReadback = { setting: string; status: CliStatus };
@@ -240,6 +280,9 @@ type PendingReadback = {
 };
 
 const signedOut = '로그인이 필요합니다.';
+// One read is a short run of the official CLI that mostly waits for its service. A person waits for the round they asked for,
+// so it runs twice as many. Rounds in the background leave this Mac alone.
+const backgroundReads = { total: 3, provider: 2 }, requestedReads = { total: 6, provider: 3 };
 function assertWorkAllowed(account: Account) {
   assertSubscription(account);
   const denied = codexAccessBlockReason(account);
@@ -263,13 +306,14 @@ function resetStorageFailure(error: StatePublicationError, outcome?: ResetOutcom
   const failure = cause instanceof Error && cause.cause instanceof Error ? cause.cause : cause;
   if (!(failure instanceof Error) || !('code' in failure) || failure.code !== 'ENOSPC') return error;
   const message = outcome === 'reset' || outcome === 'alreadyRedeemed'
-    ? '제공자가 리셋권 사용을 확인했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중이라면 새 요청을 만들지 말고 같은 요청 번호로만 확인하세요.'
-    : outcome === 'noCredit' ? '제공자가 사용 가능한 리셋권이 없다고 응답했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.'
-    : outcome === 'nothingToReset' ? '제공자가 초기화할 한도가 없다고 응답했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.'
+    ? '서비스가 리셋권 사용을 확인했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중이라면 새 요청을 만들지 말고 같은 요청 번호로만 확인하세요.'
+    : outcome === 'noCredit' ? '서비스가 사용 가능한 리셋권이 없다고 응답했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.'
+    : outcome === 'nothingToReset' ? '서비스가 리셋할 한도가 없다고 응답했습니다. 저장 공간이 부족해 앱 기록이 최신 상태가 아닐 수 있습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.'
     : '저장 공간이 부족해 이번 리셋 요청을 보내지 않았습니다. 공간을 확보하고 앱을 다시 시작하세요. 보류 중인 요청은 같은 요청 번호로만 확인하세요.';
   return new OperationError('storage', message);
 }
 
+type SeparationStatus = CliSeparationView & ({ status: Exclude<CliSeparationView['status'], 'unavailable'> } | { status: 'unavailable'; error: string });
 export class Controller {
   readonly analytics: AnalyticsService;
   private analyticsProfileErrors:string[]=[];
@@ -291,10 +335,12 @@ export class Controller {
   private cliReadbacks = new Map<Provider, CliReadback>();
   private capabilityChecks = new Map<string, CliCheck>();
   private capabilityReadbacks = new Map<string, CliReadback>();
-  private locks = new Set<string>();
-  private providerLocks = new Set<Provider>();
+  private locks = new Map<string, AccountLock>();
+  // Every switch that has not ended, oldest first. They run one at a time for each provider.
+  private switches: ActiveSwitch[] = [];
+  private switchWaitLimit = 60_000;
   private preparing = new Map<string, Provider>();
-  private refreshFlights = new Map<string, { result: Promise<void>; bulk: boolean }>();
+  private refreshFlights = new Map<string, Promise<void>>();
   private startupReads?: WeakSet<Account> = new WeakSet();
   private refreshRound?: Promise<RefreshReport>;
   private refreshProgress?: Snapshot['refreshProgress'];
@@ -303,8 +349,10 @@ export class Controller {
   private queuedRefreshes = new Set<string>();
   private pendingReadbacks: PendingReadback[] = [];
   private readbackTimer?: NodeJS.Timeout;
+  private readbackSave?: Promise<void>;
   private readbackDelay = 4;
   private refreshActive = { total: 0, claude: 0, codex: 0 };
+  private refreshLimits = backgroundReads;
   private refreshQueue: Array<{ provider: Provider; bulk: boolean; resolve: () => void }> = [];
   private finishingLogins = new Set<string>();
   private closing = false;
@@ -328,14 +376,16 @@ export class Controller {
   private cliSettingsFlight?: Promise<CliSettingsView>;
   private cliSettingsRead?: Promise<void>;
   private readonly cliSettingsAbort = new AbortController();
+  private readonly records: StateRecords;
   private profileChanges = 0;
   private storageEpoch = 0;
   private storageChanges = 0;
   private separationApplying = false;
-  private workspaceStartupBlocked = false;
+  private workspaceStartupBlocked?: string;
   private externalPoll?: Promise<void>;
   private externalNotice=0;
   readonly childScope = new ChildScope();
+  private readonly pastConversations: ConversationList;
   constructor(readonly home: string, readonly dataDirectory: string, readonly host: Host, readonly emit: (event: AppEvent) => void, designResources = join(process.cwd(), 'resources/design'), conversationNative?: NativeRunner) {
     try { this.store = new Store(dataDirectory, {}, host.firstLanguage); }
     catch (storageFailure) {
@@ -348,6 +398,7 @@ export class Controller {
     this.externalSessions = new ExternalSessions(join(dataDirectory, 'external-sessions'), { scope: this.childScope });
     this.devices = new DeviceService(dataDirectory, (id, name) => { this.store.assertWritable(); return localDevicePayload(this.store.deviceState(), this.externalSessions.work, id, name, this.externalSessions.observation); }, () => { this.analytics?.refreshRemoteGrants(); this.changed('background'); }, host.deviceTestLoopback);
     this.terminalIntegration = new TerminalIntegration(home, dataDirectory, process.execPath, host.launcherEntry ?? join(process.cwd(), 'dist-electron/launcher.cjs'), { changed: () => this.changed('background') });
+    this.records = new StateRecords(dataDirectory);
     this.profileRoots = new ProfileRoots(home, dataDirectory, this.terminalIntegration.entry);
     this.cliSettings = new CliSettings(dataDirectory, this.terminalIntegration.entry);
     const verifyProfile = (account: Account) => this.registered(account);
@@ -379,7 +430,7 @@ export class Controller {
       ready: async () => { this.assertConnected(); await this.observeExternal(); this.assertOpen(); },
       assertIdle: () => {
         this.assertOpen(); this.assertConnected(); this.store.assertWritable();
-        if (this.storageChanges || [...this.preparing.values()].includes('codex') || this.providerLocks.has('codex'))
+        if (this.storageChanges || [...this.preparing.values()].includes('codex') || this.switching('codex'))
           throw new OperationError('conflict', '계정이나 작업을 변경하고 있습니다. 완료 후 대화를 다시 확인하세요.', true);
       },
       forget: ids => this.sessions.forgetCodexWork(ids),
@@ -391,13 +442,22 @@ export class Controller {
       },
       report: error => this.recordOutcome('storage', 'Codex 대화 정리 중 오류가 발생했습니다.', error),
     });
-    this.scheduler = new Scheduler(this.store, { refresh: async account => { this.assertConnected(); await this.ensureCli(account); await this.refresh(account, true); }, prepare: async account => { this.assertConnected(); await this.providers.assertExecutionIdentity(account); this.assertConnected(); }, send: (account, beforeSend) => { this.assertConnected(); return this.providers.kickoff(account, beforeSend); } }, () => this.changed(), id => !this.isSeparated() && !this.installingUpdate && !this.loginPending(id) && !this.locks.has(id) && !this.refreshFlights.has(id) && !this.providerLocks.has(this.account(id).provider));
+    this.scheduler = new Scheduler(this.store, { refresh: async account => { this.assertConnected(); await this.ensureCli(account); await this.refresh(account, true); }, prepare: async account => { this.assertConnected(); await this.providers.assertExecutionIdentity(account); this.assertConnected(); }, send: (account, beforeSend) => { this.assertConnected(); return this.providers.kickoff(account, beforeSend); } }, () => this.changed(), id => !this.isSeparated() && !this.installingUpdate && !this.loginPending(id) && !this.locks.has(id) && !this.refreshFlights.has(id) && !this.switching(this.account(id).provider));
     this.analytics = new AnalyticsService(dataDirectory, this.terminalIntegration.entry, () => {
       this.analyticsProfileErrors = [];
       const accounts = this.store.state.accounts;
       const access = this.workspace.currentAccessBatch(this.profileRoots.currentAccessBatch(accounts));
       return analyticsSources(home, accounts, account => directoryIdentity(access(account).directory), this.analyticsProfileErrors);
-    }, () => this.store.activityCandidates(), () => this.changed('analytics'),()=>this.analyticsProfileErrors, cursor => this.store.historicalWork(cursor));
+    }, () => this.store.activityCandidates(), () => this.changed('analytics'),()=>this.analyticsProfileErrors, cursor => this.store.historicalWork(cursor), () => cliHomes(home, this.store.state.accounts));
+    this.pastConversations = new ConversationList(dataDirectory, home, () => {
+      const { accounts } = this.store.state, access = this.workspace.currentAccessBatch(this.profileRoots.currentAccessBatch(accounts));
+      let failed = 0;
+      const folders = accounts.flatMap(account => {
+        // The account itself says why its folder cannot be used.
+        try { return [{ account, directory: access(account).directory }]; } catch { failed++; return []; }
+      });
+      return { folders, failed };
+    }, error => this.recordOutcome('past-conversations', '이전 대화를 마지막으로 사용한 계정을 확인하지 못했습니다.', error));
     this.devices.setAnalyticsExporter((query,id,name)=>this.analytics.pageInWorker(query,id,name));
     this.analytics.attachDevices({targets:()=>this.devices.analyticsTargets(),fetch:(id,query,signal)=>this.devices.fetchAnalytics(id,query,[],signal)});
   }
@@ -430,7 +490,6 @@ export class Controller {
       ...rawIntegration,
       shells: [...rawIntegration.shells],
       shellFiles: { zsh: this.terminalIntegration.targets('zsh'), bash: this.terminalIntegration.targets('bash'), fish: this.terminalIntegration.targets('fish') },
-      ...(rawIntegration.pathConflicts ? { pathConflicts: [...rawIntegration.pathConflicts] } : {}),
     };
     const updates = this.host.updates?.snapshot(this.updateBlockers(terminalIntegration)) ?? initialAppUpdate(this.host.appVersion ?? 'development');
     this.reportedUpdateOperation = updates.status === 'ready' && updates.blockers.includes('operations');
@@ -440,16 +499,22 @@ export class Controller {
       portableRoots: rawSeparation.portableRoots.map(root => ({ ...root })),
       ...(rawSeparation.warnings ? { warnings: rawSeparation.warnings.map(warning => ({ ...warning })) } : {}),
     };
+    const recordProblems = [...this.records.problems(), ...(this.analytics.ledgerDamaged ? [{ record: 'usage.sqlite', problem: 'damaged' } as const] : [])], blocks = this.records.blocks(this.store.state.accounts, recordProblems);
+    const cli = (provider: Provider) => {
+      const blocked = this.store.state.accounts.flatMap(account => account.provider === provider && blocks.has(account.id) ? [[account.id, blocks.get(account.id)!] as const] : []);
+      return { ...this.cli[provider], ...(blocked.length ? { blocked: Object.fromEntries(blocked) } : {}) };
+    };
     const externalWork = this.externalSessions.work, waitingSessions = this.sessions.waitingSessions(), emptySessions = this.sessions.emptySessions();
     return {
       updates, storageCapacity: this.store.capacity(), storageError: this.store.storageError ?? (this.unsavedUsage?.saved === this.store.saved ? this.unsavedUsage.message : undefined),
       refreshingAccountIds: [...this.refreshFlights.keys()], refreshProgress: this.refreshProgress && { ...this.refreshProgress },
       terminalGenerations: this.sessions.liveGenerations(), devices: this.devices.snapshot(),
-      cli: { claude: { ...this.cli.claude }, codex: { ...this.cli.codex } },
+      cli: { claude: cli('claude'), codex: cli('codex') }, ...(recordProblems.length ? { recordProblems } : {}),
       appearance: { ...this.appearance.value }, terminalIntegration, cliSeparation,
       skillLinks: this.displaySkillLinks(allowSkillCache, rawSeparation.status),
       terminalAccessibilitySupported: this.host.terminalAccessibilitySupported?.() ?? false,
       ...(this.analytics?.converting ? { convertingUsage: true as const } : {}),
+      ...(this.switches.length ? { switches: this.switches.map(({ id, kind, targetId, sessionIds, stage }) => ({ id, kind, targetId, sessionIds: [...sessionIds], stage })) } : {}),
       ...(waitingSessions.length ? { waitingSessions } : {}),
       ...(emptySessions.length ? { emptySessions } : {}),
       ...(this.backgroundWork ? { backgroundWork: this.backgroundWork } : {}),
@@ -463,21 +528,28 @@ export class Controller {
       appVersion: this.host.appVersion ?? 'development', home: this.home, dataDirectory: this.dataDirectory, ...(this.earlierData && { earlierData: this.earlierData }) };
   }
   get separationState() { return this.separationStatus().status; }
-  private separationStatus(): CliSeparationView {
+  private separationStatus(): SeparationStatus {
     if (!this.workspaceStartupBlocked) {
       try {
         const workspace = this.workspace.status(), intent = this.store.state.cliDetachment;
         return { ...workspace, status: workspace.status === 'detached' ? 'detached' : intent?.status ?? workspace.status, ...(intent?.error ? { error: intent.error } : {}) };
-      } catch { /* A read failure does not establish a separation intent. */ }
+      } catch (error) {
+        // A read failure does not establish a separation intent. Only a known system error is named, because another one can quote the file.
+        const reason = systemErrorMessage(error);
+        return this.unreadableWorkspace(reason ? `${workspaceReadError} (${reason})` : workspaceReadError);
+      }
     }
-    return { status: 'unavailable', portableRoots: [], linkedAccounts: 0, error: workspaceReadError };
+    return this.unreadableWorkspace(this.workspaceStartupBlocked);
+  }
+  private unreadableWorkspace(error: string): SeparationStatus {
+    return { status: 'unavailable', portableRoots: [], linkedAccounts: 0, error };
   }
   private isSeparated() { return this.separationApplying || this.separationStatus().status !== 'connected'; }
   get managedWorkEnabled() { return !this.isSeparated(); }
   private assertConnected() {
-    const status = this.separationStatus().status;
-    if (status === 'unavailable') throw new OperationError('storage', workspaceReadError);
-    if (this.separationApplying || status !== 'connected') throw new OperationError('conflict', 'CLI 연결 분리가 시작되었습니다. 독립 CLI 명령을 사용하거나 분리를 완료하세요.');
+    const status = this.separationStatus();
+    if (status.status === 'unavailable') throw new OperationError('storage', status.error);
+    if (this.separationApplying || status.status !== 'connected') throw new OperationError('conflict', 'CLI 연결 분리가 시작되었습니다. 독립 CLI 명령을 사용하거나 분리를 완료하세요.');
   }
   private assertRedemptionsSettled() {
     if (this.store.state.accounts.some(account => account.pendingRedemption))
@@ -523,7 +595,7 @@ export class Controller {
   }
   private assertSeparationIdle() {
     this.assertRedemptionsSettled();
-    if (this.sessions.terminals.size || this.store.state.sessions.some(isRunning) || this.locks.size || this.providerLocks.size || this.preparing.size || this.finishingLogins.size || this.refreshFlights.size || this.settingsFlight || this.updateBlockingPending.size > 1 || this.store.state.accounts.some(account => this.scheduler.isRunning(account.id))) throw new OperationError('conflict', '진행 중인 작업을 종료한 뒤 CLI 연결 분리를 다시 확인하세요.', true);
+    if (this.sessions.terminals.size || this.store.state.sessions.some(isRunning) || this.locks.size || this.switches.length || this.preparing.size || this.finishingLogins.size || this.refreshFlights.size || this.settingsFlight || this.updateBlockingPending.size > 1 || this.store.state.accounts.some(account => this.scheduler.isRunning(account.id))) throw new OperationError('conflict', '진행 중인 작업을 종료한 뒤 CLI 연결 분리를 다시 확인하세요.', true);
     if (this.store.state.switchOperations?.some(operation => operation.status !== 'complete')) throw new OperationError('recovery', '계정 전환 복구를 완료한 뒤 CLI 연결을 분리하세요.');
   }
   private async assertNoExternalRuns() {
@@ -647,6 +719,15 @@ export class Controller {
       // False tells the caller that the activity could not be saved either.
     } catch { return false; }
   }
+  /** Runs after startup, every hour and when quitting, so that no save pays for it. */
+  keepStateCopy() {
+    const task = 'state-copy', title = '저장 파일의 사본을 남기지 못했습니다.';
+    try { this.store.keepCopy(); this.recordOutcome(task, title); }
+    catch (error) {
+      if (!this.closing) this.recordOutcome(task, title, error);
+      else if (!this.failing.has(task)) this.recordFailure(title, error);
+    }
+  }
   // Repeated work records a lasting failure once. A success lets the next failure be recorded again.
   private async background(task: string, title: string, run: () => Promise<unknown>, expected?: (error: unknown) => boolean) {
     try { await run(); this.recordOutcome(task, title); }
@@ -669,10 +750,14 @@ export class Controller {
   private startWork<T>(task: string, accountId: string, name: string, run: () => Promise<T>) {
     return this.userWork(`start:${task}`, '작업을 시작하지 못했습니다.', accountId, run, name);
   }
-  private async switchWork<T extends SwitchOperation | null>(target: Account, run: (prepare: () => Promise<void>) => Promise<T>) {
+  private async switchWork(target: Account, request: SwitchRequest, run: (prepare: () => Promise<void>) => Promise<SwitchOperation | null>) {
     const failed = '계정 전환을 완료하지 못했습니다.';
-    const operation = await this.userWork(`switch:${target.id}`, failed, target.id, () => this.withSwitchTarget(target, run));
-    if (operation) this.recordSwitch(operation.status === 'complete' ? '작업의 계정을 전환했습니다.' : failed, operation, target.id);
+    const operation = await this.userWork(`switch:${target.id}`, failed, target.id, () => this.withSwitch(target, request, run));
+    if (!operation) return null;
+    this.recordSwitch(operation.status === 'complete' ? '작업의 계정을 전환했습니다.' : failed, operation, target.id);
+    // The work moved on the login alone, so its limits follow.
+    if (target.provider === 'claude' && !this.closing && this.store.state.accounts.includes(target) && !limitsJustRead(target) && !this.refreshFlights.has(target.id))
+      void this.background(`limits:${target.id}`, '전환한 계정의 사용량을 확인하지 못했습니다.', () => this.startRefresh(target, { read: () => this.refreshUsage(target) }));
     return operation;
   }
   private recordSwitch(title: string, { entries, status }: Pick<SwitchOperation, 'entries' | 'status'>, accountId: string) {
@@ -746,18 +831,27 @@ export class Controller {
     }
     return true;
   }
-  private commitSchedule(account: Account, candidate: Account) {
-    this.store.commitAccount(account, candidate, this.store.activity('자동 개시 설정을 변경했습니다.', 'info', account.id),
-      account.schedule.enabled || candidate.schedule.enabled ? { scheduleUsed: true } : {});
+  private commitSchedule(account: Account, candidate: Account, paused?: true) {
+    const { schedule: before } = account, { schedule: after } = candidate;
+    const models = before.model === after.model ? after.model : `${before.model} → ${after.model}`;
+    const change = before.enabled === after.enabled
+      ? after.enabled ? `자동 개시 켜짐 · 모델 ${models}` : `자동 개시 꺼짐 · 모델 ${models}`
+      : after.enabled ? `자동 개시 꺼짐 → 켜짐 · 모델 ${models}` : `자동 개시 켜짐 → 꺼짐 · 모델 ${models}`;
+    this.store.commitAccount(account, candidate, this.store.activity('자동 개시 설정을 변경했습니다.', 'info', account.id, change),
+      {
+        ...(account.schedule.enabled || candidate.schedule.enabled ? { scheduleUsed: true } : {}),
+        ...(paused && { pausedStarts: [...this.store.state.pausedStarts ?? [], account.id] }),
+      });
   }
   init() { return this.operation(() => this.initialize()); }
   private async initialize() {
     this.assertOpen();
     // A failed startup skips overlay recovery and login resumption. Retry before taking that branch.
-    let status = this.separationStatus().status;
-    if (status === 'unavailable') status = this.separationStatus().status;
-    if (status === 'unavailable') {
-      this.workspaceStartupBlocked = true;
+    let read = this.separationStatus();
+    if (read.status === 'unavailable') read = this.separationStatus();
+    const { status } = read;
+    if (read.status === 'unavailable') {
+      this.workspaceStartupBlocked = read.error;
       this.changed();
       return;
     }
@@ -808,7 +902,8 @@ export class Controller {
         childScope: this.childScope,
         env: process.env,
         providers: this.providers,
-        onUnsavedStart: (account, error) => this.reportLauncher('작업의 실행 이력을 저장하지 못했습니다. 사용량 화면에서 저장 위치를 확인하세요.', 'error', error, account.id),
+        onLaunch: () => this.analytics?.terminalStarted(),
+        onUnsavedStart: (account, error) => this.reportLauncher('작업의 실행 이력을 저장하지 못했습니다. 사용량 귀속이 불완전할 수 있습니다.', 'error', namedDamage(error), account.id),
       });
       daemon.start();
       this.launcherDaemon = daemon;
@@ -845,11 +940,22 @@ export class Controller {
     try {
       await this.terminalIntegration.select(account.provider, () => {
         this.assertOpen(); this.assertConnected(); this.registered(account); assertSubscription(account);
-        this.store.commit({ active: { ...this.store.state.active, [account.provider]: account.id } });
+        this.saveTerminalAccount(account);
       }, async () => { await this.ensureCli(account); });
+      this.noteTerminalAccounts();
     }
     finally { this.changed('background'); }
     void this.launcherDaemon?.prewarmWork([account.id]).catch(() => {});
+  }
+  // A terminal without the app must never take the original account for the selected one, so its note goes first.
+  private saveTerminalAccount(account: Account) {
+    if (account.owned) noteOriginalAccount(this.dataDirectory, account.provider, false);
+    this.store.commit({ active: { ...this.store.state.active, [account.provider]: account.id } });
+  }
+  private noteTerminalAccounts() {
+    const { accounts, active } = this.store.state;
+    try { for (const provider of ['claude', 'codex'] as const) noteOriginalAccount(this.dataDirectory, provider, accounts.find(account => account.id === active[provider])?.owned === false); }
+    catch (error) { this.store.log('터미널 연동을 확인해 주세요.', 'error', undefined, failureDetail(error)); }
   }
   // With other accounts left, the removal offered them, so the default CLI is the user's choice.
   private leaveDefault(provider: Provider) {
@@ -860,6 +966,7 @@ export class Controller {
     try {
       if (this.isSeparated()) { await this.terminalIntegration.refreshNative(this.cliPaths(), this.automaticCliProviders()); await this.terminalIntegration.nativeRouting(); }
       else {
+        this.noteTerminalAccounts();
         await this.terminalIntegration.sync(this.cliPaths(), this.automaticCliProviders());
         // A route saved for an account that is no longer registered cannot run the terminal command.
         const { active } = this.store.state, stranded = (['claude', 'codex'] as const).filter(provider => !active[provider] && terminalRoutingSelection(this.dataDirectory, provider) === 'managed');
@@ -873,7 +980,14 @@ export class Controller {
     this.changed('background');
     if (!this.isSeparated()) {
       void this.launcherDaemon?.prewarmWork().catch(() => {});
+      if (force) void this.operation(() => this.refreshFailedAccounts()).catch(() => { /* Each account keeps its own error. */ });
     }
+  }
+  /** Accounts that could not be read without their CLI would keep saying so until the next check of all accounts. */
+  private async refreshFailedAccounts() {
+    await this.refreshRound;
+    const failed = this.store.state.accounts.filter(account => this.cli[account.provider].available && (account.authError || account.usage.error));
+    if (failed.length) await this.refreshAccounts(undefined, failed);
   }
   private cliSetting(provider: Provider) { return this.store.state.settings[`${provider}Path`]; }
   private beginCliCheck(provider: Provider, force = false): CliCheck {
@@ -937,14 +1051,18 @@ export class Controller {
       this.assertCliStatus(account, status.path, capability); return status.path;
     }
   }
-  pollDevices() { return this.operation(() => this.pollDeviceState()); }
-  private async pollDeviceState() {
+  pollDevices(requested = false) { return this.operation(() => this.pollDeviceState(requested)); }
+  private async pollDeviceState(requested: boolean) {
+    if (!this.separationApplying) {
+      try { this.terminalIntegration.releaseManagedLaunches(); }
+      catch { /* The disk is still full, as the separation reported. The next poll tries again. */ }
+    }
     if (this.isSeparated()) return;
     if (!this.separationApplying) await this.terminalIntegration.pruneRuns();
     await this.observeExternal();
     this.assertOpen();
     if (!this.devices.enabled || this.isSeparated()) return;
-    await this.devices.poll();
+    await (requested ? this.devices.refresh() : this.devices.poll());
   }
   private observeExternal() {
     if (this.externalPoll) return this.externalPoll;
@@ -1043,11 +1161,11 @@ export class Controller {
     this.finishingLogins.add(session.id);
     let reserved = false, locked = false, completed = false, first = false;
     try {
-      await this.refreshFlights.get(account.id)?.result.catch(() => {});
-      while (this.locks.has(account.id) || this.scheduler.isRunning(account.id) || this.providerLocks.has(account.provider)) {
+      await this.refreshFlights.get(account.id)?.catch(() => {});
+      while (this.locks.has(account.id) || this.scheduler.isRunning(account.id) || this.switching(account.provider)) {
         this.assertOpen(); await new Promise<void>(resolve => setTimeout(resolve, 25));
       }
-      this.assertOpen(); this.locks.add(account.id); locked = true;
+      this.assertOpen(); this.locks.set(account.id, 'account'); locked = true;
       await this.reserveRefresh(account.provider); reserved = true;
       let failure: string | undefined;
       try {
@@ -1095,21 +1213,21 @@ export class Controller {
       if (!this.closing && this.store.writable) this.sessions.trimLogins();
     }
     // A refresh shows the account as busy, so work is not offered and then refused.
-    const refreshing = completed && account.provider === 'claude' && this.startRefresh(account, undefined, () => this.refreshUsage(account));
+    const refreshing = completed && account.provider === 'claude' && this.startRefresh(account, { read: () => this.refreshUsage(account) });
     await Promise.all([refreshing, first && this.applyFirstDefault(account)]);
   }
   private initializeDefault(account: Account) {
     if (account.auth !== 'connected' || !account.subscription || this.store.state.active[account.provider]) return false;
-    try { this.store.commit({ active: { ...this.store.state.active, [account.provider]: account.id } }); return true; }
+    try { this.saveTerminalAccount(account); return true; }
     catch (error) {
-      const message = `로그인은 완료됐지만 기본 계정을 저장하지 못했습니다. 기본 계정을 직접 선택해 주세요. ${safeError(error)}`;
-      try { this.store.log('로그인은 완료됐지만 기본 계정을 선택하지 못했습니다.', 'error', account.id, message); } catch { /* Authentication remains confirmed if warning publication also fails. */ }
+      const message = `로그인은 완료됐지만 터미널 기본 계정을 저장하지 못했습니다. 터미널 연동에서 직접 선택하세요. ${safeError(error)}`;
+      try { this.store.log('로그인은 완료됐지만 터미널 기본 계정을 선택하지 못했습니다.', 'error', account.id, message); } catch { /* Authentication remains confirmed if warning publication also fails. */ }
       throw new OperationError(operationError(error).code, message);
     }
   }
   // The account is ready without the terminal, which stays on the default CLI and shows how to turn it on.
   private async applyFirstDefault(account: Account) {
-    try { await this.terminalIntegration.selectFirst(account.provider, () => { this.assertOpen(); this.assertConnected(); }, async () => { await this.ensureCli(account); }); }
+    try { await this.terminalIntegration.selectFirst(account.provider, () => { this.assertOpen(); this.assertConnected(); }, async () => { await this.ensureCli(account); }); this.noteTerminalAccounts(); }
     catch (error) { if (!this.closing) this.store.log('터미널 연동을 확인해 주세요.', 'error', account.id, failureDetail(error)); }
     this.changed('background');
   }
@@ -1120,12 +1238,12 @@ export class Controller {
     return true;
   }
   // Keep each refresh permit and account lock until the shared publication completes.
-  // Recheck the profile and derive its patch in the same synchronous pass as the write.
+  // Results that arrive while another publication waits for the disk share the next one.
   private queueReadback(account: Account, prepare: PendingReadback['prepare']) {
     if (this.closing) return Promise.reject(new Error('앱이 종료 중입니다. 새 작업을 시작할 수 없습니다.'));
     return new Promise<boolean>((resolve, reject) => {
       this.pendingReadbacks.push({ account, prepare, resolve, reject });
-      if (this.pendingReadbacks.length === 1) setImmediate(() => {
+      if (this.pendingReadbacks.length === 1 && !this.readbackSave) setImmediate(() => {
         // Let nearby responses join one write only while the bulk queue is still busy.
         if (!this.closing && this.queuedRefreshes.size > this.refreshActive.total && this.pendingReadbacks.length < this.refreshActive.total)
           this.readbackTimer = setTimeout(() => this.publishReadbacks(), this.readbackDelay);
@@ -1144,35 +1262,42 @@ export class Controller {
   }
   private publishReadbacks() {
     this.readbackTimer = undefined;
-    const pending = this.pendingReadbacks.splice(0);
-    const changes = new Map<Account, Account>();
-    try {
+    const save = this.saveReadbacks(this.pendingReadbacks.splice(0)).finally(() => {
+      this.readbackSave = undefined;
+      if (this.pendingReadbacks.length) this.publishReadbacks();
+    });
+    this.readbackSave = save;
+  }
+  private async saveReadbacks(pending: PendingReadback[]) {
+    // Recheck the profile and derive its patch from the current account, again after another save came first.
+    const prepare = () => {
+      const changes = new Map<Account, Account>();
       let guard: ProfileGuard | undefined;
       const access = pending.length > 1 ? (account: Account) => (guard ??= this.profileRoots.accessBatch(this.store.state.accounts))(account) : undefined;
-      for (const item of pending) {
+      pending = pending.filter(item => {
         try {
           this.assertReadbackAccount(item.account);
           const candidate = item.prepare(access);
-          if (!candidate || sameReadback(item.account, candidate)) item.resolve(!!candidate);
-          else changes.set(item.account, candidate);
+          if (candidate && !sameReadback(item.account, candidate)) { changes.set(item.account, candidate); return true; }
+          item.resolve(!!candidate);
         } catch (error) { item.reject(error); }
-      }
-      if (changes.size) {
-        const start = performance.now();
-        this.store.commitAccounts(changes);
-        // Allow half the cost of a slow write for another result, up to 16 ms.
-        // A new round starts with the short window again.
-        this.readbackDelay = Math.max(4, Math.min(16, Math.round((performance.now() - start) / 2)));
-      }
-      for (const item of pending) if (changes.has(item.account)) item.resolve(true);
+        return false;
+      });
+      return changes;
+    };
+    try {
+      const start = performance.now();
+      await this.store.commitReadbacks(prepare);
+      // Allow half the cost of a slow write for another result, up to 16 ms.
+      // A new round starts with the short window again.
+      if (pending.length) this.readbackDelay = Math.max(4, Math.min(16, Math.round((performance.now() - start) / 2)));
+      for (const item of pending) item.resolve(true);
     } catch (error) {
       // Isolate a bad candidate only after validation failed before the write.
       // Never retry a storage failure on behalf of another account.
-      if (error instanceof StateValidationError && changes.size > 1 && this.store.writable) {
+      if (error instanceof StateValidationError && pending.length > 1 && this.store.writable) {
         for (const item of pending) {
-          const candidate = changes.get(item.account);
-          if (!candidate) continue;
-          try { this.store.commitAccount(item.account, candidate); item.resolve(true); }
+          try { item.resolve(this.commitReadback(item.account, item.prepare)); }
           catch (failure) { item.reject(failure); }
         }
       } else for (const item of pending) item.reject(error);
@@ -1230,35 +1355,37 @@ export class Controller {
   private reserveRefresh(provider: Provider, bulk = false) {
     return new Promise<void>(resolve => {
       this.refreshQueue.push({ provider, bulk, resolve });
-      if (this.refreshActive[provider] < 2) this.pumpRefresh();
+      if (this.refreshActive[provider] < this.refreshLimits.provider) this.pumpRefresh();
     });
   }
   private releaseRefresh(provider: Provider) {
     this.refreshActive.total--; this.refreshActive[provider]--; this.pumpRefresh();
   }
   private pumpRefresh() {
-    for (let index = 0; index < this.refreshQueue.length && this.refreshActive.total < 3;) {
+    for (let index = 0; index < this.refreshQueue.length && this.refreshActive.total < this.refreshLimits.total;) {
       const item = this.refreshQueue[index];
-      if (this.refreshActive[item.provider] >= 2 || (item.bulk && this.providerLocks.has(item.provider))) { index++; continue; }
+      if (this.refreshActive[item.provider] >= this.refreshLimits.provider || (item.bulk && this.switching(item.provider))) { index++; continue; }
       this.refreshQueue.splice(index, 1); this.refreshActive.total++; this.refreshActive[item.provider]++; item.resolve();
     }
   }
-  private startRefresh(account: Account, bulk?: { reserved: true; progress: () => void }, read = () => this.refreshAccount(account, !!bulk)) {
-    const notify = bulk?.progress ?? (() => this.changed());
+  /** `progress` belongs to a round, which already reserved its slot. A read that a switch waits for takes a slot of its own at once. */
+  private startRefresh(account: Account, { progress, ahead, read = () => this.refreshAccount(account, !!progress) }: { progress?: () => void; ahead?: boolean; read?: () => Promise<void> } = {}) {
+    const notify = progress ?? (() => this.changed());
     const flight = (async () => {
-      if (!bulk?.reserved) await this.reserveRefresh(account.provider);
+      if (ahead) { this.refreshActive.total++; this.refreshActive[account.provider]++; }
+      else if (!progress) await this.reserveRefresh(account.provider);
       try { this.assertOpen(); await read(); }
       finally { this.releaseRefresh(account.provider); }
     })();
-    this.refreshFlights.set(account.id, { result: flight, bulk: !!bulk }); notify();
+    this.refreshFlights.set(account.id, flight); notify();
     const settled = () => { this.refreshFlights.delete(account.id); notify(); };
     void flight.then(settled, settled);
     return flight;
   }
-  refresh(account: Account, requireUsage = false) {
+  refresh(account: Account, requireUsage = false, ahead = false) {
     return this.operation(async () => {
       this.assertConnected();
-      const flight = this.refreshFlights.get(account.id)?.result ?? this.startRefresh(account);
+      const flight = this.refreshFlights.get(account.id) ?? this.startRefresh(account, { ahead });
       try { await flight; } catch (error) { if (requireUsage || this.closing || error instanceof StatePublicationError || error instanceof StateValidationError) throw error; }
     });
   }
@@ -1273,24 +1400,27 @@ export class Controller {
     if (!result.usage) throw new Error('사용량 응답을 확인하지 못했습니다. 다시 조회하세요.');
     return result.usage;
   }
-  refreshAll(trigger?: 'startup') {
+  refreshAll(trigger?: 'startup' | 'user', first?: readonly string[]) {
     // The renderer can finish a manual check while local CLI setup is still running.
     const checked = trigger === 'startup' ? this.startupReads : undefined;
     if (checked) this.startupReads = undefined;
     // A manual refresh can arrive during the startup or periodic round. Share
     // the report for that round instead of skipping every active account.
-    return this.operation(() => this.refreshRound ??= this.refreshAccounts(checked).finally(() => {
-      this.refreshRound = undefined;
-    }));
+    return this.operation(() => {
+      if (trigger === 'user') { this.refreshLimits = requestedReads; this.pumpRefresh(); }
+      return this.refreshRound ??= this.refreshAccounts(checked, undefined, first).finally(() => {
+        this.refreshRound = undefined; this.refreshLimits = backgroundReads;
+      });
+    });
   }
   private loginPending(id: string) {
     return this.store.activityCandidates().some(session => session.accountId === id && pendingLogin(session));
   }
-  private async refreshAccounts(checked?: WeakSet<Account>): Promise<RefreshReport> {
+  private async refreshAccounts(checked?: WeakSet<Account>, accounts: readonly Account[] = this.store.state.accounts, first: readonly string[] = []): Promise<RefreshReport> {
     if (!this.store.writable || this.isSeparated()) return { results: [] };
-    if (!checked) await this.recheckMissingCli(this.store.state.accounts);
+    if (!checked) await this.recheckMissingCli(accounts);
     this.readbackDelay = 4;
-    const round = { processed: 0, total: this.store.state.accounts.length };
+    const round = { processed: 0, total: accounts.length };
     let unsaved: StatePublicationError | undefined;
     const loggingIn = new Set(this.store.activityCandidates().filter(pendingLogin).map(session => session.accountId));
     let notice: NodeJS.Timeout | undefined, started = false;
@@ -1306,7 +1436,7 @@ export class Controller {
       this.assertOpen();
       const accountId = account.id;
       const blocked = () => this.locks.has(account.id) || this.refreshFlights.has(account.id)
-        || this.scheduler.isRunning(account.id) || this.providerLocks.has(account.provider);
+        || this.scheduler.isRunning(account.id) || this.switching(account.provider);
       if (loggingIn.has(accountId)) return { accountId, status: 'skipped', reason: 'login' };
       if (this.queuedRefreshes.has(accountId)) return { accountId, status: 'skipped', reason: 'busy' };
       if (account.owned && account.auth === 'unknown' && !account.authError && !this.store.loginAttempted(accountId)) return { accountId, status: 'skipped', reason: 'unchecked' };
@@ -1320,8 +1450,8 @@ export class Controller {
       if (reason) {
         this.releaseRefresh(account.provider); return { accountId, status: 'skipped', reason };
       }
-      this.locks.add(account.id);
-      try { await this.startRefresh(account, { reserved: true, progress }); return { accountId: account.id, status: 'success' as const }; }
+      this.locks.set(account.id, 'read');
+      try { await this.startRefresh(account, { progress }); return { accountId: account.id, status: 'success' as const }; }
       catch (error) {
         if (error instanceof StatePublicationError && error.publication === 'not-published') unsaved = error;
         return { accountId: account.id, status: 'error' as const, error: safeError(error) };
@@ -1329,10 +1459,13 @@ export class Controller {
       finally { this.locks.delete(account.id); }
     };
     try {
-      const results = await Promise.all(this.store.state.accounts.map(async account => {
+      // Accounts on screen come first, then those with the oldest values. The report keeps the order of the accounts.
+      const place = (account: Account) => (first.indexOf(account.id) + 1) || first.length + 1;
+      const reads = new Map([...accounts].sort((a, b) => place(a) - place(b) || (a.usage.updatedAt ?? 0) - (b.usage.updatedAt ?? 0)).map(account => [account, (async () => {
         try { return await read(account); }
         finally { round.processed++; }
-      }));
+      })()]));
+      const results = await Promise.all(accounts.map(account => reads.get(account)!));
       if (unsaved) {
         this.unsavedUsage = { saved: this.store.saved, message: `새 사용량을 저장하지 못해 이전 사용량을 표시합니다. 저장 공간과 폴더 권한을 확인하세요. 기존 기록은 보존됩니다. (${safeError(unsaved)})` };
         this.changed();
@@ -1340,7 +1473,7 @@ export class Controller {
       return { results };
     } finally {
       clearTimeout(notice);
-      this.refreshProgress = undefined;
+      if (this.refreshProgress === round) this.refreshProgress = undefined;
       if (started) this.changed();
     }
   }
@@ -1394,7 +1527,7 @@ export class Controller {
       case 'session.switch.retry': case 'session.switch.recover':
         return state.switchOperations?.find(item => item.id === command.operationId)?.provider === 'codex';
       case 'settings.update': return command.settings.codexPath !== undefined;
-      case 'session.switch.execute': case 'cli.refresh': case 'separation.apply': case 'separation.reconnect.apply': return true;
+      case 'session.switch.execute': case 'cli.refresh': case 'separation.apply': case 'separation.reconnect.apply': case 'record.rebuild': return true;
       default: return false;
     }
   }
@@ -1409,12 +1542,17 @@ export class Controller {
     if ('typedCwd' in command && command.typedCwd && !existsSync(command.cwd)) command.cwd = command.cwd.trimEnd();
     // A settings inspection or automatic cleanup can delay even the first account check.
     let queuedProject: ReturnType<typeof sessionProjectDirectory> | undefined;
-    if (this.cliSettingsRead || this.codexStorage.deleting) {
+    if (this.cliSettingsRead || this.cliSettingsFlight || this.codexStorage.deleting) {
       if (command.type === 'session.start') queuedProject = sessionProjectDirectory(command.cwd);
       if (command.type === 'session.restart') {
         const session = this.sessions.get(command.id);
         if (session.kind === 'work') queuedProject = this.sessions.projectFolder(session, command.cwd);
       }
+    }
+    // A work opened during a save starts once that save has ended. The save reports its own failure.
+    while (this.cliSettingsFlight && (command.type === 'session.start' || command.type === 'session.restart')) {
+      await Promise.allSettled([this.cliSettingsFlight]);
+      this.assertOpen();
     }
     const save = savesCliSettings(command);
     const changesProfiles = profileCommands.has(command.type) || command.type === 'settings.update' &&
@@ -1456,6 +1594,8 @@ export class Controller {
   private async dispatch(command: Command, reuse?: string, queuedProject?: ReturnType<typeof sessionProjectDirectory>): Promise<unknown> {
     if (command.type === 'snapshot') return this.snapshot();
     if (command.type === 'folder.resolve') return realFolder(command.cwd);
+    if (command.type === 'session.prepare') { await this.checkAhead(this.account(command.id)); return null; }
+    if (command.type === 'conversation.close') { await this.pastConversations.close(); return null; }
     if (skillLinksInvalidatingCommands.has(command.type)) this.invalidateSkillLinksCache();
     if (storageCommand(command)) return this.codexStorage.command(command);
     if (command.type === 'terminal.native' || command.type === 'terminal.nativeQuit') {
@@ -1464,8 +1604,10 @@ export class Controller {
       if (command.type === 'terminal.nativeQuit') this.host.quit?.();
       return command.type === 'terminal.native' ? this.snapshot(reuse) : null;
     }
-    if ((command.type.startsWith('separation.') || command.type === 'cli.refresh' || command.type === 'cli.choose') && this.separationStatus().status === 'unavailable')
-      throw new OperationError('storage', workspaceReadError);
+    if ((command.type.startsWith('separation.') || command.type === 'cli.refresh' || command.type === 'cli.choose')) {
+      const status = this.separationStatus();
+      if (status.status === 'unavailable') throw new OperationError('storage', status.error);
+    }
     if (command.type === 'separation.inspect') {
       if (this.store.state.sessions.some(isRunning)) throw new OperationError('conflict', '실행 중인 작업을 종료한 뒤 분리할 데이터를 다시 확인하세요.', true);
       await this.assertNoExternalRuns();
@@ -1493,7 +1635,7 @@ export class Controller {
       await this.host.copyText(`env ${environment} ${runtimePath}${shellQuote(binary)}`); return null;
     }
     const safePreferences = command.type === 'settings.update' && this.canUpdateSettings(command.settings);
-    if (!safePreferences && !['storage.folder', 'app.restart', 'cli.refresh', 'cli.choose', 'account.folder', 'session.folder', 'session.stop', 'session.resize', 'session.buffer', 'directory.pick', 'clipboard.copy', 'clipboard.read', 'appearance.update', 'terminal.uninstall', 'terminal.recovery.inspect', 'terminal.recovery.resolve', 'notifications.read', 'notifications.dismiss'].includes(command.type) && !command.type.startsWith('updates.')) this.assertConnected();
+    if (!safePreferences && !['storage.folder', 'app.restart', 'cli.refresh', 'cli.choose', 'account.folder', 'session.folder', 'session.stop', 'session.resize', 'session.buffer', 'directory.pick', 'clipboard.copy', 'clipboard.read', 'link.open', 'appearance.update', 'terminal.uninstall', 'terminal.recovery.inspect', 'terminal.recovery.resolve', 'notifications.read', 'notifications.dismiss'].includes(command.type) && !command.type.startsWith('updates.')) this.assertConnected();
     if (this.installingUpdate) throw new OperationError('conflict', '업데이트 설치를 준비 중입니다.');
     if (command.type.startsWith('updates.')) {
       const updates = this.host.updates;
@@ -1537,7 +1679,10 @@ export class Controller {
       const query = markValidatedAnalyticsQuery(command.query);
       const authorized = this.analytics.csvAuthorization(query);
       const verify = () => { this.assertOpen(); authorized(); };
-      const csv = await this.analytics.csvInWorker(query);
+      // The page shows the current names too. The file tells repeated names apart without an email.
+      const remote = query.allDevices ? this.devices.snapshot().devices.flatMap(device => device.local || !device.data ? [] : [device.data.accounts.map(account => ({ ...account, directory: '' }))]) : [];
+      const names = new Map([this.store.state.accounts, ...remote].flatMap(accounts => accounts.map(account => [account.id, noticeAccountName(account, accounts)] as const)));
+      const csv = await this.analytics.csvInWorker(query, names);
       verify();
       try {
         if (this.host.pickUsageCsvPath) {
@@ -1555,6 +1700,7 @@ export class Controller {
         throw error;
       }
     }
+    if (command.type === 'conversation.list') return this.pastConversations.list(command.query);
     if (command.type === 'cliSettings.get') {
       while (this.cliSettingsFlight) {
         await this.cliSettingsFlight.catch(() => {});
@@ -1565,16 +1711,22 @@ export class Controller {
       return view;
     }
     if (command.type === 'storage.folder') { await this.host.openFolder(this.dataDirectory); return this.snapshot(reuse); }
+    if (command.type === 'record.rebuild') return this.rebuildRecord(command.record);
     if (command.type === 'app.restart') return null;
     if (command.type === 'cli.choose') return this.host.pickExecutable?.(command.provider) ?? null;
     if (command.type === 'cli.refresh') { await this.refreshCli(false, true); return this.snapshot(reuse); }
-    if (command.type === 'accounts.refresh') return this.refreshAll();
-    if (!['session.stop', 'session.resize', 'session.buffer', 'session.folder', 'directory.pick', 'clipboard.copy', 'clipboard.read', 'account.folder', 'terminal.recovery.inspect'].includes(command.type)) this.store.assertWritable();
+    if (command.type === 'accounts.refresh') return this.refreshAll('user', command.first);
+    if (!['session.stop', 'session.resize', 'session.buffer', 'session.folder', 'directory.pick', 'clipboard.copy', 'clipboard.read', 'link.open', 'account.folder', 'terminal.recovery.inspect'].includes(command.type)) this.store.assertWritable();
     if (savesCliSettings(command)) {
-      if (this.providerLocks.has(command.provider) || [...this.preparing.values()].includes(command.provider)) throw new Error('CLI 실행 준비가 끝난 뒤 설정을 저장하세요.');
+      if (this.switching(command.provider) || [...this.preparing.values()].includes(command.provider)) throw new Error('CLI 실행 준비가 끝난 뒤 설정을 저장하세요.');
       this.workPrepCache.clear();
       this.cliSettingsFlight = this.processCliSettings(command);
       try { return await this.cliSettingsFlight; }
+      catch (error) {
+        // The window that would show this error is gone.
+        if (this.closing) this.store.log('앱을 종료해 CLI 설정 저장이 중단됐습니다. 설정에서 값을 확인한 뒤 필요하면 다시 저장하세요.', 'error', undefined, command.provider === 'claude' ? 'Claude Code' : 'Codex');
+        throw error;
+      }
       finally { this.cliSettingsFlight = undefined; }
     }
     if (command.type === 'notifications.read' || command.type === 'notifications.dismiss') {
@@ -1592,10 +1744,14 @@ export class Controller {
     if (command.type === 'devices.add') { await this.devices.add(command.address, command.port, command.code); return this.snapshot(reuse); }
     if (command.type === 'devices.remove') { this.devices.remove(command.id); return this.snapshot(reuse); }
     if (command.type === 'devices.revoke') { this.devices.revoke(command.id); return this.snapshot(reuse); }
-    if (command.type === 'devices.refresh') { await this.pollDevices(); return this.snapshot(reuse); }
+    if (command.type === 'devices.refresh') { await this.pollDevices(true); return this.snapshot(reuse); }
     if (command.type === 'appearance.update') { await this.appearance.update(command.appearance, { deferRetention: true }); this.changed(); return this.snapshot(reuse); }
     if (command.type === 'directory.pick') return this.host.pickDirectory();
     if (command.type === 'clipboard.copy') { await this.host.copyText(command.text); return null; }
+    if (command.type === 'link.open') {
+      if (!this.host.openLink) throw new OperationError('unsupported', '브라우저를 열지 못했습니다.');
+      await this.host.openLink(new URL(command.url).href); return null;
+    }
     if (command.type === 'clipboard.read') return this.host.readText();
     if (command.type === 'terminal.install') {
       try {
@@ -1621,12 +1777,18 @@ export class Controller {
       const source = command.sourceId ? this.account(command.sourceId) : undefined;
       if (source && source.provider !== account.provider) throw new OperationError('invalid', '같은 서비스의 원본 계정을 선택하세요.');
       const descriptor = source && command.nativeId ? { sourceId: source.id, nativeId: command.nativeId } : undefined;
+      // The conversation continues in the folder that the command starts from.
+      const folder = command.cwd === undefined ? '' : `cd ${shellQuote(sessionProjectDirectory(command.cwd, true).cwd)} && `;
       const text = await this.terminalIntegration.command(account, this.cliPaths(), command.resume, descriptor);
-      this.assertOpen(); await this.host.copyText(text); return null;
+      this.assertOpen(); await this.host.copyText(folder + text); return null;
     }
     if (command.type === 'terminal.select') {
       await this.selectTerminalAccount(this.account(command.id));
       return this.snapshot(reuse);
+    }
+    if (command.type === 'schedule.adoptPaused') {
+      this.store.commit({ pausedStarts: [...this.store.state.pausedStarts ?? [], ...command.ids] });
+      this.changed(); return this.snapshot(reuse);
     }
     if (command.type === 'project.recent.remove') { this.store.commit({ recentProjects: (this.store.state.recentProjects ?? []).filter(project => project.cwd !== command.cwd) }); this.changed(); return this.snapshot(reuse); }
     if (command.type === 'folder.account.set' || command.type === 'folder.account.clear') {
@@ -1636,21 +1798,30 @@ export class Controller {
       this.changed(); return this.snapshot(reuse);
     }
     if (command.type === 'session.switch.preview') {
-      const target = this.account(command.targetId);
-      return this.withSwitchTarget(target, () => this.sessions.previewSwitch(target, command.sessionIds));
+      const target = this.account(command.targetId), { sessionIds } = command;
+      void this.checkAhead(target, () => this.confirmTarget(target, target.directory));
+      return this.withSwitch(target, { kind: 'preview', sessionIds }, () => this.sessions.previewSwitch(target, sessionIds));
     }
     if (command.type === 'session.switch.execute') {
       const existing = (this.store.state.switchOperations ?? []).find(operation => operation.previewId === command.previewId);
       if (existing) return this.sessions.executeSwitch(command.previewId, command.revision);
-      const target = this.account(this.sessions.previewTargetId(command.previewId, command.revision));
-      return this.switchWork(target, prepare => this.sessions.executeSwitch(command.previewId, command.revision, prepare));
+      const { targetId, sessions } = this.sessions.confirmedPreview(command.previewId, command.revision);
+      return this.switchWork(this.account(targetId), { kind: 'move', command, sessionIds: sessions.map(row => row.id) },
+        prepare => this.sessions.executeSwitch(command.previewId, command.revision, prepare));
     }
-    if (command.type === 'session.switch.retry') return this.switchWork(this.switchTarget(command.operationId), prepare => this.sessions.retrySwitch(command.operationId, command.sessionIds, command.revision, prepare));
+    if (command.type === 'session.switch.retry') {
+      const { targetId } = this.switchOperation(command.operationId), { sessionIds } = command;
+      return this.switchWork(this.account(targetId), { kind: 'move', command, sessionIds },
+        prepare => this.sessions.retrySwitch(command.operationId, sessionIds, command.revision, prepare));
+    }
+    if (command.type === 'session.switch.cancel') return this.cancelSwitch(command.id);
     if (command.type === 'session.switch.recover') {
-      const target = this.switchTarget(command.operationId), work = this.sessions.get(command.sessionId);
-      const operation = await this.userWork(`recover:${work.id}`, '중단된 계정 전환을 복구하지 못했습니다.', target.id, () => this.withSwitchTarget(target, prepare =>
-        this.sessions.recoverSwitch(command.operationId, command.sessionId, command.action, command.revision, command.action === 'target' ? prepare : undefined), 'recovery'), publicWorkName(work));
-      if (operation.revision !== command.revision)
+      const { targetId, entries } = this.switchOperation(command.operationId), work = this.sessions.get(command.sessionId), restores = command.action === 'source';
+      const source = entries.find(entry => entry.sessionId === work.id)?.source.accountId ?? work.accountId;
+      const operation = await this.userWork(`recover:${work.id}`, '중단된 계정 전환을 복구하지 못했습니다.', targetId, () =>
+        this.withSwitch(this.account(restores ? source : targetId), { kind: restores ? 'restore' : 'move', targetId, sessionIds: [work.id] }, prepare =>
+          this.sessions.recoverSwitch(command.operationId, command.sessionId, command.action, command.revision, restores ? undefined : prepare)), publicWorkName(work));
+      if (operation && operation.revision !== command.revision)
         this.recordSwitch('중단된 계정 전환을 복구했습니다.', { status: 'complete', entries: operation.entries.filter(entry => entry.sessionId === work.id) }, work.accountId);
       return operation;
     }
@@ -1670,6 +1841,7 @@ export class Controller {
       return this.snapshot(reuse);
     }
     if (command.type === 'account.folders') return {
+      ...(this.originalWasUsed(command.provider) && { original: true as const }),
       ...(command.name !== undefined && { create: this.newProfileFolder(command.provider, command.name).directory }),
       removed: this.profileRoots.removedProfiles(command.provider, this.store.state.accounts).map(({ id, directory }) => ({ id, directory })),
     };
@@ -1683,11 +1855,11 @@ export class Controller {
       if (command.removed && (command.existing || command.settingsSource)) throw new Error('제거한 계정의 폴더를 다시 연결할 때는 다른 폴더나 설정 가져오기를 함께 고를 수 없습니다.');
       const removed = command.removed && await this.inspectRemoved(command.removed.id);
       if (removed && (removed.profile.provider !== command.provider || removed.revision !== command.removed!.revision || this.store.state.accounts.some(item => item.id === removed.profile.id)))
-        throw new OperationError('conflict', '확인한 뒤 폴더나 로그인이 바뀌어 연결하지 않았습니다. 표시된 계정을 확인하고 다시 등록하세요.', true);
+        throw new OperationError('conflict', '확인한 뒤 폴더나 로그인이 바뀌어 추가하지 않았습니다. 표시된 계정을 확인하고 다시 추가하세요.', true);
       let settings;
       if (command.settingsSource) {
         const source = command.settingsSource === 'default' ? null : this.account(command.settingsSource);
-        if (source && source.provider !== command.provider) throw new Error('같은 서비스의 프로필을 선택하세요.');
+        if (source && source.provider !== command.provider) throw new Error('같은 서비스의 계정을 선택하세요.');
         if (source) this.registered(source);
         settings = initialProfileSettings(command.provider, source?.directory ?? join(this.home, `.${command.provider}`));
       }
@@ -1695,11 +1867,10 @@ export class Controller {
       const initial = !this.store.state.accounts.some(candidate => candidate.provider === command.provider);
       const { slug, directory } = removed ? removed.profile : command.existing ? { slug: 'default', directory: join(this.home, `.${command.provider}`) } : this.newProfileFolder(command.provider, command.name);
       if (command.existing) {
-        if (!existsSync(directory)) throw new Error('기본 CLI 폴더가 없습니다. 새 계정을 추가해 주세요.');
-        if (!lstatSync(directory).isDirectory()) throw new Error(`기본 CLI 폴더(~/.${command.provider})가 링크이거나 일반 폴더가 아니어서 연결할 수 없습니다. 실제 폴더로 바꾼 뒤 다시 연결하거나, 새 계정을 추가해 로그인하세요.`);
-        if (this.store.state.accounts.some(a => a.directory === directory)) throw new Error('이미 연결한 기본 계정입니다.');
+        const problem = this.originalFolderProblem(command.provider);
+        if (problem) throw new Error(problem);
       } else if (!removed && command.directory && command.directory !== directory)
-        throw new OperationError('conflict', '만들 폴더의 이름이 바뀌어 등록하지 않았습니다. 표시된 폴더를 확인하고 다시 등록하세요.', true);
+        throw new OperationError('conflict', '만들 폴더의 이름이 바뀌어 추가하지 않았습니다. 표시된 폴더를 확인하고 다시 추가하세요.', true);
       const account = newAccount(removed ? removed.profile : { id: randomUUID(), provider: command.provider, slug, directory, owned: !command.existing }, command.name);
       if (account.owned) this.profileRoots.validate(account);
       const created = account.owned && !removed ? (mkdirSync(directory, { mode: 0o700 }), lstatSync(directory)) : null;
@@ -1713,7 +1884,7 @@ export class Controller {
           }
         }
         if (removed || command.existing) { this.cliSettings.reclaim(account); this.workspace.settings.reclaim(account); }
-        try { this.store.commit({ accounts: [...this.store.state.accounts, account], activities: this.store.activity(removed ? '제거한 계정의 폴더를 다시 연결했습니다.' : '계정을 등록했습니다.', 'success', account.id, directory) }); }
+        try { this.store.commit({ accounts: [...this.store.state.accounts, account], activities: this.store.activity(removed ? '제거한 계정의 폴더를 다시 연결했습니다.' : '계정을 추가했습니다.', 'success', account.id, directory) }); }
         finally { this.changed(); }
       } catch (error) {
         // Delete only our empty, unchanged, entirely unpublished directory.
@@ -1726,16 +1897,26 @@ export class Controller {
         } catch { /* Preserved for recovery, including nonempty or changed roots. */ }
         throw error;
       }
+      const settingsReplaced: string[] = [];
       try {
         if (initial && imported) this.cliSettings.seedDefaults(account.provider, imported);
         this.workspace.reclaimStorage(account);
         // A reconnected folder keeps its own settings. The first work compares them with the shared ones.
-        if (!removed) this.cliSettings.apply(account, candidate => this.registered(candidate));
+        const root = (candidate: Account) => this.registered(candidate);
+        if (!removed) this.cliSettings.apply(account, root);
+        if (imported) {
+          // Same as choosing the shared value for every difference in the settings.
+          const { conflicts, failures } = this.workspace.settings.conflicts([account], root);
+          if (failures.has(account.id)) throw failures.get(account.id);
+          this.workspace.settings.settle([account], Object.fromEntries(conflicts.map(({ id }) => [id, 'shared'])), root);
+          settingsReplaced.push(...this.cliSettings.replacedImports(account, imported), ...conflicts.flatMap(({ accounts: [own] }) => own.values.filter(({ value }) => value !== undefined).map(({ name }) => name)));
+          if (settingsReplaced.length) this.store.log(`가져온 설정 중 공통 설정과 다른 항목은 공통값을 사용합니다: ${settingsReplaced.join(', ')}`, 'info', account.id);
+        }
         this.sharedSkills.sync([account], this.store.state.settings.sharedSkills, this.store.state.accounts);
         if (command.existing) this.workspace.reclaimDefault(account);
         if (command.existing || removed?.identity.connected) { await this.refresh(account); if (this.initializeDefault(account)) await this.applyFirstDefault(account); }
-      } catch (error) { throw new OperationError(operationError(error).code, `계정은 등록됐지만 후속 연결을 완료하지 못했습니다. ${safeError(error)}`, operationError(error).retryable); }
-      return command.settingsSource && !settings ? { ...account, settingsMissing: true } : account;
+      } catch (error) { throw new OperationError(operationError(error).code, `계정은 추가됐지만 후속 연결을 완료하지 못했습니다. ${safeError(error)}`, operationError(error).retryable); }
+      return command.settingsSource && !settings ? { ...account, settingsMissing: true } : settingsReplaced.length ? { ...account, settingsReplaced } : account;
     }
     if (command.type === 'session.archiveMany' || command.type === 'session.restoreMany') {
       this.sessions.archiveMany(command.ids, command.type === 'session.archiveMany');
@@ -1743,9 +1924,14 @@ export class Controller {
     }
     if (command.type === 'session.removeMany') {
       this.sessions.removeMany(command.ids, session => {
-        if (this.locks.has(session.accountId) || this.preparing.has(session.accountId) || this.providerLocks.has(session.provider)) throw new OperationError('conflict', '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.', true);
+        if (this.locks.has(session.accountId) || this.preparing.has(session.accountId) || this.switching(session.provider)) throw new OperationError('conflict', '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.', true);
       });
       return this.snapshot(reuse);
+    }
+    if (command.type === 'session.leaveClosed') {
+      const { ids } = command;
+      this.store.commit({ interruptedWork: (this.store.state.interruptedWork ?? []).filter(id => !ids.includes(id)) });
+      this.changed(); return this.snapshot(reuse);
     }
     if (command.type === 'session.folder') {
       const session = this.sessions.get(command.sessionId);
@@ -1759,8 +1945,8 @@ export class Controller {
       if (command.type === 'session.start') {
         const dimensions = command.cols !== undefined && command.rows !== undefined ? { cols: command.cols, rows: command.rows } : undefined;
         const project = sessionProjectDirectory(command.cwd, false, queuedProject);
-        return this.startWork(`${command.id}:${project.cwd}`, command.id, publicWorkName({ kind: 'work', name: command.name, cwd: project.cwd }), () => this.prepareSession(command.id, true, (a, settingsRevision) =>
-          this.sessions.start(a, project.cwd, command.name, 'work', project, dimensions, settingsRevision)));
+        return this.startWork(`${command.id}:${project.cwd}`, command.id, publicWorkName({ kind: 'work', name: command.name, cwd: project.cwd }), () => this.prepareSession(command.id, true, async (a, settingsRevision) =>
+          this.sessions.start(a, project.cwd, command.name, 'work', project, dimensions, settingsRevision, command.nativeId === undefined ? undefined : await this.pastConversation(a, command.nativeId))));
       }
       if (command.type === 'session.archive') { this.sessions.archive(command.id); return this.snapshot(reuse); }
       if (command.type === 'session.restore') { this.sessions.restore(command.id); return this.snapshot(reuse); }
@@ -1795,9 +1981,10 @@ export class Controller {
       const profile = this.webProfile(account);
       return lstatSync(profile, { throwIfNoEntry: false }) ? profile : null;
     }
-    if (this.locks.has(account.id) || this.refreshFlights.has(account.id) || this.scheduler.isRunning(account.id) || this.providerLocks.has(account.provider)) throw new OperationError('conflict', '이 계정의 작업이 진행 중입니다. 잠시 기다려 주세요.', true);
-    this.locks.add(account.id);
+    if (this.locks.has(account.id) || this.refreshFlights.has(account.id) || this.scheduler.isRunning(account.id) || this.switching(account.provider)) throw new OperationError('conflict', '이 계정의 작업이 진행 중입니다. 잠시 기다려 주세요.', true);
+    this.locks.set(account.id, command.type === 'account.refresh' ? 'read' : sharedAccountCommands.has(command.type) ? 'provider' : 'account');
     let resetOutcome: ResetOutcome | undefined;
+    const earlier = this.store.state.activities[0]?.id;
     try {
       switch (command.type) {
         case 'account.workspace.inspect': return await this.workspace.inspect(account);
@@ -1810,7 +1997,7 @@ export class Controller {
           const root = this.profileRoots.verify(account, this.store.state.accounts);
           const inherit = command.source === 'shared';
           const source = command.source === 'default' || inherit ? null : this.account(command.source);
-          if (source && source.provider !== account.provider) throw new Error('같은 서비스의 프로필을 선택하세요.');
+          if (source && source.provider !== account.provider) throw new Error('같은 서비스의 계정을 선택하세요.');
           if (source) this.registered(source);
           const scope = this.workspace.settings.permissionScope(account, inherit);
           const change = profilePermissionChange(account.provider, inherit ? 'shared' : source?.directory ?? join(this.home, `.${account.provider}`), account.directory, root, this.terminalIntegration.entry, scope.common);
@@ -1836,7 +2023,7 @@ export class Controller {
         }
         case 'account.remove': {
           if (account.pendingRedemption) throw new OperationError('uncertain', '이전에 요청한 리셋권의 결과를 먼저 확인해야 합니다. 같은 리셋권으로 다시 시도하세요.');
-          if (this.providerLocks.has(account.provider)) throw new Error('계정 전환이 진행 중입니다. 잠시 기다려 주세요.');
+          if (this.switching(account.provider)) throw new Error('계정 전환이 진행 중입니다. 잠시 기다려 주세요.');
           const { provider } = account, wasDefault = this.store.state.active[provider] === account.id;
           const assertCurrent = () => {
             this.sessions.assertRemovable(account.id);
@@ -1904,10 +2091,9 @@ export class Controller {
         }
         case 'account.refresh': await this.recheckMissingCli([account]); await this.refresh(account); break;
         case 'account.login': {
-          if (!account.owned) throw new OperationError('auth', '기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.');
+          if (!account.owned) throw new OperationError('auth', '이 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.');
           this.registered(account);
           await this.ensureCli(account);
-          if (this.providerLocks.has(account.provider)) throw new Error('계정 전환 중입니다.');
           return await this.sessions.start(account, account.directory, `${account.name} 로그인`, 'login');
         }
         case 'account.usagePage': {
@@ -1944,7 +2130,7 @@ export class Controller {
         }
         case 'schedule.update': {
           const candidate = { ...account, schedule: { ...account.schedule } };
-          if (this.applySchedule(candidate, command)) this.commitSchedule(account, candidate);
+          if (this.applySchedule(candidate, command)) this.commitSchedule(account, candidate, command.paused);
           this.changed(); return this.snapshot(reuse);
         }
         case 'schedule.run': {
@@ -2005,7 +2191,7 @@ export class Controller {
             await this.refresh(account, true);
           } catch (error) {
             if (accepted) {
-              const warning = '리셋권 사용은 확인됐지만 최신 잔량을 확인하지 못했습니다.';
+              const warning = '리셋권 사용은 확인됐지만 남은 리셋권 수를 확인하지 못했습니다.';
               const activities = this.store.activity(warning, 'info', account.id, failureDetail(error));
               if (account.usage.updatedAt === null && !account.usage.error)
                 this.store.commitAccount(account, { ...account, usage: { ...account.usage, error: warning } }, activities);
@@ -2014,7 +2200,7 @@ export class Controller {
             }
           }
           if (outcome === 'noCredit' && account.usage.resetCount && (!request.creditId || account.usage.credits.some(c => c.id === request.creditId && c.status === 'available'))) invalidate();
-          if (!accepted) throw new Error(outcome === 'noCredit' ? '사용 가능한 리셋권이 없습니다.' : '현재 초기화할 수 있는 한도가 없습니다.');
+          if (!accepted) throw new Error(outcome === 'noCredit' ? '사용 가능한 리셋권이 없습니다.' : '현재 리셋할 수 있는 한도가 없습니다.');
           this.store.log('Codex 리셋권을 사용했습니다.', 'success', account.id);
           break;
         }
@@ -2024,7 +2210,7 @@ export class Controller {
           this.changed(); return this.snapshot(reuse);
         case 'reset.update': {
           if (!command.title) throw new Error('리셋권 이름을 입력하세요.');
-          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('수동 등록한 리셋권을 찾을 수 없습니다.');
+          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('리셋권 메모를 찾을 수 없습니다.');
           this.store.commitAccount(account, {
             ...account,
             manualCredits: account.manualCredits.map(c => c.id === command.creditId ? { ...c, title: command.title, expiresAt: command.expiresAt } : c),
@@ -2032,7 +2218,7 @@ export class Controller {
           this.changed(); return this.snapshot(reuse);
         }
         case 'reset.remove': {
-          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('수동 등록한 리셋권을 찾을 수 없습니다.');
+          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('리셋권 메모를 찾을 수 없습니다.');
           this.store.commitAccount(account, {
             ...account,
             manualCredits: account.manualCredits.filter(c => c.id !== command.creditId),
@@ -2040,8 +2226,8 @@ export class Controller {
           this.changed(); return this.snapshot(reuse);
         }
         case 'reset.mark': {
-          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('수동 등록한 리셋권을 찾을 수 없습니다.');
-          this.store.commitAccount(account, { ...account, manualCredits: account.manualCredits.map(c => c.id === command.creditId ? { ...c, status: 'used' } : c) });
+          if (!account.manualCredits.some(c => c.id === command.creditId)) throw new Error('리셋권 메모를 찾을 수 없습니다.');
+          this.store.commitAccount(account, { ...account, manualCredits: account.manualCredits.map(c => c.id === command.creditId ? { ...c, status: command.undo ? 'available' : 'used' } : c) });
           this.changed(); return this.snapshot(reuse);
         }
         default: throw new Error('지원하지 않는 작업입니다.');
@@ -2050,7 +2236,11 @@ export class Controller {
     } catch (error) {
       if (!this.closing && !(error instanceof StateValidationError) && !(error instanceof StatePublicationError)) {
         const removed = command.type === 'account.remove' && !this.store.state.accounts.includes(account);
-        try { this.store.log(removed ? '계정 제거 후 확인할 항목이 있습니다.' : '작업을 완료하지 못했습니다.', 'error', account.id, failureDetail(error)); } catch { /* Preserve the operation error when logging also fails. */ }
+        const unconfirmed = command.type === 'reset.use' && error instanceof OperationError && error.code === 'uncertain';
+        const [latest] = this.store.state.activities;
+        // The scheduler has recorded this start as one to check. A second entry would call it a failure.
+        const recorded = command.type === 'schedule.run' && latest?.title === unconfirmedStart && latest.accountId === account.id && latest.id !== earlier;
+        try { if (!recorded) this.store.log(removed ? '계정 제거 후 확인할 항목이 있습니다.' : unconfirmed ? unconfirmedReset : command.type === 'account.login' ? '로그인 연결을 확인하지 못했습니다.' : '작업을 완료하지 못했습니다.', 'error', account.id, failureDetail(error)); } catch { /* Preserve the operation error when logging also fails. */ }
       }
       this.changed('background');
       if (command.type === 'reset.use' && error instanceof StatePublicationError) throw resetStorageFailure(error, resetOutcome);
@@ -2058,54 +2248,92 @@ export class Controller {
     }
     finally { this.locks.delete(account.id); }
   }
-  private switchTarget(operationId: string) {
+  private switchOperation(operationId: string) {
     const operation = this.store.state.switchOperations?.find(item => item.id === operationId);
     if (!operation) throw new OperationError('invalid', '계정 전환 기록을 찾을 수 없습니다.');
-    return this.account(operation.targetId);
+    return operation;
   }
-  private async withSwitchTarget<T>(account: Account, task: (prepare: () => Promise<void>) => Promise<T>, mode?: 'recovery'): Promise<T> {
-    const provider = account.provider, directory = account.directory;
-    const reads: Promise<void>[] = [];
-    const busy = () => new OperationError('conflict', '같은 서비스의 계정 처리 또는 작업 준비가 진행 중입니다. 잠시 기다려 주세요.', true);
-    const loggingIn = () => this.store.state.sessions.some(session => session.provider === provider && session.kind === 'login' &&
-      (this.sessions.terminals.has(session.id) || session.loginState === 'checking' || session.loginState === 'waiting'));
-    if (this.providerLocks.has(provider) || [...this.preparing.values()].includes(provider) || loggingIn()) throw busy();
-    for (const peer of this.store.state.accounts) {
-      if (peer.provider !== provider) continue;
-      if (this.scheduler.isRunning(peer.id)) throw busy();
-      const flight = this.refreshFlights.get(peer.id);
-      if (mode === 'recovery' && flight?.bulk) reads.push(flight.result);
-      else if (flight || this.locks.has(peer.id)) throw busy();
-    }
-    // Let active reads publish before recovery, without losing queued accounts
-    // or reserving a read slot needed by the destination's own identity check.
-    let locked = false;
-    this.providerLocks.add(provider);
+  private switching(provider: Provider) { return this.switches.some(item => item.provider === provider); }
+  // Reads never hold a switch up, and whatever else another account does changes only that account.
+  // So a switch waits for work on its new account, and for changes to what all accounts of the provider share.
+  private switchWait({ id, provider, kind, account }: ActiveSwitch): Omit<Extract<SwitchStage, { kind: 'waiting' }>, 'kind'> | undefined {
+    if (this.store.state.sessions.some(session => session.kind === 'login' && session.accountId === account.id &&
+      (this.sessions.terminals.has(session.id) || session.loginState === 'checking' || session.loginState === 'waiting')))
+      throw new OperationError('conflict', '진행 중인 로그인을 먼저 완료하거나 종료해 주세요.', true);
+    if (this.switches.find(item => item.provider === provider)!.id !== id) return { for: 'switch' };
+    const changing = this.store.state.accounts.find(item => item.provider === provider && this.locks.get(item.id) === 'provider');
+    if (changing) return { for: 'account', accountId: changing.id };
+    const starting = [...this.preparing].find(([, value]) => value === provider);
+    if (starting) return { for: 'work', accountId: starting[0] };
+    if (kind === 'preview') return;
+    if (this.scheduler.isRunning(account.id)) return { for: 'schedule', accountId: account.id };
+    if (this.locks.get(account.id) === 'account') return { for: 'account', accountId: account.id };
+  }
+  /** Runs `task` when nothing it depends on is in progress. The result is null when the user cancelled it before any work closed. */
+  private async withSwitch<T>(account: Account, request: SwitchRequest, task: (prepare: () => Promise<void>) => Promise<T>): Promise<T | null> {
+    const { provider, directory } = account, { kind, sessionIds, targetId = account.id, command } = request;
+    if (kind !== 'preview' && this.switches.some(item => item.kind !== 'preview' && item.sessionIds.some(id => sessionIds.includes(id))))
+      throw new OperationError('conflict', '계정 전환 중입니다. 잠시 기다려 주세요.', true);
+    const held = command && this.sessions.holdSwitchInput(command);
+    const stop = new AbortController(), { signal } = stop;
+    const current: ActiveSwitch = { id: randomUUID(), provider, kind, targetId, sessionIds, account, stop, stage: { kind: 'checking' } };
+    const reach = (stage: SwitchStage) => {
+      signal.throwIfAborted();
+      if (isDeepStrictEqual(current.stage, stage)) return;
+      current.stage = stage; this.changed();
+    };
+    this.switches.push(current);
     try {
-      if (reads.length) {
-        const results = await Promise.allSettled(reads);
-        this.assertOpen(); this.assertConnected(); this.store.assertWritable();
-        for (const result of results) if (result.status === 'rejected' &&
-          (result.reason instanceof StatePublicationError || result.reason instanceof StateValidationError)) throw result.reason;
-        if (this.account(account.id) !== account || account.provider !== provider || account.directory !== directory)
-          throw new OperationError('conflict', '계정 등록 정보가 변경되었습니다. 다시 실행하세요.', true);
-        if (loggingIn() || this.store.state.accounts.some(peer => peer.provider === provider &&
-          (this.locks.has(peer.id) || this.refreshFlights.has(peer.id) || this.scheduler.isRunning(peer.id)))) throw busy();
+      const deadline = performance.now() + this.switchWaitLimit;
+      for (let wait = this.switchWait(current); wait; wait = this.switchWait(current)) {
+        if (performance.now() >= deadline) throw new OperationError('conflict', '앞선 처리가 1분 안에 끝나지 않아 전환하지 않았습니다. 잠시 후 다시 시도하세요.', true);
+        reach({ kind: 'waiting', ...wait });
+        await delay(25);
+        this.assertOpen(); this.assertConnected(); signal.throwIfAborted();
+        if (!this.store.state.accounts.includes(account)) throw new OperationError('conflict', '계정 등록 정보가 변경되었습니다. 다시 실행하세요.', true);
       }
-      this.assertOpen();
-      this.locks.add(account.id); locked = true;
-      return await task(async () => {
-        await this.ensureCli(account); await this.refresh(account);
-        this.assertOpen(); this.registered(account, provider, directory); assertWorkAllowed(account);
-        await this.providers.assertExecutionIdentity(account);
+      held?.check();
+      this.assertOpen(); reach({ kind: kind === 'restore' ? 'moving' : 'checking' });
+      const running = task(async () => {
+        await unlessAborted(signal, () => this.confirmTarget(account, directory));
         const preparedWork = await this.prepareWork(account);
-        if (preparedWork?.recheckIdentity !== false) await this.providers.assertExecutionIdentity(account);
+        if (preparedWork?.recheckIdentity !== false) await unlessAborted(signal, () => this.providers.assertExecutionIdentity(account));
         this.assertOpen(); this.registered(account, provider, directory);
+        reach({ kind: 'moving' });
       });
+      held?.release();
+      return await running;
+    } catch (error) {
+      if (signal.aborted && error === signal.reason) return null;
+      throw error;
     } finally {
-      if (locked) this.locks.delete(account.id);
-      this.providerLocks.delete(provider); this.pumpRefresh(); this.changed('background');
+      held?.release();
+      this.switches = this.switches.filter(item => item !== current); this.pumpRefresh(); this.changed('background');
     }
+  }
+  // Claude refuses nothing for its limits, so its login is enough here. A Codex read also tells whether
+  // the account may be used at all. A refusal is asked again each time.
+  private async confirmTarget(account: Account, directory: string) {
+    await this.ensureCli(account);
+    const known = account.auth === 'connected' && !account.authError && account.identity && (account.provider === 'claude' || limitsJustRead(account) && !codexAccessBlockReason(account));
+    if (!known) await this.refresh(account, false, true);
+    this.assertOpen(); this.registered(account, account.provider, directory); assertWorkAllowed(account);
+    await this.providers.assertExecutionIdentity(account);
+  }
+  /** Asks the official CLI while the user still decides. The work then uses that answer like any recent check, or waits for the same one.
+      Nothing stops the check when the window closes, because the CLI can be saving a renewed login. */
+  private async checkAhead(account: Account, check: () => Promise<unknown> = () => this.providers.assertExecutionIdentity(account)) {
+    if (!this.store.writable || this.locks.has(account.id) || this.loginPending(account.id) || this.scheduler.isRunning(account.id)) return;
+    try {
+      assertWorkAllowed(account);
+      if (this.providers.canCheckAhead(account)) { await this.ensureCli(account); await check(); }
+    } catch { /* A refused login already shows on the account. The work asks again and reports anything else. */ }
+  }
+  private cancelSwitch(id: string) {
+    const current = this.switches.find(item => item.id === id);
+    if (!current || current.kind === 'preview' || current.stage.kind === 'moving') return false;
+    current.stop.abort(new OperationError('conflict', '전환을 취소했습니다.'));
+    return true;
   }
   private cliPaths() { return Object.fromEntries((['claude', 'codex'] as const).map(provider => [provider, this.cliSetting(provider) || this.resolvedCli(provider)])); }
   private automaticCliProviders() { return (['claude', 'codex'] as const).filter(provider => !this.cliSetting(provider)); }
@@ -2113,6 +2341,19 @@ export class Controller {
   // Reads a folder that the usual account checks do not accept yet.
   private isolatedProviders(guard: (account: Account) => DirectoryIdentity) {
     return new Providers(this.home, () => this.store.state.settings, guard, { scope: this.childScope, capabilityGuard: (candidate, capability) => this.ensureCli(candidate, capability), binaryResolver: (candidate, capability) => this.resolvedCli(candidate.provider, capability), binaryGuard: (candidate, binary, capability) => this.assertCliStatus(candidate, binary, capability) });
+  }
+  /** The original CLI left something in its folder. Only names are looked at, never what a file holds. Shared skills put their own folder there. */
+  private originalWasUsed(provider: Provider) {
+    if (this.originalFolderProblem(provider)) return false;
+    try { return readdirSync(join(this.home, `.${provider}`)).some(name => !['skills', '.DS_Store'].includes(name)); }
+    catch { return false; } // A folder that cannot be read is not worth offering, and new accounts do not need it.
+  }
+  /** Why the folder of the original CLI cannot be added. */
+  private originalFolderProblem(provider: Provider) {
+    const directory = join(this.home, `.${provider}`);
+    if (!existsSync(directory)) return '원래 CLI 폴더가 없습니다. 새 계정을 추가해 주세요.';
+    if (!lstatSync(directory).isDirectory()) return `원래 CLI 폴더(~/.${provider})가 링크이거나 일반 폴더가 아니어서 추가할 수 없습니다. 실제 폴더로 바꾼 뒤 다시 추가하거나, 새 계정을 추가해 로그인하세요.`;
+    if (this.store.state.accounts.some(account => account.directory === directory)) return '이미 추가한 원래 CLI 계정입니다.';
   }
   private newProfileFolder(provider: Provider, name: string) {
     const base = slugify(name), at = (slug: string) => ({ slug, directory: join(this.home, `.${provider}-${slug}`) });
@@ -2130,23 +2371,26 @@ export class Controller {
     };
     const profile = find(), isolated = this.isolatedProviders(() => { verifyDirectory(profile.root); return profile.root; });
     const identity = parseProviderIdentity(await isolated.identity(newAccount(profile, profile.slug), { reportedOnly: true }));
-    if (!isDeepStrictEqual(find(), profile)) throw new OperationError('conflict', '확인한 뒤 폴더나 로그인이 바뀌어 연결하지 않았습니다. 표시된 계정을 확인하고 다시 등록하세요.', true);
+    if (!isDeepStrictEqual(find(), profile)) throw new OperationError('conflict', '확인한 뒤 폴더나 로그인이 바뀌어 추가하지 않았습니다. 표시된 계정을 확인하고 다시 추가하세요.', true);
     return { profile, identity, revision: createHash('sha256').update(JSON.stringify([profile, identity])).digest('hex') };
   }
-  private async readReconnect(account: Account, workspace: RestoredWorkspace, applying: boolean, compare: boolean): Promise<Reconnect> {
+  // `damaged` is the content of a registration record that is started over. An account without a saved login can then only prove that its folder holds none.
+  private async readReconnect(account: Account, workspace: RestoredWorkspace, applying: boolean, compare: boolean, damaged?: Buffer): Promise<Reconnect> {
     this.sessions.assertReconnectable(account.id);
-    if (this.providerLocks.has(account.provider)) throw new Error('계정 전환 중에는 폴더를 다시 연결할 수 없습니다.');
+    if (this.switching(account.provider)) throw new Error('계정 전환 중에는 폴더를 다시 연결할 수 없습니다.');
     if (!account.owned) {
       const root = this.profileRoots.access(account, this.store.state.accounts), { backup } = workspace.profile(account, root, compare);
       return { account, root, revision: JSON.stringify(root), label: account.email ?? account.identity ?? account.name, backup };
     }
-    const preview = this.profileRoots.inspectRebind(account, this.store.state.accounts);
+    const unnamed = !!damaged && !account.identity && !account.email;
+    const preview = this.profileRoots.inspectRebind(account, this.store.state.accounts, unnamed, damaged);
     const guard = (candidate: Account) => { this.assertOpen(); this.store.assertWritable(); if (candidate !== account || this.account(account.id) !== account) throw new Error('계정 등록 정보가 변경됐습니다.'); this.sessions.assertReconnectable(account.id); verifyDirectory(preview.root); return preview.root; };
     const isolated = this.isolatedProviders(guard);
     const { workspaceId, usage, ...read } = await isolated.readRebindIdentity(account, applying);
     const identity = { ...parseProviderIdentity(read), workspaceId }; guard(account);
     const inspect = () => workspace.profile(account, preview.root, compare);
-    const signedOut = identity.connected ? undefined : inspect(), confirmedFolder = signedOut?.linked;
+    if (unnamed && identity.connected) throw new Error(unprovenReason(account));
+    const signedOut = identity.connected ? undefined : inspect(), confirmedFolder = signedOut && (signedOut.linked || unnamed);
     const revision = rebindRevision(preview.revision, account, identity, confirmedFolder);
     return {
       account, root: preview.root, revision, label: identity.email ?? identity.identity ?? account.name, backup: (signedOut ?? inspect()).backup,
@@ -2209,19 +2453,112 @@ export class Controller {
       if (terminal) { await this.terminalIntegration.reconnectRestored(terminal); await this.refreshCli(); }
     }
   }
+  private async rebuildRecord(record: StateRecord): Promise<RebuildReport> {
+    this.store.assertWritable();
+    if (record === 'usage.sqlite') return this.rebuildUsage();
+    const file = lstatSync(join(this.dataDirectory, record), { throwIfNoEntry: false }), problem = this.records.problems().find(item => item.record === record)?.problem;
+    // A repeated request finds the record in order.
+    if (!problem) return { unconfirmed: [] };
+    if (problem !== 'damaged') throw new OperationError('storage', '파일이 손상됐는지 확인하지 못해 다시 만들지 않았습니다. 파일은 그대로 있습니다.');
+    if (record === 'codex-goals.sqlite') {
+      const kept = keepDamagedLedger(this.dataDirectory, file!, 'codex-goals');
+      this.store.log('손상된 Codex Goal 기록을 다시 만들었습니다.', 'success', undefined, `손상된 파일은 ${displayPath(kept, this.home)}에 남겼습니다.`);
+      this.changed(); return { unconfirmed: [] };
+    }
+    const damaged = new StateFileWriter(join(this.dataDirectory, record)).read(Number.MAX_SAFE_INTEGER)!;
+    try {
+      if (record === 'profile-roots.json') return await this.rebuildProfileRoots(damaged);
+      if (record === 'terminal.json') {
+        const kept = await this.terminalIntegration.rebuild(damaged);
+        this.store.log('손상된 터미널 연동 기록을 다시 만들었습니다.', 'success', undefined, `손상된 파일은 ${displayPath(kept, this.home)}에 남겼습니다.`);
+        await this.refreshCli(true); return { unconfirmed: [] };
+      }
+      this.rebuildSettings(record, damaged);
+      return { unconfirmed: [] };
+    } finally { this.changed(); }
+  }
+  private async rebuildUsage(): Promise<RebuildReport> {
+    try {
+      const kept = await this.analytics.startOver();
+      if (kept) {
+        this.sessions.recordStartsAgain();
+        void this.analytics.collect();
+        this.store.log('손상된 사용량 기록을 다시 만들었습니다.', 'success', undefined, [`손상된 파일은 ${displayPath(kept.file, this.home)}에 남겼습니다.`,
+          ...(kept.unread ? [explained('외부 터미널에서 실행 중인 CLI의 기록을 읽지 못했습니다. 그런 CLI가 있으면 다시 시작해야 사용량이 계정에 연결됩니다.', kept.unread).message] : [])].join('\n'));
+      }
+      return { unconfirmed: [] };
+    } finally { this.changed(); }
+  }
+  private rebuildSettings(record: StateRecord, damaged: Buffer) {
+    const { accounts } = this.store.state, verify = this.settingsAccess();
+    // An account whose connection cannot be checked may have shared its settings.
+    const joined = accounts.filter(account => { try { return this.workspace.available(account); } catch { return true; } });
+    if (record === 'cli-settings.json') this.cliSettings.rebuild(damaged, accounts, joined, verify);
+    else this.workspace.settings.rebuild(record, damaged, accounts, joined, verify);
+    this.store.log('손상된 공통 설정 기록을 다시 만들었습니다.', 'success', undefined, `손상된 파일은 ${displayPath(damagedCopy(join(this.dataDirectory, record), damaged), this.home)}에 남겼습니다.`);
+  }
+  // Nothing on disk changes until every account was checked. A stop before that leaves the damaged record and its button.
+  private async rebuildProfileRoots(damaged: Buffer): Promise<RebuildReport> {
+    await Promise.allSettled(this.refreshFlights.values());
+    this.assertOpen(); this.store.assertWritable();
+    const accounts = this.store.state.accounts, owned = accounts.filter(account => account.owned);
+    for (const { id, provider } of owned) {
+      this.sessions.assertReconnectable(id);
+      if (this.locks.has(id) || this.refreshFlights.has(id) || this.scheduler.isRunning(id) || this.switching(provider)) throw new OperationError('conflict', '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.', true);
+    }
+    for (const { id } of owned) this.locks.set(id, 'provider');
+    const profiles: Reconnect[] = [], unconfirmed: { profile: Account; error: unknown }[] = [], kept = damagedCopy(join(this.dataDirectory, 'profile-roots.json'), damaged);
+    try {
+      const workspace = this.workspace.inspectRestored(() => this.store.state.sessions.flatMap(({ provider, transcript }) => transcript ? [{ provider, path: transcript }] : []));
+      for (const account of owned) {
+        try {
+          // Replaced shared folders need the review that reconnecting the account shows.
+          if (workspace.pending(account)) throw new Error(unprovenReason(account));
+          profiles.push(await this.readReconnect(account, workspace, true, false, damaged));
+        } catch (error) { this.assertOpen(); unconfirmed.push({ profile: account, error }); }
+      }
+      // A removed account keeps its folder. Adding it again shows the login found there and asks first.
+      const removed = this.workspace.removedProfiles(accounts).flatMap(profile => {
+        if (!profile.owned) return [];
+        try {
+          const { root, revision } = this.profileRoots.inspectRebind(profile, accounts, true, damaged); workspace.profile(profile, root);
+          return [{ account: profile, revision, identity: { connected: false, identity: null, email: null }, confirmedFolder: true }];
+        } catch (error) { unconfirmed.push({ profile, error }); return []; }
+      });
+      this.assertOpen(); this.store.assertWritable();
+      this.profileRoots.rebuild(damaged, [...profiles.flatMap(item => item.binding ?? []), ...removed], unconfirmed.map(item => item.profile), this.store.state.accounts);
+    } finally { for (const { id } of owned) this.locks.delete(id); }
+    const missed = unconfirmed.filter(({ profile }) => accounts.includes(profile));
+    this.store.log('손상된 계정 폴더 등록 기록을 다시 만들었습니다.', missed.length ? 'error' : 'success', undefined,
+      [`손상된 파일은 ${displayPath(kept, this.home)}에 남겼습니다.`, ...missed.map(({ profile, error }) => `${profile.name}: ${safeError(error)}`)].join('\n'));
+    // The checked login and its limits belong together while a reset request waits for its answer.
+    await Promise.allSettled(owned.map(account => {
+      const verified = profiles.find(item => item.account === account)?.verified;
+      return verified ? this.refreshAccount(account, false, verified) : this.refresh(account);
+    }));
+    return { unconfirmed: missed.map(({ profile }) => profile.name) };
+  }
   private registered(account: Account, provider = account.provider, directory = account.directory, access?: ProfileGuard) {
     this.store.assertWritable();
     const current = this.account(account.id);
     if (current !== account || current.provider !== provider || current.directory !== directory) throw new Error('계정 등록 정보가 변경되었습니다. 다시 실행하세요.');
     return access ? access(current) : this.profileRoots.access(current, this.store.state.accounts);
   }
+  private async pastConversation(account: Account, nativeId: string) {
+    const found = await this.pastConversations.locate(account.provider, this.workspace.access(account).directory, nativeId.toLowerCase());
+    if (!found) throw new OperationError('invalid', '이 대화의 원본 파일을 이 계정에서 찾지 못했습니다. 이전 대화 목록을 다시 열어 확인하세요.');
+    this.assertOpen(); this.registered(account);
+    return found;
+  }
   private async prepareSession<T>(id: string, work: boolean, start: (account: Account, settingsRevision?: number) => T | Promise<T>) {
     const account = this.account(id);
     const { provider, directory } = account;
-    if (this.locks.has(id) || this.refreshFlights.has(id) || this.scheduler.isRunning(id) || this.providerLocks.has(account.provider)) throw new OperationError('conflict', '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.', true);
+    // Claude work starts on its login alone, and a read of the limits follows each switch.
+    const reading = this.refreshFlights.has(id) && !(work && provider === 'claude');
+    if (this.locks.has(id) || reading || this.scheduler.isRunning(id) || this.switching(account.provider)) throw new OperationError('conflict', '작업 준비 또는 계정 처리가 진행 중입니다. 잠시 기다려 주세요.', true);
     if (work) assertWorkAllowed(account);
-    else if (!account.owned) throw new OperationError('auth', '기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.');
-    this.locks.add(id); this.preparing.set(id, account.provider);
+    else if (!account.owned) throw new OperationError('auth', '이 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.');
+    this.locks.set(id, 'account'); this.preparing.set(id, account.provider);
     try {
       await this.ensureCli(account);
       let settingsRevision: number | undefined;
@@ -2233,7 +2570,6 @@ export class Controller {
       }
       this.assertOpen();
       this.registered(account, provider, directory);
-      if (this.providerLocks.has(account.provider)) throw new OperationError('conflict', '계정 전환이 진행 중입니다.', true);
       if (work) assertWorkAllowed(account);
       return await start(account, settingsRevision);
     } finally { this.preparing.delete(id); this.locks.delete(id); }
@@ -2261,7 +2597,7 @@ export class Controller {
       pathStamp(dirname(account.directory)),
     ];
     if (account.provider === 'claude') {
-      parts.push(pathStamp(join(account.directory, '.claude.json')), pathStamp(join(this.home, '.claude.json')));
+      parts.push(pathStamp(join(this.dataDirectory, 'shared-claude-preferences.json')), pathStamp(join(account.directory, '.claude.json')), pathStamp(join(this.home, '.claude.json')));
     }
     if (workDirectory !== account.directory) {
       parts.push(pathStamp(workDirectory), pathStamp(join(workDirectory, settingsFileName)));
@@ -2283,14 +2619,16 @@ export class Controller {
       return { recheckIdentity: false, settingsRevision: cached.settingsRevision };
     }
     this.workPrepCache.delete(account.id);
-    this.workspace.reclaimStorage(account);
-    const validatedDigest = this.workspace.settings.validate(account, () => this.cliSettings.differing(account));
-    const verifyProfile = (candidate: Account) => this.registered(candidate);
-    const shared = this.cliSettings.prepareShared(this.store.state.accounts, account, verifyProfile, { version: this.cli[account.provider].version, selectedOnly: true, validatedDigest }) as { checked: unknown; firstSharing: boolean; revision?: number };
+    const { settings } = this.workspace, verifyProfile = (candidate: Account) => this.registered(candidate), preparing = () => { this.assertOpen(); this.assertConnected(); };
+    const { validatedDigest, shared } = await settings.inTurn(() => {
+      this.workspace.reclaimStorage(account);
+      const validatedDigest = settings.validate(account, () => this.cliSettings.differing(account));
+      return { validatedDigest, shared: this.cliSettings.prepareShared(this.store.state.accounts, account, verifyProfile, { version: this.cli[account.provider].version, selectedOnly: true, validatedDigest }) as { checked: unknown; firstSharing: boolean; revision?: number } };
+    }, preparing);
     const { firstSharing } = shared;
     const work = await this.workspace.prepare(account, firstSharing, validatedDigest);
     if (work.directory !== account.directory) {
-      const removed = this.workspace.settings.sync([account], account, verifyProfile, directoryIdentity(work.directory));
+      const removed = await settings.inTurn(() => settings.sync([account], account, verifyProfile, directoryIdentity(work.directory)), preparing);
       if (removed.length) this.store.log(removedCopies, 'info', account.id, removed.join(', '));
     }
     let onboardingVerified = false;
@@ -2378,7 +2716,7 @@ export class Controller {
     const reading = command.type === 'cliSettings.get';
     const cli = { claude: { version: this.cli.claude.version }, codex: { version: this.cli.codex.version } };
     const active = { ...this.store.state.active };
-    const refresh = (reading || command.type === 'cliSettings.resolve') && this.store.writable && !this.providerLocks.size && !this.preparing.size ? { active, cli } : undefined;
+    const refresh = (reading || command.type === 'cliSettings.resolve') && this.store.writable && !this.switches.length && !this.preparing.size ? { active, cli } : undefined;
     if (reading && (!this.store.writable || this.profileChanges || !accounts.length)) {
       const verify = this.settingsAccess();
       return workspaceStatus(this.workspace, inspectCliSettings(this.cliSettings, accounts, verify, refresh), accounts, verify);
@@ -2422,7 +2760,7 @@ export class Controller {
       const view = inspectCliSettings(this.cliSettings, accounts, account => deferred ? defer() : access(account), refresh, defer);
       if (!deferred) {
         if (accounts.length <= 6) return workspaceStatus(this.workspace, view, accounts, access);
-        await nextTurn(0);
+        await delay(0);
         verify();
         return workspaceStatus(this.workspace, view, accounts, this.settingsAccess());
       }
@@ -2436,7 +2774,7 @@ export class Controller {
     return view;
   }
   private hasUpdateOperation() {
-    return this.updateBlockingPending.size > 0 || this.locks.size > 0 || this.providerLocks.size > 0 || this.preparing.size > 0 || this.finishingLogins.size > 0 || this.store.state.accounts.some(account => this.scheduler.isRunning(account.id));
+    return this.updateBlockingPending.size > 0 || this.locks.size > 0 || this.switches.length > 0 || this.preparing.size > 0 || this.finishingLogins.size > 0 || this.store.state.accounts.some(account => this.scheduler.isRunning(account.id));
   }
   updateBlockers(terminal = this.terminalIntegration.status()): UpdateBlocker[] {
     const blockers: UpdateBlocker[] = [];
@@ -2471,7 +2809,7 @@ export class Controller {
       try { await this.analytics.close(); }
       finally { if (this.analytics.unsavedSamples) this.recordFailure('종료할 때 한도 조회 이력을 저장하지 못했습니다.', this.analytics.unsavedSamples); }
     };
-    const tasks = [...(daemon ? [daemon.close()] : []), this.appearance.flushRetention(), closeAnalytics(), this.devices.drain(), this.sessions.shutdown(deadline).finally(() => this.workspace.close()).finally(() => this.recordBackgroundWork()), this.childScope.shutdown(), this.terminalIntegration.shutdown(), this.sharedSkills.shutdown(), this.scheduler.shutdown(), ...[...this.pending].map(pending => pending.then(() => {}, () => {}))];
+    const tasks = [...(daemon ? [daemon.close()] : []), this.appearance.flushRetention(), closeAnalytics(), this.pastConversations.close(true), this.devices.drain(), this.sessions.shutdown(deadline).finally(() => this.workspace.close()).finally(() => this.recordBackgroundWork()), this.childScope.shutdown(), this.terminalIntegration.shutdown(), this.sharedSkills.shutdown(), this.scheduler.shutdown(), ...[...this.pending].map(pending => pending.then(() => {}, () => {}))];
     const settled = Promise.allSettled(tasks);
     this.drain = new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -2479,6 +2817,7 @@ export class Controller {
         reject(new Error('앱 종료의 제한 시간이 초과되었습니다. 미완료 작업과 보존 기록을 확인하고 다시 시작하세요.'));
       }, Math.max(1, deadline - performance.now()));
       settled.then(results => {
+        this.keepStateCopy();
         clearTimeout(timer);
         const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected');
         if (failures.length) { this.sessions.forceClose(); this.terminalIntegration.terminateOwned(); reject(new AggregateError(failures.map(result => result.reason), '일부 작업의 종료 결과를 확인하지 못했습니다. 미완료 기록을 보존했습니다.')); }

@@ -66,8 +66,8 @@ for (const scenario of ['restore-original', 'keep-current', 'unrecoverable', 'le
     if (action === 'unrecoverable') { rmSync(rc); mkdirSync(rc); }
     await launch(); const panel = page.locator('.terminal-recovery');
     if (scenario === 'restore-original') {
-      await expect(page.getByRole('region', { name: '기본 CLI로 돌아가기', exact: true }).getByRole('button', { name: '기본 CLI로 돌아가기', exact: true })).toBeEnabled();
-      await page.getByRole('region', { name: '기본 CLI로 돌아가기', exact: true }).getByRole('button', { name: '기본 CLI로 돌아가기', exact: true }).click();
+      await expect(page.getByRole('region', { name: '터미널 연동 끄기', exact: true }).getByRole('button', { name: '터미널 연동 끄기', exact: true })).toBeEnabled();
+      await page.getByRole('region', { name: '터미널 연동 끄기', exact: true }).getByRole('button', { name: '터미널 연동 끄기', exact: true }).click();
       await expect.poll(async () => (await snapshot()).terminalIntegration.routing).toBe('native');
       await confirmedIntegration(true);
     }

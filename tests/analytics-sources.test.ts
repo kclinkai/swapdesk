@@ -72,7 +72,7 @@ test('missing default history is never created and a redirected default director
   const foreign = join(home, 'foreign'); mkdirSync(foreign); writeFileSync(join(foreign, 'preserved'), 'unchanged');
   symlinkSync(foreign, join(home, '.claude'));
   assert.deepEqual(analyticsSources(home, [], () => { throw new Error('unexpected account'); }, problems), []);
-  assert.equal(problems.length, 1); assert.match(problems[0], /기본 Claude Code/);
+  assert.equal(problems.length, 1); assert.match(problems[0], /원래 Claude Code/);
   assert.equal(readFileSync(join(foreign, 'preserved'), 'utf8'), 'unchanged');
 });
 

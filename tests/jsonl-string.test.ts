@@ -78,3 +78,31 @@ test('ignored tool output remains fully validated through long runs and incomple
     }
   }
 });
+
+test('a row whose writer stopped is skipped at the end of the file and after the CLI continues below it', () => {
+  const kept = JSON.stringify({ type: 'response_item', sessionId: id, timestamp }) + '\n', user = JSON.stringify({ type: 'user', sessionId: id }) + '\n';
+  const row = Buffer.from(String.raw`{"type":"response_item","sessionId":"${id}","n":[-1.5e+3,true,{}],"payload":{"text":"한😀\"\uD83D\uDE00"}}`);
+  const read = (scanner: CodexJsonlScanner | ClaudeJsonlScanner, bytes: Buffer, split: number) => {
+    scanner.push(bytes.subarray(0, split)); scanner.push(bytes.subarray(split)); scanner.finish();
+  };
+  for (let cut = 1; cut < row.length; cut++) for (const rest of ['', '\n' + kept]) {
+    const before = Buffer.from(user + kept), bytes = Buffer.concat([before, row.subarray(0, cut), Buffer.from(rest)]);
+    for (const split of [0, before.length + cut - 1, before.length + cut]) {
+      const codex = new CodexJsonlScanner(); read(codex, bytes, split);
+      assert.equal(codex.timestamp, timestamp); assert.deepEqual(codex.firstRow, { type: 'user' });
+      read(new ClaudeJsonlScanner(id), bytes, split);
+      // Deleting a conversation needs the time of every row in it.
+      const dated = bytes.subarray(Buffer.byteLength(user));
+      assert.throws(() => read(new CodexJsonlScanner('age'), dated, 0), /형식/);
+    }
+  }
+  for (const invalid of [[0xff], [0x80], [0xe0, 0x80], [0xed, 0xa0]]) for (const rest of ['', '\n' + kept]) {
+    const bytes = Buffer.concat([Buffer.from(user + '{"text":"'), Buffer.from(invalid), Buffer.from(rest)]);
+    for (const scanner of [new CodexJsonlScanner(), new ClaudeJsonlScanner(id)]) assert.throws(() => read(scanner, bytes, 0), /형식|UTF-8/);
+  }
+});
+
+test('Codex never takes a row without its end as the first row', () => {
+  const scanner = new CodexJsonlScanner(); scanner.push(Buffer.from(`{"type":"session_meta","payload":{"id":"${id}"\n`)); scanner.finish();
+  assert.equal(scanner.firstRow, undefined);
+});

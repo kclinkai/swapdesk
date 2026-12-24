@@ -76,7 +76,7 @@ async function terminalSize(a, nativeId) {
 }
 async function sameTerminal() { assert.equal(await page.evaluate(() => globalThis.hTerminal === Array.from(document.querySelectorAll('.xterm')).find(node => node.getClientRects().length > 0)), true); }
 async function stopThroughUI(id) {
-  await page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-toolbar').getByRole('button', { name: '종료', exact: true }).click(); await page.getByRole('dialog').getByRole('button', { name: '확인', exact: true }).click();
+  await page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-toolbar').getByRole('button', { name: '종료', exact: true }).click(); await page.getByRole('dialog').getByRole('button', { name: '작업 종료', exact: true }).click();
   await expect.poll(async () => (await sessionNow(id)).state).toBe('stopped');
 }
 async function disabledEnableControls(a, backendRejects = true) {
@@ -98,8 +98,7 @@ async function offThroughDetails(a) {
 }
 async function saveAppearance(mode, density = 'compact', reduceMotion = true) {
   await settingsPage(); const panel = page.locator('.appearance-panel');
-  await page.getByLabel('테마', { exact: true }).selectOption(mode); await page.getByLabel('화면 밀도', { exact: true }).selectOption(density); await panel.getByRole('checkbox', { name: '움직임 줄이기', exact: true }).setChecked(reduceMotion);
-  const submit = panel.getByRole('button', { name: '화면 설정 저장', exact: true }); await expect(submit).toBeEnabled(); await submit.scrollIntoViewIfNeeded(); await submit.focus(); await page.keyboard.press('Enter');
+  await page.getByLabel('테마', { exact: true }).selectOption(mode); await page.getByLabel('화면 밀도', { exact: true }).selectOption(density); await panel.getByRole('switch', { name: '움직임 줄이기', exact: true }).setChecked(reduceMotion);
   await expect.poll(async () => { const a = (await snapshot()).appearance; return a.mode === mode && a.density === density && a.reduceMotion === reduceMotion && !a.error; }).toBe(true);
   await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe(mode === 'system' ? 'light dark' : mode);
   const applied = (await snapshot()).appearance;
@@ -117,7 +116,7 @@ try {
   const work = await uiStart(source); await page.evaluate(() => { globalThis.hTerminal = Array.from(document.querySelectorAll('.xterm')).find(node => node.getClientRects().length > 0); });
   const before = await terminalSize(source, work.nativeId); assert.notDeepEqual(before, { cols: 120, rows: 32 }); pty.before = before;
   const starts = join(source.directory, '.fixture-session-starts.jsonl'), count = rows(starts).length;
-  await stopThroughUI(work.id); await sameTerminal(); await page.getByRole('button', { name: '재접속', exact: true }).click();
+  await stopThroughUI(work.id); await sameTerminal(); await page.getByRole('button', { name: '이어가기', exact: true }).click();
   await expect.poll(() => rows(starts).length).toBe(count + 1); await expect.poll(async () => (await sessionNow(work.id)).state).toBe('idle'); await sameTerminal();
   pty.restartStartup = { cols: rows(starts).at(-1).cols, rows: rows(starts).at(-1).rows }; assert.deepEqual(pty.restartStartup, before); assert.deepEqual(await terminalSize(source, work.nativeId), before);
   await switchOwnedSessions(invoke, target.id); await expect.poll(async () => (await sessionNow(work.id)).accountId).toBe(target.id); await expect.poll(async () => (await sessionNow(work.id)).state).toBe('idle'); await sameTerminal();
@@ -125,7 +124,7 @@ try {
   await stopThroughUI(work.id); await sameTerminal(); await page.screenshot({ animations: 'disabled', path: join(output, 'same-terminal-dimensions.png') });
   // Signing in from ended work comes back to it, also after a first try that failed.
   unlinkSync(join(target.directory, '.fixture-auth.json')); await invoke({ type: 'account.refresh', id: target.id });
-  const reconnect = page.getByRole('button', { name: '재접속', exact: true }); await expect(reconnect).toBeDisabled();
+  const reconnect = page.getByRole('button', { name: '이어가기', exact: true }); await expect(reconnect).toBeDisabled();
   const loginMode = join(target.directory, '.fixture-login-mode'); writeFileSync(loginMode, 'false-success');
   await page.locator('.terminal-panel > div:not([hidden])').getByRole('button', { name: '로그인 연결', exact: true }).click();
   const retryLogin = page.getByRole('button', { name: '다시 로그인', exact: true }); await expect(retryLogin).toBeEnabled(); unlinkSync(loginMode); await retryLogin.click();
@@ -136,7 +135,7 @@ try {
   const auto = await invoke({ type: 'account.add', provider: 'codex', name: 'H Authloss automation' }), detail = await invoke({ type: 'account.add', provider: 'codex', name: 'H Authloss detail' }), error = await invoke({ type: 'account.add', provider: 'codex', name: 'H Identity error' });
   for (const a of [auto, detail, error]) { await authenticate(a); await schedule(a.id, true); }
   for (const a of [auto, detail]) { unlinkSync(join(a.directory, '.fixture-auth.json')); await invoke({ type: 'account.refresh', id: a.id }); assert.equal((await current(a.id)).auth, 'signed-out'); assert.equal((await current(a.id)).schedule.enabled, true); }
-  writeFileSync(join(error.directory, '.fixture-identity-error'), 'owned failure'); await invoke({ type: 'account.refresh', id: error.id }); assert.equal((await current(error.id)).auth, 'connected'); assert.equal((await current(error.id)).authError, '제공자 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'); assert.equal((await current(error.id)).schedule.enabled, true);
+  writeFileSync(join(error.directory, '.fixture-identity-error'), 'owned failure'); await invoke({ type: 'account.refresh', id: error.id }); assert.equal((await current(error.id)).auth, 'connected'); assert.equal((await current(error.id)).authError, '서비스 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'); assert.equal((await current(error.id)).schedule.enabled, true);
   unlinkSync(join(error.directory, '.fixture-identity-error')); writeFileSync(join(error.directory, '.fixture-account-response.json'), JSON.stringify({ account: { type: 'chatgpt', email: 'confirmed-different@example.test', planType: 'plus' } })); await invoke({ type: 'account.refresh', id: error.id }); assert.equal((await current(error.id)).auth, 'error'); assert.equal((await current(error.id)).schedule.enabled, true);
   await offThroughAutomation(auto); await offThroughDetails(detail); await offThroughAutomation(error);
   for (const a of [auto, detail, error]) { await disabledEnableControls(a); schedules.push(a.id); }
@@ -163,10 +162,14 @@ try {
   await settingsPage(); await expect(page.locator('.appearance-panel').getByRole('alert')).toBeVisible(); await expect(page.locator('.appearance-panel').getByRole('button', { name: '화면 설정 저장', exact: true })).toBeEnabled(); await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe('dark');
   assert.equal(await page.evaluate(css => document.getElementById('relay-appearance')?.textContent === css, fallback.css), true);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 740)); await page.locator('.appearance-panel').scrollIntoViewIfNeeded(); await page.screenshot({ animations: 'disabled', path: join(output, 'corrupt-theme-recovery.png') });
+  // The shown theme can be saved as it is, without choosing another one first.
+  const panel = page.locator('.appearance-panel'); await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
+  await expect(panel.getByRole('status')).toHaveText('화면 설정을 적용했습니다.'); await expect(panel.getByRole('status')).toBeFocused(); await expect(panel.getByRole('button')).toHaveCount(0);
+  assert.equal((await snapshot()).appearance.recovery, undefined); assert.equal((await snapshot()).appearance.mode, fallback.mode);
   const restored = await saveAppearance('light'); assert.equal(restored.digest, light.digest); assert.equal(readFileSync(receiptFile, 'utf8'), damaged); assert.notDeepEqual(readFileSync(pointerFile), oldPointer);
   await saveAppearance('dark'); await saveAppearance('system', 'comfortable', false); await saveAppearance('light');
   const healthyPointer = readFileSync(pointerFile); await close(); unlinkSync(pointerFile); symlinkSync(sentinel, pointerFile);
-  await launch(); assert.equal((await snapshot()).appearance.recovery, 'restart'); await settingsPage(); await expect(page.locator('.appearance-panel').getByRole('button', { name: '화면 설정 저장', exact: true })).toBeDisabled(); await expect(page.locator('.appearance-panel').getByRole('alert')).toBeVisible(); assert.match(await rejected({ type: 'appearance.update', appearance: { mode: 'light', density: 'compact', reduceMotion: true } }), /테마|원본|변경/); assert.equal(readFileSync(sentinel, 'utf8'), 'owned external sentinel');
+  await launch(); assert.equal((await snapshot()).appearance.recovery, 'restart'); await settingsPage(); await expect(page.locator('.appearance-panel').getByLabel('테마', { exact: true })).toBeDisabled(); await expect(page.locator('.appearance-panel').getByRole('alert')).toBeVisible(); assert.match(await rejected({ type: 'appearance.update', appearance: { mode: 'light', density: 'compact', reduceMotion: true } }), /테마|원본|변경/); assert.equal(readFileSync(sentinel, 'utf8'), 'owned external sentinel');
   await page.screenshot({ animations: 'disabled', path: join(output, 'unsafe-theme-restart.png') }); await close(); unlinkSync(pointerFile); writeFileSync(pointerFile, healthyPointer, { mode: 0o600 });
   await launch(); const final = (await snapshot()).appearance; assert.equal(final.mode, 'light'); assert.equal(final.density, 'compact'); assert.equal(final.reduceMotion, true); assert.equal(final.error, undefined); assert.equal(final.digest, light.digest);
   for (const id of schedules) assert.equal((await current(id)).schedule.enabled, false);

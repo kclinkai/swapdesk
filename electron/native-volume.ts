@@ -14,6 +14,8 @@ interface RolloutWriteWatch { fd: number; token: bigint; generation: number | nu
 
 interface VolumeAddon {
   directoryVolumeIdentity: (path: string, dev: string, ino: string) => string;
+  /** The disk of any path, read without opening it. Null when the disk has no UUID, such as a network disk. */
+  volumeUuid?: (path: string) => string | null;
   /** JSON state of one regular file in a verified directory, or 'null' when it is absent. */
   fileStamp?: (parent: string, dev: string, ino: string, name: string) => string;
   /** Sequential rollout checks only. Opens and closes the file, so the caller must not hold

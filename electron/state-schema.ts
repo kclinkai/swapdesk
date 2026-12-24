@@ -5,6 +5,14 @@ import type { AppState, Provider, Settings, Usage } from '../shared/types';
 import { quotaWindowsSchema } from '../shared/analytics';
 import { localeSchema } from '../shared/locale';
 
+export type StateReadFailure = 'damaged' | 'missing' | 'newer' | 'unavailable';
+/** Why the saved state did not open. An older copy may replace only a damaged or missing one. */
+export class StateReadError extends StateValidationError {
+  /** What was read from state.json. */
+  contents: Buffer | null = null;
+  constructor(readonly kind: StateReadFailure, message: string, cause?: unknown) { super(message, { cause }); }
+}
+
 export const defaultSettings: Settings = { automaticUpdateChecks: true, autoDownloadUpdates: true, language: 'en', unifiedStatusline: true, accountBanner: true, sharedSkills: true, claudePath: '', codexPath: '', launchAtLogin: false, closeToTray: true, quotaAlerts: true, trayQuota: false, workAlerts: true, hideEmails: false, terminalScreenReaderMode: 'auto' };
 const text = z.string();
 const id = z.string().uuid();
@@ -14,7 +22,7 @@ const time = timeSchema;
 const nullableTime = time.nullable();
 const credit = z.object({ id: text, title: text, expiresAt: nullableTime, status: text, resetType: z.enum(['codexRateLimits', 'unknown']).optional(), source: z.enum(['server', 'manual']) }).strict();
 const usage = z.object({
-  windows: quotaWindowsSchema,
+  windows: quotaWindowsSchema, extraUsage: z.literal(true).optional(),
   updatedAt: nullableTime, error: text.optional(),
   source: z.enum(['codex', 'claude', 'claude-work', 'manual', 'none']), resetCount: z.number().finite().nullable(), credits: z.array(credit), resetCreditDetailsProvided: z.boolean().optional(),
   codexAccess: z.object({ accountId: text.nullable(), ordinaryUsageAllowed: z.boolean().nullable(), spendControlReached: z.boolean().nullable(), rateLimitReachedType: z.enum(['rate_limit_reached', 'workspace_owner_credits_depleted', 'workspace_member_credits_depleted', 'workspace_owner_usage_limit_reached', 'workspace_member_usage_limit_reached']).nullable() }).strict().optional(),
@@ -24,21 +32,22 @@ const providerIdentity = z.object({ connected: z.boolean(), subscription: z.bool
 
 export function parseProviderIdentity(value: unknown) {
   const result = providerIdentity.safeParse(value);
-  if (!result.success) throw new Error('제공자 로그인 응답 형식을 확인하지 못했습니다. 다시 조회하세요.');
+  if (!result.success) throw new Error('서비스 로그인 응답 형식을 확인하지 못했습니다. 다시 조회하세요.');
   return result.data;
 }
 export function parseProviderUsage(value: unknown): Usage {
   const result = usage.safeParse(value);
-  if (!result.success) throw new Error('제공자 사용량 응답 형식을 확인하지 못했습니다. 다시 조회하세요.');
+  if (!result.success) throw new Error('서비스 사용량 응답 형식을 확인하지 못했습니다. 다시 조회하세요.');
   return result.data;
 }
 const schedule = z.object({ enabled: z.boolean(), model: text, nextRunAt: nullableTime, lastRunAt: nullableTime, lastWindow: text.nullable(), state: z.enum(['off', 'scheduled', 'running', 'waiting', 'error', 'uncertain']), error: text.optional() }).strict();
+export const pendingRedemptionSchema = z.object({ idempotencyKey: text.min(1), creditId: text.optional(), verifyWorkspace: z.literal(true).optional() }).strict();
 const account = z.object({
   id, provider, name: text, slug: text, directory: text, owned: z.boolean(), email: text.nullable(), identity: text.nullable(), organization: organizationSchema, plan: text.nullable(),
   auth: z.enum(['unknown', 'connected', 'signed-out', 'error']), authError: text.optional(), subscription: z.boolean(), createdAt: time, renewalAt: nullableTime,
   usage: usage.extend({ unreportedExhausted: quotaWindowsSchema.refine(windows => windows.every(w => w.usedPercent >= 100)).optional() }),
   schedule, browserProfile: text.optional(), manualCredits: z.array(credit),
-  pendingRedemption: z.object({ idempotencyKey: text.min(1), creditId: text.optional(), verifyWorkspace: z.literal(true).optional() }).strict().optional(),
+  pendingRedemption: pendingRedemptionSchema.optional(),
 }).strict();
 const session = z.object({
   id, kind: z.enum(['work', 'login']), accountId: id, provider, name: text, cwd: text, nativeId: text.nullable(), transcript: text.nullable(),
@@ -63,6 +72,8 @@ const state = z.object({
   recentProjects: z.array(z.object({ cwd: text.min(1).max(4096), lastUsedAt: time }).strict()).max(12).optional(),
   folderAccounts: z.array(z.object({ cwd: text.startsWith('/').max(4096), accountId: id }).strict()).optional(),
   scheduleUsed: z.literal(true).optional(),
+  pausedStarts: z.array(id).min(1).optional(),
+  interruptedWork: z.array(id).min(1).optional(),
 }).strict();
 
 // Writes with a validated provider index can defer UUID checks to indexSessions.
@@ -123,14 +134,34 @@ export function parseStoredState(value: unknown, operation: 'read' | 'write' = '
   return validate(value, operation).data;
 }
 
+// A field that one shape rejects can belong to another shape of this version.
+const unknownToAll = (shapes: z.core.$ZodIssue[][]) => {
+  const [first, ...others] = shapes.map(issues => issues.flatMap(issue => issue.code === 'unrecognized_keys' ? issue.keys : []));
+  return first?.find(key => others.every(keys => keys.includes(key)));
+};
+/** The first part that only a newer version can have written: a higher version number, or added fields while every known one is valid. */
+export function newerPart(value: unknown, issues: z.core.$ZodIssue[], version = 2): string | undefined {
+  if (record(value) && Number.isInteger(value.version) && value.version as number > version) return 'version';
+  const added = issues.flatMap(issue => {
+    const key = issue.code === 'unrecognized_keys' ? issue.keys[0]
+      : issue.code === 'invalid_union' && issue.errors.some(errors => newerPart(undefined, errors)) ? unknownToAll(issue.errors) : undefined;
+    return key === undefined ? [] : [[...issue.path, key].join('.')];
+  });
+  return added.length === issues.length ? added[0] : undefined;
+}
+
 function validate(value: unknown, operation: 'read' | 'write', history?: { providers?: SessionIndex['providers']; serialized?: SessionIndex }) {
   const result = (history?.providers ? indexedState : state).safeParse(operation === 'read' ? withoutStoredLoginReads(value) : value);
   const invalid = (path: string): never => {
-    throw new StateValidationError(operation === 'read'
-      ? `저장된 데이터 형식을 읽을 수 없습니다 (${path}). state.json을 보존한 상태로 앱을 종료합니다.`
-      : `저장할 데이터 형식을 확인할 수 없습니다 (${path}). 기존 state.json을 보존했습니다.`);
+    throw operation === 'read' ? new StateReadError('damaged', `저장된 데이터에 잘못된 값이 있습니다 (${path}).`)
+      : new StateValidationError(`저장할 데이터 형식을 확인할 수 없습니다 (${path}). 기존 state.json을 보존했습니다.`);
   };
-  if (!result.success) invalid(result.error.issues[0]?.path.join('.') || 'state');
+  if (!result.success) {
+    const { issues } = result.error, [first] = issues;
+    const added = operation === 'read' && newerPart(value, issues);
+    if (added) throw new StateReadError('newer', `저장된 데이터에 이 버전이 모르는 항목이 있습니다 (${added}).`);
+    invalid(first?.path.join('.') || 'state');
+  }
   const parsed = result.data!;
   const accounts = new Map(parsed.accounts.map(a => [a.id, a]));
   if (accounts.size !== parsed.accounts.length) invalid('accounts.id');
@@ -141,7 +172,7 @@ function validate(value: unknown, operation: 'read' | 'write', history?: { provi
   for (const n of parsed.notifications ?? []) if (!accounts.has(n.accountId)) invalid('notifications.accountId');
   for (const [accountId, provider] of sessions.accounts) if (accounts.get(accountId)?.provider !== provider) invalid('sessions.accountId');
   for (const p of ['claude', 'codex'] as const) if (parsed.active[p] && accounts.get(parsed.active[p]!)?.provider !== p) invalid(`active.${p}`);
-  if (parsed.version === 1 && (parsed.switchOperations !== undefined || parsed.recentProjects !== undefined || parsed.folderAccounts !== undefined || parsed.scheduleUsed !== undefined || parsed.sessions.some(row => row.archivedAt !== undefined))) invalid('version');
+  if (parsed.version === 1 && (parsed.switchOperations !== undefined || parsed.recentProjects !== undefined || parsed.folderAccounts !== undefined || parsed.scheduleUsed !== undefined || parsed.pausedStarts !== undefined || parsed.interruptedWork !== undefined || parsed.sessions.some(row => row.archivedAt !== undefined))) invalid('version');
   if (new Set(parsed.switchOperations?.map(item => item.id)).size !== (parsed.switchOperations?.length ?? 0)) invalid('switchOperations.id');
   if (new Set(parsed.switchOperations?.map(item => item.previewId)).size !== (parsed.switchOperations?.length ?? 0)) invalid('switchOperations.previewId');
   for (const item of parsed.switchOperations ?? []) {
@@ -154,6 +185,8 @@ function validate(value: unknown, operation: 'read' | 'write', history?: { provi
   if (new Set(parsed.recentProjects?.map(item => item.cwd)).size !== (parsed.recentProjects?.length ?? 0)) invalid('recentProjects.cwd');
   if (new Set(parsed.folderAccounts?.map(item => item.cwd)).size !== (parsed.folderAccounts?.length ?? 0)) invalid('folderAccounts.cwd');
   for (const item of parsed.folderAccounts ?? []) if (!accounts.has(item.accountId)) invalid('folderAccounts.accountId');
+  if (new Set(parsed.pausedStarts).size !== (parsed.pausedStarts?.length ?? 0) || parsed.pausedStarts?.some(id => !accounts.has(id))) invalid('pausedStarts');
+  if (new Set(parsed.interruptedWork).size !== (parsed.interruptedWork?.length ?? 0)) invalid('interruptedWork');
   const data = { ...parsed, settings: { ...defaultSettings, ...parsed.settings, language: parsed.settings.language ?? 'ko' } } as AppState;
   return { data, sessions };
 }
@@ -350,7 +383,7 @@ export class StoredStateEncoder {
     try {
       text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
       value = JSON.parse(text);
-    } catch { throw new Error('저장된 데이터 형식을 읽을 수 없습니다. state.json을 보존한 상태로 앱을 종료합니다.'); }
+    } catch { throw new StateReadError('damaged', bytes.length ? '저장된 데이터의 형식이 깨졌습니다 (state.json).' : '저장된 데이터가 비어 있습니다 (state.json).'); }
     const { data, sessions: index } = validate(value, 'read');
     this.previous = undefined;
     if (data.version === 2 && data.sessions.length >= 128 && text.startsWith('{"sessions":[')) {

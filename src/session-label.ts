@@ -21,11 +21,18 @@ export const interruptedLogin = (session: ManagedSession) => session.loginState 
 export const loginInProgress = (session: ManagedSession) => session.kind === 'login' &&
   (session.loginState === 'checking' || (session.state !== 'stopped' && session.state !== 'error' && (!session.loginState || session.loginState === 'waiting')));
 
+export const ended = (session: ManagedSession) => session.state === 'stopped' || session.state === 'error';
+
 /** Waiting is reported apart from the stored state and only refines work that is still running. */
 export const shownState = (session: ManagedSession, waiting?: readonly string[]) => session.state === 'busy' && waiting?.includes(session.id) ? 'waiting' : session.state;
 export const sessionLabel = (session: ManagedSession, waiting?: readonly string[]) => session.kind === 'login' && session.loginState
   ? ({ waiting: interruptedLogin(session) ? t("로그인 확인 중") : t("브라우저 로그인 중"), checking: t("로그인 확인 중"), complete: t("로그인 완료"), cancelled: t("로그인 취소됨"), error: t("로그인 확인 필요") })[session.loginState]
-  : ({ starting: t("시작 중"), idle: t("실행 중"), busy: t("작업 중"), waiting: t("응답 필요"), stopped: t("종료됨"), error: t("연결 확인"), switching: t("전환 중") })[shownState(session, waiting)];
+  : ({ starting: t("시작 중"), idle: t("입력 대기"), busy: t("응답 중"), waiting: t("응답 필요"), stopped: t("종료됨"), error: t("연결 확인"), switching: t("전환 중") })[shownState(session, waiting)];
+
+export const awaitsResponse = (session: ManagedSession, waiting?: readonly string[]) => shownState(session, waiting) === 'waiting';
+/** The tag color of a work state. Only work that needs the user has a warning color. */
+export const sessionTone = (session: ManagedSession, waiting?: readonly string[]) =>
+  ({ starting: 'accent', idle: 'success', busy: 'accent', waiting: 'warning', stopped: 'muted', error: 'danger', switching: 'accent' })[shownState(session, waiting)];
 
 // Only a complete, displayed marker can bring archived work into Quick Jump.
 export const isWorkMarker = (term: string) => /^#[\da-f]{8}(?:-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12})?$/i.test(term);
@@ -68,15 +75,13 @@ export function workMarkerIds(sessions: readonly ManagedSession[]) {
   };
 }
 
-export function workMarkers(active: readonly ManagedSession[], locale?: string) {
+export function workMarkers(active: readonly ManagedSession[], started: (ms: number) => string) {
   const lookup = workMarkerIds(active);
   const markers = new Map<string, { id: string; detail: string }>();
-  let date: Intl.DateTimeFormat | undefined;
   for (const session of active) {
     const id = lookup(session);
     if (!id) continue;
-    if (locale) date ??= new Intl.DateTimeFormat(locale, { dateStyle: 'short', timeStyle: 'short' });
-    markers.set(session.id, { id, detail: date ? `${id} · ${date.format(session.startedAt)}` : id });
+    markers.set(session.id, { id, detail: `${id} · ${started(session.startedAt)}` });
   }
   return markers;
 }

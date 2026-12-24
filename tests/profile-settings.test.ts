@@ -163,12 +163,12 @@ test('Codex agent limits and multi-agent toggles are portable settings without i
 test('Claude import preserves permission and statusline settings and excludes env, hooks, login and trust', async t => {
   const home = temporary(t), c = new Controller(home, join(home, '.swapdesk'), host, () => {});
   mkdirSync(join(home, '.claude'));
-  const settings = { model: 'haiku', permissions: { defaultMode: 'acceptEdits', allow: ['Read'], deny: ['Bash(rm:*)'], ask: ['Write'] }, sandbox: { enabled: true }, statusLine: { type: 'command', command: 'status-script' }, env: { ANTHROPIC_AUTH_TOKEN: 'private' }, hooks: { Stop: [] } };
+  const settings = { model: 'haiku', permissions: { defaultMode: 'acceptEdits', allow: ['Read'], deny: ['Bash(rm:*)'], ask: ['Write'] }, sandbox: { enabled: true }, statusLine: { type: 'command', command: 'status-script' }, outputStyle: 'Learning', theme: 'light', env: { ANTHROPIC_AUTH_TOKEN: 'private' }, hooks: { Stop: [] } };
   const original = JSON.stringify(settings);
   writeFileSync(join(home, '.claude/settings.json'), original);
-  writeFileSync(join(home, '.claude.json'), '{"oauthAccount":{"emailAddress":"private"},"hasAcceptedDangerousMode":true}');
+  writeFileSync(join(home, '.claude.json'), '{"oauthAccount":{"emailAddress":"private"},"hasAcceptedDangerousMode":true,"theme":"dark"}');
   const a = await c.invoke({ type: 'account.add', provider: 'claude', name: 'Claude', settingsSource: 'default' }) as Account;
-  assert.deepEqual(JSON.parse(readFileSync(join(a.directory, 'settings.json'), 'utf8')), { model: 'haiku', permissions: settings.permissions, sandbox: settings.sandbox, statusLine: settings.statusLine });
+  assert.deepEqual(JSON.parse(readFileSync(join(a.directory, 'settings.json'), 'utf8')), { model: 'haiku', permissions: settings.permissions, sandbox: settings.sandbox, statusLine: settings.statusLine, outputStyle: 'Learning', theme: 'light' });
   assert.equal(readFileSync(join(home, '.claude/settings.json'), 'utf8'), original);
   assert.equal(existsSync(join(a.directory, '.claude.json')), false);
   await assert.rejects(c.invoke({ type: 'account.add', provider: 'codex', name: 'Mismatch', settingsSource: a.id }), /같은 서비스/);
@@ -302,7 +302,7 @@ test('editing permissions requires a fresh preview, preserves unrelated settings
   assert.throws(() => pending.apply(pending.preview.revision, () => { scopeChanged = false; }), /변경/);
   assert.ok(scopeChanged);
   unlinkSync(path); symlinkSync(source, path);
-  assert.throws(() => profilePermissionChange('codex', join(home, '.codex'), a.directory), /수정할 수 없습니다/);
+  assert.throws(() => profilePermissionChange('codex', join(home, '.codex'), a.directory), (error: Error) => error.message.includes(path) && error.message.includes('링크'));
 });
 
 test('Claude manual permission import changes only permissions and sandbox', t => {
@@ -331,7 +331,7 @@ test('explicit profile reconnect pins folder and registry and requires the origi
   renameSync(a.directory, a.directory + '-second-preserved'); mkdirSync(a.directory);
   assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], [a]), /변경/);
   symlinkSync(a.directory, join(home, '.codex-other'));
-  assert.throws(() => roots.inspectRebind(a, [{ ...a, id: '00000000-0000-4000-8000-000000000001', directory: join(home, '.codex-other') }, a]), /같은 프로필/);
+  assert.throws(() => roots.inspectRebind(a, [{ ...a, id: '00000000-0000-4000-8000-000000000001', directory: join(home, '.codex-other') }, a]), /같은 계정 폴더/);
   assert.equal(readFileSync(join(a.directory + '-second-preserved', 'auth.json'), 'utf8'), 'provider-owned-sentinel');
 });
 

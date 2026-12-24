@@ -1,9 +1,9 @@
 import * as z from 'zod';
 import { cliValuesSchema } from './cli-values';
 
+const unsupported = { claude: ['maxThreads', 'maxDepth', 'defaultSubagentModel', 'defaultSubagentEffort'], codex: ['language', 'promptCacheTtl', 'subagentPromptCacheTtl'] };
 export const providerCliValuesSchema = z.object({ provider: z.enum(['claude', 'codex']), values: cliValuesSchema }).strict().superRefine(({ provider, values }, ctx) => {
-  const forbidden = provider === 'claude' ? ['maxThreads', 'maxDepth', 'defaultSubagentModel', 'defaultSubagentEffort'] : ['language', 'promptCacheTtl', 'subagentPromptCacheTtl'];
-  for (const key of forbidden) if (key in values) ctx.addIssue({ code: 'custom', path: ['values', key], message: '이 서비스에서 지원하지 않는 설정입니다.' });
+  for (const key of unsupported[provider]) if (key in values) ctx.addIssue({ code: 'custom', path: ['values', key], message: '이 서비스에서 지원하지 않는 설정입니다.' });
 });
 const perAccount = z.object({ provider: z.enum(['claude', 'codex']), values: cliValuesSchema, originals: cliValuesSchema }).strict();
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
@@ -15,7 +15,13 @@ export const cliSettingsSchema = z.object({
   pending: z.record(z.string().uuid(), perAccount.extend({ before: digest.nullable(), after: digest })).optional(),
   sharedProviders: z.array(z.enum(['claude', 'codex'])).optional(),
   sharedNative: z.array(z.string().uuid()).optional(), explicitOverrides: z.array(z.string().uuid()).optional(),
-}).strict();
+}).strict().superRefine(({ defaults }, ctx) => {
+  // A newer version can support the setting for this service too, so it is a field that this version does not know.
+  for (const provider of ['claude', 'codex'] as const) {
+    const keys = unsupported[provider].filter(key => key in defaults[provider]);
+    if (keys.length) ctx.addIssue({ code: 'unrecognized_keys', keys, path: ['defaults', provider], input: defaults[provider] });
+  }
+});
 export type CliSettingsState = z.infer<typeof cliSettingsSchema>;
 // A missing value is not set. A null one can hold a credential, so it is only in the file.
 const settingValues = z.array(z.object({ name: z.string(), value: z.string().nullable().optional() }).strict());

@@ -20,7 +20,7 @@ export function ProfilePermissions({ account, accounts, busy, act }: { account: 
   if (!account.owned) return null;
   return <section aria-label={t("실행 권한 가져오기")}>
     <p>{t("가져온 권한은 이 계정에만 적용됩니다. 공통 권한으로 복귀하면 이후 변경 사항을 같은 서비스 계정과 공유합니다.")}</p>
-    <label className="field">{t("권한을 가져올 프로필")}<select aria-label={t("권한을 가져올 프로필")} disabled={busy} value={source} onChange={e => { setSource(e.target.value); setPreview(null); setError(''); setApplied(false); }}>
+    <label className="field">{t("권한을 가져올 계정")}<select aria-label={t("권한을 가져올 계정")} disabled={busy} value={source} onChange={e => { setSource(e.target.value); setPreview(null); setError(''); setApplied(false); }}>
       <option value="shared">{t("공통 권한으로 복귀")}</option>
       <option value="default">{t("기본 ~/.")}{account.provider}</option>
       {accounts.filter(a => a.provider === account.provider && a.owned && a.id !== account.id).map(a => <option key={a.id} value={a.id}>{accountLabel(a, accounts)}</option>)}

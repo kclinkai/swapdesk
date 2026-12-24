@@ -13,6 +13,7 @@ import { codexHistoryRequest, codexResumeId, prepareCodexResume } from '../elect
 import { readCodexRolloutReference, validateCodexRolloutReference } from '../electron/codex-rollout';
 import { CodexJsonlScanner } from '../electron/codex-jsonl';
 import { CodexHistoryConflict, historySelection } from '../electron/codex-history';
+import { copyTranscript } from '../electron/transcripts';
 import { Store } from '../electron/store';
 import { TerminalIntegration } from '../electron/terminal-integration';
 import { SharedWorkspace } from '../electron/shared-workspace';
@@ -74,7 +75,7 @@ test('a verified Codex body can be reused only after full digest, header and exe
   assert.throws(() => readCodexRolloutReference(b.directory, copy, id), /형식/);
   assert.throws(() => validateCodexRolloutReference(revised.snapshot, id), /변경/);
   writeFileSync(copy, header + branch + '{"type":"event_msg"');
-  assert.throws(() => readCodexRolloutReference(b.directory, copy, id), /완전|형식/);
+  assert.equal(readCodexRolloutReference(b.directory, copy, id).timestamp, '2026-09-02T12:00:02Z');
 });
 
 test('Codex resume validates a large instruction header without keeping it as a single buffer', t => {
@@ -320,7 +321,9 @@ test('missing, cyclic, conflicting or truncated Codex ancestry fails before publ
   assert.throws(() => prepareCodexResume(home, a, [a, b], ['resume', id]), /참조 범위/);
   assert.ok(!existsSync(join(a.directory, 'sessions')));
   paginated(original, parent, base); writeFileSync(oldest, '{"type":');
-  assert.throws(() => prepareCodexResume(home, a, [a, b], ['resume', id]), /작성 중/);
+  assert.throws(() => prepareCodexResume(home, a, [a, b], ['resume', id]), /다 저장되지 않아/);
+  writeFileSync(oldest, '{"type":\n{"type":"event_msg"}\n');
+  assert.throws(() => prepareCodexResume(home, a, [a, b], ['resume', id]), /다 저장되지 않아/);
   assert.ok(!existsSync(join(a.directory, 'sessions'))); assert.ok(existsSync(middle));
 });
 test('only explicit local Codex resume IDs prepare a conversation, preserving other command semantics', () => {
@@ -430,7 +433,6 @@ for (const megabytes of [0, 257]) test(`installed launcher resumes the same ${me
   }
   const sharedSize = statSync(source).size, sharedExecutions = readFileSync(marker, 'utf8');
   const invalidTails = [
-    { bytes: Buffer.from('{"type":'), expected: /작성 중|완전하지/ },
     { bytes: Buffer.from('{broken-json}\n'), expected: /형식/ },
     { bytes: Buffer.concat([Buffer.from('{"type":"event_msg","payload":"'), Buffer.from([0xff]), Buffer.from('"}\n')]), expected: /형식|UTF-8/ },
   ];
@@ -445,7 +447,7 @@ for (const megabytes of [0, 257]) test(`installed launcher resumes the same ${me
   assert.equal(finalPrefix.digest('hex'), initialDigest); assert.equal(readFileSync(credential, 'utf8'), 'fixture selected credential');
 });
 
-test('resuming back and forth retains appended history and refuses divergent or incomplete records', t => {
+test('resuming back and forth retains appended history and refuses divergent records', t => {
   const home = temporary(t), sourceProfile = join(home, '.codex'), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' }), id = randomUUID();
   const source = rollout(sourceProfile, id), initial = readFileSync(source);
   const first = prepareCodexResume(home, a, [a, b], ['resume', id])!; assert.equal(statSync(first.destination).mode & 0o777, 0o600);
@@ -456,8 +458,35 @@ test('resuming back and forth retains appended history and refuses divergent or 
   assert.deepEqual(readFileSync(source), initial);
   writeFileSync(second.destination, Buffer.concat([initial, Buffer.from('{"type":"conflict"}\n')]));
   const before = readFileSync(first.destination); assert.throws(() => prepareCodexResume(home, a, [a, b], ['resume', id]), /서로 다른 내용/); assert.deepEqual(readFileSync(first.destination), before);
-  writeFileSync(second.destination, Buffer.concat([initial, Buffer.from('{"type":')]));
-  assert.throws(() => prepareCodexResume(home, a, [a, b], ['resume', id]), /작성 중/); assert.deepEqual(readFileSync(first.destination), before);
+  writeFileSync(second.destination, Buffer.concat([initial, Buffer.from('{"type":"conf')]));
+  assert.throws(() => prepareCodexResume(home, a, [a, b], ['resume', id]), /서로 다른 내용/); assert.deepEqual(readFileSync(first.destination), before);
+});
+
+test('Codex resumes a conversation whose last row was left unfinished and carries that row to the other account', t => {
+  const home = temporary(t), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' }), id = randomUUID();
+  const source = rollout(a.directory, id), good = readFileSync(source), row = Buffer.from('{"type":"event_msg","payload":{"type":"agent_message","message":"쓰다 만 답"}}');
+  const continued = Buffer.from('\n{"type":"event_msg","payload":{"type":"user_message"}}\n');
+  let last = good;
+  for (const tail of [row.subarray(0, 20), row.subarray(0, row.length - 6), row, Buffer.concat([row, continued])]) {
+    last = Buffer.concat([good, tail]); writeFileSync(source, last);
+    const resumed = prepareCodexResume(home, b, [a, b], ['resume', id])!;
+    assert.deepEqual(readFileSync(resumed.destination), last); assert.deepEqual(readFileSync(source), last);
+    prepareCodexResume(home, a, [a, b], ['resume', id]); assert.deepEqual(readFileSync(source), last);
+  }
+});
+
+test('a linked folder of old sessions only refuses the conversations that are behind it', t => {
+  const home = temporary(t), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' }), own = randomUUID(), moved = randomUUID(), returned = randomUUID();
+  const source = rollout(a.directory, own), other = rollout(a.directory, returned), sessions = join(a.directory, 'sessions'), outside = join(home, 'disk/2025/12/01');
+  mkdirSync(outside, { recursive: true }); symlinkSync(join(home, 'disk/2025'), join(sessions, '2025')); symlinkSync('2026', join(sessions, 'current'));
+  symlinkSync(join(home, 'unplugged'), join(sessions, '2024')); symlinkSync(join(home, 'disk'), join(home, 'disk/2025/again'));
+  writeFileSync(join(outside, `rollout-2025-12-01T00-00-00-${moved}.jsonl`), readFileSync(source, 'utf8').replaceAll(own, moved));
+  // Codex can have gone back to an earlier request of a conversation and continued it there.
+  writeFileSync(join(outside, `rollout-2025-12-01T00-00-00-${returned}_${randomUUID()}.jsonl`), readFileSync(other));
+  prepareCodexResume(home, a, [a, b], ['resume', own]);
+  assert.deepEqual(readFileSync(prepareCodexResume(home, b, [a, b], ['resume', own])!.destination), readFileSync(source));
+  for (const [id, name] of [[moved, `${moved}.jsonl`], [returned, returned]]) for (const target of [a, b]) assert.throws(() => prepareCodexResume(home, target, [a, b], ['resume', id]),
+    (error: Error) => error.message.startsWith(`링크로 연결된 대화 폴더는 이어서 쓸 수 없습니다: ${sessions}/2025/12/01/`) && error.message.includes(name));
 });
 
 test('an escaping destination symlink or mismatched rollout ID never overwrites a file', t => {
@@ -633,6 +662,20 @@ test('resume refuses stale or divergent active history until the other Codex arc
     if (divergent) assert.throws(() => prepareCodexResume(home, target, accounts, ['resume', id]), CodexHistoryConflict);
     else assert.deepEqual(readFileSync(prepareCodexResume(home, target, accounts, ['resume', id])!.destination), before[1]);
   }
+});
+
+test('two files of one conversation in an account are named with what to do', t => {
+  const home = temporary(t), id = randomUUID(), a = account(home, { provider: 'codex' }), b = account(home, { provider: 'codex' });
+  const source = rollout(a.directory, id), copies = [a, b].map(({ directory }) => join(directory, 'sessions/2026/01/02', source.split('/').at(-1)!));
+  const session = { transcript: source, provider: 'codex' as const, nativeId: id };
+  const names = (...paths: string[]) => (error: Error) => error.message.includes('이어갈 파일 하나만 남기고') && paths.every(path => error.message.includes(path));
+  for (const copy of copies) { mkdirSync(join(copy, '..'), { recursive: true }); writeFileSync(copy, readFileSync(source)); }
+  assert.throws(() => prepareCodexResume(home, a, [a], ['resume', id]), names(source, copies[0]));
+  assert.throws(() => copyTranscript(session, a, a, true), names(source, copies[0]));
+  assert.throws(() => copyTranscript(session, a, b, true), names(source, copies[1]));
+  for (const copy of copies) rmSync(copy);
+  assert.equal(prepareCodexResume(home, a, [a], ['resume', id]), null);
+  assert.equal(copyTranscript(session, a, b, true), join(b.directory, 'sessions/2026/09/27', source.split('/').at(-1)!));
 });
 
 test('additional archived prefixes do not rescan the entire active Codex history', t => {

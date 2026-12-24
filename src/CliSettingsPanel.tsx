@@ -152,6 +152,10 @@ function ApplicationStatus({ view, provider, scope, accountNames, saving, locked
   const filters = (Object.keys(labels) as Array<keyof typeof lists>).filter(key => lists[key].length);
   const showFilters = lists.all.length > 4 && filters.length > 1;
   const context = `${provider}:${scope}:${view.revision}`;
+  // A long list with nothing to check starts folded. A new problem opens it again.
+  const attention = lists.unapplied.length + lists.workspace.length + lists.waiting.length > 0 || !!view.conflicts?.some(item => item.provider === provider);
+  const [folding, setFolding] = useState<{ attention: boolean; open: boolean }>();
+  const open = folding?.attention === attention ? folding.open : attention;
   const [choice, setChoice] = useState<{ context: string; filter: keyof typeof lists }>();
   const filter = showFilters && choice?.context === context && lists[choice.filter].length ? choice.filter : 'all';
   if (choice && (choice.context !== context || choice.filter !== filter)) setChoice(undefined);
@@ -166,10 +170,9 @@ function ApplicationStatus({ view, provider, scope, accountNames, saving, locked
     if (!root?.getClientRects().length || document.activeElement !== control && document.activeElement !== document.body) return;
     (root.querySelector<HTMLElement>('[aria-pressed="true"], select') ?? root.querySelector('h3'))?.focus({ preventScroll: true });
   }, [lists]);
-  return <div className="detail-section cli-status" ref={section}
-    onFocus={event => { focused.current = event.target; }} onBlur={() => { focused.current = null; }}>
-    <h3 id={heading} tabIndex={-1}>{saving ? t("저장 전 계정별 적용 상태") : t("계정별 적용 상태")}</h3>
-    {(showFilters || pager) && <div className="dashboard-tools">
+  const title = <h3 id={heading} tabIndex={-1}>{saving ? t("저장 전 계정별 적용 상태") : t("계정별 적용 상태")}</h3>;
+  const body = <>
+    {(showFilters || pager) && <div className="filter-bar">
       {showFilters && <div className="segmented" role="group" aria-label={t("적용 상태 필터")}>
         {filters.map(key => <button key={key} type="button" aria-pressed={key === filter}
           onClick={() => setChoice({ context, filter: key })}>{labels[key]} {lists[key].length}</button>)}
@@ -179,9 +182,9 @@ function ApplicationStatus({ view, provider, scope, accountNames, saving, locked
     {count ? <div ref={scroll} role="list" aria-labelledby={heading} tabIndex={count > 4 ? 0 : undefined}>
       {groups[0].accounts.map(a => {
         const waiting = waitingForLink(a), issue = notApplied(a), stopped = view.conflicts?.some(({ accounts }) => accounts.some(({ id }) => id === a.id));
-        const tone = issue || stopped || a.workspaceError ? 'danger' : waiting ? 'warning' : 'success';
+        const tone = issue || stopped || a.workspaceError ? 'danger' : waiting ? undefined : 'success';
         return <div className="list-row" role="listitem" key={a.id}>
-          <Icon name={issue || stopped || a.workspaceError ? 'alert' : waiting ? 'clock' : 'check'} className={tone}/>
+          <Icon name={issue || stopped || a.workspaceError ? 'alert' : waiting ? 'info' : 'check'} className={tone}/>
           <div>
             <strong><bdi>{accountNames.get(a.id) ?? a.name}</bdi>{scope === a.id && <> · {t("선택됨")}</>}</strong>
             {waiting || issue ? <p className={issue ? 'inline-error' : undefined}>
@@ -197,6 +200,13 @@ function ApplicationStatus({ view, provider, scope, accountNames, saving, locked
         </div>;
       })}
     </div> : <p>{t("계정을 추가하면 저장한 공통 설정을 상속합니다.")}</p>}
+  </>;
+  return <div className="detail-section cli-status" ref={section}
+    onFocus={event => { focused.current = event.target; }} onBlur={() => { focused.current = null; }}>
+    {lists.all.length > 4 ? <details open={open}>
+      <summary onClick={event => { event.preventDefault(); setFolding({ attention, open: !open }); }}>{title}<span className="tag muted">{t("계정 {0}개", [lists.all.length])}</span></summary>
+      {body}
+    </details> : <>{title}{body}</>}
   </div>;
 }
 
@@ -310,7 +320,7 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
     const owner = ++request.current; pending.current = true; setPhase(keepDraft ? 'refresh' : 'load');
     if (!automatic) clearFeedback();
     try {
-      // An inspection can publish external edits. Finish it, but keep the
+      // An inspection can write common values to files. Finish it, but keep the
       // controls and draft on the original request until the latest reply.
       let reply: { value: CliSettingsView } | { failure: unknown };
       do {
@@ -398,7 +408,7 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
   const service = provider === 'claude' ? 'Claude Code' : 'Codex';
   const notice = saved?.changed
     ? saved.partial ? t("저장 당시 적용되지 않은 계정이 있었습니다. 최신 값과 계정별 예외를 확인하세요.") : t("저장 후 설정이나 적용 상태가 달라졌습니다. 최신 값을 확인하세요.")
-    : saved?.partial ? t("설정은 저장됐습니다. 적용되지 않은 계정의 안내를 확인하세요.") : t("설정을 저장했습니다. 다음 실행·재개부터 적용됩니다.");
+    : saved?.partial ? t("설정은 저장됐습니다. 적용되지 않은 계정의 안내를 확인하세요.") : t("설정을 저장했습니다. 다음에 작업을 시작하거나 이어갈 때부터 적용됩니다.");
   const tone = loading ? 'pending' : failure || saved?.partial || saved?.changed ? 'warning' : 'success';
   const hasBadNumeric = provider === 'codex' && Boolean(badNumeric.maxThreads || badNumeric.maxDepth);
   const renderField = (key: keyof CliValues) => {
@@ -411,10 +421,10 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
       : key === 'language' ? 80
       : isNumeric ? undefined
       : 40;
-    return <label className="field" key={key}>{t(labels[key])}{key.includes('CacheTtl') ? <select ref={el => { fieldRefs.current[key] = el; }} aria-label={t(labels[key])} aria-invalid={invalid} disabled={locked || !editable} value={draft[key] ?? ''} onChange={e => { setDraft({ ...draft, [key]: e.target.value }); edit(); }}><option value="">{scope ? inheritedLabel : t("CLI 기본값")}</option><option value="5m">{t("5분")}</option><option value="1h">{t("1시간")}</option></select> : key === 'effort' || key === 'defaultSubagentEffort' ? <select ref={el => { fieldRefs.current[key] = el; }} aria-label={t(labels[key])} aria-invalid={invalid} disabled={locked || !editable} value={draft[key] ?? ''} onChange={e => { setDraft({ ...draft, [key]: e.target.value }); edit(); }}><option value="">{scope ? inheritedLabel : t("CLI 기본값")}</option>{[...new Set(['low', 'medium', 'high', 'xhigh', 'max', ...(draft[key] ? [String(draft[key])] : [])])].map(e => <option value={e} key={e}>{effortOptionLabel(e, locale)}</option>)}</select> : <input ref={el => { fieldRefs.current[key] = el; }} className={isModel ? 'input-mono' : undefined} list={isModel ? modelListId : undefined} aria-label={t(labels[key])} aria-invalid={invalid} disabled={locked || !editable} value={draft[key] ?? ''} type={isNumeric ? 'number' : 'text'} min={isNumeric ? 1 : undefined} max={key === 'maxDepth' ? 16 : key === 'maxThreads' ? 256 : undefined} maxLength={maxLen} placeholder={scope && inherited !== undefined ? t("상속: {0}", [displayValue(key, inherited)]) : t("CLI 기본값")} onInput={isNumeric ? e => { const bad = e.currentTarget.validity.badInput; setBadNumeric(previous => previous[key] === bad ? previous : { ...previous, [key]: bad }); if (bad) edit(); } : undefined} onChange={e => { if (isNumeric) { const bad = e.currentTarget.validity.badInput; setBadNumeric(previous => previous[key] === bad ? previous : { ...previous, [key]: bad }); } setDraft({ ...draft, [key]: e.target.value }); edit(); }}/>}</label>;
+    return <label className="field" key={key}>{t(labels[key])}{key.includes('CacheTtl') ? <select ref={el => { fieldRefs.current[key] = el; }} aria-label={t(labels[key])} aria-invalid={invalid} disabled={locked || !editable} value={draft[key] ?? ''} onChange={e => { setDraft({ ...draft, [key]: e.target.value }); edit(); }}><option value="">{scope ? inheritedLabel : t("CLI 기본값")}</option><option value="5m">{t("5분")}</option><option value="1h">{t("1시간")}</option></select> : key === 'effort' || key === 'defaultSubagentEffort' ? <select ref={el => { fieldRefs.current[key] = el; }} aria-label={t(labels[key])} aria-invalid={invalid} disabled={locked || !editable} value={draft[key] ?? ''} onChange={e => { setDraft({ ...draft, [key]: e.target.value }); edit(); }}><option value="">{scope ? inheritedLabel : t("CLI 기본값")}</option>{[...new Set(['low', 'medium', 'high', 'xhigh', 'max', ...(draft[key] ? [String(draft[key])] : [])])].map(e => <option value={e} key={e}>{effortOptionLabel(e, locale)}</option>)}</select> : <input ref={el => { fieldRefs.current[key] = el; }} className={isModel && draft[key] ? 'input-mono' : undefined} list={isModel ? modelListId : undefined} aria-label={t(labels[key])} aria-invalid={invalid} disabled={locked || !editable} value={draft[key] ?? ''} type={isNumeric ? 'number' : 'text'} min={isNumeric ? 1 : undefined} max={key === 'maxDepth' ? 16 : key === 'maxThreads' ? 256 : undefined} maxLength={maxLen} placeholder={scope && inherited !== undefined ? t("상속: {0}", [displayValue(key, inherited)]) : t("CLI 기본값")} onInput={isNumeric ? e => { const bad = e.currentTarget.validity.badInput; setBadNumeric(previous => previous[key] === bad ? previous : { ...previous, [key]: bad }); if (bad) edit(); } : undefined} onChange={e => { if (isNumeric) { const bad = e.currentTarget.validity.badInput; setBadNumeric(previous => previous[key] === bad ? previous : { ...previous, [key]: bad }); } setDraft({ ...draft, [key]: e.target.value }); edit(); }}/>}</label>;
   };
   const modelSuggestions = [...new Set(SUGGESTED_MODELS[provider])];
-  return <section className="settings-panel panel cli-settings" aria-label={t("공통 CLI 설정")}><h2 data-focus="common" tabIndex={-1}>{t("공통 CLI 설정")}</h2><p>{t("로그인은 계정별로 유지하고 모델·에이전트·캐시 설정은 함께 사용합니다.")}</p>
+  return <section className="settings-panel panel cli-settings" aria-label={t("공통 CLI 설정")}><h2 data-focus="common" tabIndex={-1}>{t("공통 CLI 설정")}</h2><p>{t("로그인은 계정별로 유지하고 모델·에이전트·캐시 설정은 함께 사용합니다.")} {t("바꾼 뒤 아래 저장 버튼을 눌러야 적용됩니다.")}</p>
     {view && (['claude', 'codex'] as const).map(service => {
       const conflicts = view.conflicts?.filter(item => item.provider === service);
       return !!conflicts?.length && <SettingsConflicts key={`${service}:${view.conflictRevision}`} conflicts={conflicts} accountNames={accountNames} locked={locked || dirty} pending={phase === 'settle'}
@@ -424,7 +434,7 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
       <div className="row-controls"><div className="segmented" role="group" aria-label={t("공통 설정 서비스")} aria-describedby={dirty && !writing ? dirtyNotice : undefined}>{(['claude', 'codex'] as const).map(service => <button type="button" key={service} disabled={dirty || loading || busy} aria-pressed={provider === service} onClick={() => { setProvider(service); setScope(''); if (view) select(view, service); }}>{service === 'claude' ? 'Claude Code' : 'Codex'}</button>)}</div></div>
       {dirty && !writing && <small id={dirtyNotice}>{t("저장하거나 편집 취소한 뒤 서비스와 범위를 바꿀 수 있습니다.")}</small>}
     </div>
-    {view && <form noValidate onSubmit={event => void save(event)}><label className="field">{t("적용 범위")}<select aria-label={t("CLI 설정 적용 범위")} value={scope} disabled={dirty || loading || busy} onChange={event => { setScope(event.target.value); select(view, provider, event.target.value); }}><option value="">{t("모든 계정의 공통 기본값")}</option>{scope && !account && <option value={scope} disabled>{t("제거된 계정")}</option>}{view.accounts.filter(a => a.provider === provider).map(a => <option key={a.id} value={a.id}>{t("{0} · 계정별 예외", [accountNames.get(a.id) ?? a.name])}</option>)}</select></label>
+    {view && <form noValidate onSubmit={event => void save(event)}><label className="field">{t("적용 범위")}<select aria-label={t("CLI 설정 적용 범위")} value={scope} disabled={dirty || loading || busy} onChange={event => { setScope(event.target.value); select(view, provider, event.target.value); }}><option value="">{t("모든 계정 공통")}</option>{scope && !account && <option value={scope} disabled>{t("제거된 계정")}</option>}<optgroup label={t("한 계정만 다르게")}>{view.accounts.filter(a => a.provider === provider).map(a => { const name = accountNames.get(a.id) ?? a.name; return <option key={a.id} value={a.id}>{Object.keys(a.overrides).length ? t("{0} · 예외 있음", [name]) : name}</option>; })}</optgroup></select></label>
       {showValues && <p className="form-help">{scope ? t("빈 값은 공통 설정을 상속합니다. 아래에 입력한 항목만 이 계정의 예외가 됩니다.") : t("빈 값은 CLI 기본 설정을 유지합니다. 프로젝트 설정·명시적 실행 인자·조직 정책도 적용됩니다.")}</p>}
       {showValues && (provider === 'claude' ? <>
         <div className="form-grid">{renderField('model')}{renderField('effort')}</div>
@@ -446,7 +456,7 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
         <Button type="button" disabled={busy || loading && phase !== 'load'} aria-disabled={phase === 'load' || undefined}
           onClick={() => { if (!pending.current) void reload(); }}>{needsCheck ? t("최신 적용 상태 확인") : t("편집 취소·최신 값 불러오기")}</Button>
         {scope && <Button type="button" icon={phase === 'adopt' ? 'refresh' : undefined} disabled={!canSave} aria-busy={phase === 'adopt' || undefined} onClick={event => void save(event, true)}>
-          {phase === 'adopt' ? t("저장 중…") : t("프로필 현재값을 예외로 유지")}
+          {phase === 'adopt' ? t("저장 중…") : t("이 계정의 현재값을 예외로 유지")}
         </Button>}
         <Button primary type="submit" icon={phase === 'save' ? 'refresh' : undefined} aria-busy={phase === 'save' || undefined} aria-describedby={preview ? summary : undefined} disabled={!canSave || (!dirty && !canRetry)}>
           {phase === 'save' ? t("저장 중…") : canRetry ? scope ? t("선택한 계정 예외 다시 적용") : t("모든 {0} 관리 계정에 다시 적용", [service])
@@ -458,7 +468,7 @@ export function CliSettingsPanel({ state, selected, suspended, windowVisible, bu
     {dirty && !writing && <p className="form-help" role="status">{t("아직 저장하지 않은 CLI 설정이 있습니다.")}</p>}
     {!view && !loading && <Button type="button" onClick={() => void reload()}>{t("다시 불러오기")}</Button>}
     {(loading || failure || saved) && <p ref={feedback} tabIndex={-1} className={writing || !loading ? `cli-feedback ${tone}` : 'form-help'} role={failure ? 'alert' : 'status'}>
-      {(writing || !loading) && <Icon name={writing ? 'clock' : tone === 'success' ? 'check' : 'alert'}/>}
+      {(writing || !loading) && <Icon name={writing ? 'refresh' : tone === 'success' ? 'check' : 'alert'}/>}
       {writing ? <span>{scope ? t("{0} 계정 예외를 저장하고 있습니다.", [service]) : t("{0} 공통 설정을 저장하고 있습니다.", [service])} {t("다른 화면으로 이동해도 저장은 계속됩니다.")}</span>
         : loading ? (phase === 'refresh' ? t("설정을 다시 확인하고 있습니다.") : t("설정을 확인하고 있습니다.")) : failure ? displayMessage(failure) : notice}
     </p>}

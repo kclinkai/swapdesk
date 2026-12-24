@@ -19,15 +19,23 @@ type Manifest = { record: Record; bytes: Buffer; identity: Stats };
 const same = (a: Stats | null, b: Stats | null) => !!a && !!b && a.dev === b.dev && a.ino === b.ino;
 const changed = () => new Error('스킬 연결 기록 또는 폴더가 변경되었습니다. 원본 폴더를 보존했습니다.');
 const contains = (parent: string, child: string) => { const path = relative(parent, child); return !path || !isAbsolute(path) && path !== '..' && !path.startsWith('../'); };
-type PortableSkillEntry = { path: string; directory: boolean; executable?: boolean; reference?: FileReference; identity: string };
+type PortableSkillEntry = { path: string; directory: boolean; executable?: boolean; reference?: FileReference; link?: string; identity: string };
 function portableSkillTree(source: string, movingRoot?: string) {
   const entries: PortableSkillEntry[] = [], ancestors = new Set<string>();
+  // The CLIs pass over a link that leads nowhere or back into its own folder. It stays the same link in the copy.
+  const keepLink = (path: string, name: string) => { const link = readlinkSync(path); entries.push({ path: name, directory: false, link, identity: `link:${link}` }); };
   const visit = (path: string, name: string) => {
-    const canonical = realpathSync(path), current = lstatSync(canonical, { bigint: true });
+    let canonical: string;
+    try { canonical = realpathSync(path); }
+    catch (error) {
+      if (!name || !['ENOENT', 'ELOOP'].includes((error as NodeJS.ErrnoException).code ?? '') || !stat(path)?.isSymbolicLink()) throw error;
+      return keepLink(path, name);
+    }
+    const current = lstatSync(canonical, { bigint: true });
     if (name && movingRoot && lstatSync(path).isSymbolicLink() && contains(movingRoot, canonical)) throw new Error('이동할 공통 작업 공간을 가리키는 내부 스킬 연결이 있습니다. 연결을 일반 파일로 정리한 뒤 다시 분리하세요.');
     const identity = current.isDirectory() ? `${current.dev}:${current.ino}` : `${current.dev}:${current.ino}:${current.size}:${current.mtimeNs}:${current.ctimeNs}`;
     if (current.isDirectory()) {
-      if (ancestors.has(canonical)) throw new Error('스킬 폴더에 순환 연결이 있습니다. 현재 연결을 보존했습니다.');
+      if (ancestors.has(canonical)) return keepLink(path, name);
       entries.push({ path: name, directory: true, identity }); ancestors.add(canonical);
       for (const child of readdirSync(canonical, { withFileTypes: true }).filter(child => !isFinderMetadata(child.name, child)).map(child => child.name).sort()) visit(join(canonical, child), join(name, child));
       ancestors.delete(canonical);
@@ -332,7 +340,7 @@ export class SharedSkills {
       const nativeAlias = paths.destination === paths.source && destination?.isSymbolicLink() &&
         contains(realpathSync(this.directory), resolve(dirname(paths.source), readlinkSync(paths.source)));
       if (!manifest && !nativeAlias || !targetRoot) {
-        if (nativeAlias) throw new Error('기본 CLI 스킬 연결을 보존하려면 독립 저장소의 이동 기록을 먼저 확인하세요.');
+        if (nativeAlias) throw new Error('원래 CLI 스킬 연결을 보존하려면 독립 저장소의 이동 기록을 먼저 확인하세요.');
         if (destination?.isSymbolicLink() && pointsTo(paths.destination, paths.source)) {
           const canonical = realpathSync(paths.destination);
           if (contains(realpathSync(this.directory), canonical)) throw new Error('스킬 연결의 소유 기록이 없어 앱 폴더의 연결을 해제할 수 없습니다.');
@@ -361,7 +369,7 @@ export class SharedSkills {
         if (source === join(realpathSync(this.directory), 'workspaces', account.provider)) throw new Error('전체 공통 작업 공간을 가리키는 스킬 연결은 먼저 별도 스킬 폴더로 정리하세요. 현재 연결을 보존했습니다.');
         if (contains(source, target) && source !== target || contains(target, source) && source !== target) throw changed();
         const retargetAlias = !!alias && (contains(realpathSync(this.directory), source) || !!portable);
-        if (retargetAlias && !verifyPortableRoot) throw new Error('기본 CLI 스킬 연결을 보존하려면 독립 저장소의 이동 기록을 먼저 확인하세요.');
+        if (retargetAlias && !verifyPortableRoot) throw new Error('원래 CLI 스킬 연결을 보존하려면 독립 저장소의 이동 기록을 먼저 확인하세요.');
         if (alias) { const parent = lstatSync(alias.parent.path); if (alias.parent.path !== resolve(dirname(paths.source)) || parent.uid !== process.getuid?.() || (parent.mode & 0o022) !== 0) throw changed(); }
         sources.set(account.provider, { source, target, tree: portableSkillTree(source, previous), alias, portable, retargetAlias });
       }
@@ -379,6 +387,8 @@ export class SharedSkills {
         if (!existing) continue;
         if (file.directory) {
           if (directoryIdentity(destination).path !== resolve(destination)) throw changed();
+        } else if (file.link !== undefined) {
+          if (!existing.isSymbolicLink() || readlinkSync(destination) !== file.link) throw new Error('독립 스킬 폴더의 내용이 다릅니다. 두 원본을 보존했습니다.');
         } else {
           const parent = directoryIdentity(dirname(destination));
           const current = readFileReference(parent.path, destination)!;
@@ -424,6 +434,10 @@ export class SharedSkills {
             if (directoryIdentity(dirname(destination)).path !== resolve(dirname(destination))) throw changed();
             if (!existing) mkdirSync(destination, { mode: 0o700 });
             if (directoryIdentity(destination).path !== resolve(destination)) throw changed();
+          } else if (file.link !== undefined) {
+            if (directoryIdentity(dirname(destination)).path !== resolve(dirname(destination))) throw changed();
+            if (!existing) symlinkSync(file.link, destination);
+            if (!lstatSync(destination).isSymbolicLink() || readlinkSync(destination) !== file.link) throw changed();
           } else {
             const current = readFileReference(root.path, destination, true), input = file.reference!;
             if (current && (current.digest !== input.digest || current.size !== input.size)) throw new Error('독립 스킬 폴더의 내용이 다릅니다. 두 원본을 보존했습니다.');

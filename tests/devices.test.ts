@@ -9,8 +9,9 @@ import { Worker } from 'node:worker_threads';
 import { randomUUID, createHash } from 'node:crypto';
 import { DeviceService, tailscaleAddress } from '../electron/device-service';
 import { ExternalSessions, recordExternalLaunch, launchProject, processBirth } from '../electron/external-sessions';
-import { DEVICE_LIMITS, DEVICE_MAX_BODY_BYTES, DeviceExportError, deviceJsonBytes, parseDeviceExport, deviceAccountSchema, deviceWireSchema, type DeviceView, type DeviceWork } from '../shared/devices';
+import { DEVICE_LIMITS, DEVICE_MAX_BODY_BYTES, DeviceExportError, deviceJsonBytes, parseDeviceExport, deviceAccountSchema, deviceWireSchema, type DevicesSnapshot, type DeviceView, type DeviceWork } from '../shared/devices';
 import { groupDeviceAccounts } from '../shared/device-usage';
+import { nextDeviceUpdate } from '../src/device-dashboard-model';
 import type { StateFileOperations } from '../electron/state-file';
 import { commandSchema, Controller } from '../electron/controller';
 import { unwrapCommandResult } from '../shared/response-schema';
@@ -836,13 +837,20 @@ test('network boundaries, strict wire schema and IPC reject unapproved targets a
 test('pairing attempts are bounded and a different device cannot replace a pinned peer', async t => {
   const root = temporary(t), state = new Store(root).state; let substituted = false;
   const left = deviceService(join(root, 'a'), (id, name) => localDeviceData(state, [], id, name), () => {}, true);
-  const right = deviceService(join(root, 'b'), (id, name) => localDeviceData(state, [], substituted ? randomUUID() : id, substituted ? 'Untrusted rename' : name), () => {}, true);
+  let shown: DevicesSnapshot | undefined;
+  const right = deviceService(join(root, 'b'), (id, name) => localDeviceData(state, [], substituted ? randomUUID() : id, substituted ? 'Untrusted rename' : name), () => { shown = right.snapshot(); }, true);
   t.after(() => { left.close(); right.close(); });
   for (const service of [left, right]) await service.configure({ enabled: true, name: 'Peer', address: '127.0.0.1', port: 0 });
-  right.createPairing(); const port = right.snapshot().port;
-  for (let i = 0; i < 10; i++) await assert.rejects(left.add('127.0.0.1', port, 'wrong'));
-  await assert.rejects(left.add('127.0.0.1', port, right.snapshot().pairing!.code), /연결 시도가 많/);
-  right.createPairing(); await left.add('127.0.0.1', port, right.snapshot().pairing!.code);
+  right.createPairing(); const port = right.snapshot().port, code = right.snapshot().pairing!.code;
+  for (let i = 0; i < 9; i++) await assert.rejects(left.add('127.0.0.1', port, 'wrong'), /연결 코드가 만료되었거나/);
+  assert.equal(shown!.pairing!.code, code); assert.equal(shown!.pairingBlocked, undefined);
+  await assert.rejects(left.add('127.0.0.1', port, 'wrong'), /연결 코드가 만료되었거나/);
+  assert.equal(shown!.pairing, null, 'the window hears that the code is gone'); assert.equal(shown!.pairingBlocked, true);
+  await assert.rejects(left.add('127.0.0.1', port, code), /연결 시도가 많/);
+  assert.equal(left.snapshot().pendingPair, undefined);
+  right.createPairing(); assert.equal(right.snapshot().pairingBlocked, undefined);
+  for (let i = 0; i < 9; i++) await assert.rejects(left.add('127.0.0.1', port, 'wrong'));
+  await left.add('127.0.0.1', port, right.snapshot().pairing!.code);
   const pinned = left.snapshot().devices[1].data!.id, peers = left.snapshot().peers, viewers = left.snapshot().viewers;
   substituted = true; await left.poll();
   assert.equal(left.snapshot().devices[1].online, false); assert.match(left.snapshot().devices[1].error!, /기기 ID/);
@@ -1060,9 +1068,39 @@ test('failed, offline and expired usage never contributes old percentages to gro
   const good: DeviceView = { id: goodWire.id, name: 'B', local: false, online: true, fetchedAt: now, data: goodWire };
   group = groupDeviceAccounts([failed, good], now)[0]; assert.equal(group.windows[0].usedPercent, 100);
   group = groupDeviceAccounts([{ ...good, online: false }], now)[0]; assert.deepEqual(group.windows, []);
-  group = groupDeviceAccounts([{ ...good, fetchedAt: now + 7 * 60_000 }], now + 7 * 60_000)[0]; assert.deepEqual(group.windows, []);
+  group = groupDeviceAccounts([{ ...good, fetchedAt: now + 7 * 60_000, data: { ...goodWire, at: now + 7 * 60_000 } }], now + 7 * 60_000)[0]; assert.deepEqual(group.windows, []);
   delete goodWire.accounts[0].usageStatus;
   assert.deepEqual(groupDeviceAccounts([good], now)[0].windows, [], 'Legacy peers cannot attest that their cached usage is still valid');
+});
+
+test('usage from another Mac is as old as it is there, whatever its clock says', t => {
+  const now = Date.now(), minute = 60_000, state = new Store(temporary(t)).state;
+  /** A Mac whose clock differs by `skew`. It read its usage `age` ago and answered this Mac `answered` ago. */
+  const peer = (skew: number, age: number, used = 20, answered = 0): DeviceView => {
+    const at = now - answered + skew, a = account(temporary(t), { provider: 'codex', identity: 'login', email: 'same@example.test' });
+    a.usage = { ...a.usage, updatedAt: at - age, windows: [{ key: 'codex:primary:300', label: '5시간', usedPercent: used, resetsAt: now + 60 * minute }] };
+    const data = { ...localDeviceData({ ...state, accounts: [a] }, [], randomUUID(), 'Peer'), at };
+    data.accounts[0].usageStatus = 'ready'; data.accounts[0].windows = a.usage.windows;
+    return { id: data.id, name: 'Peer', local: false, online: true, fetchedAt: now - answered, data };
+  };
+  for (const skew of [-3 * 24 * 60, -7, -1.5, 0, 1.5, 7, 3 * 24 * 60].map(value => value * minute)) {
+    const read = peer(skew, 2 * minute), [group] = groupDeviceAccounts([read], now);
+    assert.equal(group.usageStatus, 'ready', `${skew}`); assert.equal(group.windows[0].usedPercent, 20);
+    // The time on the page is a time of this Mac.
+    assert.equal(group.usageAt, now - 2 * minute);
+    // The page changes when the usage becomes too old here.
+    assert.equal(nextDeviceUpdate([peer(skew, 6 * minute - 5000)], now), now + 5001);
+    // Old usage stays old, also when the answer itself has waited.
+    assert.equal(groupDeviceAccounts([peer(skew, 6 * minute + 1)], now)[0].usageStatus, 'stale', `${skew}`);
+    assert.equal(groupDeviceAccounts([peer(skew, 6 * minute - 10_000, 20, 20_000)], now)[0].usageStatus, 'stale', `${skew}`);
+    // The newest usage wins, not the fastest clock.
+    for (const order of [(devices: DeviceView[]) => devices, (devices: DeviceView[]) => devices.reverse()]) {
+      const [both] = groupDeviceAccounts(order([peer(skew, 5 * minute, 10), peer(0, minute, 60)]), now);
+      assert.equal(both.windows[0].usedPercent, 60, `${skew}`);
+    }
+    // A read later than the answer has no known age. The other Mac corrected its clock in between.
+    assert.equal(groupDeviceAccounts([peer(skew, -2 * minute)], now)[0].usageStatus, 'stale', `${skew}`);
+  }
 });
 
 test('a signed-out profile keeps the wire format and is shown as needing a login', t => {
@@ -1307,7 +1345,7 @@ test('Claude organizations with one email keep separate quotas and a peer that s
       a.usage={...a.usage,source:'claude',updatedAt:now-used,windows:[{key:'five_hour',label:'5시간',usedPercent:used,resetsAt:null}]};
       store.state.accounts.push(a);
     }
-    const data=localDeviceData(store.state,[],id,'Peer');
+    const data={...localDeviceData(store.state,[],id,'Peer'),at:now};
     assert.ok(!/company|personal/i.test(JSON.stringify(data)));
     return {id,name:'Peer',local:false,online:true,fetchedAt:now,data};
   };
@@ -1591,6 +1629,14 @@ test('an unreachable legacy device keeps the connection advice instead of claimi
   await assert.rejects(service.add('127.0.0.1', port, 'legacy-code'), /기기에 연결하지 못했습니다/);
 });
 
+test('a port that is in use is no longer reported once the device connection is off', async t => {
+  const root = temporary(t), state = new Store(root).state, service = deviceService(root, (id, name) => localDeviceData(state, [], id, name), () => {}, true);
+  const used = createHttpServer(); await new Promise<void>(resolve => used.listen(0, '127.0.0.1', resolve)); t.after(() => used.close());
+  const { port } = used.address() as { port: number };
+  await service.configure({ enabled: true, name: 'Current', address: '127.0.0.1', port }); assert.match(service.snapshot().error!, /이 포트는 사용 중입니다/);
+  await service.configure({ enabled: false, name: 'Current', address: '127.0.0.1', port }); assert.equal(service.snapshot().error, undefined);
+});
+
 test('damaged device settings name the field without quoting stored tokens', t => {
   const saved = { version: 1, id: randomUUID(), name: 'Owned', enabled: false, address: '', port: 48171, peers: [], viewers: [] };
   for (const [content, reason] of [[JSON.stringify({ ...saved, port: 'private-token' }), /\(port invalid_type\)$/], ['{"token":"private-token"', /\(JSON\)$/]] as const) {
@@ -1601,7 +1647,7 @@ test('damaged device settings name the field without quoting stored tokens', t =
   }
 });
 
-test('an incoming pairing that cannot be saved is reported on this device too', async t => {
+test('an incoming pairing that cannot be saved is reported on this device too, until the next one is saved', async t => {
   const root = temporary(t), make = (name: string) => { const path = join(root, name), state = new Store(path).state; return deviceService(path, (id, label) => localDeviceData(state, [], id, label), () => {}, true); };
   const host = make('host'), guest = make('guest');
   for (const [service, name] of [[host, 'Host'], [guest, 'Guest']] as const) await service.configure({ enabled: true, name, address: '127.0.0.1', port: 0 });
@@ -1610,6 +1656,8 @@ test('an incoming pairing that cannot be saved is reported on this device too', 
   await assert.rejects(guest.add('127.0.0.1', port, code));
   fail.mock.restore();
   assert.match(host.snapshot().error!, /^다른 기기의 연결 요청을 저장하지 못했습니다\. \(디스크에 남은 공간이 없습니다\./);
+  await guest.resumePair().catch(async () => { host.createPairing(); await guest.add('127.0.0.1', port, host.snapshot().pairing!.code); });
+  assert.equal(host.snapshot().viewers.length, 1); assert.equal(host.snapshot().error, undefined);
 });
 
 test('an unreadable launch record is named in the observation problem', async t => {
@@ -1621,4 +1669,21 @@ test('an unreadable launch record is named in the observation problem', async t 
   assert.match(String(tracker.problem), new RegExp(`${name}: `));
   rmSync(join(fixture.directory, name));
   await tracker.poll(); assert.equal(tracker.problem, undefined);
+});
+
+test('a refresh that the user asks for during a check reads a device that came back since', async t => {
+  const root = temporary(t), directory = join(root, '.swapdesk'), id = randomUUID();
+  mkdirSync(directory); writeFileSync(join(directory, 'devices.json'), JSON.stringify({ version: 1, id: randomUUID(), name: 'Local', enabled: true, address: '127.0.0.1', port: 0, viewers: [],
+    peers: [{ id, name: 'Peer', address: '127.0.0.1', port: 9, token: 'a'.repeat(64), fetchedAt: null }] }));
+  const c = new Controller(root, directory, { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin() {}, copyText: async () => {}, readText: async () => '', deviceTestLoopback: true }, () => {});
+  try {
+    let fail!: () => void, asked = 0;
+    const off = new Promise<never>((_, reject) => { fail = () => reject(new Error('Device is off')); }); off.catch(() => {});
+    t.mock.method(c.devices as any, 'send', async () => ++asked === 1 ? off : localDeviceData(c.store.state, [], id, 'Peer'));
+    const earlier = c.pollDevices(); await until(() => asked === 1);
+    // The device answers from here on, but the running check already has its old answer.
+    const refreshed = c.invoke({ type: 'devices.refresh' }); await new Promise(resolve => setTimeout(resolve, 50)); fail();
+    await Promise.all([earlier, refreshed]);
+    assert.equal(asked, 2); assert.equal(c.devices.snapshot().devices.find(device => device.id === id)?.online, true);
+  } finally { await c.shutdown(); }
 });

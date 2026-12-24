@@ -4,11 +4,16 @@ const paths = {
   command: 'M9 9H6a3 3 0 1 1 3-3v12a3 3 0 1 1-3-3h12a3 3 0 1 1-3 3V6a3 3 0 1 1 3 3H9',
   history: 'M3.8 3.8v4.5h4.5 M3.8 8.3A9 9 0 1 1 4.6 17.1 M12 7v5l3 2',
   help: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M9.3 9a2.7 2.7 0 1 1 4.3 2.2Q12 12 12 13.2 M12 16.8h.01',
+  info: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M12 11.2v5.3 M12 7.6h.01',
   monitor: 'M4 4h16q1.5 0 1.5 1.5v10Q21.5 17 20 17H4q-1.5 0-1.5-1.5v-10Q2.5 4 4 4 M12 17v3 M8 20h8',
   globe: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0 M3 12h18 M12 3a4 9 0 0 1 0 18a4 9 0 0 1 0-18',
   download: 'M12 4v11 M7.5 10.5L12 15l4.5-4.5 M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3',
   database: 'M4 6a8 3 0 0 0 16 0a8 3 0 0 0-16 0 M4 6v12a8 3 0 0 0 16 0V6 M4 12a8 3 0 0 0 16 0',
   chart: 'M4 4v15a1 1 0 0 0 1 1h15 M9 16v-4 M14 16V6 M19 16v-7',
+  archive: 'M3 4h18v4H3z M5 8v11a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8 M10 12h4',
+  chat: 'M20 4H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h3v4l5-4h8a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1 M8 9h8 M8 12.5h5',
+  code: 'M8 7l-5 5 5 5 M16 7l5 5-5 5 M13.5 5l-3 14',
+  devices: 'M9 17H3.5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1h13a1 1 0 0 1 1 1v3 M6.5 20.5H9 M13 11h7.5a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H13a1 1 0 0 1-1-1v-8a1 1 0 0 1 1-1 M16 18h1.5',
   copy: 'M11 9h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-8a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z M5 15a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2',
   switch: 'M4 7h16 M16 3l4 4-4 4 M20 17H4 M8 13l-4 4 4 4',
   sliders: 'M4 5h2.75 M11.25 5h8.75 M11.25 5a2.25 2.25 0 1 1-4.5 0a2.25 2.25 0 0 1 4.5 0 M4 12h8.75 M17.25 12h2.75 M17.25 12a2.25 2.25 0 1 1-4.5 0a2.25 2.25 0 0 1 4.5 0 M4 19h5.75 M14.25 19h5.75 M14.25 19a2.25 2.25 0 1 1-4.5 0a2.25 2.25 0 0 1 4.5 0',
@@ -42,7 +47,7 @@ export function Icon({ name, className = '', style }: { name: IconName; classNam
 }
 const CLAUDE_MARK = 'M18 12L21.8 12 M17.2 15L20.5 16.9 M15 17.2L16.9 20.5 M12 18L12 21.8 M9 17.2L7.1 20.5 M6.8 15L3.5 16.9 M6 12L2.2 12 M6.8 9L3.5 7.1 M9 6.8L7.1 3.5 M12 6L12 2.2 M15 6.8L16.9 3.5 M17.2 9L20.5 7.1';
 const CODEX_MARK = 'M12 2.4L20.3 7.2v9.6L12 21.6L3.7 16.8V7.2z M7.3 9.3L10.2 12l-2.9 2.7 M13.1 14.7h3.6';
-export function ProviderMark({ provider, decorative = false, size }: { provider: 'claude' | 'codex'; decorative?: boolean; size?: 'sm' | 'md' | 'lg' }) {
+export function ProviderMark({ provider, decorative = false, size, id }: { provider: 'claude' | 'codex'; decorative?: boolean; id?: string; size?: 'sm' | 'md' | 'lg' }) {
   const sizeClass = size === 'sm' ? ' provider-mark-sm' : size === 'lg' ? ' provider-mark-lg' : '';
-  return <span className={`provider-mark ${provider}${sizeClass}`} aria-hidden={decorative || undefined} role={decorative ? undefined : 'img'} aria-label={decorative ? undefined : provider === 'claude' ? 'Claude Code' : 'Codex'}>{provider === 'claude' ? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="var(--relay-provider-stroke, 1.75)" strokeLinecap="round" aria-hidden="true"><path d={CLAUDE_MARK}/></svg> : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="var(--relay-provider-stroke, 1.75)" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={CODEX_MARK}/></svg>}</span>;
+  return <span id={id} className={`provider-mark ${provider}${sizeClass}`} aria-hidden={decorative || undefined} role={decorative ? undefined : 'img'} aria-label={decorative ? undefined : provider === 'claude' ? 'Claude Code' : 'Codex'}>{provider === 'claude' ? <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="var(--relay-provider-stroke, 1.75)" strokeLinecap="round" aria-hidden="true"><path d={CLAUDE_MARK}/></svg> : <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="var(--relay-provider-stroke, 1.75)" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true"><path d={CODEX_MARK}/></svg>}</span>;
 }

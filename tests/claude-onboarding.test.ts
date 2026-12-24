@@ -84,7 +84,7 @@ test('onboarding completion requires an existing completed setup and matching fr
   assert.equal(await inheritClaudeOnboarding(home, a, verify, guard), false); assert.equal(probes, 0);
   writeFileSync(join(home, '.claude.json'), '{"hasCompletedOnboarding":true}');
   for (const readback of [{ ...identity, connected: false }, { ...identity, subscription: false }, { ...identity, email: 'other@example.test' }]) assert.equal(await inheritClaudeOnboarding(home, a, async () => readback, guard), false);
-  await assert.rejects(inheritClaudeOnboarding(home, { ...a, email: 'registered@example.test' }, verify, guard), /등록한 계정/);
+  await assert.rejects(inheritClaudeOnboarding(home, { ...a, email: 'registered@example.test' }, verify, guard), /추가한 계정/);
   assert.equal(readFileSync(path, 'utf8'), original);
   mkdirSync(join(home, '.claude'));
   assert.equal(await inheritClaudeOnboarding(home, { ...a, owned: false, slug: 'default', directory: join(home, '.claude') }, verify, guard), false);

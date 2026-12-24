@@ -1,5 +1,6 @@
 import { createInterface } from 'node:readline/promises';
-import { formatLocales, type Locale } from '../shared/locale';
+import { formatDateTime } from '../shared/date-time';
+import type { Locale } from '../shared/locale';
 import { translate, type MessageValues } from '../shared/localization';
 import type { Account } from '../shared/types';
 import { accountLabel, codexChoiceLabels } from './cli-presentation';
@@ -15,7 +16,7 @@ export async function chooseCodexHistory(error: CodexHistoryConflict, home: stri
   const labelFor = codexChoiceLabels(home, accounts, language);
   choices.forEach((choice, index) => {
     const label = labelFor(choice.profile);
-    const time = choice.timestamp ? new Date(choice.timestamp).toLocaleString(formatLocales[language]) : t('대화 시각 정보 없음');
+    const time = choice.timestamp ? formatDateTime(language, 'full', Date.parse(choice.timestamp)) : t('대화 시각 정보 없음');
     output.write(`\n  ${index + 1}. ${label}${latest && choice.timestamp === latest ? t(' · 가장 최근 대화') : ''} · ${time}${choice.replacesDestination ? t(' · 선택하면 기존 대상 기록을 별도 보존') : ''}\n`);
   });
   output.write(t('\n파일 수정 시각이 아닌 마지막 대화·도구 기록 순서입니다.\n선택한 대화를 이후 계정에서도 자동으로 이어갑니다. 양쪽에 서로 다른 기록이 추가된 경우에만 다시 확인합니다.\n'));

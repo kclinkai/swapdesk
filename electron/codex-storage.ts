@@ -7,7 +7,9 @@ import type {
   CodexRule, StorageCommand, StorageLocation, StorageOutcome, StorageProgress,
   StorageReason, StorageReview, StorageScan,
 } from '../shared/codex-storage';
+import { storageClockAhead } from '../shared/codex-storage-helpers';
 import { OperationError } from '../shared/operation-error';
+import { USAGE_MAX_AGE } from '../shared/usage-status';
 import { failureDetail } from './operation-error';
 import type { ChildScope } from './runtime';
 import { directoryIdentity, verifyDirectory } from './file-publication';
@@ -50,9 +52,20 @@ type Approval = {
 const stale = () => new OperationError('conflict', '대화 목록이 변경되었습니다. 다시 조회하고 삭제 대상을 확인하세요.', true);
 const busy = () => new OperationError('conflict', '대화 저장 공간을 확인하고 있습니다. 완료 후 다시 시도하세요.', true);
 const totals = () => ({ deleted: 0, skipped: 0, bytes: 0, allocatedBytes: 0 });
-function due(rule: CodexRule) {
+function due(rule: CodexRule, now: number) {
   if (!rule.days || rule.last?.status === 'uncertain' || rule.last?.status === 'paused') return Infinity;
-  return rule.last ? rule.last.at + day : rule.enabledAt!;
+  const at = rule.last ? rule.last.at + day : rule.enabledAt!;
+  // No check is planned more than a day ahead. This time was saved while the clock was ahead, so it would hold cleanup back until then.
+  return at > now + 2 * day ? now : at;
+}
+/** A deletion is final, so the date of this Mac needs evidence before it decides which conversations are old. */
+function clockIssue(rule: CodexRule, accounts: readonly Account[], now: number): StorageLocation['clockIssue'] {
+  const resets = accounts.flatMap(({ usage }) => usage.updatedAt !== null && Math.abs(now - usage.updatedAt) <= USAGE_MAX_AGE
+    ? usage.windows.flatMap(window => window.resetsAt ?? []) : []);
+  // A provider reports resets that are still to come. One that has long passed here was read with a clock that is ahead.
+  if (resets.some(reset => reset < now - day)) return 'ahead';
+  // The Mac was off or its clock moved. Without a report nothing tells these apart.
+  return !resets.length && now - (rule.last?.at ?? rule.enabledAt!) > 2 * day ? 'unconfirmed' : undefined;
 }
 function matches(a: CodexRoot, b: CodexRoot) {
   return a.location.id === b.location.id && a.location.manualOnly === b.location.manualOnly && a.location.rule?.revision === b.location.rule?.revision &&
@@ -78,6 +91,7 @@ export class CodexStorage {
   private active?: AbortController;
   private progress: StorageProgress = { phase: 'idle', total: 0, processed: 0 };
   private next = 0;
+  private plannedAt = 0;
   private writing = false;
   private pauseAutomatic = false;
   private completedAutomatic?: { operation: string; location: StorageLocation; last: NonNullable<CodexRule['last']> };
@@ -86,7 +100,11 @@ export class CodexStorage {
     this.policy = new CodexStoragePolicy(host.dataDirectory);
   }
   get deleting() { return this.writing; }
-  get due() { return !this.view && !this.opened && !this.active && this.next <= Date.now(); }
+  get due() {
+    const now = Date.now();
+    // A clock that went back leaves the planned time too far ahead.
+    return !this.view && !this.opened && !this.active && (this.next <= now || now < this.plannedAt);
+  }
   private roots() {
     const roots = storageRoots(this.host.home, this.host.environment, this.host.context().state.accounts,
       this.host.access(), this.policy.all(), this.host.retained);
@@ -96,6 +114,9 @@ export class CodexStorage {
       if (location?.rule?.revision === failure.revision) location.receiptSpaceError = failure.stage;
       else this.spaceErrors.delete(id);
     }
+    const now = Date.now(), { accounts } = this.host.context().state;
+    for (const { location } of roots.values())
+      if (location.rule && due(location.rule, now) <= now) location.clockIssue = clockIssue(location.rule, accounts, now);
     return roots;
   }
   private source(id: string) {
@@ -523,13 +544,20 @@ export class CodexStorage {
   // Reuse the application wake/tick. Once disabled there is no polling I/O.
   async tick() {
     if (!this.due) return;
-    this.next = Date.now() + 60_000;
+    this.plannedAt = Date.now();
+    this.next = this.plannedAt + 60_000;
     const job = this.automatic = this.exclusive(async signal => {
       const rules = [...this.policy.all().values()].map(item => item.rule).filter(rule => rule.days);
-      const now = Date.now();
-      const scheduled = rules.find(item => due(item) <= now);
+      const now = Date.now(), { accounts } = this.host.context().state;
+      const waiting = rules.filter(item => due(item, now) <= now);
+      if (!waiting.length) {
+        this.next = rules.reduce((time, item) => Math.min(time, due(item, now)), Infinity);
+        return;
+      }
+      const scheduled = waiting.find(item => !clockIssue(item, accounts, now));
       if (!scheduled) {
-        this.next = rules.reduce((time, item) => Math.min(time, due(item)), Infinity);
+        // Nothing is recorded, so the check runs as soon as the date is confirmed.
+        if (waiting.some(item => clockIssue(item, accounts, now) === 'ahead')) this.host.report(new Error(storageClockAhead));
         return;
       }
       this.host.assertIdle();

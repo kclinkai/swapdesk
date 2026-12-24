@@ -1,4 +1,4 @@
-import { constants, accessSync, lstatSync, statSync, realpathSync, openSync, closeSync, fstatSync, readSync, writeSync, fsync, mkdirSync, readdirSync, renameSync } from 'node:fs';
+import { constants, accessSync, existsSync, lstatSync, statSync, realpathSync, openSync, closeSync, fstatSync, readSync, writeSync, fsync, mkdirSync, readdirSync, renameSync } from 'node:fs';
 import type { Stats } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
@@ -6,7 +6,7 @@ import { spawn, spawnSync, type ChildProcess, type ChildProcessByStdio } from 'n
 import type { Readable } from 'node:stream';
 import { getSystemErrorName, promisify } from 'node:util';
 import * as z from 'zod';
-import { directoryIdentity, isFinderMetadata, verifyDirectory, type DirectoryIdentity } from './file-publication';
+import { directoryIdentity, isFinderMetadata, unknownRecord, verifyDirectory, type DirectoryIdentity } from './file-publication';
 import { openStandardInput } from './staging-files';
 import { StateFileWriter, StatePublicationError, type PublicationStatus } from './state-file';
 import { nativeDirectory, volumeAddon } from './native-volume';
@@ -32,7 +32,7 @@ type Prepared = z.infer<typeof preparedSchema>;
 type Journal = z.infer<typeof journalSchema>;
 const volumeBindingSchema = z.object({ version: z.literal(1), id: uuid, intentDigest: digest, preparedDigest: digest.optional(), configDigest: digest.nullable(), directories: z.array(directorySchema.extend({ volume: volumeIdentitySchema }).strict()) }).strict();
 type Record = { root: DirectoryIdentity; intent: Intent; prepared?: Prepared; journal: Journal; writer: StateFileWriter; live?: { previous: Buffer | null; uncertain?: boolean }; originals?: { intent: Intent; prepared?: Prepared; journal: Journal; intentDigest: string; preparedDigest?: string }; legacyDrift?: boolean; bound?: boolean; volumeBinding?: { value: z.infer<typeof volumeBindingSchema>; bytes: Buffer } };
-class TerminalJournalError extends Error { constructor(cause: unknown) { super('터미널 복구 기록을 저장하지 못했습니다. 보존한 파일과 journal을 확인하세요.', { cause }); } }
+class TerminalJournalError extends Error { constructor(cause: unknown) { super('터미널 복구 기록을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인한 뒤 다시 시도하세요.', { cause }); } }
 export type FileEdit = { path: string; mode?: number; managed?: boolean; expected?: string; ownedCreated?: boolean; expectedIdentity?: { dev: string; ino: string; volume?: string }; expectedCurrent?: TerminalFileStamp | null; metadataSource?: { parent: DirectoryIdentity; path: string; file: TerminalFileStamp } }
   & ({ content: string | Buffer | null } | { transform(previous: Buffer | null): string | Buffer | null });
 export type IntegrationFileReceipt = { path: string; aliases: string[]; dev: string; ino: string; volume?: string; created: boolean };
@@ -48,13 +48,13 @@ export type IntegrationTransaction = {
 export type TerminalRecoveryInspection = { revision: string; transactions: Array<{ id: string; phase: Journal['phase']; error?: string; recoverable: boolean; choices: Array<'restore-original' | 'keep-current'>; files: Array<{ path: string; retained: string | null; snapshot: string | null; current: TerminalFileStamp | null; original: TerminalFileStamp | null; retainedState: TerminalFileStamp | null }> }> };
 const changed = (cause?: unknown) => new Error('터미널 연동 파일이 변경되었거나 다른 실행 파일이 있어 덮어쓰지 않았습니다. 현재 파일과 보존 원본을 확인한 뒤 복구하세요.', { cause });
 const notStored = (cause: unknown) => new Error('터미널 연동 파일을 저장하지 못했습니다. 저장 공간과 폴더 권한을 확인한 뒤 다시 시도하세요.', { cause });
-function toolFailure(stderr: string, ended: string | number | null) {
+function toolFailure(stderr: string, ended: string | number | null, path: string) {
   let report: { error?: unknown; errno?: number };
   try { report = JSON.parse(stderr); }
   catch { return new Error(`터미널 파일 저장 도구가 비정상 종료했습니다. 보존된 파일을 확인한 뒤 다시 시도하세요. (${ended})`); }
   const cause = new Error(`${report.error} ${report.errno ? getSystemErrorName(-report.errno) : ''}`.trim());
   if (report.error === 'unsupported') return new Error('이 파일시스템은 안전한 터미널 파일 교체를 지원하지 않습니다.', { cause });
-  if (report.error === 'metadata') return new Error('원본의 소유자·권한·ACL·확장 속성·file flags를 안전하게 보존할 수 없어 변경하지 않았습니다.', { cause });
+  if (report.error === 'metadata') return new Error(`${path} 파일이 잠겨 있거나 소유자·권한·ACL·확장 속성을 그대로 지킬 수 없어 변경하지 않았습니다. 잠겨 있으면 Finder의 ‘정보 가져오기’에서 ‘잠금’을 끄고 다시 시도하세요.`, { cause });
   if (report.error === 'storage') return notStored(cause);
   return changed(cause);
 }
@@ -76,6 +76,7 @@ export function integrationFileBytes(path: string): Buffer | null {
 const stableBytes = integrationFileBytes;
 export function integrationProfileBytes(path: string) {
   const before = entry(path); if (!before) return null;
+  if (before.isSymbolicLink() && !existsSync(path)) throw new Error(`링크가 가리키는 파일이 없습니다: ${path}. 원본을 되돌리거나 링크를 지운 뒤 다시 시도하세요.`);
   const parent = directoryIdentity(realpathSync(dirname(path))), canonical = before.isSymbolicLink() ? realpathSync(path) : join(parent.path, basename(path)), bytes = stableBytes(canonical);
   verifyDirectory(parent); if (!same(before, entry(path)) || before.isSymbolicLink() && realpathSync(path) !== canonical) throw changed(); return bytes;
 }
@@ -112,7 +113,7 @@ export class TerminalFileNative {
       const collect = (kind: 'stdout' | 'stderr', chunk: Buffer) => { if (stopped) return; if (kind === 'stdout') stdout += chunk.toString('utf8'); else stderr += chunk.toString('utf8'); if (Buffer.byteLength(stdout) + Buffer.byteLength(stderr) > 128 * 1024) { stopped = new Error('터미널 파일 저장 도구의 응답이 너무 큽니다.'); child.kill('SIGKILL'); } };
       child.stdout.on('data', chunk => collect('stdout', chunk)); child.stderr.on('data', chunk => collect('stderr', chunk));
       child.on('error', cause => { stopped ??= new Error('터미널 파일 저장 도구를 실행하지 못했습니다. 앱을 다시 빌드하거나 설치하세요.', { cause }); });
-      child.on('close', (code, signal) => finish(stopped ?? (code === 0 ? undefined : toolFailure(stderr, signal ?? code))));
+      child.on('close', (code, signal) => finish(stopped ?? (code === 0 ? undefined : toolFailure(stderr, signal ?? code, join(args[1], args[4])))));
     });
   }
   async inspect(parent: DirectoryIdentity, path: string) {
@@ -238,7 +239,9 @@ function readRecords(path: string, recoverMissing = false, bind: (record: Record
     .map(file => file.name);
   const ids = new Set(names.filter(name => /^[a-f0-9-]{36}\.intent\.json$/.test(name)).map(name => name.slice(0, 36)));
   const temporary = /^[a-f0-9-]{36}\.intent\.json\.[a-f0-9-]{36}\.prepared$/;
-  if (names.some(name => !/^[a-f0-9-]{36}(?:\.intent\.json)?$/.test(name) && !temporary.test(name)) || names.some(name => !name.endsWith('.json') && !temporary.test(name) && !ids.has(name))) throw changed();
+  const unknown = names.find(name => !/^[a-f0-9-]{36}(?:\.intent\.json)?$/.test(name) && !temporary.test(name));
+  if (unknown) throw unknownRecord(join(transactions.path, unknown));
+  if (names.some(name => !name.endsWith('.json') && !temporary.test(name) && !ids.has(name))) throw changed();
   for (const name of names.filter(name => temporary.test(name))) { const file = entry(join(transactions.path, name)); if (!file?.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.() || (file.mode & 0o777) !== 0o600) throw changed(); }
   return [...ids].map(id => {
     const intentBytes = stableBytes(join(transactions.path, `${id}.intent.json`))!, intent = intentSchema.parse(JSON.parse(intentBytes.toString('utf8'))), transactionPath = join(transactions.path, id);
@@ -355,7 +358,7 @@ function inspectFileSync(parent: DirectoryIdentity, path: string, binary: string
   if (known !== undefined) { verifyDirectory(parent); return known; }
   const result = spawnSync(binary, ['inspect', ...parentArgs(parent), basename(path)], { stdio: ['ignore', 'pipe', 'pipe'], encoding: 'utf8', timeout: 30_000, maxBuffer: 128 * 1024 });
   if (result.error) throw new Error('터미널 파일 확인 도구를 실행하지 못했습니다. 앱을 다시 설치하세요.', { cause: result.error });
-  if (result.status !== 0) throw toolFailure(result.stderr, result.signal ?? result.status);
+  if (result.status !== 0) throw toolFailure(result.stderr, result.signal ?? result.status, path);
   const value = z.object({ ok: z.literal(true), file: stampSchema.nullable() }).strict().parse(JSON.parse(result.stdout));
   verifyDirectory(parent); return value.file;
 }

@@ -85,7 +85,7 @@ for (const id of selected) {
     await page.locator('header').getByRole('button', { name: '계정 추가', exact: true }).click();
     await page.getByRole('dialog').getByRole('button', { name: 'Codex', exact: true }).click();
     await page.getByLabel('계정 이름', { exact: true }).fill(name);
-    await page.getByRole('button', { name: '계정 등록', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '계정 추가', exact: true }).click();
   }
   async function restart() { await app.close(); app = null; await launch(); }
   try {
@@ -116,13 +116,13 @@ for (const id of selected) {
       await release(); await finished();
       await expect(page.getByRole('dialog')).toBeVisible();
       await expect(name).toHaveValue('Second unsaved draft');
-      await expect(page.getByRole('button', { name: '계정 등록', exact: true })).toBeEnabled();
+      await expect(page.getByRole('dialog').getByRole('button', { name: '계정 추가', exact: true })).toBeEnabled();
       await page.keyboard.press('Escape'); await expect(page.getByRole('dialog')).toHaveCount(0);
       await gate('account.add', 'before', true); await add('Failed preserved draft'); await entered(); await release();
       await expect(page.getByRole('dialog').getByRole('alert').first()).toBeVisible();
       await expect(name).toBeEditable();
       await expect(name).toHaveValue('Failed preserved draft');
-      await page.getByRole('button', { name: '계정 등록', exact: true }).click();
+      await page.getByRole('dialog').getByRole('button', { name: '계정 추가', exact: true }).click();
       await expect(page.getByRole('dialog')).toHaveCount(0);
       assert.deepEqual(disk().accounts.map(account => account.name), ['First registered', 'Failed preserved draft']);
       const first = (await snapshot()).accounts[0]; writeFileSync(join(first.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: first.id });
@@ -137,69 +137,47 @@ for (const id of selected) {
       await restart(); assert.deepEqual((await snapshot()).accounts.map(account => account.name), ['First registered', 'Failed preserved draft', 'Busy first']);
     } else if (id === 'appearance-save-warning') {
       await settings(); const panel = page.locator('.appearance-panel');
-      await page.getByLabel('테마', { exact: true }).selectOption('light');
-      await gate('appearance.update'); await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click(); await entered();
+      const theme = page.getByLabel('테마', { exact: true }), density = page.getByLabel('화면 밀도', { exact: true });
+      const settled = () => expect(panel.locator('[aria-busy=true]')).toHaveCount(0);
+      await gate('appearance.update'); await theme.selectOption('light'); await entered();
       await expect.poll(async () => (await snapshot()).appearance.mode).toBe('light');
-      await page.getByLabel('화면 밀도', { exact: true }).selectOption('spacious');
+      // A choice made while the earlier one is saved goes next and keeps it.
+      await density.selectOption('spacious');
       await release(); await finished();
-      await expect(panel.getByRole('button', { name: '화면 설정 저장', exact: true })).toBeEnabled();
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('spacious');
-      await expect(panel.getByRole('button', { name: '화면 편집 취소', exact: true })).toBeVisible();
-      await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
-      await expect.poll(async () => (await snapshot()).appearance.density).toBe('spacious');
-      await expect(panel.getByRole('button', { name: '화면 편집 취소', exact: true })).toHaveCount(0);
+      await expect.poll(async () => { const { mode, density } = (await snapshot()).appearance; return [mode, density].join(); }).toBe('light,spacious');
+      await settled(); await expect(theme).toHaveValue('light'); await expect(density).toHaveValue('spacious');
       await app.evaluate(({ BrowserWindow }) => {
         const contents = BrowserWindow.getAllWindows()[0].webContents, send = contents.send.bind(contents);
         globalThis.rendererHeldStates = [];
         contents.send = (channel, event) => { if (channel === 'relay:event' && event.type === 'state') globalThis.rendererHeldStates.push(event); else send(channel, event); };
         globalThis.rendererFlush = () => { contents.send = send; for (const event of globalThis.rendererHeldStates) send('relay:event', event); globalThis.rendererHeldStates = []; };
       });
-      await page.getByLabel('테마', { exact: true }).selectOption('dark');
-      await gate('appearance.update', 'before'); await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click(); await entered(); await release(); await finished();
-      await expect(panel.getByRole('button', { name: '화면 설정 저장', exact: true })).toBeDisabled();
-      await expect(page.getByLabel('테마', { exact: true })).toHaveValue('dark');
+      await gate('appearance.update', 'before'); await theme.selectOption('dark'); await entered(); await release(); await finished();
+      await settled(); await expect(theme).toHaveValue('dark');
       await app.evaluate(() => globalThis.rendererFlush());
       await invoke({ type: 'appearance.update', appearance: { mode: 'light', density: 'comfortable', reduceMotion: true } });
-      await expect(page.getByLabel('테마', { exact: true })).toHaveValue('light');
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('comfortable');
-      await page.getByLabel('화면 밀도', { exact: true }).selectOption('spacious');
-      await gate('appearance.update'); await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click(); await entered();
+      await expect(theme).toHaveValue('light'); await expect(density).toHaveValue('comfortable');
+      await gate('appearance.update'); await density.selectOption('spacious'); await entered();
       await invoke({ type: 'appearance.update', appearance: { mode: 'system', density: 'comfortable', reduceMotion: false } });
       await expect.poll(async () => (await snapshot()).appearance.mode).toBe('system');
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('spacious');
+      await expect(density).toHaveValue('spacious');
       await release(); await finished();
-      await expect(panel.getByRole('button', { name: '화면 설정 저장', exact: true })).toBeDisabled();
-      await expect(page.getByLabel('테마', { exact: true })).toHaveValue('system');
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('comfortable');
-      await page.getByLabel('화면 밀도', { exact: true }).selectOption('spacious');
-      await invoke({ type: 'appearance.update', appearance: { mode: 'light', density: 'comfortable', reduceMotion: true } });
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('spacious');
-      await panel.getByRole('button', { name: '화면 편집 취소', exact: true }).click();
-      await expect(page.getByLabel('테마', { exact: true })).toHaveValue('light');
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('comfortable');
+      await settled(); await expect(theme).toHaveValue('system'); await expect(density).toHaveValue('comfortable');
       if (!process.env.SWAPDESK_APP) {
         await app.evaluate((_, directory) => { globalThis.rendererAppearanceWarning = { active: true, injected: 0, directory }; }, join(root, '.swapdesk/appearance'));
-        await page.getByLabel('화면 밀도', { exact: true }).selectOption('spacious');
-        await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
+        await density.selectOption('spacious');
         await expect.poll(async () => (await snapshot()).appearance.savedWithWarning).toBe(true);
         assert.equal(await app.evaluate(() => globalThis.rendererAppearanceWarning.injected), 1);
-        await expect(panel.getByRole('button', { name: '화면 편집 취소', exact: true })).toHaveCount(0);
-        await expect(panel.getByRole('status').filter({ hasText: '저장' })).toBeVisible();
+        await settled(); await expect(density).toHaveValue('spacious');
+        await expect(panel.getByRole('status').filter({ hasText: '저장' })).toBeVisible(); await expect(panel.getByRole('alert')).toHaveCount(0);
       }
-      await page.getByLabel('화면 밀도', { exact: true }).selectOption('compact');
-      await gate('appearance.update', 'before', true); await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click(); await entered(); await release();
-      await expect(panel.getByRole('button', { name: '화면 설정 저장', exact: true })).toBeEnabled();
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('compact');
-      await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
+      // A refused choice goes back to the saved one and gives the reason.
+      const { density: saved } = (await snapshot()).appearance;
+      await gate('appearance.update', 'before', true); await density.selectOption('compact'); await entered(); await expect(density).toHaveValue('compact'); await release();
+      await expect(density).toHaveValue(saved); await expect(panel.getByRole('alert')).toBeVisible();
+      await density.selectOption('compact');
       await expect.poll(async () => (await snapshot()).appearance.density).toBe('compact');
-      await expect(panel.getByRole('button', { name: '화면 편집 취소', exact: true })).toHaveCount(0);
-      await page.getByLabel('화면 밀도', { exact: true }).selectOption('spacious');
-      const committedGate = await gate('appearance.update'); await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click(); await entered();
-      await release(committedGate); await finished(committedGate);
-      await expect(panel.getByRole('button', { name: '화면 편집 취소', exact: true })).toHaveCount(0);
-      await expect(page.getByLabel('화면 밀도', { exact: true })).toHaveValue('spacious');
-      await page.getByLabel('화면 밀도', { exact: true }).selectOption('compact'); await panel.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
-      await expect.poll(async () => (await snapshot()).appearance.density).toBe('compact');
+      await settled(); await expect(panel.getByRole('alert')).toHaveCount(0);
       await restart(); assert.equal((await snapshot()).appearance.density, 'compact');
     } else if (id === 'device-addresses') {
       await app.evaluate(() => {
@@ -255,7 +233,6 @@ for (const id of selected) {
       const account = await invoke({ type: 'account.add', provider: 'codex', name: 'Accessible terminal' });
       writeFileSync(join(account.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: account.id });
       await settings(); await page.getByLabel('터미널 화면 읽기', { exact: true }).selectOption('on');
-      await page.locator('.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 연결', exact: true }) }).getByRole('button', { name: '설정 저장', exact: true }).click();
       await expect.poll(() => disk().settings.terminalScreenReaderMode).toBe('on');
       const work = await invoke({ type: 'session.start', id: account.id, cwd: root, name: 'Accessible work' });
       await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
@@ -508,7 +485,7 @@ for (const id of selected) {
       await boxes.nth(0).uncheck(); await expect(boxes.nth(64)).toBeEnabled();
       await broadcast();
       await expect(boxes).toHaveCount(0);
-      await expect(page.getByRole('dialog').getByRole('button',{name:'선택한 작업 전환 확인',exact:true})).toBeDisabled();
+      await expect(page.getByRole('dialog').getByRole('button',{name:'가져올 내용 보기',exact:true})).toBeDisabled();
       await page.keyboard.press('Escape');
       await page.locator('nav').getByRole('button',{name:/^작업 세션/}).click();
       await page.getByRole('button',{name:'보관함',exact:true}).click();
@@ -525,7 +502,7 @@ for (const id of selected) {
       await expect(page.getByRole('dialog')).toContainText('10001');
       await expect(page.getByRole('dialog')).toContainText('대화 파일은 남습니다.');
       await invoke({type:'session.archive',id:sessions[10001].id});
-      await page.getByRole('dialog').getByRole('button',{name:'확인',exact:true}).click();
+      await page.getByRole('dialog').getByRole('button',{name:'목록에서 제거',exact:true}).click();
       await expect(page.getByRole('dialog')).toHaveCount(0,{timeout:30000});
       assert.equal(await commands('session.removeMany'),2);
       await restart();
@@ -609,12 +586,13 @@ for (const id of selected) {
       await page.getByRole('button',{name:'이전 가격 버전',exact:true}).click();
       await versions.selectOption(first.activeVersion);
       await expect(versions).toHaveValue(first.activeVersion);
-      const receipt = page.getByLabel('표시된 조회 조건',{exact:true});
+      await expect(page.getByLabel('표시된 조회 조건',{exact:true})).toContainText('사용자 단가');
+      await page.getByText('가격 기준과 수집 범위',{exact:true}).click();
+      const receipt = page.getByLabel('정확한 조회 범위',{exact:true});
       await expect(receipt.locator('code')).toHaveText(first.activeVersion);
       await expect(receipt.locator('time[datetime]')).toHaveCount(2);
       const report = await invoke({type:'analytics.get',query:{from:Date.now()-86400000,to:Date.now(),allDevices:false,priceVersion:first.activeVersion}});
       assert.equal(report.priceVersion,first.activeVersion);
-      await page.getByText('가격 기준과 수집 범위',{exact:true}).click();
       for (const [provider,name] of [['claude','Claude'],['codex','OpenAI']]) {
         const price = report.prices.find(row => row.provider === provider);
         assert.ok(price?.source.startsWith('https://'));
@@ -674,7 +652,7 @@ for (const id of selected) {
       const session = (await snapshot()).sessions.find(s => s.kind === 'work');
       const terminalNode = await page.locator('.xterm:visible').elementHandle();
       await invoke({ type: 'session.stop', id: session.id });
-      await expect(page.getByRole('button', { name: '재접속', exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: '이어가기', exact: true })).toBeVisible();
       assert.equal(await terminalNode.evaluate(node => node.isConnected), true);
       const before = await commands('session.input');
       await paste('closed');
@@ -719,17 +697,16 @@ for (const id of selected) {
       await expect(page.getByLabel('표시 이름', { exact: true })).toHaveValue('Newer detail draft');
     } else if (id === 'login-item-failure') {
       await settings();
-      let general = page.locator('.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 연결', exact: true }) });
+      let general = page.locator('.settings-panel').filter({ has: page.getByRole('heading', { name: '실행과 연결', exact: true }) });
       await app.evaluate(({ app }) => { app.setLoginItemSettings = () => { throw new Error('Owned OS apply failure'); }; });
-      await general.getByRole('checkbox', { name: 'Mac 로그인 시 실행', exact: true }).check();
-      await general.getByRole('button', { name: '설정 저장', exact: true }).click();
+      await general.getByRole('switch', { name: 'Mac 로그인 시 실행', exact: true }).check();
       await expect(general.getByRole('button', { name: '저장한 설정 다시 적용', exact: true })).toBeEnabled();
       await expect(general.getByRole('alert').filter({ hasText: 'Owned OS apply failure' })).toBeVisible();
       assert.equal(disk().settings.launchAtLogin, true);
       assert.ok(disk().settingsApplication?.pending.launchAtLogin);
       if (!process.env.SWAPDESK_APP) {
         keepLoginFailure = true; await restart(); await settings();
-        general = page.locator('.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 연결', exact: true }) });
+        general = page.locator('.settings-panel').filter({ has: page.getByRole('heading', { name: '실행과 연결', exact: true }) });
       } else {
         observations.push({ pendingRestart: 'Not exercised in packaged app; startup OS interception is source-bootstrap only' });
       }

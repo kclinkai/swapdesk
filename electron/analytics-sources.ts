@@ -10,6 +10,9 @@ const defaults = [
   { id: '00000000-0000-4000-8000-000000000002', provider: 'codex' as const, directory: '.codex', name: 'Codex' },
 ];
 
+/** The profile folder of every account and of the original CLIs, which can also be accounts. */
+export const cliHomes = (home: string, accounts: Account[]): Pick<Account, 'id' | 'provider' | 'directory'>[] =>
+  [...accounts, ...defaults.map(({ id, provider, directory }) => ({ id, provider, directory: join(home, directory) }))];
 export function analyticsSources(home: string, accounts: Account[], verify: (account: Account) => DirectoryIdentity, problems: string[]): UsageSource[] {
   const sources: UsageSource[] = [],registeredDefaults=new Set<string>();
   const byRoot=new Map<string,UsageSource>();
@@ -26,7 +29,7 @@ export function analyticsSources(home: string, accounts: Account[], verify: (acc
       const source={id,name:account.name,provider:account.provider,root};
       byRoot.set(key,source);sources.push(source);
     }
-    catch { problems.push(`${account.name}: 프로필 연결을 확인하지 못해 수집에서 제외했습니다.`); }
+    catch { problems.push(`${account.name}: 계정 폴더 연결을 확인하지 못해 수집에서 제외했습니다.`); }
   }
   for (const source of defaults) {
     if(registeredDefaults.has(source.provider))continue;
@@ -36,7 +39,7 @@ export function analyticsSources(home: string, accounts: Account[], verify: (acc
         sources.push({ id: source.id, name: source.name, provider: source.provider, root });
       }
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') problems.push(`기본 ${source.name} 기록의 폴더를 확인하지 못해 수집에서 제외했습니다.`);
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') problems.push(`원래 ${source.name} CLI의 기록 폴더를 확인하지 못해 수집에서 제외했습니다.`);
     }
   }
   return sources;

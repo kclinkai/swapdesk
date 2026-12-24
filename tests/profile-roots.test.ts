@@ -34,9 +34,17 @@ test('missing registered profile identifies the original location without rebind
   const missing = (error: NodeJS.ErrnoException) => error.code === 'ENOENT' && error.message.includes('원본 폴더') && error.message.endsWith(a.directory);
   assert.throws(() => roots.access(a, [a]), missing);
   assert.throws(() => roots.currentAccess(a, [a]), missing);
+  assert.throws(() => roots.inspectRebind(a, [a]), missing);
   assert.deepEqual(readFileSync(path), registry);
   renameSync(a.directory + '-moved', a.directory);
   assert.deepEqual(roots.access(a, [a]), before);
+});
+
+test('an account folder whose damaged registration record was moved away is registered again before it can be reconnected', t => {
+  const { roots, a, path } = fixture(t); roots.access(a, [a]);
+  renameSync(path, path + '-kept');
+  assert.throws(() => roots.inspectRebind(a, [a]), /계정을 새로고침하면/);
+  roots.access(a, [a]); assert.equal(roots.inspectRebind(a, [a]).root.requested, a.directory);
 });
 
 function readRegistry(path: string) { return JSON.parse(readFileSync(path, 'utf8')); }
@@ -239,7 +247,7 @@ test('legacy migration refuses a foreign profile volume even when its inode and 
   const wrapper = join(home, 'owned-volume-readback');
   writeFileSync(wrapper, `#!${process.execPath}\nconst {spawnSync}=require('child_process');const args=process.argv.slice(2);const result=spawnSync(${JSON.stringify(terminalFilesBinary(entry))},args,{encoding:'utf8'});if(result.status===0&&args[0]==='identity'&&args[1]===${JSON.stringify(directoryIdentity(a.directory).path)}){const value=JSON.parse(result.stdout);value.volume=${JSON.stringify(randomUUID())};process.stdout.write(JSON.stringify(value));}else{process.stdout.write(result.stdout||'');process.stderr.write(result.stderr||'');}process.exit(result.status??1);`, { mode: 0o700 });
   const bytes = stateBytes(home), roots = new ProfileRoots(home, data, entry, wrapper);
-  assert.throws(() => roots.verify(a, accounts), /프로필 폴더가 변경/); assert.deepEqual(stateBytes(home), bytes); assert.equal('dev' in readRegistry(path).roots[a.id], true);
+  assert.throws(() => roots.verify(a, accounts), /계정 폴더가 변경/); assert.deepEqual(stateBytes(home), bytes); assert.equal('dev' in readRegistry(path).roots[a.id], true);
 });
 
 test('legacy migration revalidates a stale terminal proof before creating any registry history pins', async t => {
@@ -324,9 +332,9 @@ test('stable profile verification and pending reconnect reject a replaced direct
   renameSync(a.directory, a.directory + '-preserved'); mkdirSync(a.directory);
   assert.throws(() => new ProfileRoots(home, data, entry).verify(a, [a]), /폴더가 변경/);
   a.pendingRedemption = { idempotencyKey: randomUUID() };
-  assert.throws(() => roots.verify(a, [a]), /로그인 폴더 다시 연결/);
+  assert.throws(() => roots.verify(a, [a]), /계정 폴더 다시 연결/);
   const unknown = { ...a, identity: null, email: null };
-  assert.throws(() => roots.verify(unknown, [unknown]), /새 프로필/);
+  assert.throws(() => roots.verify(unknown, [unknown]), /새 계정/);
   assert.throws(() => roots.inspectRebind(unknown, [unknown]), /저장된 로그인 식별자/);
   assert.throws(() => roots.rebind([{ account: a, revision: preview.revision, identity: { connected: true, identity: a.identity, email: a.email } }], [a]), /변경/);
   assert.deepEqual(readFileSync(path), bytes);
@@ -344,7 +352,8 @@ test('profile binding schemas strictly accept the separate legacy and stable sha
   ]) {
     writeRegistry(path, { version: 1, roots: { [a.id]: invalid } });
     const bytes = readFileSync(path);
-    assert.throws(() => roots.verify(a, [a]), /등록 기록이 손상/);
+    // Only a field that no known shape has comes from a newer version.
+    assert.throws(() => roots.verify(a, [a]), 'extra' in invalid ? /더 새로운 SwapDesk에서 저장/ : /등록 기록이 손상/);
     assert.deepEqual(readFileSync(path), bytes);
   }
   writeRegistry(path, value); assert.equal(roots.verify(a, [a]).ino, saved.ino);
@@ -353,16 +362,16 @@ test('profile binding schemas strictly accept the separate legacy and stable sha
 test('profile roots retain the live registry guard and reject foreign paths and account aliases', t => {
   const { home, data, a, roots, path } = fixture(t); roots.verify(a, [a]);
   const bytes = readFileSync(path), foreign = join(home, 'foreign'); mkdirSync(foreign);
-  assert.throws(() => roots.verify({ ...a, directory: foreign }, [a]), /등록한 프로필/);
+  assert.throws(() => roots.verify({ ...a, directory: foreign }, [a]), /등록한 계정/);
   const alias = join(home, '.codex-other'); symlinkSync(a.directory, alias);
   const other = { ...a, id: randomUUID(), slug: 'other', directory: alias };
-  assert.throws(() => roots.verify(a, [a, other]), /같은 프로필/);
-  assert.throws(() => roots.inspectRebind(a, [a, other]), /같은 프로필/);
+  assert.throws(() => roots.verify(a, [a, other]), /같은 계정 폴더/);
+  assert.throws(() => roots.inspectRebind(a, [a, other]), /같은 계정 폴더/);
   const defaults = join(home, '.codex'); symlinkSync(a.directory, defaults);
-  assert.throws(() => roots.verify(a, [a]), /기본 CLI 폴더/);
+  assert.throws(() => roots.verify(a, [a]), /원래 CLI 폴더/);
   assert.deepEqual(readFileSync(path), bytes);
   renameSync(data, data + '-preserved'); mkdirSync(data);
-  assert.throws(() => roots.hasBinding(a), /등록 기록의 폴더가 변경/);
+  assert.throws(() => roots.hasBinding(a), /등록 기록이 있는 폴더가 변경/);
   assert.deepEqual(readFileSync(join(data + '-preserved', 'profile-roots.json')), bytes);
 });
 
@@ -412,7 +421,7 @@ test('read-only profile access uses confirmed current identity and invalidates c
   writeFileSync(path, original); assert.deepEqual(roots.currentAccess(a, [a]), root);
   renameSync(a.directory, `${a.directory}-retained`); mkdirSync(a.directory);
   assert.throws(() => roots.currentAccess(a, [a]), /다시 확인/);
-  assert.throws(() => roots.verify(a, [a]), /프로필 폴더가 변경/);
+  assert.throws(() => roots.verify(a, [a]), /계정 폴더가 변경/);
 });
 
 test('bulk registration refuses a folder replaced after the initial scan and preserves other registrations', t => {
@@ -433,7 +442,7 @@ test('bulk registration rechecks aliases before enrolling an unregistered profil
   const batch = roots.accessBatch([a, other]);
   renameSync(other.directory, other.directory + '-original');
   symlinkSync(a.directory, other.directory);
-  assert.throws(() => batch(a), /같은 프로필/);
+  assert.throws(() => batch(a), /같은 계정 폴더/);
   assert.equal(existsSync(path), false);
 });
 

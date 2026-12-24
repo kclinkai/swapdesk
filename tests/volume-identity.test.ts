@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { closeSync, mkdirSync, openSync, realpathSync, renameSync, symlinkSync } from 'node:fs';
+import { chmodSync, closeSync, mkdirSync, openSync, realpathSync, renameSync, symlinkSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { directoryIdentity } from '../electron/file-publication';
@@ -51,6 +51,15 @@ test('bound volume lookup matches the helper and refuses a reused pathname and a
   assert.throws(() => cli(before));
   assert.throws(() => directoryVolumeIdentity(before));
   assert.equal(addon(after), volume);
+});
+
+test('volume lookup by path needs no read permission and reports a disk without a UUID', t => {
+  const folder = join(realpathSync(temporary(t)), 'project'); mkdirSync(folder);
+  const volume = cli(directoryIdentity(folder));
+  chmodSync(folder, 0o111);
+  try { assert.equal(binding.volumeUuid(folder), volume); } finally { chmodSync(folder, 0o700); }
+  assert.equal(binding.volumeUuid('/dev'), null);
+  assert.throws(() => binding.volumeUuid(folder + '\0ignored'), TypeError);
 });
 
 test('native processBirth matches UTC ps lstart, returns null for absent PIDs, and rejects invalid arguments', () => {

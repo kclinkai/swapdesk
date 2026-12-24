@@ -177,7 +177,8 @@ static int receipt(int root, int records, const char *name, int *previous, const
   char stage[80]; int fd = stage_record(root, stage);
   if (fd < 0) return -1;
   struct stat staged_stat;
-  if (fstat(fd, &staged_stat)
+  // Held until this save ends, so another process cannot settle its record in the meantime.
+  if (fstat(fd, &staged_stat) || flock(fd, LOCK_EX)
     || receipt_bytes(fd, phase, destination, retained, old_dev, old_ino, old_hash, fresh, new_hash, volume)
     || publish_record(root, records, name, *previous, fd, stage)) {
     struct stat cur;
@@ -365,7 +366,7 @@ int main(int argc, char **argv) {
     char name[48]; snprintf(name, sizeof name, "%s.json", argv[10]);
     if (records < 0 || !expected(records, name, argv[6], argv[7], argv[8]) || !guards(argc, argv)) { if (records >= 0) close(records); close(root); return error("changed"); }
     int previous = openat(records, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK); struct stat current;
-    if (previous < 0 || fstat(previous, &current) || !S_ISREG(current.st_mode) || !identity(&current, argv[6], argv[7])) { if (previous >= 0) close(previous); close(records); close(root); return error("changed"); }
+    if (previous < 0 || fstat(previous, &current) || !S_ISREG(current.st_mode) || !identity(&current, argv[6], argv[7]) || flock(previous, LOCK_EX | LOCK_NB)) { if (previous >= 0) close(previous); close(records); close(root); return error("changed"); }
     char stage[80]; int fd = stage_record(root, stage);
     if (fd < 0) { close(previous); close(records); close(root); return error("storage"); }
     struct stat staged_stat;

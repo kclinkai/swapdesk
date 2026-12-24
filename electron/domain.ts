@@ -29,6 +29,8 @@ export function identityCompatible(previous: Login, current: Login) {
   const oldEmail = previous.email?.trim().toLowerCase(), newEmail = current.email?.trim().toLowerCase();
   return !!oldEmail && oldEmail === newEmail && previous.identity.trim().toLowerCase() === oldEmail;
 }
+/** Shown at the next start for a start message whose result the quit left unknown. */
+export const unknownBeforeQuit = '앱 종료 전에 보낸 메시지의 결과를 확인하지 못했습니다. 사용량 확인 후 다시 켜세요.';
 export const blankUsage = (): Usage => ({ windows: [], updatedAt: null, source: 'none', resetCount: null, credits: [] });
 const integer = z.number().int().safe();
 const seconds = integer.nonnegative().max(8_640_000_000_000);
@@ -69,7 +71,7 @@ const claudeLimit = z.object({
 }).passthrough().refine(value => value.kind !== 'weekly_scoped' || !!value.scope?.surface || !!(value.scope?.model?.display_name?.trim() || value.scope?.model?.id?.trim()));
 function rawUsage<T>(schema: z.ZodType<T>, value: unknown): T {
   const result = schema.safeParse(value);
-  if (!result.success) throw new Error('제공자 사용량 응답 형식을 확인하지 못했습니다. 기존 사용량을 보존했습니다. 다시 조회하세요.');
+  if (!result.success) throw new Error('서비스 사용량 응답 형식을 확인하지 못했습니다. 기존 사용량을 보존했습니다. 다시 조회하세요.');
   return result.data;
 }
 export function normalizeCodexUsage(input: unknown): Usage {
@@ -101,7 +103,7 @@ export function normalizeCodexUsage(input: unknown): Usage {
   }
   const resets = value.rateLimitResetCredits;
   const main = buckets.codex;
-  return { windows, updatedAt: Date.now(), source: 'codex', resetCount: resets?.availableCount ?? null, resetCreditDetailsProvided: Array.isArray(resets?.credits), credits: (resets?.credits ?? []).map(c => ({ id: c.id, title: c.title ?? 'Codex 리셋권', status: c.status, resetType: c.resetType, expiresAt: typeof c.expiresAt === 'number' ? c.expiresAt * 1000 : null, source: 'server' as const })), codexAccess: { accountId: value.accountId ?? null, ordinaryUsageAllowed: value.ordinaryUsageAllowed ?? null, spendControlReached: main?.spendControlReached ?? null, rateLimitReachedType: main?.rateLimitReachedType ?? null } };
+  return { windows, ...((main?.credits?.unlimited || main?.credits?.hasCredits) && { extraUsage: true as const }), updatedAt: Date.now(), source: 'codex', resetCount: resets?.availableCount ?? null, resetCreditDetailsProvided: Array.isArray(resets?.credits), credits: (resets?.credits ?? []).map(c => ({ id: c.id, title: c.title ?? 'Codex 리셋권', status: c.status, resetType: c.resetType, expiresAt: typeof c.expiresAt === 'number' ? c.expiresAt * 1000 : null, source: 'server' as const })), codexAccess: { accountId: value.accountId ?? null, ordinaryUsageAllowed: value.ordinaryUsageAllowed ?? null, spendControlReached: main?.spendControlReached ?? null, rateLimitReachedType: main?.rateLimitReachedType ?? null } };
 }
 export function assertNewCodexRedemption(account: Account, creditId?: string, now = Date.now()) {
   if (!canStartCodexRedemption(account, creditId, now))
@@ -141,7 +143,7 @@ export function sampledUsage(account: Pick<Account, 'auth' | 'authError' | 'usag
     const next = { key, label, usedPercent: limit.used, resetsAt: later <= RESET_DRIFT ? saved.resetsAt : limit.resetsAt };
     if (saved) windows[index] = { ...saved, ...next }; else windows.unshift(next);
   }
-  if (!current) return { windows, updatedAt: at, source: 'claude-work', resetCount: null, credits: [] };
+  if (!current) return { windows, ...(usage.extraUsage && { extraUsage: true as const }), updatedAt: at, source: 'claude-work', resetCount: null, credits: [] };
   const report = usage.source === 'claude';
   if (report && isDeepStrictEqual(windows, usage.windows)) return usage;
   const { unreportedExhausted, ...rest } = usage, missing = unreportedExhausted?.filter(window => !windows.some(item => item.key === window.key));
@@ -217,10 +219,13 @@ export function resetWithGrace(reset: number | null) {
   return next >= 0 && Number.isFinite(new Date(next).getTime()) ? next : null;
 }
 export function resetNeeded(account: Account) {
-  return shortResetRefusal(account) ? undefined : '다음 리셋 시각이 필요합니다. 사용량을 새로고침하거나 첫 개시를 실행하세요.';
+  if (shortResetRefusal(account)) return;
+  return unopenedWindow(account) ? '아직 시작하지 않은 구간이라 다음 리셋 시각이 없습니다. 작업을 하거나 ‘지금 한 번 개시’를 누르면 그다음 리셋부터 자동으로 개시합니다.'
+    : '다음 리셋 시각이 필요합니다. 사용량을 새로고침하거나 ‘지금 한 번 개시’를 누르세요.';
 }
-export function scheduleReadback(account: Account, now = Date.now()) {
-  account.schedule.nextRunAt = nextSchedule(account, now);
+/** Plans from the last report. Right after a message, a report still shows the week that it opened as unopened. */
+export function scheduleReadback(account: Account, now = Date.now(), opened = false) {
+  account.schedule.nextRunAt = !opened && unopenedWindow(account) ? null : nextSchedule(account, now);
   account.schedule.state = !account.schedule.enabled ? 'off' : account.schedule.nextRunAt === null ? 'waiting' : 'scheduled';
   delete account.schedule.error;
   const issue = !account.schedule.enabled || account.schedule.nextRunAt !== null ? undefined : codexAccessBlockReason(account) ?? (blockingWindows(account, now).some(w => w.resetsAt === null)

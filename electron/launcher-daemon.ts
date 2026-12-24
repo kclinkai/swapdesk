@@ -63,6 +63,8 @@ export interface LauncherDaemonConfig extends LauncherDaemonOptions {
   configFile: string;
   getState: () => AppState;
   onUnsavedStart?: (account: Account, error: unknown) => void;
+  /** A terminal is starting a CLI that opens a conversation, here or in launcher.cjs. */
+  onLaunch?: () => void;
 }
 
 type FastpathRequest = {
@@ -890,6 +892,9 @@ export class LauncherDaemon {
       pathStamp(account.directory),
       pathStamp(dirname(account.directory)),
     ];
+    if (account.provider === 'claude') {
+      parts.push(pathStamp(join(this.config.directory, 'shared-claude-preferences.json')), pathStamp(join(account.directory, '.claude.json')), pathStamp(join(this.config.home, '.claude.json')));
+    }
     if (workDirectory !== account.directory) {
       parts.push(pathStamp(workDirectory), pathStamp(join(workDirectory, settingsFileName)));
     }
@@ -940,6 +945,7 @@ export class LauncherDaemon {
     if (!existsSync(join(this.config.directory, 'cli-settings.json'))) return null;
     if (!this.sharedProfileSettingsReady(account)) return null;
     this.workspaceLinks.settings.validate(account);
+    if (!this.workspaceLinks.settings.preferencesShared(account)) return null;
     const commonSettings = new CliSettings(this.config.directory, this.config.entry);
     const view = commonSettings.inspect([account], verify, false);
     const row = view.accounts[0];
@@ -1149,6 +1155,8 @@ export class LauncherDaemon {
     const args = explicit ? afterOnce.slice(2) : afterOnce;
     if (args[0] === '--swapdesk-source-account') return FALLBACK;
     if (changesLogin(req.provider, args)) return FALLBACK;
+    const classification = commandKind(req.provider, args);
+    if (classification !== 'administrative') void answered.then(() => this.config.onLaunch?.());
 
     const claude = req.provider === 'claude' ? parseClaudeArguments(args) : undefined;
     if (claude?.resume) return FALLBACK;
@@ -1202,7 +1210,6 @@ export class LauncherDaemon {
       return FALLBACK;
     }
 
-    const classification = commandKind(req.provider, args);
     const ordinary = classification === 'interactive-work';
     const working = classification !== 'administrative';
     const interactive = ordinary && req.stdinTty && req.stdoutTty;

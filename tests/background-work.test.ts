@@ -43,7 +43,8 @@ function fixture(t: TestContext) {
 }
 
 test('only the Claude jobs that still run in the background are counted', async t => {
-  const { controller, work, record, read } = fixture(t), nativeId = randomUUID(), original = randomUUID();
+  // `claude --session-id` takes any ID of this shape.
+  const { controller, work, record, read } = fixture(t), nativeId = randomUUID(), original = '11111111-1111-1111-1111-111111111111';
   assert.equal(controller.snapshot().backgroundWork, undefined);
   assert.deepEqual(await read(), []);
   const ended = spawnSync('/usr/bin/true').pid;

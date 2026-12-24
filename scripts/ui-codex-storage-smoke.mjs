@@ -67,7 +67,7 @@ try {
   await action('Auto-delete on · 30 d').click();
   await action('Turn off auto-delete').click();
   await expect(dialog.getByRole('status')).toHaveText('Auto-delete off');
-  await expect(dialog.locator('.cs-locations .cs-line > small')).toHaveText('Auto-delete off');
+  await expect(dialog.locator('.cs-locations .cs-target > small')).toHaveText('Auto-delete off');
   assert.equal(policy().days, null);
   assert.equal(policy().kept.length, 1);
   assert.equal(existsSync(join(root, '.codex/auth.json')), false);

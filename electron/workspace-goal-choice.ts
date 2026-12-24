@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline/promises';
-import { formatLocales, type Locale } from '../shared/locale';
+import type { Locale } from '../shared/locale';
 import { translate, type MessageValues } from '../shared/localization';
 import { workspaceGoalDescription } from '../shared/goal-presentation';
 import type { Account } from '../shared/types';
@@ -21,7 +21,7 @@ export async function prepareLauncherWorkspace(workspace: SharedWorkspace, accou
       for (const conflict of inspection.conflicts) {
         const describe = (side: 'original' | 'shared') => {
           const goal = conflict.goal?.[side];
-          return goal ? `${terminalText(workspaceGoalDescription(goal, t, formatLocales[language]), 768)} · ${terminalText(goal.path, 768)}` : terminalText(conflict[side], 768);
+          return goal ? `${terminalText(workspaceGoalDescription(goal, t, language), 768)} · ${terminalText(goal.path, 768)}` : terminalText(conflict[side], 768);
         };
         process.stderr.write(`\nSwapDesk · ${terminalText(conflict.path, 256)}\n  1. ${t('계정 원본')} · ${describe('original')}\n  2. ${t('공통본')} · ${describe('shared')}\n`);
         while (true) {

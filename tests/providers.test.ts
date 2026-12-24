@@ -23,8 +23,8 @@ test('only a confirmed connection failure asks to check the internet connection'
   const reader = new Providers(home, () => settings, current => directoryIdentity(current.directory)); t.after(() => reader.scope.shutdown());
   for (const [message, expected] of [
     ['error sending request for url (https://chatgpt.com/backend-api/wham/usage)', serverUnreachable],
-    ['error decoding response body', '제공자 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'],
-    ['GET https://chatgpt.com/backend-api/wham/usage failed: 503 Service Unavailable; body={}', '제공자 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'],
+    ['error decoding response body', '서비스 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'],
+    ['GET https://chatgpt.com/backend-api/wham/usage failed: 503 Service Unavailable; body={}', '서비스 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.'],
   ]) {
     writeFileSync(join(codex.directory, '.fixture-rpc-errors.json'), JSON.stringify({ 'account/rateLimits/read': { code: -32603, message: `failed to fetch codex rate limits: ${message}` } }));
     const { identity, usageError } = await reader.readAccount(codex);
@@ -394,7 +394,7 @@ const fixtureArgs =`), { mode: 0o700 });
   await providers.assertExecutionIdentity(a); await providers.assertExecutionIdentity(a);
   assert.equal(checks(), 1);
   signIn('other-id');
-  await assert.rejects(providers.assertExecutionIdentity(a), /owner@example\.test.*계정 ID나 작업 공간이 등록한 계정과 다릅니다/);
+  await assert.rejects(providers.assertExecutionIdentity(a), /owner@example\.test.*계정 ID나 작업 공간이 추가한 계정과 다릅니다/);
   assert.equal(checks(), 2);
 });
 
@@ -411,7 +411,7 @@ test('a refused login names the registered and the current email', t => {
   for (const text of shown(refusal(null))) assert.match(text, /jane@example\.test/);
   for (const text of [refusal('john@example.org'), refusal('Jane@example.test'), refusal(null)]) for (const locale of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(text, locale), /[가-힣]/);
   a.email = null;
-  assert.equal(refusal('john@example.org'), '등록한 계정과 현재 로그인 계정(john@example.org)이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.');
+  assert.equal(refusal('john@example.org'), '추가한 계정과 현재 로그인 계정(john@example.org)이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 추가하세요.');
 });
 
 test('readAccount populates executionIdentityCache fail-closed and assertExecutionIdentity honors request-scoped binary, env, and signal', async t => {

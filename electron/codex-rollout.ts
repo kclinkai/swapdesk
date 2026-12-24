@@ -3,8 +3,9 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import type { Account } from '../shared/types';
 import { createHash } from 'node:crypto';
 import { assertConversationJobs } from './conversation-job-records';
-import { assertPublicationHistory, directoryIdentity, readFileReference, streamFileReference, verifyDirectory, type FileReference } from './file-publication';
+import { assertPublicationHistory, directoryIdentity, linkedConversation, readFileReference, streamFileReference, verifyDirectory, type FileReference } from './file-publication';
 import { CodexJsonlScanner } from './codex-jsonl';
+import { duplicateConversation, unsavedConversation } from './jsonl-string';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export type CodexHistoryBase = { thread_id: string; end_ordinal_exclusive: number; end_byte_offset: number };
@@ -46,10 +47,11 @@ function rolloutScanner(nativeId: string | null, physical: boolean, execution?: 
       headerSize += length;
       const bytes = chunk.subarray(0, length); hash.update(bytes); head.push(bytes);
       if (end < 0) return;
-      head.finish(); header = { size: headerSize, digest: hash.digest('hex') };
-      metadata = rolloutMetadata(head.firstRow!, nativeId, physical);
+      head.finish(); if (!head.firstRow) throw new Error(unsavedConversation);
+      header = { size: headerSize, digest: hash.digest('hex') };
+      metadata = rolloutMetadata(head.firstRow, nativeId, physical);
       if (execution) {
-        const payload = head.firstRow!.payload as Record<string, unknown>;
+        const payload = head.firstRow.payload as Record<string, unknown>;
         if (payload.source !== 'cli' || payload.originator !== execution.originator) throw new Error('저장된 원본 대화와 현재 기록이 일치하지 않습니다.');
       }
       if (lastBody?.size === fileSize && lastBody.headerDigest === header.digest && (!knownDigest || knownDigest === lastBody.digest)) candidate = lastBody;
@@ -58,7 +60,7 @@ function rolloutScanner(nativeId: string | null, physical: boolean, execution?: 
     if (!candidate && chunk.length) scanner.push(chunk);
   };
   const finish = (snapshot: FileReference): CodexRolloutReference => {
-    if (!header || !metadata) throw new Error('대화 기록이 작성 중이거나 완전하지 않습니다. 기존 CLI를 종료한 뒤 다시 실행하세요.');
+    if (!header || !metadata) throw new Error(unsavedConversation);
     if (candidate && snapshot.digest === candidate.digest) return { snapshot, metadata, header, timestamp: candidate.timestamp };
     if (candidate) {
       // An equal-length branch with the same header still needs full validation.
@@ -105,10 +107,29 @@ function continuedConversation(path: string) {
 export function rolloutCopyId(path: string, conversation: string) {
   return continuedConversation(path) === conversation ? physicalRolloutId(path)! : conversation;
 }
+/** Old sessions that were moved to another disk. Their names tell which conversations are there, and nothing opens the files. */
+function linkedRollouts(link: string, linked: Map<string, string>, inspected: string) {
+  const pending = [link], seen = new Set<string>();
+  while (pending.length) {
+    const directory = pending.pop()!;
+    let names: string[];
+    try {
+      const real = realpathSync(directory);
+      if (seen.has(real) || real === inspected || inside(inspected, real)) continue;
+      seen.add(real); names = readdirSync(real);
+    } catch { continue; /* A file, or a disk that is away. There is no conversation to continue either way. */ }
+    for (const name of names) {
+      const path = join(directory, name), id = physicalRolloutId(name);
+      // Codex keeps its files in folders for the year, the month and the day.
+      if (!id) { if (/^(?:\d{4}|\d\d)$/.test(name)) pending.push(path); continue; }
+      for (const conversation of [id, continuedConversation(name)]) if (conversation) linked.set(conversation, path);
+    }
+  }
+}
 function rolloutIndex(profile: string, folder: string, compared?: ReadonlySet<string>) {
   const root = directoryIdentity(profile), actual = root.path;
-  const found = new Map<string, string[]>(), invalid = new Set<string>(), latest = new Map<string, string>();
-  const pending = [join(profile, folder)];
+  const found = new Map<string, string[]>(), invalid = new Set<string>(), latest = new Map<string, string>(), linked = new Map<string, string>();
+  const pending = [join(profile, folder)], inspected = join(actual, folder);
   while (pending.length) {
     const directory = pending.pop()!;
     let stat;
@@ -119,9 +140,8 @@ function rolloutIndex(profile: string, folder: string, compared?: ReadonlySet<st
     const folder = stat.isDirectory() && !stat.isSymbolicLink() ? directoryIdentity(directory) : undefined;
     if (!folder || !inside(actual, folder.path)) throw new Error('대화 폴더가 계정 밖이나 링크를 가리킵니다. 원본 위치를 확인하세요.');
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      const path = join(directory, entry.name);
-      if (entry.isSymbolicLink()) throw new Error('대화 폴더에 링크가 있습니다. 원본 탐색을 완료하지 못했습니다.');
-      const id = physicalRolloutId(entry.name);
+      const path = join(directory, entry.name), id = physicalRolloutId(entry.name);
+      if (!id && entry.isSymbolicLink()) { linkedRollouts(path, linked, inspected); continue; }
       if (id) {
         if (!entry.isFile()) invalid.add(id);
         else {
@@ -140,6 +160,8 @@ function rolloutIndex(profile: string, folder: string, compared?: ReadonlySet<st
   verifyDirectory(root);
   const find = (id: string) => {
     if (invalid.has(id)) throw new Error('대화 기록이 일반 파일이 아닙니다. 기존 기록은 변경하지 않았습니다.');
+    const path = linked.get(id);
+    if (path) throw linkedConversation(path);
     return found.get(id) ?? [];
   };
   return { find, latest };
@@ -197,6 +219,6 @@ export function validateCodexTransfer(rollout: CodexRolloutReference, target: Pi
     assertRolloutJobs(target.directory, path, metadata.id); assertPublicationHistory(target.directory, path);
     return readCodexRolloutReference(target.directory, path, nativeId).snapshot;
   });
-  if (records.length) throw new Error('선택 계정에 같은 ID의 다른 대화 파일이 있습니다. 원본을 보존하기 위해 전환을 중단했습니다.');
+  if (records.length) throw duplicateConversation([source, ...records].map(({ root, relative }) => join(root.path, relative)));
   return records;
 }

@@ -36,7 +36,7 @@ export async function inheritClaudeOnboarding(home: string, account: Account, ve
   const identity = await verify();
   guard(account); verifyDirectory(root);
   if (!identity.connected || !identity.subscription || !identity.email) return false;
-  if ((account.identity && identity.identity && account.identity !== identity.identity) || (account.email && account.email.toLowerCase() !== identity.email.toLowerCase())) throw new Error('등록한 계정과 현재 Claude 로그인 계정이 다릅니다. SwapDesk에서 계정을 확인하세요.');
+  if ((account.identity && identity.identity && account.identity !== identity.identity) || (account.email && account.email.toLowerCase() !== identity.email.toLowerCase())) throw new Error('추가한 계정과 현재 Claude 로그인 계정이 다릅니다. SwapDesk에서 계정을 확인하세요.');
   // Claude's config writer also holds this mkdir lock before replacing the JSON.
   const lock = `${path}.lock`;
   for (let attempt = 0; ; attempt++) {

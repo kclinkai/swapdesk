@@ -449,10 +449,12 @@ export class AppearanceStore {
       || css !== canonical.css || !isDeepStrictEqual(receipt, canonical.receipt)) throw new Error('테마 설정과 생성된 화면이 일치하지 않습니다.');
     return { ...optionsSchema.parse({ mode: receipt.axes.mode, density: receipt.axes.density, reduceMotion: receipt.flags.includes('reduce-motion-always') }), css, digest: receipt.resolutionDigest };
   }
-  async update(options: AppearanceOptions, opts?: { deferRetention?: boolean }) {
+  /** Options that are left out keep their saved value. */
+  async update(options: Partial<AppearanceOptions>, opts?: { deferRetention?: boolean }) {
     if (this.busy) throw new Error('테마를 저장하고 있습니다.');
     if (this.blocked) throw new Error(this.value.error ?? '테마 저장을 제한했습니다. 원본을 보존하고 앱을 다시 시작하세요.');
-    const selected = optionsSchema.parse(options);
+    const { mode, density, reduceMotion } = this.value;
+    const selected = optionsSchema.parse({ mode, density, reduceMotion, ...options });
     this.busy = true;
     let files: ReturnType<AppearanceStore['generation']> | undefined, next: AppearanceValue | undefined, profile: Profile | undefined;
     let pointerPublished = false, warning: unknown;

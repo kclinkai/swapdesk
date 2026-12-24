@@ -1,21 +1,22 @@
 import { localDay, rollingRange, usageRange, usageFacets, usageFacetScope, usageAccountNames, nameAccounts, type UsageFacets } from './analytics-filters';
 import { analyticsLabel } from './analytics-label';
-import { t, displayMessage, intlLocale, useLocale, formatFullDateTime } from './i18n';
+import { t, displayMessage, intlLocale, useLocale, formatCompactResetTime, formatDayRange, formatFullDateTime, formatShortDateTime } from './i18n';
 import { accountPageSize, useAccountPages } from './AccountPages';
-import { quotaReading } from './AccountUsage';
+import { quotaReading, quotaWindow } from '../shared/usage-windows';
 import { useAccountChoiceFocus } from './LaunchAccounts';
 import { Button } from './Button';
+import { Empty, NoResults } from './Empty';
 import { Modal } from './Modal';
-import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import type { Command, Snapshot } from '../shared/types';
+import { Fragment, createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import type { Command, Snapshot, UsageWindow } from '../shared/types';
 import { accountSearchLabels } from '../shared/account-label';
 import type { AnalyticsComparison, AnalyticsQuery } from '../shared/analytics-query';
 import type { AnalyticsReport, AnalyticsRow } from '../shared/analytics';
 import { undatedModel } from '../shared/usage-pricing';
 import { Icon } from './icons';
-import { sessionDisplayName } from './session-label';
+import { awaitsResponse, sessionDisplayName, sessionLabel } from './session-label';
 import { UsagePrices, formatPriceVersion } from './UsagePrices';
-import { UsageCharts, canFilterUsage, usageGroups, usageAmount as amount, usageSummaryAmount as summaryAmount, type UsageGroup } from './UsageCharts';
+import { UsageCharts, canFilterUsage, usageGroups, usageAmount as amount, usageExactAmount as exactAmount, unknownCost, type UsageGroup } from './UsageCharts';
 import './usage-charts.css';
 
 function isValidCustomRange(q: AnalyticsQuery): boolean {
@@ -95,6 +96,8 @@ function stamp(value: number | null) {
   if (value === null) return t("아직 없음");
   return formatFullDateTime(value, resolvedTimeZone());
 }
+/** The end is exclusive: a range that ends at midnight does not include that day. */
+const shownDays = ({ from, to }: Pick<AnalyticsQuery, 'from' | 'to'>) => formatDayRange(from, to - 1);
 function resolveRange(period: string, from: string, to: string, now = new Date()) {
   if (period === 'this-month') {
     return rollingRange(new Date(now.getFullYear(), now.getMonth(), 1).getTime(), now);
@@ -229,7 +232,7 @@ function WorkPicker({ works, selected, value, names, searched, choose, close }: 
         {pager}
       </div>
       <div className="launch-results analytics-work-results" ref={scroll}>
-        {!matches.length && <div className="quiet-empty"><Icon name="search"/><p>{t("검색 결과가 없습니다.")}</p></div>}
+        {!matches.length && <NoResults showAll={() => { setQuery(''); search.current?.focus(); }}>{t("검색 결과가 없습니다.")}</NoResults>}
         {groups[0]?.accounts.map(work => <button type="button" key={work.id} aria-pressed={work.id === selected}
           title={`${work.cwd} · ${work.id}`} onClick={() => choose(work.id)}>
           <Icon name={work.id === selected ? 'check' : 'terminal'}/>
@@ -260,22 +263,24 @@ function needsMetricFetch(report: AnalyticsReport | null, comparison: AnalyticsC
   return top.some(row => !loaded.has(row.key));
 }
 
-type Props=Pick<Snapshot, 'accounts' | 'devices' | 'convertingUsage'> & {active:Snapshot['sessions'];busy:boolean;visible:boolean;act:(command:Command,success?:string,callerHandlesError?:boolean|(()=>boolean))=>Promise<unknown>};
-export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,visible,act}:Props) {
+type Props=Pick<Snapshot, 'accounts' | 'devices' | 'convertingUsage'> & {/** The notice above every page explains it. */damaged:boolean;active:Snapshot['sessions'];waiting?:Snapshot['waitingSessions'];busy:boolean;visible:boolean;connect:(initial:'choose')=>void;act:(command:Command,success?:string,callerHandlesError?:boolean|(()=>boolean))=>Promise<unknown>};
+export function UsageAnalytics({accounts,devices,convertingUsage,damaged,active,waiting,busy,visible,connect,act}:Props) {
   const [{ report, facets }, setData] = useState(initialData);
   const locale = intlLocale();
   const [error,setError]=useState(''),[loading,setLoading]=useState(false);
+  // A date that was not chosen stays today, also after midnight.
   const today = localDay(new Date());
-  const [period,setPeriod]=useState('7'),[from,setFrom]=useState(today),[to,setTo]=useState(today),[provider,setProvider]=useState(''),[account,setAccount]=useState(''),[project,setProject]=useState(''),[model,setModel]=useState(''),[origin,setOrigin]=useState(''),[work,setWork]=useState(''),[allDevices,setAllDevices]=useState(false);
-  const [debouncedRange, setDebouncedRange] = useState({ from: today, to: today });
+  const [period,setPeriod]=useState('7'),[chosen,setChosen]=useState<{from?:string;to?:string}>({}),[provider,setProvider]=useState(''),[account,setAccount]=useState(''),[project,setProject]=useState(''),[model,setModel]=useState(''),[origin,setOrigin]=useState(''),[work,setWork]=useState(''),[allDevices,setAllDevices]=useState(false);
+  const [debounced, setDebounced] = useState(chosen);
   useEffect(() => {
     if (period !== 'custom') {
-      setDebouncedRange({ from, to });
+      setDebounced(chosen);
       return;
     }
-    const timer = setTimeout(() => setDebouncedRange({ from, to }), 250);
+    const timer = setTimeout(() => setDebounced(chosen), 250);
     return () => clearTimeout(timer);
-  }, [period, from, to]);
+  }, [period, chosen]);
+  const { from = today, to = today } = chosen;
   const facetScope=useRef(''),serial=useRef(0),mounted=useRef(true),pending=useRef<number|null>(null);
   const refreshTimer=useRef<ReturnType<typeof setTimeout>>(undefined);
   const activeCountRef = useRef(active.length);
@@ -284,7 +289,7 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
   const csvRequest = useRef<CsvNotice>(undefined);
   const [csv, setCsv] = useState<CsvNotice>(), [copyError, setCopyError] = useState('');
   const exportPending = useRef(false);
-  const exportArea = useRef<HTMLDivElement>(null);
+  const exportArea = useRef<HTMLDivElement>(null), moreFilters = useRef<HTMLElement>(null);
   const exportFocused = useRef(false);
   const exportScroll = useRef(0);
   useLayoutEffect(() => {
@@ -330,8 +335,8 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
     setAccount(''); setOrigin(''); setProject(''); setWork(''); setModel('');
     setComparison(current => current.keys?.length ? { group: current.group } : current);
   }, [scopeKey]);
-  const queryFrom = period === 'custom' ? debouncedRange.from : from;
-  const queryTo = period === 'custom' ? debouncedRange.to : to;
+  const queryFrom = period === 'custom' ? debounced.from ?? today : '';
+  const queryTo = period === 'custom' ? debounced.to ?? today : '';
   const filterKey = JSON.stringify([period, queryFrom, queryTo, provider, account, project, model, origin, work, scopeKey, priceVersion, priceRevision, fetchMetric, comparison]);
   function query(): AnalyticsQuery {
     return {
@@ -415,12 +420,12 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
       clearTimeout(refreshTimer.current);
       document.removeEventListener('visibilitychange', visibilityChanged);
     };
-  }, [filterKey, visible, resetting, invalidRange]);
+  }, [filterKey, visible, resetting, invalidRange, damaged]);
   const [detailLimit, setDetailLimit] = useState(DETAIL_PAGE_SIZE);
   useEffect(() => { setDetailLimit(DETAIL_PAGE_SIZE); }, [group, filterKey]);
   const reset = () => { setAllDevices(false); setProvider(''); setAccount(''); setProject(''); setModel(''); setOrigin(''); setWork(''); setPeriod('7'); };
   const costs = useMemo(() => new Map(report?.activeWorkCosts?.map(row => [row.workId, row.total])), [report]);
-  const accountNames = useMemo(() => usageAccountNames(accounts, facets.accounts), [accounts, facets.accounts]);
+  const accountNames = useMemo(() => usageAccountNames(accounts, facets.accounts, devices.devices), [accounts, facets.accounts, devices.devices, locale]);
   const namesKey = JSON.stringify([...accountNames]);
   const namedReport = useMemo(() => report && nameAccounts(report, accountNames), [report, namesKey]);
   const searchedAccounts = useMemo(() => accountSearchLabels(accounts), [accounts]);
@@ -460,6 +465,8 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
   const missingOrigin = origin && !facets.devices.some(row => row.key === origin);
   const missingModel = model && !models.some(row => row.key === model);
   const missing = missingAccount || missingProject || missingOrigin || missingModel;
+  // The button that clears a condition disappears with it, and the one that clears them all is then disabled.
+  const keepFilterFocus = () => moreFilters.current?.focus({ preventScroll: true });
   const clearMissing = () => {
     if (missingAccount) setAccount('');
     if (missingProject) setProject('');
@@ -481,7 +488,7 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
         <th scope="row">{(priced.has(row.key) || priced.has(undatedModel(row.key))) && <span className="tag accent">{t("사용자 단가")}</span>}
           {canFilterUsage(group, row) ? <button className="text-button" onClick={() => pick(group, row)}>{label}</button> : label}
         </th>
-        <td>{amount(row)}{row.unknownCostEvents > 0 && <small> · {t("{0}개 금액 미확인", [count(row.unknownCostEvents)])}</small>}</td>
+        <td title={row.costUsd === null ? undefined : exactAmount(row)}>{row.costUsd !== null && row.unknownCostEvents > 0 && <small>{t("{0}개 금액 미확인", [count(row.unknownCostEvents)])} · </small>}{amount(row)}</td>
         <td>{count(row.input)}</td><td>{count(row.output)}</td><td>{count(row.cacheRead)}</td>
         <td>{count(row.cacheWrite + row.cacheWrite5m + row.cacheWrite1h + row.cacheWriteUnknown)}</td>
         <td>{count(row.events)}</td>
@@ -496,24 +503,34 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
     <div className="activity-row full" key={execution.id}>
       <span className="activity-icon info"><Icon name="terminal"/></span>
       <div>
-        <button className="text-button" onClick={() => setWork(execution.workId)}>{execution.project} · {execution.accountName}</button>
+        <button className="text-button" onClick={() => setWork(execution.workId)}>{`${execution.project} · ${execution.accountName}`}</button>
         <p>{t("{0} · 공통 설정 v{1}", [execution.provider === 'claude' ? 'Claude Code' : 'Codex', execution.settingsRevision])} · {execution.external ? t("연동 터미널") : t("앱 작업")} · {execution.state === 'running' ? t("실행 시작 기록") : execution.state === 'stopped' ? t("종료됨") : t("기록 중단")}</p>
         <small>{t("작업 ID {0}", [execution.workId.slice(0, 8)])}{execution.nativeId ? t(" · 원래 대화 {0}", [execution.nativeId.slice(0, 8)]) : t(" · 대화 식별 확인 중")}</small>
       </div>
       <time>{stamp(execution.startedAt)}{execution.endedAt && <> → {stamp(execution.endedAt)}</>}</time>
     </div>
   ), [executions, locale, historyTimeZone]);
-  const quotaRows = useMemo(() => quotaSamples?.map((sample, index) =>
-    <div className="activity-row full" key={`${sample.accountId}:${sample.at}:${index}`}>
-      <div>
-        <strong>{sample.accountName}</strong>
-        <p>{sample.status === 'ready' ? sample.windows.map(w =>
-          t("{0} {1} 남음 · 리셋 {2}", [displayMessage(w.label), quotaReading(w.usedPercent).percent, stamp(w.resetsAt)])
-        ).join(' / ') || t("제공된 한도 창 없음") : sample.status === 'failed' ? t("조회 실패") : t("미확인")}</p>
-      </div>
-      <time>{stamp(sample.at)}</time>
-    </div>
-  ), [quotaSamples, locale, historyTimeZone]);
+  const quotaTable = useMemo(() => {
+    if (!quotaSamples?.length || !historyTimeZone) return null;
+    const limit = (window: UsageWindow) => <><strong>{quotaReading(window.usedPercent).percent}</strong> <small>{window.resetsAt === null ? t("리셋 시각 확인 필요") : formatCompactResetTime(window.resetsAt, historyTimeZone)}</small></>;
+    const rows = quotaSamples.map(sample => {
+      const main = (['short', 'weekly', 'fable'] as const).map(kind => quotaWindow(sample.provider, sample.windows, kind));
+      return { sample, main, others: sample.windows.filter(window => !main.includes(window)) };
+    });
+    const heads = [t("5시간 / 리셋"), t("주간 / 리셋"), ...(rows.some(row => row.main[2]) ? [t("Fable / 리셋")] : [])];
+    const hasOthers = rows.some(row => row.others.length);
+    return <div className="analytics-scroll" role="region" aria-label={t("한도 조회 이력")} tabIndex={0}><table className="quota-table quota-history">
+      <thead><tr><th scope="col">{t("계정")}</th>{heads.map(head => <th scope="col" key={head}>{head}</th>)}{hasOthers && <th scope="col">{t("다른 한도 / 리셋")}</th>}<th scope="col">{t("조회 시각")}</th></tr></thead>
+      <tbody>{rows.map(({ sample, main, others }, index) => <tr key={`${sample.accountId}:${sample.at}:${index}`}>
+        <th scope="row">{sample.accountName}</th>
+        {sample.status === 'ready' ? <>
+          {heads.map((head, column) => { const window = main[column]; return <td key={head}>{window ? limit(window) : <span className="table-unknown" title={t("미제공")}>—</span>}</td>; })}
+          {hasOthers && <td>{others.map(window => <div key={window.key}>{displayMessage(window.label)} {limit(window)}</div>)}</td>}
+        </> : <td className="table-unknown" colSpan={heads.length + Number(hasOthers)}>{sample.status === 'failed' ? t("조회 실패") : t("미확인")}</td>}
+        <td><time dateTime={new Date(sample.at).toISOString()} title={stamp(sample.at)}>{formatCompactResetTime(sample.at, historyTimeZone)}</time></td>
+      </tr>)}</tbody>
+    </table></div>;
+  }, [quotaSamples, locale, historyTimeZone]);
   const matches = !!shownQuery && !!report && shownKey === filterKey && !error && !invalidRange;
   const saving = csv?.state === 'saving';
   const exportBusy = busy || loading || saving;
@@ -544,17 +561,19 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
   const shownAccount = shownQuery?.accountId;
   const shownProject = shownQuery?.projectId && facets.projects.find(row => row.key === shownQuery.projectId);
   const shownDevice = shownQuery?.origin && facets.devices.find(row => row.key === shownQuery.origin);
+  const shownPrice = shownQuery && formatPriceVersion(shownQuery.priceVersion);
   const service = shownQuery?.provider;
   const shownService = service ? service === 'claude' ? 'Claude Code' : 'Codex' : t("전체");
   const displayAccount = shownAccount ? accountNames.get(shownAccount) ?? priorSelection(shownAccount) : t("전체");
   const csvTooltip = t("CSV에는 저장을 누른 시점의 기간·필터·가격 버전이 적용됩니다. 조회 후 기록이 바뀌면 합계가 달라질 수 있습니다.");
   const appliedChips: Array<{ key: string; label: string; clear: () => void }> = [];
   if (period !== '7') {
+    const custom = usageRange('custom', from, to);
     const periodLabel = period === 'today' ? t("오늘")
       : period === '30' ? t("최근 30일")
       : period === 'this-month' ? t("이번 달")
       : period === 'last-month' ? t("지난 달")
-      : `${from} ~ ${to}`;
+      : custom.to > custom.from ? shownDays(custom) : t("기간 지정");
     appliedChips.push({ key: 'period', label: `${t("기간")} · ${periodLabel}`, clear: () => setPeriod('7') });
   }
   if (provider) {
@@ -584,7 +603,7 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
     <section className="analytics-controls" aria-label={t("분석 조건")}>
       <div className="analytics-export" ref={exportArea}>
         <div className="analytics-filters analytics-filters-primary">
-          <label>{t("기간")}<select aria-label={t("분석 기간")} value={period} onChange={e => setPeriod(e.target.value)}><option value="today">{t("오늘")}</option><option value="7">{t("최근 7일")}</option><option value="30">{t("최근 30일")}</option><option value="this-month">{t("이번 달")}</option><option value="last-month">{t("지난 달")}</option><option value="custom">{t("기간 지정")}</option></select></label>{period === 'custom' && <><label>{t("시작일")}<input aria-label={t("분석 시작일")} lang={locale} type="date" value={from} onChange={e => setFrom(e.target.value)}/></label><label>{t("종료일")}<input aria-label={t("분석 종료일")} lang={locale} type="date" value={to} onChange={e => setTo(e.target.value)}/></label></>}
+          <label>{t("기간")}<select aria-label={t("분석 기간")} value={period} onChange={e => setPeriod(e.target.value)}><option value="today">{t("오늘")}</option><option value="7">{t("최근 7일")}</option><option value="30">{t("최근 30일")}</option><option value="this-month">{t("이번 달")}</option><option value="last-month">{t("지난 달")}</option><option value="custom">{t("기간 지정")}</option></select></label>{period === 'custom' && <><label>{t("시작일")}<input aria-label={t("분석 시작일")} lang={locale} type="date" value={from} onChange={e => { const from = e.target.value; setChosen(value => ({ ...value, from })); }}/></label><label>{t("종료일")}<input aria-label={t("분석 종료일")} lang={locale} type="date" value={to} onChange={e => { const to = e.target.value; setChosen(value => ({ ...value, to })); }}/></label></>}
           <label>{t("서비스")}<select aria-label={t("분석 서비스")} value={provider} onChange={e => { const next = e.target.value; setProvider(next); setModel(''); if (next && account && accountProviders.get(account) !== next) setAccount(''); }}><option value="">{t("전체")}</option><option value="claude">Claude Code</option><option value="codex">Codex</option></select></label>
           <label>{t("계정")}<select aria-label={t("분석 계정")} value={account} onChange={e => {
             const next = e.target.value;
@@ -598,7 +617,7 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
           </select></label>
           <div className="analytics-actions heading-actions">
             <button type="button" className="text-button" disabled={!hasActiveFilters}
-              title={!hasActiveFilters ? t("초기화할 필터가 없습니다.") : undefined} onClick={reset}>{t("필터 초기화")}</button>
+              title={!hasActiveFilters ? t("초기화할 필터가 없습니다.") : undefined} onClick={() => { reset(); keepFilterFocus(); }}>{t("필터 초기화")}</button>
             <Button type="button" small icon="download" busy={saving} data-csv-export disabled={!matches} aria-disabled={exportBusy || undefined}
               title={!matches ? t("내보낼 사용량 기록이 없습니다.") : csvTooltip} aria-description={csvTooltip} onClick={() => void exportCsv()}>{t("CSV 저장")}</Button>
             <Button type="button" small icon="refresh" disabled={loading || busy || invalidRange} aria-busy={loading || !!report?.collecting || undefined} onClick={() => void load(true)}>{t("지금 수집")}</Button>
@@ -615,7 +634,7 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
         {csv?.state === 'failed' && <p role="alert" className="inline-error">{t("CSV 저장 실패 · {0}", [displayMessage(csv.message)])}</p>}
         {connected && deviceToggle}
         <details className="analytics-advanced" onToggle={event => { const filters = event.currentTarget.open; setExpanded(value => ({ ...value, filters })); }}>
-          <summary>{t("추가 필터")}{(project || model || origin || work || allDevices && !connected) ? ` · ${t("적용 중")}` : ''}</summary>
+          <summary ref={moreFilters}>{t("추가 필터")}{(project || model || origin || work || allDevices && !connected) ? ` · ${t("적용 중")}` : ''}</summary>
           {expanded.filters && visible && <>
             <div className="analytics-filters">
               <label>{t("프로젝트")}<select aria-label={t("분석 프로젝트")} value={project} onChange={e => setProject(e.target.value)}>
@@ -648,22 +667,23 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
         </details>
         {missing && <div className="row-controls analytics-missing">
           <small className="table-unknown" role="status">{t("현재 목록에 없는 이전 선택도 조회 조건에 포함됩니다.")}</small>
-          <button type="button" className="text-button" onClick={clearMissing}>{t("목록에 없는 조건만 해제")}</button>
+          <button type="button" className="text-button" onClick={() => { clearMissing(); keepFilterFocus(); }}>{t("목록에 없는 조건만 해제")}</button>
         </div>}
       </div>
       {appliedChips.length > 0 && <div className="dashboard-applied analytics-applied" role="group" aria-label={t("적용 중인 조건")}>
-        {appliedChips.map(chip => <button type="button" key={chip.key} aria-label={t("{0} 조건 해제", [chip.label])} onClick={chip.clear}>
+        {appliedChips.map(chip => <button type="button" key={chip.key} aria-label={t("{0} 조건 해제", [chip.label])} onClick={() => { chip.clear(); keepFilterFocus(); }}>
           {chip.label}<Icon name="close"/>
         </button>)}
       </div>}
     </section>
-    {report&&shownKey!==filterKey&&<p className="form-help" role="status">{t("이전 조건의 결과를 표시하고 있습니다. 새 조건의 조회 상태를 확인하세요.")}</p>}{report&&shownKey===filterKey&&error&&<p className="form-help" role="status">{t("마지막으로 확인한 결과를 표시하고 있습니다.")}</p>}{error&&<p role="alert" className="inline-error">{displayMessage(error)}</p>}
+    {report&&shownKey!==filterKey&&<p className="form-help" role="status">{t("이전 조건의 결과를 표시하고 있습니다. 새 조건의 조회 상태를 확인하세요.")}</p>}{report&&shownKey===filterKey&&error&&<p className="form-help" role="status">{t("마지막으로 확인한 결과를 표시하고 있습니다.")}</p>}{error&&!damaged&&<p role="alert" className="inline-error">{displayMessage(error)}</p>}
     {!loading && !matches && error && <p className="form-help">{t("조회가 완료되면 해당 조건으로 CSV를 저장할 수 있습니다.")}</p>}
     {copyError && <p role="alert" className="inline-error">{displayMessage(copyError)}</p>}
     <div className="analytics-status">
       <div className="analytics-status-main">
         <div className="row-controls" role="status">
-          <span>{convertingUsage?t("사용량 기록을 새 형식으로 정리하고 있습니다. 몇 분 걸릴 수 있으며 그동안에도 작업할 수 있습니다."):loading||report?.collecting||report?.pending?t("사용량을 확인하고 있습니다."):t("마지막 수집: {0}", [stamp(report?.collectedAt??null)])}</span>
+          <span>{convertingUsage?t("사용량 기록을 새 형식으로 정리하고 있습니다. 몇 분 걸릴 수 있으며 그동안에도 작업할 수 있습니다."):loading||report?.collecting||report?.pending?t("사용량을 확인하고 있습니다."):t("마지막 수집: {0}", [report?.collectedAt ? formatShortDateTime(report.collectedAt, resolvedTimeZone()) : t("아직 없음")])}</span>
+          {!convertingUsage&&report?.remaining&&<span aria-live="off">{t("남은 기록 파일 {0}개", [count(report.remaining)])}</span>}
           {(report?.loss || report?.partial && !report.pending)&&<span className="analytics-partial"><Icon name="alert"/>{t("일부 기록 확인 필요")}</span>}
         </div>
         {report?.problems?.map(({path, reason}) => <p className="form-help" key={path}><bdi>{path}</bdi> · {displayMessage(reason)}</p>)}
@@ -674,7 +694,8 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
           {shownQuery.origin ? <> · {t("기기")} <bdi>{shownDevice ? analyticsLabel('devices', shownDevice, report.origin) : priorSelection(shownQuery.origin)}</bdi></>
             : shownQuery.allDevices && <> · {t("연결한 기기의 기록 포함")}</>}
           {shownQuery.workId && <> · {t("대화")} <ShownWork id={shownQuery.workId}/></>}
-          {' · '}<QueryRange query={shownQuery}/>
+          {' · '}{t("기간")} {shownDays(shownQuery)}
+          {priceVersion && <> · {shownPrice !== shownQuery.priceVersion ? shownPrice : report.customModels.length ? t("사용자 단가") : t("공식 단가")}</>}
         </p>}
       </div>
       {report && <div className="segmented" role="group" aria-label={t("그래프 지표")}>
@@ -682,17 +703,21 @@ export function UsageAnalytics({accounts,devices,convertingUsage,active,busy,vis
         <button type="button" aria-pressed={metric === 'tokens'} onClick={() => switchMetric('tokens')}>{t("토큰")}</button>
       </div>}
     </div>
-    {report&&<>{report.error&&<p className="inline-error" role="alert">{displayMessage(report.error)}</p>}
-      <div className="summary-grid" data-metric={metric}><article className="summary-card"><div className="summary-label">{t("API 환산 비용 · USD")}</div><div className={`summary-value ${report.total.costUsd===null?'analytics-unknown-value':''}`} title={report.total.costUsd !== null ? amount(report.total) : undefined}>{summaryAmount(report.total)}</div><p>{t("구독 청구액이 아니라 API 단가로 환산한 추정입니다.")}{!!report.customPricedEvents&&<> {t("사용자 단가 {0}건을 적용했습니다.",[count(report.customPricedEvents)])}</>}{!!report.total.unknownCostEvents&&<> {t("단가·캐시 조건을 모르는 기록 {0}개는 금액에 넣지 않았습니다.", [count(report.total.unknownCostEvents)])}</>}</p></article><article className="summary-card"><div className="summary-label">{t("입력 / 출력 토큰")}</div><div className="summary-value"><span className="summary-number">{count(report.total.input)}</span><span className="summary-sep">/</span><span className="summary-number">{count(report.total.output)}</span></div><p>{t("캐시 읽기·쓰기를 제외한 토큰")}</p></article><article className="summary-card"><div className="summary-label">{t("캐시 읽기 / 쓰기 토큰")}</div><div className="summary-value"><span className="summary-number">{count(report.total.cacheRead)}</span><span className="summary-sep">/</span><span className="summary-number">{count(report.total.cacheWrite+report.total.cacheWrite5m+report.total.cacheWrite1h+report.total.cacheWriteUnknown)}</span></div><p style={{ fontVariantNumeric: 'tabular-nums' }}>{t("쓰기 내역 · {0}", [`Codex\u00A0${count(report.total.cacheWrite)}${t(" · 5분 ").replace(/ $/, '\u00A0')}${count(report.total.cacheWrite5m)}${t(" · 1시간 ").replace(/ $/, '\u00A0')}${count(report.total.cacheWrite1h)}${t(" · 기간 미확인 ").replace(/ $/, '\u00A0')}${count(report.total.cacheWriteUnknown)}`])}</p></article></div>
-      {charts ?? <section className="panel analytics-empty"><span className="activity-icon info"><Icon name="activity"/></span><div><h2>{t("이 조건에 해당하는 기록이 없습니다.")}</h2><p>{t("앱이 실행 중이면 자동으로 수집합니다. 큰 과거 기록은 순차 반영되며 최근 기간과 계정 필터를 확인하세요.")}</p><small>{t("기록하지 않는 CLI 버전의 토큰 사용량은 확인할 수 없습니다.")}</small></div></section>}
-      <section className="panel"><h2>{t("현재 실행 중인 프로젝트")}</h2>{!!active.length&&<p className="form-help">{t("금액은 작업 하나가 아니라 그 프로젝트 전체를 선택한 기간과 필터로 더한 값입니다.")}</p>}{active.map(session=>{const row = costs.get(session.id);return <div className="activity-row full" key={session.id}><span className="activity-icon info"><Icon name="terminal"/></span><div><button className="text-button" onClick={()=>setWork(session.id)}>{sessionDisplayName(session)}</button><p>{t("이 기기 · ")}{session.cwd.split('/').filter(Boolean).at(-1)??t("프로젝트")} · {accountNames.get(session.accountId)??t("계정 확인 중")} · {session.state==='busy'?t("응답 중"):session.state==='starting'?t("시작 중"):t("입력 대기")}</p></div><div style={{ textAlign: 'end' }}><strong>{row ? amount(row) : row === null ? t("이 조건의 수집 기록 없음") : t("조회 필요")}</strong>{row && <small>{t("프로젝트 합계")}</small>}</div></div>;})}{!active.length&&<p className="quiet-empty">{t("이 앱에서 실행 중인 대화가 없습니다.")}</p>}</section>
+    {report&&<>{report.error&&!damaged&&<p className="inline-error" role="alert">{displayMessage(report.error)}</p>}
+      <div className="summary-grid" data-metric={metric}><article className="summary-card"><div className="summary-label">{t("API 환산 비용 · USD")}</div><div className={`summary-value ${unknownCost(report.total)?'analytics-unknown-value':''}`} title={report.total.costUsd !== null ? exactAmount(report.total) : undefined}>{amount(report.total)}</div><p>{t("구독 청구액이 아니라 API 단가로 환산한 추정입니다.")}{!!report.customPricedEvents&&<> {t("사용자 단가 {0}건을 적용했습니다.",[count(report.customPricedEvents)])}</>}{!!report.total.unknownCostEvents&&<> {t("단가·캐시 조건을 모르는 기록 {0}개는 금액에 넣지 않았습니다.", [count(report.total.unknownCostEvents)])}</>}</p></article><article className="summary-card"><div className="summary-label">{t("입력 / 출력 토큰")}</div><div className="summary-value"><span className="summary-number">{count(report.total.input)}</span><wbr/><span className="summary-number"><span className="summary-sep">/</span>{count(report.total.output)}</span></div><p>{t("캐시 읽기·쓰기를 제외한 토큰")}</p></article><article className="summary-card"><div className="summary-label">{t("캐시 읽기 / 쓰기 토큰")}</div><div className="summary-value"><span className="summary-number">{count(report.total.cacheRead)}</span><wbr/><span className="summary-number"><span className="summary-sep">/</span>{count(report.total.cacheWrite+report.total.cacheWrite5m+report.total.cacheWrite1h+report.total.cacheWriteUnknown)}</span></div><p style={{ fontVariantNumeric: 'tabular-nums' }}>{t("쓰기 내역")}{([['Codex', report.total.cacheWrite], [t("{0}분", [5]), report.total.cacheWrite5m], [t("{0}시간", [1]), report.total.cacheWrite1h], [t("기간 미확인"), report.total.cacheWriteUnknown]] as const).map(([name, tokens]) => <Fragment key={name}> · <span className="summary-number">{name} {count(tokens)}</span></Fragment>)}</p></article></div>
+      {charts ?? <Empty icon="chart" title={t("이 조건에 해당하는 기록이 없습니다.")} action={!accounts.length && <Button primary icon="plus" disabled={busy} onClick={() => connect('choose')}>{t("계정 추가")}</Button>}>
+        {t("앱이 실행 중이면 자동으로 수집합니다. 큰 과거 기록은 순차 반영되며 최근 기간과 계정 필터를 확인하세요.")} {t("기록하지 않는 CLI 버전의 토큰 사용량은 확인할 수 없습니다.")}
+      </Empty>}
+      <section className="panel"><h2>{t("현재 실행 중인 프로젝트")}</h2>{!!active.length&&<p className="form-help">{t("금액은 작업 하나가 아니라 그 프로젝트 전체를 선택한 기간과 필터로 더한 값입니다.")}</p>}{active.map(session=>{const row = costs.get(session.id);return <div className="activity-row full" key={session.id}><span className="activity-icon info"><Icon name="terminal"/></span><div><button className="text-button" onClick={()=>setWork(session.id)}>{sessionDisplayName(session)}</button><p>{t("이 기기 · ")}{session.cwd.split('/').filter(Boolean).at(-1)??t("프로젝트")} · {accountNames.get(session.accountId)??t("계정 확인 중")} · {awaitsResponse(session, waiting) ? <span className="usage-state warning"><Icon name="alert"/>{sessionLabel(session, waiting)}</span> : sessionLabel(session, waiting)}</p></div><div style={{ textAlign: 'end' }}><strong title={row && row.costUsd !== null ? exactAmount(row) : undefined}>{row ? amount(row) : row === null ? t("이 조건의 수집 기록 없음") : t("조회 필요")}</strong>{row && <small>{t("프로젝트 합계")}</small>}</div></div>;})}{!active.length&&<p className="quiet-empty">{t("이 앱에서 실행 중인 대화가 없습니다.")}</p>}</section>
       {!!report.unknownAttributionEvents&&<p className="form-help">{t("{0}개 기록은 실행 계정을 확인하지 못했습니다. 대화 복사·과거 기록을 현재 선택 계정의 사용량으로 바꾸지 않습니다.", [count(report.unknownAttributionEvents)])}</p>}
       {report.remote.map(device=><p className="form-help" key={device.id}>{device.name} · {{ready:t("수집 완료"),offline:t("오프라인 · 이전 기록"),unsupported:t("분석 지원 버전으로 업데이트 필요"),partial:t("일부 기록 · 이어서 수집"),revoked:t("연결 권한 해제")}[device.status]} · {t("원본 수집 {0} · 수신 {1}",[stamp(device.collectedAt??null),stamp(device.fetchedAt)])}</p>)}
-      {!!report.total.events&&<details open={expanded.usage} className="panel analytics-details" onToggle={event=>{const open=event.currentTarget.open;setExpanded(value=>({...value,usage:open}));}}><summary><h2>{t("상세 내역 · ")}{t(usageGroups.find(([key])=>key===group)![1])}</h2></summary><div className="analytics-scroll" role="region" aria-label={t("상세 사용량")} tabIndex={0}><table className="quota-table analytics-table"><thead><tr><th scope="col">{t(usageGroups.find(([key])=>key===group)![1])}</th><th scope="col">{t("API 환산 USD")}</th><th scope="col">{t("입력")}</th><th scope="col">{t("출력")}</th><th scope="col">{t("캐시 읽기")}</th><th scope="col">{t("캐시 쓰기")}</th><th scope="col">{t("기록 수")}</th></tr></thead><tbody>{details}</tbody></table></div>{remainingDetailRows > 0 && <div className="analytics-more"><Button type="button" small onClick={() => setDetailLimit(limit => limit + DETAIL_PAGE_SIZE)}>{t("더 보기 ({0}개 남음)", [count(remainingDetailRows)])}</Button></div>}</details>}
-      <details className="panel analytics-details" onToggle={event=>{const open=event.currentTarget.open;setExpanded(value=>({...value,executions:open}));}}><summary><h2>{t("대화 실행 이력")}</h2><span>{t("{0}개 항목", [count(report.executions.length)])}</span></summary><p className="form-help">{t("이 기기의 기간·서비스·계정·프로젝트·대화 조건에 맞는 최신 실행 100개까지 표시합니다. 같은 대화를 계정 전환·재개해도 실행마다 사용 계정과 설정 버전을 따로 기록합니다. 캐시 공유 여부는 제공자 정책에 따릅니다.")}</p>{executionRows}{!report.executions.length&&<p>{t("이 기간의 실행 이력이 없습니다.")}</p>}</details>
-      <details className="panel analytics-details" onToggle={event=>{const open=event.currentTarget.open;setExpanded(value=>({...value,quotas:open}));}}><summary><h2>{t("한도 조회 이력")}</h2><span>{report.quotaTruncated?t("최신 {0}개",[count(report.quotaSamples.length)]):t("{0}개 항목",[count(report.quotaSamples.length)])}</span></summary><p className="form-help">{t("이 기기에서 조회한 당시 한도입니다. 기간·서비스·계정 조건으로 표시합니다.")} {report.quotaTruncated&&t("최신 {0}개만 표시합니다. 이전 기록은 조회 기간을 좁혀 확인하세요.",[count(report.quotaSamples.length)])}</p>{quotaRows}{!report.quotaSamples.length&&<p>{t("계정 사용량을 새로고침하면 조회 이력이 쌓입니다.")}</p>}</details>
-      <details className="panel analytics-details"><summary><h2>{t("가격 기준과 수집 범위")}</h2></summary><p>{t("조회한 가격 버전으로 전체 기간의 API 환산 비용을 계산합니다. 모델·문맥·캐시 단가가 불확실한 금액은 미확인으로 표시합니다.")}</p>{report.prices.map(price=><p key={price.provider}><span title={price.version}>{formatPriceVersion(price.version)}</span> · {stamp(price.effectiveAt)} · <button type="button" className="text-button" onClick={()=>void act({type:'clipboard.copy',text:price.source},t("공식 가격표 주소를 복사했습니다."),true).then(() => setCopyError('')).catch(failure => setCopyError((failure as Error).message))}>{t("{0} 공식 가격표 주소 복사",[price.provider==='claude'?'Claude':'OpenAI'])}</button></p>)}</details>
+      <section className="panel analytics-details-group" aria-label={t("상세 기록")}>
+        {!!report.total.events&&<details open={expanded.usage} className="analytics-details" onToggle={event=>{const open=event.currentTarget.open;setExpanded(value=>({...value,usage:open}));}}><summary><h2>{t("상세 내역 · ")}{t(usageGroups.find(([key])=>key===group)![1])}</h2></summary><div className="analytics-scroll" role="region" aria-label={t("상세 사용량")} tabIndex={0}><table className="quota-table analytics-table"><thead><tr><th scope="col">{t(usageGroups.find(([key])=>key===group)![1])}</th>{[t("API 환산 USD"), t("입력"), t("출력"), t("캐시 읽기"), t("캐시 쓰기"), t("기록 수")].map(name => <th scope="col" className="table-number" key={name}>{name}</th>)}</tr></thead><tbody>{details}</tbody></table></div>{remainingDetailRows > 0 && <div className="analytics-more"><Button type="button" small onClick={() => setDetailLimit(limit => limit + DETAIL_PAGE_SIZE)}>{t("더 보기 ({0}개 남음)", [count(remainingDetailRows)])}</Button></div>}</details>}
+        <details className="analytics-details" onToggle={event=>{const open=event.currentTarget.open;setExpanded(value=>({...value,executions:open}));}}><summary><h2>{t("대화 실행 이력")}</h2><span>{t("{0}개 항목", [count(report.executions.length)])}</span></summary><p className="form-help">{t("이 기기의 기간·서비스·계정·프로젝트·대화 조건에 맞는 최신 실행 100개까지 표시합니다. 같은 대화를 이어가거나 계정을 전환해도 실행마다 사용 계정과 설정 버전을 따로 기록합니다. 캐시 공유 여부는 서비스 정책에 따릅니다.")}</p>{executionRows}{!report.executions.length&&<p>{t("이 기간의 실행 이력이 없습니다.")}</p>}</details>
+        <details className="analytics-details" onToggle={event=>{const open=event.currentTarget.open;setExpanded(value=>({...value,quotas:open}));}}><summary><h2>{t("한도 조회 이력")}</h2><span>{report.quotaTruncated?t("최신 {0}개",[count(report.quotaSamples.length)]):t("{0}개 항목",[count(report.quotaSamples.length)])}</span></summary><p className="form-help">{t("이 기기에서 조회한 당시 한도입니다. 기간·서비스·계정 조건으로 표시합니다.")} {report.quotaTruncated&&t("최신 {0}개만 표시합니다. 이전 기록은 조회 기간을 좁혀 확인하세요.",[count(report.quotaSamples.length)])}</p>{quotaTable}{!report.quotaSamples.length&&<p>{t("계정 사용량을 새로고침하면 조회 이력이 쌓입니다.")}</p>}</details>
+        <details className="analytics-details"><summary><h2>{t("가격 기준과 수집 범위")}</h2></summary>{shownQuery && <p aria-label={t("정확한 조회 범위")}><QueryRange query={shownQuery}/></p>}<p>{t("조회한 가격 버전으로 전체 기간의 API 환산 비용을 계산합니다. 모델·문맥·캐시 단가가 불확실한 금액은 미확인으로 표시합니다.")}</p>{report.prices.map(price=><p key={price.provider}><span title={price.version}>{formatPriceVersion(price.version)}</span> · {stamp(price.effectiveAt)} · <button type="button" className="text-button" onClick={()=>void act({type:'clipboard.copy',text:price.source},t("공식 가격표 주소를 복사했습니다."),true).then(() => setCopyError('')).catch(failure => setCopyError((failure as Error).message))}>{t("{0} 공식 가격표 주소 복사",[price.provider==='claude'?'Claude':'OpenAI'])}</button></p>)}</details>
+      </section>
     </>}
-    <UsagePrices busy={busy} act={act} knownModels={knownModels} selectedOverrides={report?.priceVersion===priceVersion?report.selectedOverrides:undefined} version={priceVersion} select={setPriceVersion} changed={()=>setPriceRevision(value=>value+1)}/>
+    <UsagePrices damaged={damaged} busy={busy} act={act} knownModels={knownModels} selectedOverrides={report?.priceVersion===priceVersion?report.selectedOverrides:undefined} version={priceVersion} select={setPriceVersion} changed={()=>setPriceRevision(value=>value+1)}/>
   </div>;
 }

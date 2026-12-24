@@ -9,7 +9,7 @@ import { stableDirectoryIdentity, filesystemIdentityMatches } from './volume-ide
 import { terminalFilesBinary } from './integration-files';
 import { SharedProfileSettings } from './shared-profile-settings';
 import { checkSettingsSize } from './profile-settings';
-import { workspaceFolders } from './workspace-folders';
+import { conversationFolders, workspaceFolders } from './workspace-folders';
 
 const pin = z.object({ requested: z.string(), path: z.string(), volume: z.string().uuid(), ino: z.string() }).strict();
 const link = z.object({ target: pin, hadOriginal: z.boolean(), phase: z.enum(['prepared', 'linked']) }).strict();
@@ -23,7 +23,7 @@ type WorkspaceProfile = Pick<Account, 'id' | 'provider' | 'directory'>;
 export type WorkspaceDetachStatus = { status: 'connected' | 'detaching' | 'detached'; portableRoots: { provider: Provider; directory: string }[]; linkedAccounts: number };
 export const workspaceEntry = (path: string) => { try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; } };
 export const workspaceChanged = () => new Error('공통 작업 공간의 연결이 변경되었습니다. 기존 폴더를 보존했습니다.');
-const workspaceMoved = () => new Error('공통 작업 공간의 연결이 변경되었습니다. 기존 폴더를 보존했습니다. 직접 복원한 폴더라면 계정 상세에서 ‘로그인 폴더 다시 연결’을 열어 확인하세요.');
+const workspaceMoved = () => new Error('공통 작업 공간의 연결이 변경되었습니다. 기존 폴더를 보존했습니다. 직접 복원한 폴더라면 계정 상세에서 ‘계정 폴더 다시 연결’을 열어 확인하세요.');
 export const workspaceMissing = (path: string) => new Error(`공통 작업 공간의 폴더를 찾을 수 없습니다. 백업에서 다음 위치에 복원한 뒤 다시 시도하세요: ${path}`);
 
 // Settings inspections use the same registry and live link checks as a launch.
@@ -64,9 +64,9 @@ export class WorkspaceLinks {
   }
   protected identity(path: string) { return stableDirectoryIdentity(path, terminalFilesBinary(this.entry)); }
   protected check(saved: WorkspacePin) {
+    if (!workspaceEntry(saved.requested)) throw workspaceMissing(saved.requested);
     const key = JSON.stringify(saved), cached = this.pins.get(saved.path);
     if (cached?.saved === key) { verifyDirectory(cached.root); return cached.root; }
-    if (!workspaceEntry(saved.requested)) throw workspaceMissing(saved.requested);
     const current = this.identity(saved.requested);
     if (current.path !== saved.path) throw workspaceChanged();
     if (!filesystemIdentityMatches(current, saved)) throw workspaceMoved();
@@ -101,11 +101,12 @@ export class WorkspaceLinks {
     if (record.provider !== account.provider || record.directory !== realpathSync(account.directory)) throw workspaceChanged();
     const savedRoot = state.roots[account.provider]; if (!savedRoot) throw workspaceChanged();
     const root = this.check(savedRoot); this.check(record.backup);
-    for (const folder of workspaceFolders[account.provider]) {
+    // Another account reads only conversations here, so the remaining folders do not matter to it.
+    for (const folder of (resumeSource ? conversationFolders : workspaceFolders)[account.provider]) {
       const saved = record.links[folder];
       if (!saved || saved.phase !== 'linked') {
-        // A conflict leaves this account's conversations in its own folder. Another account compares them there before it resumes.
-        if (resumeSource && (folder === 'sessions' || folder === 'archived_sessions')) return account;
+        // An interruption can leave the link in place without its record. A conflict leaves the conversations in this account's own folder.
+        if (resumeSource) { if (this.points(join(account.directory, folder), join(root.path, folder))) continue; return account; }
         throw new Error('공통 작업 공간 연결을 완료하지 못했습니다. 계정 상세에서 공통 파일 충돌을 확인하세요.');
       }
       const target = join(root.path, folder);

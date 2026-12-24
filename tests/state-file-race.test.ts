@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { existsSync, readFileSync, readSync, renameSync, writeFileSync, writeSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readSync, renameSync, writeFileSync, writeSync, type Stats } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { StateFileWriter, StatePublicationError } from '../electron/state-file';
+import { StateFileBusyError, StateFileWriter, StatePublicationError } from '../electron/state-file';
 import { temporary } from './helpers';
 
 type Pause = 'before-rename' | 'after-rename' | 'none';
@@ -47,6 +48,13 @@ async function pausedWriter(t: TestContext, file: string, expected: string | nul
   } };
 }
 
+async function turnHolder(t: TestContext, file: string) {
+  const child = spawn(process.execPath, ['--import', 'tsx', fileURLToPath(import.meta.url), 'turn', file], { stdio: ['pipe', 'pipe', 'inherit'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  assert.equal(String((await once(child.stdout, 'data'))[0]), 'ready');
+  return child;
+}
+
 function publish(file: string, expected: string | null, change: string) {
   const result = spawnSync(process.execPath, childArgs(file, expected, change, 'none'), { encoding: 'utf8', timeout: 10_000 });
   assert.ifError(result.error);
@@ -56,7 +64,62 @@ function publish(file: string, expected: string | null, change: string) {
 
 if (process.argv[2] === 'writer') {
   runChild(process.argv[3], process.argv[4], process.argv[5], process.argv[6] as Pause);
+} else if (process.argv[2] === 'turn') {
+  void new StateFileWriter(process.argv[3]).inTurn(async () => { process.stdout.write('ready'); await once(process.stdin, 'data'); process.exit(); });
 } else {
+  test('work in turn waits for another process without stopping this one, and a stopped process releases its turn', async t => {
+    const file = join(temporary(t), 'state.json'), writer = new StateFileWriter(file), order: string[] = [];
+    const holder = await turnHolder(t, file);
+    const waiting = [1, 2].map(turn => writer.inTurn(async () => { order.push(`start ${turn}`); await delay(30); order.push(`end ${turn}`); return turn; }));
+    await delay(100);
+    assert.deepEqual(order, []);
+    holder.kill('SIGKILL');
+    assert.deepEqual(await Promise.all(waiting), [1, 2]);
+    assert.ok(['start 1,end 1,start 2,end 2', 'start 2,end 2,start 1,end 1'].includes(order.join()), order.join());
+    await assert.rejects(writer.inTurn(() => { throw new Error('refused work'); }), /refused work/);
+    assert.equal(await writer.inTurn(() => 'after a failure'), 'after a failure');
+  });
+
+  test('waiting for a turn ends when the caller stops or the limit passes, and leaves the other process its turn', async t => {
+    const file = join(temporary(t), 'state.json'), writer = new StateFileWriter(file);
+    const holder = await turnHolder(t, file), refused = () => assert.fail('another process still has the turn');
+    await assert.rejects(writer.inTurn(refused, () => { throw new Error('the window closed'); }), /the window closed/);
+    const now = performance.now.bind(performance);
+    let elapsed = 0;
+    t.mock.method(performance, 'now', () => now() + (elapsed += 10_000));
+    await assert.rejects(writer.inTurn(refused), StateFileBusyError);
+    assert.throws(() => writer.withFileLockSync(refused, true), StateFileBusyError);
+    assert.deepEqual([holder.exitCode, holder.signalCode], [null, null]);
+  });
+
+  test('a read that a finished save overtakes returns the new file, but a file changed in place is refused', t => {
+    const file = join(temporary(t), 'state.json');
+    let during = () => {}, seen: Stats | undefined;
+    const reader = new StateFileWriter(file, {
+      readSync(...args: Parameters<typeof readSync>) {
+        const count = readSync(...args), run = during;
+        during = () => {}; run();
+        return count;
+      },
+      lstatSync(path: string) { const entry = seen ?? lstatSync(path); seen = undefined; return entry; },
+    } as never);
+    writeFileSync(file, 'base');
+    during = () => new StateFileWriter(file).write('replaced', Buffer.from('base'));
+    assert.equal(String(reader.read()), 'replaced');
+    // macOS can answer with the replaced file after it lost its name.
+    during = () => {
+      const old = openSync(file, constants.O_RDONLY);
+      new StateFileWriter(file).write('again', Buffer.from('replaced'));
+      seen = fstatSync(old); closeSync(old);
+      assert.equal(seen.nlink, 0);
+    };
+    assert.equal(String(reader.read()), 'again');
+    during = () => writeFileSync(file, 'in place');
+    assert.throws(() => reader.read(), /변경되었습니다/);
+    during = () => renameSync(file, file + '.moved');
+    assert.throws(() => reader.read(), /변경되었습니다/);
+  });
+
   for (const expected of ['initial', null]) {
     test('two processes publishing from ' + (expected === null ? 'an absent file' : 'the same generation') + ' preserve both edits after retry', async t => {
       const file = join(temporary(t), 'state.json');

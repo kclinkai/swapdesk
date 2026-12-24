@@ -2,10 +2,15 @@ import { app, BrowserWindow, ipcMain, shell, dialog, Tray, Menu, nativeImage, na
 import { rm } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as nextTurn, setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { installationNonce, installationReadback, userRelaunchOptions } from './installation-readback';
 import { Controller } from './controller';
+import { workLines } from './store';
 import { isValidatedAnalyticsReport } from './analytics-service';
+import { ProfileRoots } from './profile-roots';
+import { StateReadError } from './state-schema';
+import { stateRecovery, unopenedStateAdvice } from './state-recovery';
 import { TerminalRouting, nativeCliExecutor } from './terminal-routing';
 import { safeError, shutdownChildren } from './runtime';
 import { noticeAccountName, trayAccountName } from '../shared/account-label';
@@ -16,6 +21,7 @@ import { trayQuota, trayTitle } from './tray-quota';
 import { backgroundWorkMenu } from './background-menu';
 import { WorkAlerts, workAlertText } from './work-alerts';
 import { publicWorkName } from '../shared/work-name';
+import { displayPath } from '../shared/display-path';
 import * as z from 'zod';
 import { operationError } from './operation-error';
 import { terminalStreams, unwrapCommandResult } from '../shared/response-schema';
@@ -61,14 +67,14 @@ const appMenuMessages = {
   refreshAllUsage: ['전체 사용량 새로고침', 'Refresh All Usage', '刷新全部用量'],
   help: ['SwapDesk 도움말', 'SwapDesk Help', 'SwapDesk 帮助'],
   openStateFolder: ['상태 폴더 열기', 'Open State Folder', '打开状态目录'],
-  returnToDefaultCli: ['기본 CLI로 돌아가기', 'Return to Default CLI', '返回默认 CLI'],
-  returnToDefaultCliAndQuit: ['기본 CLI로 돌리고 종료', 'Return to Default CLI and Quit', '恢复默认 CLI 并退出'],
+  turnOffIntegration: ['터미널 연동 끄기', 'Turn Off Integration', '关闭终端集成'],
+  turnOffIntegrationAndQuit: ['터미널 연동 끄고 종료', 'Turn Off Integration and Quit', '关闭终端集成并退出'],
   chooseExecutable: ['{0} 실행 파일 선택', 'Choose {0} Executable', '选择 {0} 可执行文件'],
-  defaultCli: ['기본 CLI', 'Default CLI', '默认 CLI'],
+  originalCli: ['원래 CLI', 'Original CLI', '原始 CLI'],
   unselected: ['미선택', 'None Selected', '未选择'],
   notInstalled: ['미설치', 'Not Installed', '未安装'],
   recoveryNeeded: ['복구 필요', 'Recovery Needed', '需要恢复'],
-  noAccounts: ['등록된 계정 없음', 'No Accounts', '暂无账号'],
+  noAccounts: ['계정 없음', 'No Accounts', '暂无账号'],
   cliSeparated: ['CLI 분리됨', 'CLI Disconnected', '已断开 CLI'],
   cliUnavailable: ['CLI 미연결', 'CLI Unavailable', 'CLI 不可用'],
   signInRequired: ['로그인 필요', 'Sign-In Required', '需要登录'],
@@ -91,6 +97,18 @@ const appMenuMessages = {
     '您可以稍候片刻或重新加载界面。运行中的工作和已保存的文件将保留。',
   ],
   wait: ['기다리기', 'Wait', '等待'],
+  quitWithWork: [
+    '작업 {0}개가 답변 중이거나 응답을 기다리고 있습니다. 종료할까요?',
+    'Work still answering or waiting for a reply: {0}. Quit SwapDesk?',
+    '仍有 {0} 个工作正在回答或等待回复。要退出吗？',
+  ],
+  quitWithWorkDetail: [
+    '종료하면 이 작업이 중단됩니다. 이 Mac의 대화 파일은 남습니다. 메뉴 막대에 두면 창만 닫히고 작업은 계속됩니다.',
+    'Quitting interrupts this work. Conversation files on this Mac stay. If you keep SwapDesk in the menu bar, only the window closes and the work continues.',
+    '退出会中断这些工作。此 Mac 上的对话文件会保留。留在菜单栏时只关闭窗口，工作会继续。',
+  ],
+  quit: ['종료', 'Quit', '退出'],
+  keepInMenuBar: ['메뉴 막대에 두기', 'Keep in Menu Bar', '留在菜单栏'],
 } as const;
 
 export function startApplication(options: { updatesFactory?: () => Promise<AppUpdatesPort> } = {}) {
@@ -117,6 +135,9 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
   let window: BrowserWindow | null = null;
   let tray: Tray | null = null;
   let quitting = false;
+  // The user has agreed to quit, or nobody can be asked: a logout, a restart of the app, an update or a signal.
+  let quitConfirmed = false;
+  let quitQuestion: AbortController | undefined;
   let nativeQuitRequested = false;
   let nativeQuitFailure: unknown;
   let drained = false;
@@ -201,7 +222,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     // handlers. Until then, fail closed without touching the desktop.
     const blocked = (): never => { throw new Error('Native desktop access is disabled during a hidden test'); };
     clipboard.writeText = clipboard.readText = blocked;
-    dialog.showOpenDialog = dialog.showSaveDialog = blocked;
+    dialog.showOpenDialog = dialog.showSaveDialog = dialog.showMessageBox = blocked;
     let openAtLogin = false;
     app.setLoginItemSettings = settings => { openAtLogin = !!settings.openAtLogin; };
     app.getLoginItemSettings = () => ({ openAtLogin, status: openAtLogin ? 'enabled' : 'not-registered', wasOpenedAtLogin: false, executableWillLaunchAtLogin: openAtLogin, launchItems: [] });
@@ -254,11 +275,11 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     if (hidden) return stopHiddenTest();
     recoveryLoad = dialog.showMessageBox(window, {
       type: 'error', title: t('SwapDesk'), message: t('SwapDesk를 시작하지 못했습니다.'),
-      buttons: [t('다시 시작'), t('기본 CLI로 돌리고 종료')], cancelId: 1,
+      buttons: [t('다시 시작'), t('터미널 연동 끄고 종료')], cancelId: 1,
     }).then(({ response }) => {
       if (response === 0) app.relaunch(relaunchOptions);
       else nativeQuitRequested = true;
-      app.quit();
+      quitNow();
     }).catch(() => {}).finally(() => { recoveryLoad = undefined; });
     await recoveryLoad.catch(() => {});
   }
@@ -309,6 +330,38 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       }
       await recoverRenderer();
     } catch { /* Never leak a window activation rejection into handleFatal. */ }
+  }
+  function closeToMenuBar() {
+    windowClosed = true;
+    window?.hide();
+    unloadWhileClosed();
+  }
+  function quitNow() {
+    quitConfirmed = true;
+    app.quit();
+  }
+  /** Work that loses an answer or a question when the app quits. */
+  function unfinishedWork() {
+    if (!controller) return [];
+    const waiting = new Set(controller.sessions.waitingSessions());
+    return controller.store.state.sessions.filter(session => session.kind === 'work' && (session.state === 'busy' || waiting.has(session.id)));
+  }
+  async function askToQuit(parent: BrowserWindow, count: number) {
+    const question = quitQuestion = new AbortController();
+    let response = 0;
+    try {
+      // The question belongs to the window. Without a visible one it would stop the whole app until it is answered.
+      void showWindow();
+      ({ response } = await dialog.showMessageBox(parent, {
+        type: 'question', message: m('quitWithWork').replace('{0}', String(count)), detail: m('quitWithWorkDetail'),
+        buttons: [m('quit'), m('keepInMenuBar'), t('취소')], defaultId: 1, cancelId: 2, signal: question.signal,
+      }));
+    } catch (error) {
+      // An app that cannot ask must still quit.
+      console.error('SwapDesk could not ask before quitting:', safeError(error));
+    } finally { quitQuestion = undefined; }
+    if (quitConfirmed || response === 0) quitNow();
+    else if (response === 1) closeToMenuBar();
   }
   function isQueueableAppEvent(event: AppEvent) {
     return event.type !== 'state' && event.type !== 'terminal' && event.type !== 'visibility';
@@ -373,7 +426,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
   let installationFailure: Promise<void> | undefined;
   function failInstallation(message: string) {
     if (hidden) return stopHiddenTest();
-    return installationFailure ??= dialog.showMessageBox({ type: 'error', title: t('업데이트를 설치하지 못했습니다.'), message: t(message), buttons: [t('종료')] }).then(() => {}, () => {}).finally(() => {
+    return installationFailure ??= dialog.showMessageBox({ type: 'error', title: t('업데이트를 설치하지 못했습니다.'), message: t(message), buttons: [m('quit')] }).then(() => {}, () => {}).finally(() => {
       try { updates?.close(); } catch { /* Best-effort cleanup before exit. */ }
       app.exit(1);
     });
@@ -410,7 +463,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           { role: 'unhide' as const, label: m('unhide') },
           { type: 'separator' as const },
           ...running,
-          { role: 'quit' as const, label: t('종료') },
+          { role: 'quit' as const, label: m('quit') },
         ],
       }] : []),
       {
@@ -547,7 +600,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         const providerCliAvailable = cli[provider].available;
         const statusLabel = isRecovery ? m('recoveryNeeded')
           : isUninstalled ? m('notInstalled')
-          : isNative ? m('defaultCli')
+          : isNative ? m('originalCli')
           : activeAccount ? trayAccountName(activeAccount, rows, settings.hideEmails) : m('unselected');
         const items: Electron.MenuItemConstructorOptions[] = rows.length
           ? rows.map(row => {
@@ -581,7 +634,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         items.push(
           { type: 'separator' },
           {
-            label: m('returnToDefaultCli'),
+            label: m('turnOffIntegration'),
             enabled: canReturnNative && integration.installed && routing !== 'native',
             click: () => { runTrayCommand(() => currentController.invoke({ type: 'terminal.native', provider })); },
           },
@@ -610,12 +663,12 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         providerMenu('codex'),
         sessionsMenu,
         { type: 'separator' },
-        { label: m('returnToDefaultCli'), enabled: canReturnNative && integration.installed && integration.routing !== 'native', click: () => { runTrayCommand(() => currentController.invoke({ type: 'terminal.native' })); } },
+        { label: m('turnOffIntegration'), enabled: canReturnNative && integration.installed && integration.routing !== 'native', click: () => { runTrayCommand(() => currentController.invoke({ type: 'terminal.native' })); } },
         { label: m('refreshAllUsage'), enabled: managed && accounts.length > 0, click: () => { refreshAllFromMenu(); } },
         { type: 'separator' },
         ...running,
-        { label: m('returnToDefaultCliAndQuit'), enabled: canReturnNative && integration.installed, click: () => { runTrayCommand(() => currentController.invoke({ type: 'terminal.nativeQuit' })); } },
-        { label: t('종료'), click: () => app.quit() },
+        { label: m('turnOffIntegrationAndQuit'), enabled: canReturnNative && integration.installed, click: () => { runTrayCommand(() => currentController.invoke({ type: 'terminal.nativeQuit' })); } },
+        { label: m('quit'), click: () => app.quit() },
       ]));
       controller.recordOutcome('tray', '메뉴 막대의 메뉴를 갱신하지 못했습니다.');
     } catch (error) {
@@ -642,8 +695,35 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
   app.on('second-instance', (_, argv) => {
     if (!installed || !installationNonce(argv)) void showWindow().catch(() => {});
   });
+  const showDataFolder = () => openFolder(dataDirectory).catch(error =>
+    dialog.showMessageBox({ type: 'error', title: t('저장 폴더를 열지 못했습니다.'), message: displayPath(dataDirectory, home), detail: localizeMessage(safeError(error), language()), buttons: [t('닫기')] }));
+  // The controller constructor also reports a failed terminal fallback next to the state error.
+  const unreadState = (error: unknown): StateReadError | undefined => [error, ...(error instanceof AggregateError ? error.errors : [])].find(item => item instanceof StateReadError);
+  /** Asks what to do with a state that cannot be read. Returns nothing when the user quits. */
+  async function openController(create: () => Controller) {
+    for (;;) {
+      try { return create(); }
+      catch (error) {
+        const failure = unreadState(error);
+        const recovery = failure && !readiness && stateRecovery(failure, { home, directory: dataDirectory, language: firstLanguage, folders: () => {
+          const roots = new ProfileRoots(home, dataDirectory, join(__dirname, 'launcher.cjs'));
+          return (['claude', 'codex'] as const).flatMap(provider => roots.removedProfiles(provider, []).map(profile => profile.directory));
+        } });
+        if (!recovery) throw error;
+        const { apply, ...text } = recovery, { response } = await dialog.showMessageBox({ type: 'error', ...text, defaultId: 2, cancelId: 2 });
+        if (quitting) return;
+        if (response === 2) { app.quit(); return; }
+        if (response === 0) apply();
+        else await showDataFolder();
+      }
+    }
+  }
   app.whenReady().then(async () => {
       if (quitting) return;
+      // macOS announces a logout, restart or shutdown before it tells each app to quit. A question would hold that up.
+      powerMonitor.on('shutdown', () => { quitConfirmed = true; quitQuestion?.abort(); });
+      // Electron sets its own signal handlers just before it is ready, and those quit like ⌘Q.
+      for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, quitNow);
       // Earlier versions left these folders, and Chromium does not remove them.
       for (const name of ['GPUCache', 'GraphiteDawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache'])
         void rm(join(app.getPath('userData'), name), { recursive: true, force: true })
@@ -655,7 +735,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         }
       });
       if (quitting) { updates.close(); return; }
-      controller = new Controller(home, dataDirectory, {
+      controller = await openController(() => new Controller(home, dataDirectory, {
         appVersion: app.getVersion(), updates, firstLanguage,
         quit: () => { setImmediate(() => app.quit()); },
         launcherEntry: join(__dirname, 'launcher.cjs'),
@@ -674,6 +754,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           return result.canceled || !result.filePath ? null : result.filePath;
         },
         openFolder,
+        openLink: async url => { if (hidden) throw new Error('Hidden test cannot open a browser'); await shell.openExternal(url); },
         showItemInFolder: path => { if (hidden) throw new Error('Hidden test cannot open a folder'); shell.showItemInFolder(path); },
         pickDirectory: async () => {
           const parent = window && !window.isDestroyed() ? window : undefined;
@@ -700,7 +781,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           checkWork?.();
         }
         sendAppEvent(event);
-      }, app.isPackaged ? join(process.resourcesPath, 'design') : join(__dirname, '../resources/design'));
+      }, app.isPackaged ? join(process.resourcesPath, 'design') : join(__dirname, '../resources/design')));
+      if (!controller) return;
       const currentController = controller;
       const initialMode = currentController.appearance.value.mode;
       nativeTheme.themeSource = initialMode;
@@ -710,7 +792,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       window = new BrowserWindow({
         // Background installation still accepts a later Dock or tray activation.
         show: !hidden && !readiness,
-        ...(hidden && { focusable: false, skipTaskbar: true, paintWhenInitiallyHidden: true }),
+        // Electron keeps the last size and place in its own file, and moves a window that no display would show back into view.
+        ...(hidden ? { focusable: false, skipTaskbar: true, paintWhenInitiallyHidden: true } : { name: 'main', windowStatePersistence: true }),
         width: 1380, height: 940, minWidth: 980, minHeight: 700, title: 'SwapDesk', backgroundColor: resolvedBackgroundColor(initialMode), titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 20, y: 22 },
         webPreferences: { ...(hidden && { backgroundThrottling: false }), preload: join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
       });
@@ -735,6 +818,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         publishVisibility();
       });
       currentController.sessions.watchTerminals([]);
+      let firstRead!: () => void;
+      const read = new Promise<void>(resolve => { firstRead = resolve; });
       const resetRendererReady = () => {
         rendererReady = false;
         if (pendingEventTimer) { clearTimeout(pendingEventTimer); pendingEventTimer = undefined; }
@@ -806,6 +891,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
             ? rawResult
             : unwrapCommandResult(command, { ok: true, value: rawResult }, knownSessions);
           if (command.type === 'snapshot') {
+            firstRead();
             if (!quitting) readiness?.(currentController.store.writable ? 'snapshot' : 'failed');
             if (crashCount && recoveredAt === undefined) recoveredAt = performance.now();
             if (!rendererReady) {
@@ -824,8 +910,8 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           }
           if (command.type === 'appearance.update') syncTheme();
           if (command.type === 'settings.update') scheduleMenuAndTrayRefresh();
-          if (command.type === 'updates.install') setImmediate(() => { updateInstallation = true; app.quit(); });
-          if (!hidden && (command.type === 'app.restart' || command.type === 'separation.reconnect.apply')) setImmediate(() => { app.relaunch(relaunchOptions); app.quit(); });
+          if (command.type === 'updates.install') setImmediate(() => { updateInstallation = true; quitNow(); });
+          if (!hidden && (command.type === 'app.restart' || command.type === 'separation.reconnect.apply')) setImmediate(() => { app.relaunch(relaunchOptions); quitNow(); });
           return { ok: true, value };
         } catch (error) {
           if (command?.type === 'appearance.update') syncTheme();
@@ -833,12 +919,16 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           return { ok: false, error: { ...failure, message: localizeMessage(failure.message, currentController.store.state.settings.language) } };
         }
       });
-      window.on('close', event => { if (!quitting) { event.preventDefault(); if (currentController.store.state.settings.closeToTray) { windowClosed = true; window?.hide(); unloadWhileClosed(); } else app.quit(); } });
+      window.on('close', event => { if (!quitting) { event.preventDefault(); if (currentController.store.state.settings.closeToTray) closeToMenuBar(); else app.quit(); } });
       app.on('activate', () => { void showWindow().catch(() => {}); });
       app.on('accessibility-support-changed', () => { if (!quitting) currentController.changed(); });
-      // Local CLI and recovery initialization run beside renderer loading; remote observations start independently.
       const loaded = window.loadURL(documentUrl);
       void loaded.catch(() => {});
+      // The window stays blank until this process lets the page open, so the checks of local CLIs and recovery start after the page read its state.
+      // A page that fails, crashes or asks for nothing holds them up for five seconds at most.
+      await Promise.race([read, loaded.then(() => read, () => {}), delay(5000)]);
+      await nextTurn(); // The answer to the page leaves first.
+      if (quitting || window.isDestroyed()) return;
       await currentController.init();
       if (currentController.managedWorkEnabled) currentController.analytics.start();
       if (quitting || window.isDestroyed()) return;
@@ -861,6 +951,7 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
       repeat(() => { if (currentController.sessions.terminals.size) void currentController.pollBackgroundWork(); }, 5000);
       repeat(() => { void currentController.pollDevices().catch(() => {}); }, 10000);
       repeat(() => { void currentController.refreshAll().catch(() => {}); }, 300000);
+      currentController.keepStateCopy(); repeat(() => currentController.keepStateCopy(), 3600000);
       void currentController.refreshAll('startup').catch(() => {});
       const tick = () => {
         if (quitting) return;
@@ -887,13 +978,13 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         try {
           reminders.check(currentController.store.state.accounts, Date.now(), ({ single, manual, server }, undelivered) => {
             const title = single
-              ? t(manual ? '{0} · 수동 메모 만료 예정' : '{0} · 리셋권 만료 예정', [single.accountName])
+              ? t(manual ? '{0} · 리셋권 메모 만료 예정' : '{0} · 리셋권 만료 예정', [single.accountName])
               : t('24시간 이내 만료 예정');
             const body = single
               ? (server && single.title === 'Codex 리셋권'
                 ? m('singleCodexCreditExpiring')
                 : t('{0}의 유효기간이 하루 이내로 남았습니다.', [single.title]))
-              : t('서버 리셋권 {0}개 · 수동 메모 {1}개', [server, manual]);
+              : t('서버 리셋권 {0}개 · 메모 {1}개', [server, manual]);
             showNotice('reminder', failure, { title, body }, () => activateAndSendEvent({ type: 'show-expiring-credits' }), undelivered);
           });
         } catch (error) { currentController.recordOutcome('reminder', failure, error); }
@@ -936,9 +1027,10 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
           readiness('failed');
           console.error('SwapDesk could not complete background installation startup.');
         } else if (!quitting) {
-          const result = await dialog.showMessageBox({ type: 'error', title: t('SwapDesk를 시작하지 못했습니다.'), message: localizeMessage(safeError(error), language()), detail: t('저장 파일과 제공자 로그인 폴더는 보존됩니다. 저장 폴더에서 원본을 확인하거나 앱을 다시 시작하세요.'), buttons: [t('저장 폴더 열기'), t('다시 시작'), t('기본 CLI로 돌리고 종료')], defaultId: 2, cancelId: 2 });
-          if (result.response === 0) await openFolder(dataDirectory).catch(folderError =>
-            dialog.showMessageBox({ type: 'error', title: t('저장 폴더를 열지 못했습니다.'), message: dataDirectory, detail: localizeMessage(safeError(folderError), language()), buttons: [t('종료')] }));
+          const kind = unreadState(error)?.kind;
+          const detail = kind === 'newer' || kind === 'unavailable' ? unopenedStateAdvice(kind, language()) : t('저장 파일과 계정 폴더는 보존됩니다. 저장 폴더에서 원본을 확인하거나 앱을 다시 시작하세요.');
+          const result = await dialog.showMessageBox({ type: 'error', title: t('SwapDesk를 시작하지 못했습니다.'), message: localizeMessage(safeError(error), language()).replaceAll(`${home}/`, '~/'), detail, buttons: [t('저장 폴더 열기'), t('다시 시작'), t('터미널 연동 끄고 종료')], defaultId: 2, cancelId: 2 });
+          if (result.response === 0) await showDataFolder();
           if (result.response === 1) app.relaunch(relaunchOptions);
           if (result.response === 2) nativeQuitRequested = true;
         }
@@ -953,6 +1045,12 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     if (postInstallTimer) { clearTimeout(postInstallTimer); postInstallTimer = undefined; }
   });
   app.on('before-quit', event => {
+    const interrupted = quitting ? [] : unfinishedWork();
+    if (interrupted.length && !quitConfirmed && window && !window.isDestroyed()) {
+      event.preventDefault();
+      if (!quitQuestion) void askToQuit(window, interrupted.length);
+      return;
+    }
     quitting = true;
     if (drained) return;
     event.preventDefault();
@@ -970,6 +1068,10 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
     watchdog.unref();
     drain = (async () => {
       const failures: unknown[] = [];
+      if (interrupted.length) {
+        try { controller?.store.log('앱을 종료해 답변 중이거나 응답을 기다리던 작업이 중단됐습니다.', 'error', undefined, workLines(interrupted)); }
+        catch (error) { console.error('SwapDesk could not record the interrupted work:', safeError(error)); }
+      }
       try { await nativeRouting.settled(); if (nativeQuitRequested) nativeRouting.setMode('native'); else nativeRouting.suspend(); }
       catch (error) { if (nativeQuitRequested) nativeQuitFailure = error; failures.push(error); }
       const shutdownStandalone = () => {
@@ -1019,21 +1121,19 @@ export function startApplication(options: { updatesFactory?: () => Promise<AppUp
         controller?.recordFailure('앱 종료를 마치지 못했습니다.', error);
         forceCleanupOwnedProcesses();
         if (nativeQuitFailure && !hidden) await dialog.showMessageBox({
-          type: 'error', title: t('기본 CLI로 돌리지 못했습니다.'), message: localizeMessage(safeError(nativeQuitFailure), language()),
-          detail: t('앱을 다시 열면 새 터미널이 관리 계정으로 실행될 수 있습니다. 앱을 열어 터미널 연동에서 기본 CLI로 돌아가기를 다시 선택하세요.'), buttons: [t('종료')],
+          type: 'error', title: t('터미널 연동을 끄지 못했습니다.'), message: localizeMessage(safeError(nativeQuitFailure), language()),
+          detail: t('앱을 다시 열면 새 터미널이 SwapDesk 계정으로 실행될 수 있습니다. 앱을 열어 터미널 연동에서 ‘터미널 연동 끄기’를 다시 누르세요.'), buttons: [m('quit')],
         }).catch(() => {});
       }
       forceCleanupOwnedProcesses();
       app.exit(1);
     });
   });
-  process.on('SIGINT', () => app.quit());
-  process.on('SIGTERM', () => app.quit());
   if (!app.isPackaged && process.env.SWAPDESK_DEV_URL === 'http://127.0.0.1:5178' && process.channel) {
     const quitCommand = z.object({ type: z.literal('swapdesk.dev.quit') }).strict();
-    process.on('message', command => { if (quitCommand.safeParse(command).success) app.quit(); });
-    process.on('disconnect', () => app.quit());
-    if (!process.connected) app.quit();
+    process.on('message', command => { if (quitCommand.safeParse(command).success) quitNow(); });
+    process.on('disconnect', quitNow);
+    if (!process.connected) quitNow();
   }
   app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 

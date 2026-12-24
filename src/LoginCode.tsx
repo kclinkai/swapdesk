@@ -1,3 +1,5 @@
+import { FieldError } from './FieldError';
+import { ResultNote } from './ResultNote';
 import { Button } from './Button';
 import { t, displayMessage } from './i18n';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
@@ -68,8 +70,8 @@ export function LoginCode({ id, generation }: { id: string; generation: number }
       const input = event.currentTarget;
       pasteCode(event.clipboardData.getData('text/plain'), input.selectionStart ?? code.length, input.selectionEnd ?? code.length);
     }}/></label>
+    {invalid && <FieldError id={messageId}>{t("공백이나 줄바꿈 없이 인증 코드만 입력해 주세요.")}</FieldError>}
     <div className="login-code-actions"><Button type="button" small disabled={busy} onClick={() => void paste()}>{t("붙여넣기")}</Button><Button type="button" small icon="copy" disabled={!code || busy} onClick={() => void copy()}>{t("코드 복사")}</Button><Button small primary type="submit" icon={busy ? 'refresh' : 'arrow-right'} aria-busy={busy || undefined} disabled={!valid || busy}>{busy ? t("전송 중…") : t("코드 제출")}</Button></div>
-    {invalid && <p id={messageId} className="inline-error" role="alert">{t("공백이나 줄바꿈 없이 인증 코드만 입력해 주세요.")}</p>}
-    {notice && <p id={invalid ? undefined : messageId} className={`login-feedback ${notice.error ? 'inline-error' : ''}`} role={notice.error ? 'alert' : 'status'}>{displayMessage(notice.text)}</p>}
+    {notice && <ResultNote id={invalid ? undefined : messageId} error={notice.error}>{displayMessage(notice.text)}</ResultNote>}
   </form>;
 }

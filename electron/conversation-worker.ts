@@ -3,7 +3,7 @@ import { cleanConversationStaging, withConversationPayload } from './conversatio
 import { parentPort } from 'node:worker_threads';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { basename, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { conversationRevision, reconcilesConversation, rootVolume, verifyConversationRecord, ancestorRecovery, assertConversationJobs, jobSchema, jobResultSchema, enterConversationJob, readConversationRecord, preserveConversationRecord, completeConversationRecord, reconcileConversationRecords, setConversationMutationGuard, type ConversationJob, type ConversationResult } from './conversation-job-records';
 import { assertResumeFiles, fileReferenceExtends, setPublicationTransport, setFileReferenceGuard, verifyDirectory, assertPublicationHistory } from './file-publication';
@@ -17,13 +17,18 @@ import { explained } from './operation-error';
 import { copyTranscript } from './transcripts';
 import { nativeRequestSchema, type NativeRequest, type NativeResponse } from './conversation-protocol';
 import { divergedHistory, mergeWorkspaceFolder, inspectWorkspaceFolder, checkWorkspaceRetention, resolvePreservedWorkspaceFiles, inspectWorkspaceGoals, resolveWorkspaceGoals, type WorkspaceCheck } from './shared-workspace-files';
-import { errorMessage } from './system-error';
+import { errorMessage, systemErrorMessage } from './system-error';
 
 const port = parentPort!;
 const sqlite = new DatabaseSync(':memory:'); sqlite.prepare('SELECT 1').get(); sqlite.close();
 const codex = new CodexTranscripts();
 let running = false;
-const missingTranscript = (path: string) => `저장된 위치에서 원본 대화 파일을 찾을 수 없습니다. 파일을 원래 위치에 복원한 뒤 재접속하세요. 작업 기록이 필요 없으면 ‘목록에서 제거’를 선택하세요. 대화 파일: ${path}`;
+const missingTranscript = (path: string) => `저장된 위치에서 원본 대화 파일을 찾을 수 없습니다. 파일을 원래 위치에 복원한 뒤 ‘이어가기’를 누르세요. 작업 기록이 필요 없으면 ‘목록에서 제거’를 선택하세요. 대화 파일: ${path}`;
+// Codex moves an archived conversation out of the sessions folder and back when it is unarchived.
+function missingRollout(directory: string, path: string) {
+  const archived = join(directory, 'archived_sessions', basename(path));
+  return existsSync(archived) ? `Codex에서 보관한 대화입니다. Codex에서 보관을 해제한 뒤 ‘이어가기’를 누르세요. 보관 파일: ${archived}` : missingTranscript(path);
+}
 function safeMessage(error: unknown) {
   return (error instanceof Error ? errorMessage(error) : '대화 준비를 완료하지 못했습니다.').replace(/\b(?:sk-|sk-ant-|eyJ)[A-Za-z0-9._-]{16,}/g, '[숨김]').replace(/(Bearer\s+)\S+/gi, '$1[숨김]').slice(0, 4096);
 }
@@ -92,8 +97,8 @@ async function discover(job: ConversationJob, account = job.account, session = j
       return result;
     }
     if (header.kind === 'missing') verifyDirectory(account.root);
-    const error = (header.kind === 'missing' && !session.originalRoot && job.action !== 'transfer' ? missingTranscript(session.transcript)
-      : `${header.kind === 'complete' ? '저장된 대화의 실행 계정·프로젝트·식별자가 현재 원본과 일치하지 않습니다.'
+    const error = (header.kind === 'missing' && !session.originalRoot && job.action !== 'transfer' ? missingRollout(account.directory, session.transcript)
+      : header.kind === 'unsafe' && systemErrorMessage(header.cause) || `${header.kind === 'complete' ? '저장된 대화의 실행 계정·프로젝트·식별자가 현재 원본과 일치하지 않습니다.'
         : '대화 헤더가 손상됐거나 안전하게 읽을 수 없습니다.'} 대화 파일: ${session.transcript}`).slice(0, 1000);
     result.codexBinding = { ...binding, status: 'blocked', error };
     result.error = error; return result;
@@ -107,7 +112,7 @@ async function discover(job: ConversationJob, account = job.account, session = j
       else unknown = '대화 헤더가 손상됐거나 안전하게 읽을 수 없습니다.';
       continue;
     }
-    if (header.meta.originator === binding.originator) written.push({ path, meta: header.meta });
+    written.push({ path, meta: header.meta });
   }
   // One execution writes several conversations after /new or /fork; its title names the current one.
   // Earlier ones can name the folder this work was moved from.
@@ -129,8 +134,8 @@ async function discover(job: ConversationJob, account = job.account, session = j
   }
   verifyDirectory(account.root);
   // The title can also name a conversation that this execution did not start, such as one of other work after /resume.
-  if (job.thread && !shown.length) for (const { header } of scan.candidates)
-    if (header.kind === 'complete' && isUuid(header.meta.id) && header.meta.id.startsWith(job.thread)) result.elsewhere = header.meta.id;
+  if (job.thread && !shown.length) for (const { id } of scan.others)
+    if (id?.startsWith(job.thread) && isUuid(id)) result.elsewhere = id;
   if (!owned.length) issue ||= unknown;
   else pending = false;
   if (owned.length > 1) issue = '이 작업에 연결된 대화가 여러 개 있습니다.';
@@ -258,7 +263,7 @@ port.on('message', async (message: unknown) => {
       }
       if (job.action === 'resume' && !job.dryRun) { assertResumeFiles(files); result.resumeFiles = files; }
     } else {
-      const target = job.target; if (!target || target.provider !== job.account.provider) throw new Error('같은 제공자의 대상 프로필이 필요합니다.');
+      const target = job.target; if (!target || target.provider !== job.account.provider) throw new Error('같은 서비스의 대상 계정 폴더가 필요합니다.');
       const conversation = target.provider === 'codex' && job.session.transcript ? job.session.nativeId : null;
       const session = conversation ? { ...job.session, transcript: resumedRollout(job.account.directory, job.session.transcript!, conversation) ?? job.session.transcript } : job.session;
       if (conversation) {

@@ -45,7 +45,7 @@ const DEFAULT_LAUNCHER_SETTINGS: AppState['settings'] = {
   hideEmails: false,
   terminalScreenReaderMode: 'auto',
 };
-const STATE_KEYS = new Set(['version', 'accounts', 'sessions', 'active', 'activities', 'settings', 'settingsApplication', 'cliDetachment', 'notifications', 'switchOperations', 'recentProjects', 'folderAccounts', 'scheduleUsed']);
+const STATE_KEYS = new Set(['version', 'accounts', 'sessions', 'active', 'activities', 'settings', 'settingsApplication', 'cliDetachment', 'notifications', 'switchOperations', 'recentProjects', 'folderAccounts', 'scheduleUsed', 'pausedStarts', 'interruptedWork']);
 const SETTINGS_KEYS = new Set(['automaticUpdateChecks', 'autoDownloadUpdates', 'language', 'unifiedStatusline', 'accountBanner', 'sharedSkills', 'claudePath', 'codexPath', 'launchAtLogin', 'closeToTray', 'quotaAlerts', 'trayQuota', 'workAlerts', 'hideEmails', 'terminalScreenReaderMode']);
 const AUTH_STATES = new Set(['unknown', 'connected', 'signed-out', 'error']);
 const isPlainObject = (value: unknown): value is Record<string, unknown> => !!value && typeof value === 'object' && !Array.isArray(value);
@@ -132,6 +132,8 @@ function tryParseLightweightState(raw: unknown): AppState | undefined {
   if (raw.recentProjects !== undefined && (version === 1 || !Array.isArray(raw.recentProjects))) return undefined;
   if (raw.folderAccounts !== undefined && (version === 1 || !Array.isArray(raw.folderAccounts))) return undefined;
   if (raw.scheduleUsed !== undefined && (version === 1 || raw.scheduleUsed !== true)) return undefined;
+  if (raw.pausedStarts !== undefined && (version === 1 || !Array.isArray(raw.pausedStarts))) return undefined;
+  if (raw.interruptedWork !== undefined && (version === 1 || !Array.isArray(raw.interruptedWork))) return undefined;
   if (raw.cliDetachment !== undefined) {
     if (!isPlainObject(raw.cliDetachment)) return undefined;
     for (const key of Object.keys(raw.cliDetachment)) if (key !== 'status' && key !== 'error') return undefined;
@@ -201,11 +203,11 @@ async function launch() {
     const binary = join(dirname(configFile), 'bin/swapdesk-native');
     if (!process.execve) {
       peekStateLanguage(configFile);
-      throw new Error(launcherText('기본 CLI 실행에는 독립 swapdesk-native 명령이 필요합니다.', 'Native routing requires the independent swapdesk-native command.', '原生 CLI 路由需要独立的 swapdesk-native 命令。'));
+      throw new Error(launcherText('원래 CLI 실행에는 독립 swapdesk-native 명령이 필요합니다.', 'Running the original CLI requires the independent swapdesk-native command.', '运行原始 CLI 需要独立的 swapdesk-native 命令。'));
     }
     process.execve(binary, [binary, ...(routing === 'native' ? [] : ['--swapdesk-automatic']), provider, ...argv], Object.fromEntries(Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined)));
     peekStateLanguage(configFile);
-    throw new Error(launcherText('독립 기본 CLI 실행기가 런처를 대체하지 못했습니다.', 'The standalone default CLI runner could not replace the launcher.', '原生 CLI 启动器未能替换当前启动器。'));
+    throw new Error(launcherText('원래 CLI 실행기가 런처를 대체하지 못했습니다.', 'The original CLI runner could not replace the launcher.', '原始 CLI 启动器未能替换当前启动器。'));
   }
   const lease = routes.admit(provider as Provider, once);
   try {
@@ -254,7 +256,7 @@ async function launch() {
   }
   const codexArgsModule = selectedProvider === 'codex' ? await import('./codex-arguments') : undefined;
   const loginChanged = selectedProvider === 'claude' ? claudeChangesLogin(args) : codexArgsModule!.codexChangesLogin(args);
-  if (loginChanged) throw new Error('터미널 로그인·로그아웃은 SwapDesk에 등록한 계정 폴더의 로그인 정보를 바꾸므로 실행하지 않았습니다. SwapDesk 앱에서 해당 계정을 다시 로그인하세요.');
+  if (loginChanged) throw new Error('터미널 로그인·로그아웃은 SwapDesk에 추가한 계정 폴더의 로그인 정보를 바꾸므로 실행하지 않았습니다. SwapDesk 앱에서 해당 계정을 다시 로그인하세요.');
   const maybeCodexResume = selectedProvider === 'codex' && args.some(arg => arg === 'resume' || arg === 'fork');
   const codexResumeModule = maybeCodexResume ? await import('./codex-resume') : undefined;
   const history = codexResumeModule?.codexHistoryRequest(args);
@@ -267,7 +269,7 @@ async function launch() {
   }
   const source = sourceId ? accounts.find(candidate => candidate.id === sourceId) : undefined;
   if (sourceId && (!source || !lookup)) throw new Error('같은 서비스의 등록된 원본 계정과 명시적인 대화 ID가 필요합니다.');
-  const requiredAccounts = source ? [account, ...(source.id === account.id ? [] : [source])] : lookup ? accounts : [account];
+  let requiredAccounts = source ? [account, ...(source.id === account.id ? [] : [source])] : lookup ? accounts : [account];
   const profileRootsFile = join(dataDirectory, 'profile-roots.json');
   const verifiedAccounts = new Map<string, { stamp: string; root: DirectoryIdentity }>();
   let verifiedRequiredStamp: string | undefined;
@@ -339,7 +341,7 @@ async function launch() {
     const paths = source.provider === 'codex' ? codexRolloutModule!.codexRollouts(work.directory, resumeId) : claudeResumeModule!.claudeSessionFiles(work.directory, resumeId);
     if (!paths.length && !storedRollouts(source).length) throw new Error('선택한 원본 계정에서 대화 기록을 찾지 못했습니다. 원본 계정을 확인하세요.');
   };
-  verifyRequired();
+  verify(account);
   const classification = selectedProvider === 'claude' ? claude!.kind : codexArgsModule!.codexCommandKind(args);
   const ordinary = classification === 'interactive-work', working = classification !== 'administrative';
   const { SharedWorkspace } = await import('./shared-workspace');
@@ -349,6 +351,15 @@ async function launch() {
     writeSync(2, `SwapDesk: ${localizeMessage(message, language)} (${localizeMessage(detail, language)})\n`);
   };
   workspace.reportPlugins = (_account, message, detail) => notice(message, detail);
+  if (lookup && !source) {
+    const access = workspace.currentAccessBatch(roots.accessBatch(state.accounts), true);
+    requiredAccounts = accounts.filter(candidate => {
+      if (candidate.id === account.id) return true;
+      try { access(candidate); return true; }
+      catch (error) { workspace.assertNoConversations(candidate, error); return false; }
+    });
+  }
+  verifyRequired();
   if (account.provider === 'codex' && (working || lookup)) {
     const { waitForCodexRemoval } = await import('./codex-storage-lock');
     await waitForCodexRemoval(dirname(configFile));
@@ -416,12 +427,14 @@ async function launch() {
     catch { beforeDirectory = ''; }
     ledgerStampBeforeWork = pathStamp(cliSettingsFile);
     profileStampBeforeWork = pathStamp(profileSettingsFile);
-    workspace.reclaimStorage(account);
-    const validatedDigest = workspace.settings.validate(account, () => commonSettings!.differing(account));
-    if (account.provider === 'codex' && codexArgsModule!.codexConfigOverrides(args).some(override => override.key[0] === 'sqlite_home')) throw new Error('사용자 지정 sqlite_home에서는 Goal 자동 이전을 지원하지 않습니다. 원래 계정에서 재개하세요.');
-    const shared = commonSettings!.prepareShared(state.accounts, account, verify, { version, selectedOnly: true, validatedDigest, wait: true });
+    const { validatedDigest, shared, ledgerStampAfterShared } = await workspace.settings.inTurn(() => {
+      workspace.reclaimStorage(account);
+      const validatedDigest = workspace.settings.validate(account, () => commonSettings!.differing(account));
+      if (account.provider === 'codex' && codexArgsModule!.codexConfigOverrides(args).some(override => override.key[0] === 'sqlite_home')) throw new Error('사용자 지정 sqlite_home에서는 Goal 자동 이전을 지원하지 않습니다. 원래 계정에서 이어가세요.');
+      const shared = commonSettings!.prepareShared(state.accounts, account, verify, { version, selectedOnly: true, validatedDigest, wait: true });
+      return { validatedDigest, shared, ledgerStampAfterShared: pathStamp(cliSettingsFile) };
+    });
     firstSharing = shared.firstSharing;
-    const ledgerStampAfterShared = pathStamp(cliSettingsFile);
     assertSource();
     const reuseValidatedDigest = !firstSharing && pathStamp(profileSettingsFile) === profileStampBeforeWork;
     await prepareWorkspace(account, reuseValidatedDigest ? validatedDigest : undefined);
@@ -434,7 +447,7 @@ async function launch() {
     afterDirectory = work.directory;
     if (work.directory !== account.directory) {
       const { directoryIdentity } = await import('./file-publication');
-      const removed = workspace.settings.sync([account], account, verify, directoryIdentity(work.directory));
+      const removed = await workspace.settings.inTurn(() => workspace.settings.sync([account], account, verify, directoryIdentity(work.directory)));
       if (removed.length) {
         const { removedCopies } = await import('./shared-profile-settings');
         await notice(removedCopies, removed.join(', '));
@@ -508,7 +521,7 @@ async function launch() {
       if (account.provider === 'claude' && (values.promptCacheTtl || values.subagentPromptCacheTtl)) {
         cliSettingsModule!.assertCliSettingsSupport(account.provider, values, version);
       }
-      settingsRevision = commonSettings!.apply(account, verify);
+      settingsRevision = await workspace.settings.inTurn(() => commonSettings!.apply(account, verify));
       settingsReapplied = true;
     }
   }
@@ -602,13 +615,12 @@ async function launch() {
 void launch().catch(async error => {
   const [configFile, provider] = process.argv.slice(2);
   peekStateLanguage(configFile);
-  const message = (error as Error).message;
-  let localized = message;
+  let localized = (error as Error).message;
   try {
-    const { localizeMessage } = await import('../shared/localization');
-    localized = localizeMessage(message, language);
+    const [{ errorMessage }, { localizeMessage }] = await Promise.all([import('./system-error'), import('../shared/localization')]);
+    localized = localizeMessage(errorMessage(error), language);
   } catch {}
   process.stderr.write(`SwapDesk: ${localized}\n`);
-  if (configFile && ['claude', 'codex'].includes(provider)) process.stderr.write(`SwapDesk: ${launcherText('기본 CLI 직접 실행', 'Run default CLI directly', '直接运行原生 CLI')}: ${shellQuote(join(dirname(configFile), 'bin/swapdesk-native'))} ${provider}\n`);
+  if (configFile && ['claude', 'codex'].includes(provider)) process.stderr.write(`SwapDesk: ${launcherText('원래 CLI 직접 실행', 'Run the original CLI directly', '直接运行原始 CLI')}: ${shellQuote(join(dirname(configFile), 'bin/swapdesk-native'))} ${provider}\n`);
   process.exitCode = 1;
 });

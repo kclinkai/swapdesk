@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import * as z from 'zod';
 import { claudeSettingsArgument } from './claude-arguments';
-import { directoryIdentity, verifyDirectory, type DirectoryIdentity } from './file-publication';
+import { directoryIdentity, isFinderMetadata, verifyDirectory, type DirectoryIdentity } from './file-publication';
 import { processBirth } from './external-sessions';
 import { StateFileWriter } from './state-file';
 import { PROFILE_SETTINGS_BYTES } from './profile-settings';
@@ -103,7 +103,7 @@ export class ClaudeSettingsOverlays {
   }
   recover() {
     this.guard();
-    const files = readdirSync(this.registry.path);
+    const files = readdirSync(this.registry.path, { withFileTypes: true }).filter(file => !isFinderMetadata(file.name, file)).map(file => file.name);
     if (files.length > 1024) throw new Error('Claude 임시 설정 보존 기록이 너무 많습니다. 앱 데이터의 claude-settings-overlays를 확인하세요.');
     for (const name of files) {
       if (!/^[a-f0-9-]{36}\.json$/.test(name)) { this.warnings.push(`Claude 설정 보존 기록을 확인하세요: ${this.registry.path}`); continue; }

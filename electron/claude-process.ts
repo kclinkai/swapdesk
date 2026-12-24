@@ -1,20 +1,24 @@
 import { access, readdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as z from 'zod';
+import { conversationId } from '../shared/conversation-id';
+import { conversationUseUnknown, OperationError } from '../shared/operation-error';
 import { processBirth } from './external-sessions';
 
+// Claude keeps the letters of its ID as they were typed.
+const conversation = conversationId.toLowerCase();
 const processSchema = z.object({
-  pid: z.number(), sessionId: z.string().uuid(), cwd: z.string().optional(), startedAt: z.number(), sessionSince: z.number().optional(),
+  pid: z.number(), sessionId: conversation, cwd: z.string().optional(), startedAt: z.number(), sessionSince: z.number().optional(),
   kind: z.string().optional(), jobId: z.string().optional(), parkedJobId: z.string().optional(),
 });
-const jobSchema = z.object({ movedFromSessionId: z.string().optional(), sessionId: z.string().uuid(), createdAt: z.iso.datetime() });
-async function readProcess(directory: string, pid: number) {
+const jobSchema = z.object({ movedFromSessionId: z.string().toLowerCase().optional(), sessionId: conversation, createdAt: z.iso.datetime() });
+async function readProcess(directory: string, pid: number, once = false) {
   let text: string;
   try { text = await readFile(join(directory, 'sessions', `${pid}.json`), 'utf8'); }
   catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
   let value: unknown;
-  // The CLI can be rewriting the record; the next poll reads it again.
-  try { value = JSON.parse(text); } catch { return; }
+  // The CLI can be rewriting the record. The next poll reads it again, but a caller that asks once must not take it for none.
+  try { value = JSON.parse(text); } catch { if (once && !ended(pid)) throw new OperationError('conflict', conversationUseUnknown, true); return; }
   const record = processSchema.safeParse(value).data;
   return record?.pid === pid ? record : undefined;
 }
@@ -45,6 +49,12 @@ async function jobProcess(directory: string, job: string) {
 }
 // No process has the PID (ESRCH), or it now belongs to a program of another user (EPERM).
 const ended = (pid: number) => { try { process.kill(pid, 0); return false; } catch { return true; } };
+function stillRuns(record: { pid: number; startedAt: number }) {
+  // Checked first because reading the start time of an ended process has to launch ps.
+  if (ended(record.pid)) return false;
+  try { return running(record); }
+  catch (error) { if (ended(record.pid)) return false; throw error; }
+}
 /** Every background job of the account that still runs. Rejects when a job could be missing from the answer. */
 export async function backgroundClaudeJobs(directory: string) {
   await access(directory);
@@ -56,14 +66,25 @@ export async function backgroundClaudeJobs(directory: string) {
     catch (error) { if (ended(parseInt(name))) return []; throw error; }
   }))).flat();
   return records.filter(record => record.kind === 'bg').flatMap(record => {
-    // Checked first because reading the start time of an ended process has to launch ps.
-    if (ended(record.pid)) return [];
-    try { if (!running(record)) return []; }
-    catch (error) { if (ended(record.pid)) return []; throw error; }
+    if (!stillRuns(record)) return [];
     const id = z.string().regex(/^[\w-]+$/).parse(record.jobId);
     // The terminal of a conversation moved with ← names its job before the job's copy of the conversation is saved.
     return [{ id, nativeIds: [record.sessionId, ...records.filter(item => item.parkedJobId === id).map(item => item.sessionId)] }];
   });
+}
+/** Every conversation that a CLI of the account has open, whoever started it, and those that a crashed one opened after `since`. */
+export async function recordedClaudeConversations(directory: string, since: number) {
+  const records = await Promise.all((await processFiles(directory)).map(name => readProcess(directory, parseInt(name))));
+  return records.flatMap(record => {
+    if (!record) return [];
+    const startedAt = record.sessionSince ?? record.startedAt;
+    return startedAt > since || stillRuns(record) ? [{ nativeId: record.sessionId, startedAt }] : [];
+  });
+}
+/** Whether a terminal of the account still has this conversation open. A background job is attached instead. */
+export async function openInClaudeTerminal(directory: string, nativeId: string) {
+  const records = await Promise.all((await processFiles(directory)).map(name => readProcess(directory, parseInt(name), true)));
+  return records.some(record => record?.kind !== 'bg' && record?.sessionId === nativeId && stillRuns(record));
 }
 /** The background job that still runs this conversation, or the one opened in this terminal. */
 export async function backgroundClaudeJob(directory: string, nativeId: string, pid?: number) {
@@ -82,6 +103,13 @@ export async function openClaudeConversation(directory: string, pid: number, sta
     return background && { cwd: background.cwd, moved: { nativeId: background.sessionId, at: background.sessionSince ?? background.startedAt, copied: true } };
   }
   return own && { cwd: own.cwd, moved: own.sessionSince === undefined ? undefined : { nativeId: own.sessionId, at: own.sessionSince, copied: false } };
+}
+/** The conversation that a CLI started in a terminal works in, and the process that runs it. */
+export async function runningClaudeConversation(directory: string, pid: number, startedAt: number) {
+  const record = await readProcess(directory, pid);
+  if (!record || record.startedAt < startedAt) return;
+  const open = record.parkedJobId ? await jobProcess(directory, record.parkedJobId) : record;
+  return open && { pid: open.pid, nativeId: open.sessionId, startedAt: open.sessionSince ?? open.startedAt, cwd: open.cwd };
 }
 /**
  * The background conversation that a first input of /background started from this one, which itself was never saved.

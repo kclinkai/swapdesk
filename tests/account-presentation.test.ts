@@ -5,7 +5,8 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { account, temporary } from './helpers';
 import type { Account, UsageWindow } from '../shared/types';
 import { accountEmail, accountFolderHint, accountLabel, accountLabels } from '../shared/account-label';
-import { accountQuotas, pastUsage, Meter, quotaReading } from '../src/AccountUsage';
+import { accountQuotas, pastUsage, Meter } from '../src/AccountUsage';
+import { quotaReading } from '../shared/usage-windows';
 import { accountPages } from '../src/AccountPages';
 import { AccountCards } from '../src/AccountCards';
 import { launchAlternatives, LaunchAccounts, LaunchQuota, rankLaunchAccounts } from '../src/LaunchAccounts';
@@ -71,11 +72,31 @@ test('fractional balances agree in the dashboard, card, details and low-usage fi
     const escaped = expected.replace('<', '&lt;').replace('>', '&gt;');
     const table = renderToStaticMarkup(createElement(Quota, { now, window }));
     const card = renderToStaticMarkup(createElement(Meter, { window, now, label: window.label }));
+    // Color alone does not say that a limit is used up.
     assert.ok(table.includes('>' + escaped + '</strong>'));
+    assert.deepEqual([table, card].map(html => /<strong[^>]*><svg/.test(html)), used >= 80 ? [true, true] : [false, false]);
     assert.ok(card.includes('>' + escaped + '</strong>'));
     assert.ok(card.includes(`aria-valuetext="${escaped}"`));
     assert.equal(Number(/--segments:([\d.e+-]+)/.exec(table)?.[1]), (100 - used) / 10);
   }
+});
+
+test('a dashboard row names every basic limit that is used up, and nothing for a limit that the account does not have', t => {
+  const root = temporary(t), now = Date.now(), hour = 3600_000;
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const five = (used: number) => ({ key: 'five_hour', label: '5시간', usedPercent: used, resetsAt: now + hour }), week = (used: number) => ({ key: 'seven_day', label: '주간', usedPercent: used, resetsAt: now + 72 * hour });
+  const row = (windows: UsageWindow[], extraUsage?: true) => {
+    const a = account(root, { identity: 'a' });
+    a.usage = { ...a.usage, source: 'claude', updatedAt: now, windows, extraUsage };
+    const html = renderToStaticMarkup(createElement(DashboardAccounts, { accounts: [a], active: {}, now, busy: false, sessions: [], select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {} }));
+    return [/<tr role="row" aria-label[^>]*?aria-description="([^"]*)"/.exec(html)?.[1], /<tr role="row"[^>]*class="[^"]*limit-exhausted/.test(html)];
+  };
+  assert.deepEqual(row([five(100), week(40)]), ['5시간 사용량 소진', true]);
+  assert.deepEqual(row([five(100), week(100)]), ['5시간 사용량 소진 주간 사용량 소진', true]);
+  assert.deepEqual(row([five(99.9), week(40)]), [undefined, false]);
+  // Extra usage still answers after the limit, so the row does not stand out as one that cannot be used.
+  assert.deepEqual(row([five(100), week(40)], true), ['5시간 사용량 소진', false]);
+  assert.deepEqual(row([week(40)]), [undefined, false]);
 });
 
 test('a reset time in English reads as one sentence', t => {
@@ -83,7 +104,8 @@ test('a reset time in English reads as one sentence', t => {
   setLocale('en'); t.after(() => setLocale('en'));
   for (const [minutes, expected] of [[20, 'Resets in 20 min'], [180, 'Resets in 3 hr'], [200, 'Resets in 3 hr 20 min'], [1440, 'Resets in 1 d'], [1560, 'Resets in 1 d 2 hr']] as const) {
     const window = { key: 'five_hour', label: '5시간', usedPercent: 10, resetsAt: now + minutes * minute };
-    assert.ok(renderToStaticMarkup(createElement(Meter, { window, now, label: window.label })).includes(`</svg>${expected}</div>`), expected);
+    const time = renderToStaticMarkup(createElement(Meter, { window, now, label: window.label })).split('class="meter-time')[1];
+    assert.equal(time.slice(time.indexOf('>') + 1).replace(/<[^>]*>/g, ''), expected);
   }
 });
 
@@ -101,6 +123,12 @@ test('a missing value says whether it was never read, is old, passed its reset o
   assert.match(pastUsage(a, now + 60_001)!, /에 확인한 값: 5시간 88% 남음 \(리셋 시각 지남\)$/);
   assert.deepEqual(labels(now + 7 * 60_000), ['갱신 필요', '갱신 필요', '갱신 필요']);
   assert.match(pastUsage(a, now + 7 * 60_000)!, /에 확인한 값: 5시간 88% 남음 \(리셋 시각 지남\) · 주간 66% 남음$/);
+  // The table keeps the last reading with its time until the limit resets, and never as the balance.
+  const later = accountQuotas(a, now + 7 * 60_000);
+  assert.equal(later.past.short, undefined); assert.match(later.past.weekly!, /^\S.*에 66% 남음$/); assert.equal(later.weekly, undefined);
+  assert.equal(accountQuotas(a, now).past.weekly, undefined);
+  assert.equal(accountQuotas({ ...a, auth: 'signed-out' }, now).past.weekly, undefined);
+  assert.match(accountQuotas({ ...a, usage: { ...a.usage, error: 'HTTP 429' } }, now).past.short!, /에 88% 남음$/);
   // A response of running work says nothing about Fable.
   a.usage.source = 'claude-work';
   assert.deepEqual(labels(), ['', '', '조회 필요']);
@@ -190,13 +218,29 @@ test('account cards sorted by remaining usage follow the basic limit that runs o
   };
   const accounts = [profile('unread', null, null), profile('spent', 100, 5), profile('weekly only', null, 50), profile('even', 30, 40), profile('week low', 10, 90)];
   const cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
-  const state = { accounts, active: {}, cli, home: root, refreshingAccountIds: [], sessions: [], terminalIntegration: { status: 'disconnected' } } as any;
+  const state = { accounts, active: {}, appearance: { density: 'comfortable' }, cli, home: root, refreshingAccountIds: [], sessions: [], terminalIntegration: { status: 'disconnected' } } as any;
   const markup = renderToStaticMarkup(createElement(AccountCards, { accounts, state, now, sort: 'quota', filters: '', onboardingId: null, busyAccount: () => false,
     rememberSettings() {}, details() {}, launch() {}, switchTo() {}, fire() {}, refresh: async () => undefined }));
   const shown = [...markup.matchAll(/<article aria-label="([^"]+)"/g)].map(match => match[1]);
   assert.deepEqual(shown, ['even', 'weekly only', 'week low', 'spent', 'unread']);
   const ranked = rankLaunchAccounts(accounts, now, cli);
   assert.deepEqual(ranked.accounts.slice(0, ranked.count).map(a => a.name), shown.filter(name => name !== 'unread'));
+});
+
+test('an account card counts down to the renewal date that was entered in another time zone', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), cli = { codex: { available: true, path: 'fixture' }, claude: { available: true, path: 'fixture' } };
+  const badge = (zone: string, now: Date) => {
+    const accounts = [account(root, { renewalAt: Date.parse(`2027-01-31T23:59:00${zone}`) })];
+    const state = { accounts, active: {}, appearance: { density: 'comfortable' }, cli, home: root, refreshingAccountIds: [], sessions: [], terminalIntegration: { status: 'disconnected' } } as any;
+    return renderToStaticMarkup(createElement(AccountCards, { accounts, state, now: now.getTime(), filters: '', onboardingId: null, busyAccount: () => false,
+      rememberSettings() {}, details() {}, launch() {}, switchTo() {}, fire() {}, refresh: async () => undefined }));
+  };
+  for (const zone of ['+09:00', '+08:00', '+00:00', '-08:00']) {
+    assert.match(badge(zone, new Date(2027, 0, 29, 0, 1)), /title="구독 갱신일 · 수동 기록 · 2027\. 1\. 31\.">.*>D-2</, zone);
+    assert.match(badge(zone, new Date(2027, 0, 31, 23, 58)), />오늘 갱신</, zone);
+    assert.match(badge(zone, new Date(2027, 1, 1, 0, 1)), />갱신일 지남</, zone);
+  }
 });
 
 test('accounts without a 5-hour limit are compared by the limits their provider gives, and unconfirmed ones stay behind', t => {
@@ -229,6 +273,20 @@ test('accounts without a 5-hour limit are compared by the limits their provider 
   const low = codex('low', [main('primary', 10080, 100)]), high = codex('high', [main('primary', 10080, 10)]), two = codex('two', [main('primary', 300, 0), main('secondary', 10080, 0)]);
   assert.deepEqual(names(rankLaunchAccounts([low, high, two], now, cli).accounts), ['two', 'high', 'low']);
   assert.deepEqual(names(alternatives(low, [low, two, high])!.peers), ['high']);
+});
+
+test('an account card leaves out schedules and reset notes that have no value', t => {
+  const root = temporary(t), now = Date.now(); setLocale('ko'); t.after(() => setLocale('en'));
+  const a = account(root, { identity: 'a', auth: 'connected', subscription: true, usage: { ...account(root).usage, source: 'claude', updatedAt: now, windows: [{ key: 'five_hour', label: '5시간', usedPercent: 40, resetsAt: now + 3600_000 }] } });
+  const card = () => renderToStaticMarkup(createElement(AccountCards, { accounts: [a], now, filters: '', onboardingId: null, busyAccount: () => false,
+    state: { home: root, active: {}, accounts: [a], appearance: { density: 'comfortable' }, cli: { claude: { available: true }, codex: { available: true } } } as never,
+    rememberSettings() {}, details() {}, launch() {}, switchTo() {}, fire() {}, refresh: async () => undefined }));
+  Object.assign(a.schedule, { enabled: false, state: 'off', nextRunAt: null });
+  assert.doesNotMatch(card(), /card-meta/);
+  a.manualCredits = [{ id: 'note', title: '', status: 'available', expiresAt: null, source: 'manual' }];
+  assert.match(card(), /card-meta.*리셋권 메모 1개/); assert.doesNotMatch(card(), /자동 개시/);
+  a.manualCredits = []; Object.assign(a.schedule, { enabled: true, state: 'scheduled', nextRunAt: now + 3600_000 });
+  assert.match(card(), /card-meta.*자동 개시 /); assert.doesNotMatch(card(), /리셋권 메모/);
 });
 
 test('an account without a 5-hour limit says so in plain words, never as a problem, and only when the report left it out', t => {

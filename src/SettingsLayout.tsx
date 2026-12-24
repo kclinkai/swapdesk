@@ -13,7 +13,7 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
   const interrupted = useRef<'devices' | 'common' | null>(null);
   const [compact, setCompact] = useState(() => matchMedia(compactQuery).matches);
   const [current, setCurrent] = useState('language');
-  const [generalDirty, setGeneralDirty] = useState(false);
+  const [heldDrafts, setHeldDrafts] = useState('');
   const loading = useRef<MutationObserver | null>(null);
   function stopTracking() { loading.current?.disconnect(); loading.current = null; }
   function revealAfterResize(target: HTMLElement) {
@@ -80,11 +80,12 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
     for (const anchor of orderedAnchors) intersection?.observe(anchor);
     const observer = new ResizeObserver(scheduleUpdate);
     for (const panel of root.children) observer.observe(panel);
-    const generalForm = root.querySelector('[data-focus="cli-paths"]')?.closest('form');
-    const syncGeneralDirty = () => setGeneralDirty(Boolean(generalForm?.querySelector('.save-draft')));
-    syncGeneralDirty();
-    const dirtyObserver = generalForm ? new MutationObserver(syncGeneralDirty) : null;
-    dirtyObserver?.observe(generalForm!, { subtree: true, attributes: true, attributeFilter: ['class'] });
+    // These panels keep their own drafts, and their save bar shows them.
+    const heldForms = ['cli-paths', 'cli-display'].map(target => [target, root.querySelector(`[data-focus="${target}"]`)?.closest('form')] as const);
+    const syncDrafts = () => setHeldDrafts(heldForms.filter(([, form]) => form?.querySelector('.save-draft')).map(([target]) => target).join(' '));
+    syncDrafts();
+    const dirtyObserver = new MutationObserver(syncDrafts);
+    for (const [, form] of heldForms) if (form) dirtyObserver.observe(form, { subtree: true, attributes: true, attributeFilter: ['class'] });
     root.addEventListener('focusin', update);
     root.addEventListener('focusout', leaving, true);
     window.addEventListener('scroll', scheduleUpdate, { passive: true });
@@ -107,7 +108,7 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
       stopTracking();
       intersection?.disconnect();
       observer.disconnect();
-      dirtyObserver?.disconnect();
+      dirtyObserver.disconnect();
       root.removeEventListener('focusin', update);
       root.removeEventListener('focusout', leaving, true);
       window.removeEventListener('scroll', scheduleUpdate);
@@ -164,7 +165,8 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
       label: t("CLI"),
       items: [
         ['common', t("공통 CLI 설정"), 'settings'],
-        ['cli-paths', t("CLI 연결"), 'terminal'],
+        ['cli-paths', t("CLI 연결"), 'code'],
+        ['terminal', t("터미널 연동"), 'terminal'],
         ['cli-display', t("CLI 표시와 스킬"), 'sliders'],
         ['launch', t("실행과 연결"), 'play'],
         ['alerts', t("알림"), 'bell'],
@@ -175,7 +177,7 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
       items: [
         ['data', t("데이터 저장 위치"), 'folder'],
         ['conversations', t("Codex 대화 저장 공간"), 'database'],
-        ['devices', t("기기 연결"), 'link'],
+        ['devices', t("여러 기기 연결"), 'devices'],
       ],
     },
     {
@@ -199,7 +201,7 @@ export function SettingsLayout({ visible, managed, openDevices, dirtySections, c
             const section = stack.current?.querySelector<HTMLElement>(`[data-focus="${target}"]`);
             section?.scrollIntoView({ block: 'start' });
             section?.focus({ preventScroll: true });
-          }}><Icon name={icon}/><span>{label}</span>{(dirtySections?.[target] || (target === 'cli-paths' && generalDirty)) && <span className="settings-index-dirty" role="img" aria-label={t("저장되지 않은 변경")} title={t("저장되지 않은 변경")}/>}</button>
+          }}><Icon name={icon}/><span>{label}</span>{(dirtySections?.[target] || heldDrafts.split(' ').includes(target)) && <span className="settings-index-dirty" role="img" aria-label={t("저장되지 않은 변경")} title={t("저장되지 않은 변경")}/>}</button>
       )),
     ];
   });

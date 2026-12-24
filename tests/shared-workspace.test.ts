@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, writeFileSync, readFileSync, appendFileSync, realpathSync, lstatSync, readdirSync, renameSync, symlinkSync, mkdtempSync, rmSync, unlinkSync, linkSync, existsSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, appendFileSync, realpathSync, lstatSync, readdirSync, renameSync, symlinkSync, readlinkSync, mkdtempSync, rmSync, unlinkSync, linkSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve, basename } from 'node:path';
+import { join, resolve, basename, dirname } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { SharedWorkspace } from '../electron/shared-workspace';
 import type { StateFileWriter } from '../electron/state-file';
@@ -19,6 +19,8 @@ import { parse, stringify, type TomlTable } from 'smol-toml';
 import { writeConversationRecord, assertConversationJobs, setConversationMutationGuard } from '../electron/conversation-job-records';
 import { mergeWorkspaceFolder, inspectWorkspaceFolder } from '../electron/shared-workspace-files';
 import { SharedProfileSettings } from '../electron/shared-profile-settings';
+import { Store } from '../electron/store';
+import { TerminalIntegration } from '../electron/terminal-integration';
 
 const entry = resolve('dist-electron/launcher.cjs');
 test('a replaced source after planning an interrupted hardlink move keeps its new unique contents and refuses the merge', t => {
@@ -48,6 +50,33 @@ function setup(t: Parameters<typeof temporary>[0], provider: 'claude' | 'codex' 
   t.after(() => workspace.close());
   return { home, directory, a, b, accounts, guard, workspace };
 }
+test('a missing workspace folder is named with what to do, and works again once it is back', async t => {
+  const { workspace, home, a, b } = setup(t), { directory } = await workspace.prepare(a);
+  renameSync(directory, join(home, 'trash'));
+  await assert.rejects(workspace.prepare(b), { message: `공통 작업 공간의 폴더를 찾을 수 없습니다. 백업에서 다음 위치에 복원한 뒤 다시 시도하세요: ${directory}` });
+  renameSync(join(home, 'trash'), directory); await workspace.prepare(b);
+});
+test('an account joins shared conversations that another tool moved to a disk that is not connected, unless it has the same ones', async t => {
+  const { workspace, home, a, b, accounts } = setup(t), work = await workspace.prepare(a), shared = join(work.directory, 'projects/-example'), missing = '/Volumes/swapdesk-test-disk';
+  const [file, folder, agents, own] = Array.from({ length: 4 }, () => randomUUID());
+  const conversation = (root: string, id: string, project = '-example') => {
+    const path = join(root, 'projects', project, `${id}.jsonl`); mkdirSync(join(path, '..'), { recursive: true });
+    writeFileSync(path, JSON.stringify({ type: 'user', sessionId: id, cwd: home, uuid: randomUUID(), message: { role: 'user', content: id } }) + '\n'); return path;
+  };
+  conversation(work.directory, folder); conversation(work.directory, agents); mkdirSync(join(shared, agents));
+  const links = [[`${file}.jsonl`], [folder], [agents, 'subagents']].map(parts => { const path = join(shared, ...parts); symlinkSync(join(missing, basename(path)), path); return path; });
+  const kept = () => assert.deepEqual(links.map(path => readlinkSync(path)), links.map(path => join(missing, basename(path))));
+  conversation(b.directory, own, '-own');
+  await workspace.prepare(b); assert.deepEqual((await workspace.inspect(b)).conflicts, []);
+  assert.equal(realpathSync(join(b.directory, 'projects')), join(work.directory, 'projects')); assert.match(readFileSync(join(work.directory, 'projects/-own', `${own}.jsonl`), 'utf8'), new RegExp(own)); kept();
+  for (const [id, path] of [[file, `-moved/${file}.jsonl`], [folder, `-example/${folder}/tool-results/1.txt`], [agents, `-example/${agents}/subagents/agent-1.jsonl`]]) {
+    const c = account(home, { provider: 'claude' }), original = join(c.directory, 'projects', path); accounts.push(c);
+    mkdirSync(join(original, '..'), { recursive: true }); if (id === file) conversation(c.directory, id, '-moved'); else writeFileSync(original, 'only copy');
+    const before = readFileSync(original, 'utf8');
+    await assert.rejects(workspace.prepare(c), /별도 연결이 있습니다/); await assert.rejects(workspace.inspect(c), /별도 연결이 있습니다/);
+    assert.equal(readFileSync(original, 'utf8'), before); kept();
+  }
+});
 for (const provider of ['claude', 'codex'] as const) test(`${provider} publishes absent workspace folders in bounded batches and rechecks warm links`, async t => {
   const { workspace, a } = setup(t, provider);
   const writer = (workspace as unknown as { writer: StateFileWriter }).writer;
@@ -218,6 +247,22 @@ for (const change of ['close', 'remove', 'replace']) test(`first CLI sharing sto
   await rejected;
   assert.equal(existsSync(join(directory, 'shared-workspace.json')), false);
   assert.deepEqual(readdirSync(a.directory), []);
+});
+
+test('the app and terminal commands that connect accounts at the same time take turns, and closing the app ends its wait', async t => {
+  const { home, directory, a, b, guard, workspace } = setup(t), others = Array.from({ length: 3 }, () => new SharedWorkspace(home, directory, entry, guard));
+  t.after(() => Promise.all(others.map(other => other.close())));
+  for (const item of [a, b]) { mkdirSync(join(item.directory, 'projects/-p'), { recursive: true }); writeFileSync(join(item.directory, 'projects/-p', item.id), item.id); }
+  const work = await Promise.all([workspace, ...others].flatMap(item => [item.prepare(a), item.prepare(b)]));
+  const shared = join(directory, 'workspaces/claude');
+  assert.deepEqual(new Set(work.map(item => item.directory)), new Set([shared]));
+  assert.deepEqual(readdirSync(join(shared, 'projects/-p')).sort(), [a.id, b.id].sort());
+  const c = account(home), late = new SharedWorkspace(home, directory, entry, profileGuard(home, directory, () => [a, b, c])), { writer } = late as unknown as { writer: StateFileWriter };
+  await writer.inTurn(async () => {
+    const waiting = assert.rejects(late.prepare(c), /준비를 취소했습니다/);
+    await delay(50); await late.close(); await waiting;
+  });
+  assert.equal(lstatSync(join(c.directory, 'projects'), { throwIfNoEntry: false }), undefined);
 });
 
 test('workspace connection can stop between durable folders and resume without yielding for established links', async t => {
@@ -713,6 +758,70 @@ for (const provider of ['claude','codex'] as const) test(`Controller ${provider}
   const rows=readFileSync(transcript!,'utf8');assert.ok(rows.includes('first account prompt'));assert.ok(rows.includes(`${b.id} continued`));assert.ok(rows.includes(`${a.id} continued`));
 });
 
+for (const provider of ['claude', 'codex'] as const) test(`a ${provider} conversation continues in a terminal while another account has a conflict or no folder`, async t => {
+  const { workspace, home, directory, a, b, accounts, guard } = setup(t, provider), c = account(home, { provider, name: 'Third' }), id = randomUUID(); accounts.push(c);
+  const folder = provider === 'claude' ? 'commands' : 'rules', store = new Store(directory);
+  store.state.accounts = accounts; store.state.active[provider] = a.id; store.state.settings.language = 'ko'; store.state.settings[`${provider}Path`] = resolve('tests/fixtures/fake-cli.mjs');
+  for (const profile of accounts) {
+    profile.email = profile.identity = `${basename(profile.directory)}@example.test`; guard(profile);
+    writeFileSync(join(profile.directory, '.fixture-auth.json'), JSON.stringify({ email: profile.email }));
+  }
+  store.save();
+  const own = (profile: Account, conversation: string) => {
+    const path = join(profile.directory, provider === 'claude' ? 'projects/-p' : 'sessions', `${provider === 'claude' ? '' : 'rollout-2026-09-27T00-00-00-'}${conversation}.jsonl`);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, provider === 'claude' ? claudeRows(conversation, 'first') : JSON.stringify({ type: 'session_meta', payload: { id: conversation, cwd: home, source: 'cli', originator: 'test' } }) + '\n');
+  };
+  own(a, id); const { directory: shared } = await workspace.prepare(a);
+  const terminal = new TerminalIntegration(home, directory, process.execPath, entry); await terminal.install('zsh', {});
+  const resume = () => spawnSync(join(terminal.bin, provider), provider === 'claude' ? ['--resume', id] : ['resume', id], { cwd: home, encoding: 'utf8', input: '', timeout: 30000, env: { HOME: home, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` } });
+  const resumed = (state: string) => { const { status, stdout, stderr } = resume(); assert.equal(status, 0, `${state}: ${stderr}`); assert.match(stdout, /Conversation resumed/); };
+  resumed('no conflict');
+  for (const root of [shared, b.directory]) { mkdirSync(join(root, folder), { recursive: true }); writeFileSync(join(root, folder, 'mine.md'), root); }
+  await assert.rejects(workspace.prepare(b), /내용이 다릅니다/); resumed('conflict');
+  renameSync(b.directory, `${b.directory}-away`); resumed('missing folder'); renameSync(`${b.directory}-away`, b.directory);
+  // This one can hold a newer copy, and nobody has compared it yet.
+  own(c, id); renameSync(c.directory, `${c.directory}-away`);
+  const { status, stderr } = resume(); assert.equal(status, 1); assert.match(stderr, /Third 계정의 대화 폴더를 확인할 수 없어/);
+  await terminal.shutdown();
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`a switch to a ${provider} account finishes its interrupted first connection`, async t => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-workspace-test-'))), directory = join(home, '.swapdesk');
+  const c = new Controller(home, directory, { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' }, () => {});
+  t.after(async () => { try { await c.shutdown(); } finally { rmSync(home, { recursive: true, force: true }); } });
+  const [first, second, third] = Array.from({ length: 3 }, () => account(home, { provider }));
+  c.store.state.settings[`${provider}Path`] = resolve('tests/fixtures/fake-cli.mjs');
+  for (const profile of [first, second, third]) {
+    profile.email = profile.identity = `${basename(profile.directory)}@example.test`;
+    writeFileSync(join(profile.directory, '.fixture-auth.json'), JSON.stringify({ email: profile.email }));
+    c.store.state.accounts.push(profile);
+  }
+  c.store.save();
+  const until = async (check: () => boolean) => { const deadline = Date.now() + 15000; while (!check()) { assert.ok(Date.now() < deadline, 'work did not settle'); await delay(30); await c.sessions.poll(); } };
+  const session = await c.invoke({ type: 'session.start', id: first.id, cwd: home, name: 'Work' }) as ManagedSession, { id } = session;
+  await until(() => /TEST TERMINAL/.test(c.sessions.buffers.get(id) ?? ''));
+  c.sessions.input(id, 'first prompt\r');
+  await until(() => c.sessions.buffers.get(id)!.includes('OK · test reply')); await until(() => session.state === 'idle' && !!session.transcript);
+  const preview = (target: Account) => c.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [id] }) as Promise<SwitchPreview>;
+  const execute = ({ id: previewId, revision }: SwitchPreview) => c.invoke({ type: 'session.switch.execute', previewId, revision }) as Promise<SwitchOperation>;
+  const writer = c.workspace['writer'], write = writer.write.bind(writer);
+  const interrupted = async (target: Account) => {
+    const shown = await preview(target), { accountId } = session; let writes = 0;
+    writer.write = (...args) => { if (++writes === 2) throw new Error('interrupted connection'); write(...args); };
+    try { await assert.rejects(execute(shown), /interrupted connection/); } finally { writer.write = write; }
+    assert.throws(() => c.workspace.access(target), /완료하지 못했습니다/); assert.equal(session.accountId, accountId);
+    return shown;
+  };
+  const moved = async (target: Account, shown: SwitchPreview) => {
+    assert.equal(shown.sessions[0].reason, undefined);
+    const operation = await execute(shown); assert.equal(operation.status, 'complete', operation.entries[0].error);
+    assert.equal(session.accountId, target.id); assert.ok(c.workspace.available(target));
+  };
+  await moved(second, await interrupted(second));
+  await interrupted(third); await moved(third, await preview(third));
+});
+
 test('starting work records which marketplaces were removed because an earlier version copied their credential', async t => {
   const home = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-workspace-test-'))), directory = join(home, '.swapdesk');
   const c = new Controller(home, directory, { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' }, () => {});
@@ -953,7 +1062,7 @@ test('an unreadable shared settings record is reported without quoting it', t =>
   const { a, ledger, launch, write } = separateLaunches(t, 'claude');
   write(a, '{}'); launch(a);
   writeFileSync(ledger, '{"version":1,"defaults":{"claude":{"X-Api-Key":synthetic-key"}}}');
-  assert.throws(() => launch(a), error => error instanceof Error && error.message === '공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.');
+  assert.throws(() => launch(a), error => error instanceof Error && error.message.includes(ledger) && !error.message.includes('synthetic-key'));
 });
 // Earlier ledgers hashed each table in the key order of its source.
 const orderedDigest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');

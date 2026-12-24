@@ -2,25 +2,29 @@ import { createPortal } from 'react-dom';
 import { managedWorkReason } from '../shared/settings-availability';
 import { backgroundJobs } from '../shared/background-work';
 import { displayPath } from '../shared/display-path';
-import { usedUpLimits, useNow } from './AccountUsage';
+import { basicLimits, stoppingLimits, useNow } from './AccountUsage';
+import { quotaReading } from '../shared/usage-windows';
 import { t, displayMessage, formatCompactResetTime, formatLastUsed, formatShortDateTime, intlLocale, useLocale } from './i18n';
-import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Account, Command, ManagedSession, Snapshot } from '../shared/types';
+import { memo, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import type { Account, Command, ManagedSession, Snapshot, UsageWindow } from '../shared/types';
+import { keyboardTaken, useActionFocus } from './action-focus';
 import { Button } from './Button';
+import { NoResults } from './Empty';
 import { DistinctText, distinctFrom } from './DistinctText';
+import { remainingLimits } from './LaunchAccounts';
 import { ConflictAction } from './ConflictAction';
 import { Icon, ProviderMark } from './icons';
 import { LoginSession } from './LoginSession';
+import { confirmationName } from './operation-name';
 import { Modal } from './Modal';
 import { focusTerminal, loadTerminal, TerminalLoader, TerminalShortcut } from './TerminalLoader';
 import { accountFolderHint, accountLabels, accountOrganization } from '../shared/account-label';
 import { reconcileTerminalInputs } from './terminal-input';
 import { switchReferences } from '../shared/switch-operation';
-import { lastUsed, newestFirst, sessionDisplayName, sessionLabel as label, shownState, workIdMatcher, workMarkerIds } from './session-label';
+import { ended, lastUsed, newestFirst, sessionDisplayName, sessionLabel as label, sessionTone, shownState, workIdMatcher, workMarkerIds } from './session-label';
 import { workStartBlock, workStartReason } from '../shared/work-availability';
 import { projectUnavailable } from '../shared/operation-error';
 
-const ended = (session: ManagedSession) => ['stopped', 'error'].includes(session.state);
 const preloadTerminal = () => { void loadTerminal(); };
 const escapeSessionId = (value: string) => typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
   ? CSS.escape(value) : value.replace(/["\\]/g, '\\$&');
@@ -48,7 +52,20 @@ export function reconcileSessionConfirmation(current: SessionConfirmation, eligi
   return ids.length ? { ...current, ids } : null;
 }
 
+const failureMessage = (error: unknown) => error instanceof Error ? error.message : t("작업을 완료하지 못했습니다. 다시 시도해 주세요.");
+
 type SessionView = 'work' | 'all' | 'archived';
+
+/** `about` names work that has left the list since. */
+type Failure = { message: string; at: number; about?: string };
+
+function FailureNotice({ failure: { message, about }, accountId, close, className = '' }: { failure: Failure; accountId?: string; close: () => void; className?: string }) {
+  return <div className={`inline-error screen-error ${className}`} role="alert">
+    <p>{about && <strong>{about} · </strong>}{displayMessage(message)}</p>
+    <ConflictAction message={message} accountId={accountId}/>
+    <button type="button" className="icon-button" aria-label={t("오류 닫기")} title={t("오류 닫기")} onClick={close}><Icon name="close"/></button>
+  </div>;
+}
 
 const serviceName = (session: ManagedSession) => session.provider === 'claude' ? 'Claude Code' : 'Codex';
 // A row of finished work shows when it was last used instead of its state.
@@ -97,14 +114,14 @@ function keepReconnectVisible(button: HTMLButtonElement) {
   const stop = () => { observer.disconnect(); held.abort(); };
   const reveal = () => {
     if (document.activeElement !== button || document.hidden || !document.hasFocus() ||
-        document.querySelector('dialog[open], :popover-open')) return stop();
+        keyboardTaken()) return stop();
     const bounds = button.getBoundingClientRect();
     if (bounds.top < 0 || bounds.bottom > window.innerHeight)
       button.scrollIntoView({ block: 'center', inline: 'nearest' });
     scroll = window.scrollY;
   };
   const observer = new ResizeObserver(reveal);
-  observer.observe(button.parentElement ?? button);
+  observer.observe(button.closest('.terminal-toolbar') ?? button);
   window.addEventListener('resize', reveal, options);
   window.addEventListener('scroll', () => { if (window.scrollY !== scroll) stop(); }, options);
   for (const event of ['blur', 'wheel']) window.addEventListener(event, stop, options);
@@ -153,9 +170,9 @@ function useSessionViewport(virtual: boolean, view: SessionView, needle: string)
   return { list, viewport, measure, measureSelection };
 }
 
-function TerminalReturn({ slot, panel, session, account, row, home, marker }: {
+function TerminalReturn({ slot, panel, session, account, home, marker }: {
   slot: React.RefObject<HTMLSpanElement | null>; panel: React.RefObject<HTMLDivElement | null>;
-  session: ManagedSession; account: string; row: { text: string; from?: number }; home: string; marker?: string;
+  session: ManagedSession; account: string; home: string; marker?: string;
 }) {
   const name = sessionDisplayName(session), title = `${name} · ${account} · ${displayPath(session.cwd, home)} · ${marker ?? '#' + session.id.slice(-8)}`;
   const [container, setContainer] = useState<HTMLElement | null>(null);
@@ -169,7 +186,7 @@ function TerminalReturn({ slot, panel, session, account, row, home, marker }: {
     };
   }, [container]);
   const focus = () => {
-    if (document.hidden || !document.hasFocus() || document.querySelector('dialog[open], :popover-open')) return;
+    if (document.hidden || !document.hasFocus() || keyboardTaken()) return;
     const work = panel.current;
     const group = work?.querySelector<HTMLElement>(':scope > [role=group]');
     if (!work || !group?.getClientRects().length) return;
@@ -196,17 +213,62 @@ function TerminalReturn({ slot, panel, session, account, row, home, marker }: {
       pressed.current = null;
       if (!event.nativeEvent.isComposing && event.currentTarget === document.activeElement) focus();
     }}>
-    <Icon name="terminal"/><span>{t("터미널로 이동")}<small><span>{name}</span>·<span><DistinctText {...row}/></span></small></span><Icon name="arrow-right"/>
+    <Icon name="terminal"/><span>{t("터미널로 이동")}</span><small>{name}</small><Icon name="arrow-right"/>
   </button>, container);
 }
 
+const limitNames = (limits: UsageWindow[]) => limits.map(limit => displayMessage(limit.label)).join(' · ');
+
+/** Running work gets its warning in this line, because another line would resize the terminal. */
+function WorkLimits({ account, running }: { account: Account; running: boolean }) {
+  const now = useNow(), limits = basicLimits(account, now), stopping = running ? stoppingLimits(account, now) : [];
+  if (!stopping.length) return limits && <span>{remainingLimits(limits)}</span>;
+  const text = [...new Set([...stopping, limits?.short, limits?.weekly])].filter(limit => !!limit).map(limit => {
+    const left = [displayMessage(limit.label), quotaReading(limit.usedPercent).percent];
+    return stopping.includes(limit) && limit.resetsAt !== null ? t("{0} {1} 남음 · 리셋 {2}", [...left, formatCompactResetTime(limit.resetsAt)]) : t("{0} {1} 남음", left);
+  }).join(' · ');
+  return <span className="usage-state warning" title={`${t("{0} 한도가 소진된 계정입니다. 리셋 전에는 응답을 받지 못합니다.", [limitNames(stopping)])} ${text}`}>
+    <Icon name="alert" className="quota-urgency-icon"/>{text}
+  </span>;
+}
+
+// The clock ends this state when the limit resets.
+function LimitedAccount({ account, children }: { account?: Account; children: (limited: boolean) => ReactNode }) {
+  const now = useNow();
+  return children(!!account && stoppingLimits(account, now).length > 0);
+}
+
 // The clock removes this notice when the limit resets.
+/** The same search and paths as in the settings, where the work is waiting for the CLI. */
+export function FindCli({ find, openSettings, holdFocus }: {
+  find: () => Promise<unknown>; openSettings: () => void; holdFocus?: (event: React.MouseEvent<HTMLButtonElement>) => void;
+}) {
+  const [finding, setFinding] = useState(false), searching = useRef(false), controls = useRef<HTMLDivElement>(null);
+  const holdButton = useActionFocus(finding);
+  useEffect(() => { searching.current = finding; }, [finding]);
+  // The CLI it finds removes these buttons. The keyboard then goes on with the first control in their place.
+  useLayoutEffect(() => () => {
+    const place = controls.current?.parentElement, active = document.activeElement;
+    if (!controls.current?.contains(active) && !(searching.current && active === document.body)) return;
+    queueMicrotask(() => {
+      if (document.activeElement === document.body) place?.querySelector<HTMLElement>('button:enabled, select:enabled, input:enabled')?.focus();
+    });
+  }, []);
+  return <div ref={controls} className="row-controls" style={{ flexWrap: 'wrap' }}>
+    <Button small icon="refresh" busy={finding} onClick={event => {
+      holdFocus?.(event); holdButton(); setFinding(true);
+      void find().finally(() => setFinding(false));
+    }}>{t("CLI 다시 찾기")}</Button>
+    <Button small icon="settings" onClick={openSettings}>{t("설정 열기")}</Button>
+  </div>;
+}
+
 function ReconnectLimit({ id, account }: { id: string; account: Account }) {
-  const limits = usedUpLimits(account, useNow());
+  const limits = stoppingLimits(account, useNow());
   if (!limits.length) return null;
   const resets = limits.flatMap(({ label, resetsAt }) => resetsAt === null ? [] : [t("{0} 리셋: {1}{2}", [displayMessage(label), formatCompactResetTime(resetsAt), ''])]);
-  return <div className="terminal-error"><p className="form-help" id={id}>
-    {t("{0} 한도가 소진된 계정입니다. 재접속해도 리셋 전에는 응답을 받지 못합니다.", [limits.map(limit => displayMessage(limit.label)).join(' · ')])}{resets.length > 0 && <><br/>{resets.join(' · ')}</>}
+  return <div className="terminal-error terminal-limit"><Icon name="alert"/><p id={id}>
+    {t("{0} 한도가 소진된 계정입니다. 이어가도 리셋 전에는 응답을 받지 못합니다.", [limitNames(limits)])}{resets.length > 0 && ` ${resets.join(' · ')}`}
   </p></div>;
 }
 
@@ -215,9 +277,9 @@ type WorkspaceProps = {
   openStorage?: () => void;
   actionSlot?: React.RefObject<HTMLSpanElement | null>;
   guided?: boolean; reveal?: number; startReason: string | undefined;
-  state: Pick<Snapshot, 'accounts' | 'appearance' | 'backgroundWork' | 'cli' | 'cliSeparation' | 'emptySessions' | 'home' | 'sessions' | 'switchOperations' | 'terminalGenerations' | 'waitingSessions'>;
+  state: Pick<Snapshot, 'accounts' | 'appearance' | 'backgroundWork' | 'cli' | 'cliSeparation' | 'emptySessions' | 'home' | 'sessions' | 'switches' | 'switchOperations' | 'terminalGenerations' | 'waitingSessions'>;
   busy: boolean; busySession?: (id: string) => boolean; selectedSession: string | null; select: (id: string) => void;
-  act: (command: Command, success?: string, callerHandlesError?: boolean | (() => boolean)) => Promise<unknown>; screenReaderMode: boolean; launch: (accountId?: string, cwd?: string) => void; openAccounts: () => void; details: (accountId: string) => void;
+  act: (command: Command, success?: string, callerHandlesError?: boolean | (() => boolean)) => Promise<unknown>; screenReaderMode: boolean; launch: (accountId?: string, cwd?: string) => void; openPast: () => void; addAccount: () => void; openAccounts: () => void; openCliSettings: () => void; details: (accountId: string) => void;
   switchWork?: (sessionId: string) => void;
   archivedWork?: (ids: string[]) => void;
   onModalChange?: (open: boolean) => void;
@@ -268,26 +330,35 @@ export function SessionWorkspace({ state, currentRows, pageVisible = true, ...pr
     for (let index = currentRows.length - 1; index >= 0 && required.size; index--) required.delete(currentRows[index].id);
     return required.size ? state.sessions : currentRows;
   }, [currentRows, state.sessions, view, confirmation, visited, selectedSession]);
-  const { accounts, appearance, backgroundWork, cli, cliSeparation, emptySessions, home, switchOperations, terminalGenerations, waitingSessions } = state;
+  const { accounts, appearance, backgroundWork, cli, cliSeparation, emptySessions, home, switches, switchOperations, terminalGenerations, waitingSessions } = state;
   const workspaceState = useMemo(
-    () => ({ accounts, appearance, backgroundWork, cli, cliSeparation, emptySessions, home, sessions, switchOperations, terminalGenerations, waitingSessions }),
-    [accounts, appearance, backgroundWork, cli, cliSeparation, emptySessions, home, sessions, switchOperations, terminalGenerations, waitingSessions],
+    () => ({ accounts, appearance, backgroundWork, cli, cliSeparation, emptySessions, home, sessions, switches, switchOperations, terminalGenerations, waitingSessions }),
+    [accounts, appearance, backgroundWork, cli, cliSeparation, emptySessions, home, sessions, switches, switchOperations, terminalGenerations, waitingSessions],
   );
   return <WorkspaceContent {...props} {...selection} pageVisible={pageVisible} state={workspaceState}/>;
 }
 
 const WorkspaceContent = memo(function WorkspaceContent({
-  state, latestSnapshot, busy, busySession, selectedSession, reveal, guided, pageVisible, actionSlot, openStorage, select, act, screenReaderMode, startReason, launch, openAccounts, details, switchWork, archivedWork, onModalChange,
+  state, latestSnapshot, busy, busySession, selectedSession, reveal, guided, pageVisible, actionSlot, openStorage, select, act, screenReaderMode, startReason, launch, openPast, addAccount, openAccounts, openCliSettings, details, switchWork, archivedWork, onModalChange,
   view, setView, confirmation, setConfirmation, visited, setVisited,
 }: WorkspaceProps & ReturnType<typeof useWorkspaceSelection> & { pageVisible: boolean }) {
   useLocale();
   const baseBusy = busy;
   const managedReason = state.cliSeparation.status !== 'connected' ? displayMessage(managedWorkReason(state.cliSeparation.status)) : undefined;
+  // Without an account that can start work, the reason comes from the first one.
+  const cliBlocked = !!startReason && !managedReason && !!state.accounts[0] && workStartBlock(state.accounts[0], state.cli)?.kind === 'cli';
   const [query, setQuery] = useState('');
   const deferredQuery = useDeferredValue(query);
   const search = useRef<HTMLInputElement>(null);
-  const [error, setError] = useState(''), [failedAccount, setFailedAccount] = useState<string>();
-  const [modalError, setModalError] = useState('');
+  // Kept by work, so that other work does not show it. The empty key is for what belongs to no work.
+  const [failures, setFailures] = useState<ReadonlyMap<string, Failure>>(() => new Map());
+  const setFailure = (work: string, failure?: Failure) => setFailures(previous => {
+    if (!failure && !previous.has(work)) return previous;
+    const next = new Map(previous);
+    if (failure) next.set(work, failure); else next.delete(work);
+    return next;
+  });
+  const [modalError, setModalError] = useState<Failure | null>(null);
   const [archiving, setArchiving] = useState(false);
   const archivingRef = useRef(false);
   const [renaming, setRenaming] = useState<{ id: string; value: string } | null>(null);
@@ -311,11 +382,11 @@ const WorkspaceContent = memo(function WorkspaceContent({
         : next.folders ? activePanel.current?.querySelector<HTMLElement>('.terminal-toolbar .tag') ?? null : null,
       keyboard: !!trigger?.matches(':focus-visible'),
     };
-    setModalError('');
+    setModalError(null);
     setConfirmation(next);
   }
-  const request = useRef(0), shown = useRef({});
-  useLayoutEffect(() => { shown.current = {}; }, [selectedSession, pageVisible]);
+  // The work on screen, or null while another page is open.
+  const shown = useRef<string | null>(null);
   useLayoutEffect(() => reconcileTerminalInputs(state.terminalGenerations), [state.terminalGenerations]);
   const { sessionsById, current, archived, latestActive, activeCount, markers } = useMemo(() => {
     const sessionsById = new Map<string, ManagedSession>(), current: ManagedSession[] = [], archived: ManagedSession[] = [];
@@ -376,32 +447,27 @@ const WorkspaceContent = memo(function WorkspaceContent({
         ? status ?? search.current : trigger;
       completedCommand.current = null;
       if (!left && target instanceof HTMLElement && target.getClientRects().length && !document.hidden && document.hasFocus() &&
-          (document.activeElement === document.body || document.activeElement === trigger) && !document.querySelector('dialog[open], :popover-open'))
+          (document.activeElement === document.body || document.activeElement === trigger) && !keyboardTaken())
         target.focus({ preventScroll: target === status && !keyboard });
     };
   }, [dialogOpen]);
-  const run = async (command: Command, success?: string): Promise<boolean> => {
-    const owner = ++request.current, selectedConfirmation = confirmation;
-    const inModal = selectedConfirmation?.command === command, screen = shown.current;
-    const showing = () => owner === request.current && (inModal || screen === shown.current);
-    setModalError('');
-    if (!inModal) setError('');
+  /** Runs a command for this work. An empty ID is for what belongs to no work. */
+  const run = async (work: string, command: Command, success?: string): Promise<boolean> => {
+    const selectedConfirmation = confirmation, inModal = selectedConfirmation?.command === command;
+    const target = sessionsById.get(work), about = target && sessionDisplayName(target);
+    if (inModal || !work) setModalError(null);
+    setFailure(work);
     try {
-      await act(command, success, showing);
-      if (owner === request.current) {
-        if (inModal) completedCommand.current = command;
-        setConfirmation(current => current === selectedConfirmation ? null : current);
-      }
+      // The app names the work of a failure that is not on screen.
+      await act(command, success, () => inModal || shown.current !== null && (!work || shown.current === work));
+      if (inModal) completedCommand.current = command;
+      setConfirmation(current => current === selectedConfirmation ? null : current);
       return true;
-    } catch (failure) {
-      const message = failure instanceof Error ? failure.message : t("작업을 완료하지 못했습니다. 다시 시도해 주세요.");
-      if (showing()) {
-        if (inModal) setModalError(message);
-        else {
-          setError(message);
-          setFailedAccount('id' in command ? state.sessions.find(session => session.id === command.id)?.accountId : undefined);
-        }
-      }
+    } catch (error) {
+      const failure = { message: failureMessage(error), at: Date.now(), about };
+      const latest = latestSnapshot?.current;
+      if (inModal) setModalError(failure);
+      else setFailure(!latest || latest.sessions.some(session => session.id === work) ? work : '', failure);
       return false;
     }
   };
@@ -409,31 +475,30 @@ const WorkspaceContent = memo(function WorkspaceContent({
   const chooseFolder = async ({ id, cwd: from }: ManagedSession, canRestart: boolean, interrupted: boolean) => {
     if (picking.current) return;
     picking.current = true;
-    const screen = shown.current;
-    setError('');
+    setFailure(id);
     try {
       const to = await act({ type: 'directory.pick' }, undefined, true);
       const folders = { from, to: String(to) };
-      if (to && screen === shown.current) openConfirmation(canRestart ? {
+      if (to && shown.current === id) openConfirmation(canRestart ? {
         title: t("새 위치에서 이어갈까요?"),
-        message: t("이 작업의 프로젝트 폴더를 바꾸고 재접속합니다. 대화는 그대로 이어지고, CLI는 이제 새 위치의 파일을 읽고 고칩니다. 같은 프로젝트가 맞는지 확인하세요."),
+        message: t("이 작업의 프로젝트 폴더를 바꾸고 이어갑니다. 같은 대화가 계속되고, CLI는 이제 새 위치의 파일을 읽고 고칩니다. 같은 프로젝트가 맞는지 확인하세요."),
         command: { type: 'session.restart', id, cwd: folders.to }, folders,
       } : {
         title: t("프로젝트 폴더를 새 위치로 바꿀까요?"),
         message: interrupted
           ? t("계정 전환이 끝나지 않아 폴더만 바꿉니다. 대화는 그대로 남습니다. 같은 프로젝트가 맞는지 확인하세요. 바꾼 뒤 작업 전환 기록에서 계정을 고르면 새 위치에서 이어집니다.")
-          : t("지금은 이 계정에서 재접속할 수 없어 폴더만 바꿉니다. 대화는 그대로 남습니다. 같은 프로젝트가 맞는지 확인하세요. 바꾼 뒤 ‘다른 계정으로 전환’을 누르면 새 위치에서 이어집니다."),
+          : t("지금은 이 계정에서 이어갈 수 없어 폴더만 바꿉니다. 대화는 그대로 남습니다. 같은 프로젝트가 맞는지 확인하세요. 바꾼 뒤 ‘다른 계정으로 전환’을 누르면 새 위치에서 이어집니다."),
         command: { type: 'session.relocate', id, cwd: folders.to }, folders,
       });
     } catch (failure) {
-      if (screen === shown.current) setError(failure instanceof Error ? failure.message : t("작업을 완료하지 못했습니다. 다시 시도해 주세요."));
+      setFailure(id, { message: failureMessage(failure), at: Date.now() });
     } finally { picking.current = false; }
   };
   const archiveEndedWork = async () => {
     if (archivingRef.current || busy || !!managedReason || !endedWorkIds.length) return;
     archivingRef.current = true;
     setArchiving(true);
-    setError(''); setModalError('');
+    setFailure(''); setModalError(null);
     const ids = [...endedWorkIds];
     let archivedCount = 0;
     try {
@@ -443,7 +508,7 @@ const WorkspaceContent = memo(function WorkspaceContent({
         archivedCount += batch.length;
       }
     } catch (failure) {
-      setError(failure instanceof Error ? failure.message : t("작업을 완료하지 못했습니다. 다시 시도해 주세요."));
+      setFailure('', { message: failureMessage(failure), at: Date.now() });
     } finally {
       if (archivedCount) archivedWork?.(ids.slice(0, archivedCount));
       archivingRef.current = false;
@@ -496,6 +561,28 @@ const WorkspaceContent = memo(function WorkspaceContent({
   const selected = selectedSession ? sessionsById.get(selectedSession) : undefined;
   const selectedIndex = useMemo(() => selected ? visible.indexOf(selected) : -1, [visible, selected]);
   const selectedVisible = selectedIndex >= 0;
+  useLayoutEffect(() => { shown.current = pageVisible ? selectedVisible && selectedSession || '' : null; });
+  // The large terminal hides the menus and the list, so it ends with the work it shows.
+  const [expanded, setExpanded] = useState(false);
+  const expandable = pageVisible && selectedVisible && selected?.kind === 'work' && !guided, wide = expanded && expandable;
+  if (expanded && !expandable) setExpanded(false);
+  useEffect(() => {
+    if (!expandable) return;
+    const toggle = (event: KeyboardEvent) => {
+      if (event.key !== 'Enter' || !event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey || event.isComposing || event.keyCode === 229 ||
+          keyboardTaken()) return;
+      // The terminal would send this Enter to the CLI.
+      event.preventDefault(); event.stopPropagation();
+      if (!event.repeat) setExpanded(value => !value);
+    };
+    window.addEventListener('keydown', toggle, true);
+    return () => window.removeEventListener('keydown', toggle, true);
+  }, [expandable]);
+  useLayoutEffect(() => {
+    // The keyboard goes on in the terminal when its place is hidden.
+    if (wide && !document.activeElement?.closest('.terminal-panel, .topbar, dialog'))
+      activePanel.current?.querySelector<HTMLElement>(':scope > [role=group]')?.focus({ preventScroll: true });
+  }, [wide]);
   const hasOtherAccount = ({ provider, accountId }: Pick<ManagedSession, 'provider' | 'accountId'>) => state.accounts.some(a => a.provider === provider && a.id !== accountId);
   const canSwitch = selected && selectedVisible ? hasOtherAccount(selected) : state.accounts.some(({ id, provider }) => hasOtherAccount({ provider, accountId: id }));
   // Tab enters the list at one row. The arrow keys, Home and End move between rows.
@@ -514,6 +601,10 @@ const WorkspaceContent = memo(function WorkspaceContent({
     id: string; item: HTMLButtonElement | HTMLInputElement; scroll: number; list?: number;
     top: number; width: number; height: number; zoom: number;
   } | null>(null);
+  // Content that changes its height scrolls the window too. While the guide waits, the wheel, a key or a press already
+  // cancels for the login row. Elsewhere a scroll itself has to count, as with a screen reader, which sends no input.
+  const scrolledAway = ({ item, scroll }: NonNullable<typeof loginFocus.current>) =>
+    window.scrollY !== scroll && (!guided || screenReaderMode || item instanceof HTMLInputElement);
   function rememberLoginFocus(item: HTMLButtonElement | HTMLInputElement) {
     loginFocus.current = selected?.kind === 'login' ? {
       id: selected.id, item, scroll: window.scrollY, list: list.current?.scrollTop, top: item.getBoundingClientRect().top,
@@ -573,6 +664,12 @@ const WorkspaceContent = memo(function WorkspaceContent({
       return;
     }
     if (selectedIndex < 0 && needle) { setQuery(''); return; }
+    if (wide) {
+      revealSelection.current = undefined;
+      if (reveal) handled.current = reveal;
+      activePanel.current?.querySelector<HTMLElement>(':scope > [role=group]')?.focus({ preventScroll: true });
+      return;
+    }
     const item = list.current.querySelector<HTMLButtonElement>('.session-item.selected');
     if (!item && virtual && selectedIndex >= 0) {
       const row = list.current.querySelector<HTMLElement>('.session-item')?.offsetHeight;
@@ -605,13 +702,10 @@ const WorkspaceContent = memo(function WorkspaceContent({
     if (!row) return;
     const bounds = row.item.getBoundingClientRect();
     const editing = row.item instanceof HTMLInputElement;
-    // Scroll anchoring can change scrollY while keeping the login row in place.
-    const anchored = !editing && guided && !screenReaderMode && Math.abs(bounds.top - row.top) < 1;
     if (!pageVisible || document.hidden || !document.hasFocus() || document.activeElement !== row.item ||
-        document.querySelector('dialog[open], :popover-open') || selected?.id !== row.id || view === 'archived' ||
+        keyboardTaken() || selected?.id !== row.id || view === 'archived' ||
         (!editing && (!selectedVisible || !row.item.matches('.selected') || list.current?.scrollTop !== row.list)) ||
-        window.innerWidth !== row.width || window.innerHeight !== row.height || row.item.currentCSSZoom !== row.zoom ||
-        (window.scrollY !== row.scroll && !anchored)) {
+        window.innerWidth !== row.width || window.innerHeight !== row.height || row.item.currentCSSZoom !== row.zoom || scrolledAway(row)) {
       loginFocus.current = null;
       return;
     }
@@ -631,11 +725,7 @@ const WorkspaceContent = memo(function WorkspaceContent({
       return;
     }
     if (editing) return;
-    row.top = bounds.top;
-    if (bounds.top < 0 || bounds.bottom > window.innerHeight) {
-      row.item.scrollIntoView({ block: 'center' });
-      row.top = row.item.getBoundingClientRect().top;
-    }
+    if (bounds.top < 0 || bounds.bottom > window.innerHeight) row.item.scrollIntoView({ block: 'center' });
     row.scroll = window.scrollY;
   }, [guided, loginAuth, selected?.id, selected?.loginState, selectedVisible, view, pageVisible, screenReaderMode, reveal]);
   useLayoutEffect(() => {
@@ -652,9 +742,9 @@ const WorkspaceContent = memo(function WorkspaceContent({
       const held = loginFocus.current;
       if (held && (window.innerWidth !== held.width || window.innerHeight !== held.height)) cancel();
     }, options);
-    window.addEventListener('scroll', () => { if (window.scrollY !== loginFocus.current?.scroll) cancel(); }, options);
+    window.addEventListener('scroll', () => { if (loginFocus.current && scrolledAway(loginFocus.current)) cancel(); }, options);
     return () => waiting.abort();
-  }, [guided, loginComplete, selected?.kind, selected?.id, selected?.loginState, pageVisible]);
+  }, [guided, loginComplete, selected?.kind, selected?.id, selected?.loginState, pageVisible, screenReaderMode]);
   const archivedEnded = useMemo(() => view === 'archived'
     ? visible.filter(session => canClean(session, referenced))
     : [], [view, visible, referenced]);
@@ -681,13 +771,13 @@ const WorkspaceContent = memo(function WorkspaceContent({
   const confirm = async () => {
     if (confirming.current || disabled) return;
     confirming.current = true;
-    setConfirmingAction(true); setModalError('');
+    setConfirmingAction(true); setModalError(null);
     const ids = confirmation?.ids ?? [];
     const pending = remaining.current;
     let confirmedRemovals = confirmation?.confirmedRemovals ?? 0;
     try {
       if (confirmCommand?.type === 'session.restart') focusTerminal(confirmCommand.id);
-      if (confirmCommand) { await run(confirmCommand); return; }
+      if (confirmCommand) { await run(confirmCommand.id, confirmCommand); return; }
       for (const id of ids) pending.add(id);
       for (let start = 0; start < ids.length; start += 10_000) {
         const batch = ids.slice(start, start + 10_000).filter(id => pending.has(id));
@@ -711,15 +801,13 @@ const WorkspaceContent = memo(function WorkspaceContent({
         const retry = reconcileSessionConfirmation({ ...confirmation, confirmedRemovals }, pending);
         setConfirmation(current => current === confirmation ? retry : current);
       }
-      setModalError(failure instanceof Error ? failure.message : t("보관 목록 정리를 완료하지 못했습니다."));
+      setModalError({ message: failure instanceof Error ? failure.message : t("보관 목록 정리를 완료하지 못했습니다."), at: Date.now() });
     }
     finally { pending.clear(); confirming.current = false; setConfirmingAction(false); }
   };
   // A confirmation closes by itself once its sessions are gone, even if the request failed.
-  const failure = (!confirmation && modalError) || error;
-  // The selected work already says this beside what can be done about it.
-  const screenError = selectedVisible && selected?.error === projectUnavailable && displayMessage(failure) === displayMessage(projectUnavailable) ? '' : failure;
-  const sessionNotice = <div className={managedReason ? 'info-strip warning session-notice' : 'session-notice'}><Icon name={managedReason ? 'alert' : view === 'archived' ? 'folder' : 'switch'} className={managedReason ? 'warning' : undefined}/><span>{managedReason || (view === 'archived' && openStorage
+  const closedFailure = !confirmation && modalError, failure = closedFailure || failures.get('');
+  const sessionNotice = <div className={managedReason ? 'info-strip warning session-notice' : 'session-notice'}><Icon name={managedReason ? 'alert' : view === 'archived' ? 'archive' : 'switch'} className={managedReason ? 'warning' : undefined}/><span>{managedReason || (view === 'archived' && openStorage
     ? t("보관함을 정리해도 대화 파일은 남습니다. Codex 대화 파일을 지우려면 저장 공간을 여세요.")
     : canSwitch ? t("작업을 고르고 ‘다른 계정으로 전환’을 누르면 대화를 유지한 채 다른 계정에서 이어갑니다.")
     : t("대화를 유지한 채 다른 계정에서 이어가려면 같은 서비스의 계정을 하나 더 추가하세요."))}</span>
@@ -729,15 +817,20 @@ const WorkspaceContent = memo(function WorkspaceContent({
   </div>;
   return <>
     {actionSlot && activeLabel && selected && <TerminalReturn key={`${selected.id}:${selected.accountId}:${selected.startedAt}:${live}`}
-      slot={actionSlot} panel={activePanel} session={selected} account={activeLabel} row={rowName(accountsById.get(selected.accountId)!)} home={state.home} marker={markers(selected)}/>}
+      slot={actionSlot} panel={activePanel} session={selected} account={activeLabel} home={state.home} marker={markers(selected)}/>}
     {managedReason && sessionNotice}
-    <div className="filter-bar"><div className="segmented" role="group" aria-label={t("작업 세션")}>{(['work', 'all', 'archived'] as const).map(value => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)}>{value === 'work' ? t("작업") : value === 'all' ? t("로그인 포함") : t("보관함")}</button>)}</div><label className="search-input"><Icon name="search"/><input ref={search} type="search" aria-label={t("작업 세션 검색")} placeholder={t("작업 이름, 프로젝트, 계정 검색")} value={query}
+    <div className="filter-bar"><div className="segmented" role="group" aria-label={t("작업 세션")}>{(['work', 'all', 'archived'] as const).map(value => <button key={value} type="button" aria-pressed={view === value} onClick={() => setView(value)}>{value === 'work' ? t("작업") : value === 'all' ? t("로그인 포함") : t("보관함")}</button>)}</div>
+      <label className="search-input"><Icon name="search"/><input ref={search} type="search" aria-label={t("작업 세션 검색")} placeholder={t("작업 이름, 프로젝트, 계정 검색")} value={query}
       onFocus={event => { if (guided && !loginComplete) rememberLoginFocus(event.currentTarget); }} onBlur={() => { loginFocus.current = null; }}
-      onChange={event => setQuery(event.target.value)}/></label></div>
-    {screenError && <p className="inline-error" role="alert">{displayMessage(screenError)} <ConflictAction message={screenError} accountId={failedAccount}/></p>}
-    {view === 'work' && endedWorkIds.length > 1 && <Button small style={{ marginBottom: 'var(--dos-space-4)' }} icon="folder" disabled={busy || archiving || !!managedReason} busy={archiving} title={managedReason} onClick={() => void archiveEndedWork()}>{t("종료된 작업 모두 보관")} ({endedWorkIds.length})</Button>}
-    {view === 'archived' && archivedEnded.length > 0 && <Button small style={{ marginBottom: 'var(--dos-space-4)' }} disabled={busy || confirmingAction || !!managedReason} title={managedReason} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("보관함을 정리할까요?"), message: needle ? t("검색에 맞는 종료된 보관 작업과 화면 기록만 제거합니다. 이 Mac의 대화 파일은 남습니다.") : t("앱에서 종료된 보관 작업과 화면 기록을 제거합니다. 이 Mac의 대화 파일은 남습니다."), command: null, ids: archivedEnded.map(session => session.id) })}>{needle ? t("검색 결과에서 {0}개 정리", [archivedEnded.length]) : t("종료된 보관 작업 정리")}</Button>}
-    <div className="session-workspace"><div ref={list} className={`session-list${virtual ? ' windowed' : ''}`} aria-label={t("작업 세션")} onScroll={scrollList} onKeyDown={event => {
+      onChange={event => setQuery(event.target.value)}/></label>
+      {view === 'work' && endedWorkIds.length > 1 && <Button small icon="archive" disabled={busy || archiving || !!managedReason} busy={archiving} title={managedReason} onClick={event => {
+        // This button leaves with the work that it archives.
+        if (!event.detail && event.currentTarget === document.activeElement) search.current?.focus();
+        void archiveEndedWork();
+      }}>{t("종료된 작업 모두 보관")} ({endedWorkIds.length})</Button>}
+      {view === 'archived' && archivedEnded.length > 0 && <Button small disabled={busy || confirmingAction || !!managedReason} title={managedReason} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("보관함을 정리할까요?"), message: needle ? t("검색에 맞는 종료된 보관 작업과 화면 기록만 제거합니다. 이 Mac의 대화 파일은 남습니다.") : t("앱에서 종료된 보관 작업과 화면 기록을 제거합니다. 이 Mac의 대화 파일은 남습니다."), command: null, ids: archivedEnded.map(session => session.id) })}>{needle ? t("검색 결과에서 {0}개 정리", [archivedEnded.length]) : t("종료된 보관 작업 정리")}</Button>}</div>
+    {failure && <FailureNotice failure={failure} close={() => { if (closedFailure) setModalError(null); else setFailure(''); search.current?.focus({ preventScroll: true }); }}/>}
+    <div className="session-workspace" data-wide={wide || undefined}><div ref={list} className={`session-list${virtual ? ' windowed' : ''}`} aria-label={t("작업 세션")} onScroll={scrollList} onKeyDown={event => {
       if (!list.current || !visible.length) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         const current = focusedRow.current?.index ?? (selectedIndex >= 0 ? selectedIndex : -1);
@@ -782,27 +875,28 @@ const WorkspaceContent = memo(function WorkspaceContent({
       const provider = serviceName(session);
       const accountName = identity ?? t("제거된 계정");
       const marker = markerFor(session);
-      const usedAt = lastUsed(session), used = t("마지막 사용 {0}", [formatShortDateTime(usedAt)]);
+      const date = shownDate(session, now), usedAt = lastUsed(session), used = t("마지막 사용 {0}", [formatShortDateTime(usedAt)]);
       const spoken = [name, marker, accountName, (!account || identity === account.name) && provider, status, path].filter(Boolean).join(' · ');
-      return <button key={session.id} data-session-id={session.id} title={[name, marker, identity, session.cwd, used].filter(Boolean).join(' · ')} aria-label={spoken} aria-description={`${session.cwd} · ${used}`}
+      return <button key={session.id} data-session-id={session.id} title={[name, marker, identity, status, session.cwd, used].filter(Boolean).join(' · ')} aria-label={spoken} aria-description={`${session.cwd} · ${used}`}
         className={`session-item ${selectedSession === session.id ? 'selected' : ''}`} aria-pressed={selectedSession === session.id} tabIndex={session.id === tabRow ? 0 : -1}
         onFocus={() => { focusedRow.current = { id: session.id, index: start + offset, virtual }; setLastRow(session.id); }}
         onBlur={() => { focusedRow.current = null; loginFocus.current = null; }} onClick={() => { loginFocus.current = null; select(session.id); }}>
         <ProviderMark decorative provider={session.provider}/>
         <div>
           <strong>{name}</strong>{marker && <code className="work-id">{marker}</code>}
-          <small className="session-state"><span>{account ? <DistinctText {...rowName(account)}/> : accountName}</span> · {shownDate(session, now) ?? status}</small><small><DistinctText text={path} from={path.lastIndexOf('/')}/></small>
+          <small className="session-state"><span><span>{account ? <DistinctText {...rowName(account)}/> : accountName}</span><span> · {status}</span></span>{date && <span> · {date}</span>}</small><small><DistinctText text={path} from={path.lastIndexOf('/')}/></small>
         </div>
         <span className={`session-dot ${shownState(session, state.waitingSessions)}`} aria-hidden="true"/>
       </button>;
-    })}{virtual && <div aria-hidden="true" style={{ height: (visible.length - end) * viewport.row }}/ >}{!visible.length && <div className="quiet-empty">
-        <Icon name={needle ? 'search' : view === 'archived' ? 'folder' : 'terminal'}/>
-        <p>{needle ? t("검색 결과가 없습니다.") : view === 'archived' ? t("보관한 작업이 없습니다.") : startReason || t("표시할 작업이 없습니다. 새 작업을 시작해 주세요.")}</p>
-        {!needle && view !== 'archived' && !startReason && <p>{t("예전 대화를 이어가려면 그 대화를 하던 폴더에서 새 작업을 시작하고 터미널에 /resume을 입력하세요.")}</p>}
-        {needle ? <Button small onClick={() => setQuery('')}>{t("검색 지우기")}</Button>
-          : view !== 'archived' && (startReason ? <Button onClick={openAccounts}>{t("계정으로 이동")}</Button>
-            : <Button primary disabled={busy} onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => launch()}>{t("새 작업 시작")}</Button>)}
-      </div>}</div>
+    })}{virtual && <div aria-hidden="true" style={{ height: (visible.length - end) * viewport.row }}/ >}{!visible.length && (needle ? <NoResults showAll={() => { setQuery(''); search.current?.focus(); }}>{t("검색 결과가 없습니다.")}</NoResults> : <div className="quiet-empty">
+        <Icon name={view === 'archived' ? 'archive' : 'terminal'}/>
+        <p>{view === 'archived' ? t("보관한 작업이 없습니다.") : startReason || t("표시할 작업이 없습니다. 새 작업을 시작해 주세요.")}</p>
+        {view !== 'archived' && (cliBlocked ? <FindCli find={() => run('', { type: 'cli.refresh' })} openSettings={openCliSettings}/>
+            : !state.accounts.length ? <Button primary icon="plus" disabled={!!managedReason} onClick={addAccount}>{t("계정 추가")}</Button>
+            : startReason ? <Button onClick={openAccounts}>{t("계정으로 이동")}</Button>
+            : <><Button primary icon="plus" disabled={busy} onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => launch()}>{t("새 작업 시작")}</Button>
+              <button type="button" className="text-button" aria-haspopup="dialog" disabled={busy} onClick={openPast}><Icon name="chat"/>{t("이전 대화 열기")}</button></>)}
+      </div>)}</div>
       <div className="terminal-panel">{mountedIds.map(id => {
         const selected = sessionsById.get(id)!, marker = markerFor(selected);
         const account = accountsById.get(selected.accountId);
@@ -814,123 +908,143 @@ const WorkspaceContent = memo(function WorkspaceContent({
         const restartReason = heldReason || accountReason || (empty ? t("이어갈 대화가 없습니다. 새 작업을 시작하세요.") : undefined);
         const writable = !ended(selected) && selected.state !== 'switching' && !managedReason;
         const resumeId = account && !empty && selected.nativeId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(selected.nativeId) ? selected.nativeId : null;
+        // Hold keyboard focus here while the button is disabled.
+        const holdFocus = (event: React.MouseEvent<HTMLButtonElement>) => {
+          if (event.detail || event.currentTarget !== document.activeElement) return;
+          const panel = activePanel.current;
+          panel?.querySelector<HTMLElement>(':scope > [role=group]')?.focus({ preventScroll: true });
+          panel?.scrollIntoView({ block: 'start', inline: 'nearest' });
+        };
         const reconnect = (event: React.MouseEvent<HTMLButtonElement>) => {
           focusTerminal(id);
-          // Hold keyboard focus here while the button is disabled.
-          if (!event.detail && event.currentTarget === document.activeElement) {
-            const panel = activePanel.current;
-            panel?.querySelector<HTMLElement>(':scope > [role=group]')?.focus({ preventScroll: true });
-            panel?.scrollIntoView({ block: 'start', inline: 'nearest' });
-          }
-          void run({ type: 'session.restart', id });
+          holdFocus(event);
+          void run(id, { type: 'session.restart', id });
         };
-        const statusTone = selected.state === 'idle' ? 'success'
-          : selected.state === 'error' ? 'danger'
-          : selected.state === 'stopped' ? 'muted'
-          : 'warning';
+        const startBlock = account && !selected.archivedAt && !pending.has(id) ? workStartBlock(account, state.cli)?.kind : undefined;
+        const described = `terminal-task-${id} terminal-place-${id}`;
+        const name = sessionDisplayName(selected), path = displayPath(selected.cwd, state.home), accountName = labels.get(selected.accountId) ?? t("제거된 계정");
+        const switchable = !!switchWork && !selected.archivedAt && hasOtherAccount(selected);
+        const switching = state.switches?.some(item => item.kind !== 'preview' && item.sessionIds.includes(id));
+        const switchButton = (primary: boolean) => <Button small primary={primary} icon="switch" title={switching ? undefined : manageReason} disabled={!switching && (busy || !!manageReason)} onClick={() => switchWork?.(id)}>{switching ? t("전환 상태 보기") : t("다른 계정으로 전환")}</Button>;
+        // An account without usage left gives no reply, in running and in ended work.
+        const switchFirst = (limited: boolean) => limited && switchable && !manageReason && (ended(selected) ? !restartReason : !empty);
+        const reportInputError = (message: string) => setFailure(id, { message, at: Date.now() });
+        // Work that started again since has left the failure behind. The work itself can already report the same one.
+        const recorded = id === selectedSession ? failures.get(id) : undefined, failure = recorded && recorded.at >= selected.startedAt &&
+          displayMessage(recorded.message) !== displayMessage(selected.error) ? recorded : undefined;
+        const failureNotice = failure && <FailureNotice className="terminal-error" failure={{ ...failure, about: undefined }} accountId={selected.accountId} close={() => {
+          setFailure(id);
+          activePanel.current?.querySelector<HTMLElement>('.terminal-toolbar .tag, [role=group]')?.focus({ preventScroll: true });
+        }}/>;
         const metadata = ended(selected) && selected.loginState !== 'checking' && <>
-          <Button small title={manageReason} disabled={busy || !!manageReason} onClick={event => {
+          <button type="button" className="text-button" title={manageReason} disabled={busy || !!manageReason} onClick={event => {
             // This button can be disabled before the row leaves the current filter.
             if (!event.detail && event.currentTarget === document.activeElement) search.current?.focus();
-            void run({ type: selected.archivedAt ? 'session.restore' : 'session.archive', id });
-          }}>{selected.archivedAt ? t("보관 해제") : t("보관")}</Button>
-          <Button small danger title={manageReason} disabled={busy || !!manageReason} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("목록에서 제거할까요?"), message: selected.kind === 'login' ? t("앱에 저장된 로그인 세션과 화면 기록을 제거합니다. 제공자 로그인 폴더는 보존됩니다.") : t("앱에서 이 작업과 화면 기록을 제거합니다. 이 Mac의 대화 파일은 남습니다."), command: { type: 'session.remove', id } })}>{t("목록에서 제거")}</Button>
+            void run(id, { type: selected.archivedAt ? 'session.restore' : 'session.archive', id });
+          }}>{selected.archivedAt ? t("보관 해제") : t("보관")}</button>
+          <button type="button" className="text-button danger-text" title={manageReason} disabled={busy || !!manageReason} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("목록에서 제거할까요?"), message: selected.kind === 'login' ? t("앱에 저장된 로그인 세션과 화면 기록을 제거합니다. 계정 폴더는 보존됩니다.") : t("앱에서 이 작업과 화면 기록을 제거합니다. 이 Mac의 대화 파일은 남습니다."), command: { type: 'session.remove', id } })}>{t("목록에서 제거")}</button>
         </>;
         return <div key={id} ref={id === selectedSession && selectedVisible ? activePanel : undefined} hidden={id !== selectedSession || !selectedVisible}>{selected.kind === 'login' ? <>
+          {failureNotice}
           {account && <LoginSession session={selected} guided={guided && id === selectedSession} generation={state.terminalGenerations?.[id]} account={account} accounts={state.accounts} cli={state.cli} managedReason={managedReason}
-            themeKey={state.appearance.digest} screenReaderMode={screenReaderMode} busy={busy} reportInputError={setError}
-            restart={() => void run(account.owned ? { type: 'session.restart', id } : { type: 'account.refresh', id: account.id })}
-            cancel={() => void run({ type: 'session.stop', id })} openAccounts={openAccounts} launch={() => launch(account.id)}/>}
+            themeKey={state.appearance.digest} screenReaderMode={screenReaderMode} busy={busy} reportInputError={reportInputError}
+            restart={() => void run(id, account.owned ? { type: 'session.restart', id } : { type: 'account.refresh', id: account.id })}
+            cancel={() => void run(id, { type: 'session.stop', id })} openAccounts={openAccounts} launch={() => launch(account.id)}/>}
           {metadata && <div className="row-controls" style={{ padding: 'var(--dos-space-3) var(--dos-space-5)' }}>{metadata}</div>}
         </> : <>
           <div className="terminal-toolbar" data-live={writable && state.terminalGenerations?.[id] ? true : undefined}>
-            <div className="terminal-identity" id={`terminal-task-${id}`}>
-              {renaming?.id === id ? <form className="row-controls" onSubmit={event => {
-                event.preventDefault();
-                if (busy || managedReason) return;
-                const nextName = renaming.value.trim();
-                if (!nextName || nextName.length > 80) return;
-                if (nextName === sessionDisplayName(selected)) { restoreRenameFocus.current = id; setRenaming(null); return; }
-                void run({ type: 'session.rename', id, name: nextName }).then(ok => {
-                  if (ok) { restoreRenameFocus.current = id; setRenaming(current => current?.id === id ? null : current); }
-                });
-              }}>
-                <input type="text" required maxLength={80} autoFocus aria-label={t("작업 이름 변경")} value={renaming.value} disabled={busy || !!managedReason}
-                  onChange={event => setRenaming(current => current?.id === id ? { ...current, value: event.target.value } : current)}
-                  onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); restoreRenameFocus.current = id; setRenaming(null); } }}/>
-                <Button small type="button" disabled={busy} onClick={() => { restoreRenameFocus.current = id; setRenaming(null); }}>{t("취소")}</Button>
-                <Button small primary type="submit" disabled={busy || !!managedReason || !renaming.value.trim()}>{t("저장")}</Button>
-              </form> : <strong>{sessionDisplayName(selected)}{marker && <> <code className="work-id">{marker}</code></>}</strong>}
-              <small>{labels.get(selected.accountId) ?? t("제거된 계정")} · {displayPath(selected.cwd, state.home)}</small>
+            <div className="terminal-identity">
+              <div className="terminal-title">
+                {renaming?.id === id ? <form className="row-controls" onSubmit={event => {
+                  event.preventDefault();
+                  if (busy || managedReason) return;
+                  const nextName = renaming.value.trim();
+                  if (!nextName || nextName.length > 80) return;
+                  if (nextName === name) { restoreRenameFocus.current = id; setRenaming(null); return; }
+                  void run(id, { type: 'session.rename', id, name: nextName }).then(ok => {
+                    if (ok) { restoreRenameFocus.current = id; setRenaming(current => current?.id === id ? null : current); }
+                  });
+                }}>
+                  <input type="text" required maxLength={80} autoFocus aria-label={t("작업 이름 변경")} value={renaming.value} disabled={busy || !!managedReason}
+                    onChange={event => setRenaming(current => current?.id === id ? { ...current, value: event.target.value } : current)}
+                    onKeyDown={event => { if (event.key === 'Escape' && !event.nativeEvent.isComposing) { event.preventDefault(); event.stopPropagation(); restoreRenameFocus.current = id; setRenaming(null); } }}/>
+                  <Button small type="button" disabled={busy} onClick={() => { restoreRenameFocus.current = id; setRenaming(null); }}>{t("취소")}</Button>
+                  <Button small primary type="submit" disabled={busy || !!managedReason || !renaming.value.trim()}>{t("저장")}</Button>
+                </form> : <strong id={`terminal-task-${id}`} title={name}><span>{name}</span>{marker && <> <code className="work-id">{marker}</code></>}</strong>}
+                {renaming?.id !== id && !managedReason && <button type="button" data-rename-trigger={id} className="icon-button" aria-label={t("작업 이름 변경")} title={t("작업 이름 변경")} disabled={busy || !!managedReason}
+                  onClick={() => { if (!managedReason) setRenaming({ id, value: name }); }}><Icon name="edit"/></button>}
+                <button type="button" className="icon-button" aria-label={t("Finder에서 열기")} title={`${t("Finder에서 열기")} · ${path}`} disabled={busy}
+                  onClick={() => { void run(id, { type: 'session.folder', sessionId: selected.id }); }}><Icon name="folder"/></button>
+              </div>
+              <div className="terminal-place">
+                <span className={`tag ${sessionTone(selected, state.waitingSessions)}`} tabIndex={-1} aria-describedby={described}>{label(selected, state.waitingSessions)}</span>
+                <small id={`terminal-place-${id}`} title={`${accountName} · ${selected.cwd}`}>{accountName} · <code>{path}</code></small>
+                {account && <WorkLimits account={account} running={!ended(selected)}/>}
+              </div>
             </div>
-            {renaming?.id !== id && !managedReason && <button type="button" data-rename-trigger={id} className="icon-button" aria-label={t("작업 이름 변경")} title={t("작업 이름 변경")} disabled={busy || !!managedReason}
-              onClick={() => { if (!managedReason) setRenaming({ id, value: sessionDisplayName(selected) }); }}><Icon name="edit"/></button>}
-            <button type="button" className="icon-button" aria-label={t("Finder에서 열기")} title={`${t("Finder에서 열기")} · ${displayPath(selected.cwd, state.home)}`} disabled={busy}
-              onClick={() => { void run({ type: 'session.folder', sessionId: selected.id }); }}><Icon name="folder"/></button>
-            <span className={`tag ${statusTone}`} tabIndex={-1} aria-describedby={`terminal-task-${id}`}>{label(selected, state.waitingSessions)}</span>
-            {switchWork && !selected.archivedAt && hasOtherAccount(selected) &&
-              <Button small icon="switch" title={manageReason} disabled={busy || !!manageReason} onClick={() => switchWork(id)}>{t("다른 계정으로 전환")}</Button>}
-            {ended(selected) ? <>
-              <Button small title={restartReason} aria-describedby={`reconnect-limit-${id}`} disabled={busy || !!restartReason}
-                onPointerEnter={preloadTerminal}
-                onFocus={event => { preloadTerminal(); keepReconnectVisible(event.currentTarget); }} onClick={reconnect}>{t("재접속")}</Button>
-              {metadata}
-            </> : <Button small danger disabled={busy} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("작업을 종료할까요?"), message: endMessage(selected, state.backgroundWork), command: { type: 'session.stop', id } })}>{t("종료")}</Button>}
-            {resumeId && <div className="terminal-resume">
-              <Button small title={managedReason} disabled={busy || !!managedReason}
-                aria-describedby={`resume-help-${id}`} onClick={() => {
-                  void act({ type: 'terminal.copyCommand', id: selected.accountId, resume: true, sourceId: selected.accountId, nativeId: resumeId },
-                    ended(selected) ? t("이 계정의 원본 대화를 이어가는 명령을 복사했습니다. 외부 터미널에 붙여넣으세요.")
-                      : t("이 계정의 원본 대화를 이어가는 명령을 복사했습니다. 이 작업을 종료한 뒤 외부 터미널에 붙여넣으세요."), true)
-                    .catch(failure => setError(failure instanceof Error ? failure.message : t("명령을 복사하지 못했습니다.")));
-                }}>{t("원본 대화 이어가기 명령 복사")}</Button>
-              <p id={`resume-help-${id}`} className="form-help">{ended(selected) ? t("현재 계정 폴더의 이 대화를 지정합니다. 앱 작업과 새 CLI 기본 계정은 바뀌지 않습니다.")
-                : t("외부 터미널에서 이어 쓰기 전에 이 작업을 종료하세요. 함께 쓰면 대화가 갈라질 수 있습니다.")}</p>
-            </div>}
+            <div className="terminal-actions">
+              <div><LimitedAccount account={account}>{limited => <>
+                {switchable && switchButton(switchFirst(limited))}
+                {ended(selected) ? <Button small primary={!empty && !switchFirst(limited)} title={restartReason} aria-describedby={`reconnect-limit-${id}`} disabled={busy || !!restartReason}
+                    onPointerEnter={preloadTerminal}
+                    onFocus={event => { preloadTerminal(); keepReconnectVisible(event.currentTarget); }} onClick={reconnect}>{t("이어가기")}</Button>
+                : <Button small disabled={busy} onKeyDown={preventConfirmationRepeat} onClick={() => openConfirmation({ title: t("작업을 종료할까요?"), message: endMessage(selected, state.backgroundWork), command: { type: 'session.stop', id } })}>{t("종료")}</Button>}
+              </>}</LimitedAccount></div>
+              <div>{metadata}<button type="button" className="text-button terminal-size" title={`${wide ? t("메뉴와 작업 목록을 다시 표시합니다.") : t("메뉴와 작업 목록을 숨기고 터미널을 크게 봅니다.")} (⇧⌘↩)`} aria-keyshortcuts="Meta+Shift+Enter"
+                onMouseDown={event => event.preventDefault()} onKeyDown={preventConfirmationRepeat} onClick={() => setExpanded(!wide)}>{wide ? <>{t("원래 크기로")}<kbd aria-hidden="true">⇧⌘↩</kbd></> : t("크게 보기")}</button></div>
+            </div>
           </div>
           {ended(selected) && !managedReason && (restartReason || manageReason) && <div className="terminal-error">
             <p className="form-help">{restartReason || manageReason}</p>
-            {account && !selected.archivedAt && !pending.has(id) && workStartBlock(account, state.cli)?.kind === 'login' && <Button small icon="link" disabled={busy}
-              title={!account.owned ? t("기본 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.") : undefined}
-              onClick={() => void run({ type: account.owned ? 'account.login' : 'account.refresh', id: account.id })}>{account.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}</Button>}
+            {startBlock === 'cli' && <FindCli find={() => run('', { type: 'cli.refresh' })} holdFocus={holdFocus} openSettings={openCliSettings}/>}
+            {account && startBlock === 'login' && <Button small icon="link" disabled={busy}
+              title={!account.owned ? t("이 계정은 원래 CLI에서 로그인합니다. 터미널에서 로그인한 뒤 ‘계정 상태 다시 확인’을 누르세요.") : undefined}
+              onClick={() => void run(id, { type: account.owned ? 'account.login' : 'account.refresh', id: account.id })}>{account.owned ? t("로그인 연결") : t("계정 상태 다시 확인")}</Button>}
           </div>}
           {ended(selected) && account && !restartReason && <ReconnectLimit id={`reconnect-limit-${id}`} account={account}/>}
+          {failureNotice}
           {selected.error && <div className="inline-error terminal-error" role="alert">
-            <p>{displayMessage(selected.error)}</p>
+            <p>{selected.error === projectUnavailable && ended(selected) ? t("기존 프로젝트 폴더가 원래 위치에 없습니다. 대화는 남아 있습니다. 디스크를 연결하거나 폴더를 복원한 뒤 다시 시도하세요. 폴더를 옮겼다면 ‘새 위치 고르기’로 새 폴더를 고르세요.") : displayMessage(selected.error)}</p>
             {selected.error === projectUnavailable ? ended(selected) && <div className="detail-toolbar">
               <Button small icon="folder" title={folderReason} disabled={busy || !!folderReason} onClick={() => void chooseFolder(selected, !restartReason, pending.has(id))}>{t("새 위치 고르기")}</Button>
             </div> : account && <div className="detail-toolbar">
               <ConflictAction message={selected.error} accountId={account.id}><Button small onClick={() => details(account.id)}>{t("계정 상세 열기")}</Button></ConflictAction>
               {ended(selected) && state.terminalGenerations?.[id] === undefined && !pending.has(id) &&
-                <Button small title={managedReason || displayMessage(workStartReason(account, state.cli))} disabled={busy || !!managedReason || !!workStartReason(account, state.cli)}
+                <Button small icon="plus" title={managedReason || displayMessage(workStartReason(account, state.cli))} disabled={busy || !!managedReason || !!workStartReason(account, state.cli)}
                   onPointerEnter={preloadTerminal} onFocus={preloadTerminal}
                   onClick={() => launch(account.id, selected.cwd)}>{t("새 작업 시작")}</Button>}
             </div>}
           </div>}
-        <TerminalLoader key={selected.id} id={selected.id} describedBy={`terminal-task-${id}`} generation={state.terminalGenerations?.[id]} writable={writable} themeKey={state.appearance.digest} screenReaderMode={screenReaderMode} reportInputError={setError}
+        <TerminalLoader key={selected.id} id={selected.id} describedBy={described} generation={state.terminalGenerations?.[id]} writable={writable} themeKey={state.appearance.digest} screenReaderMode={screenReaderMode} reportInputError={reportInputError}
           blank={ended(selected) && <>
             <Icon name="terminal"/>
-            <p>{t("터미널 화면 기록이 없습니다. 화면 기록은 앱을 종료하면 지워집니다.")}{selected.transcript && !empty && <><br/>{t("대화는 남아 있어 재접속하면 이어집니다.")}</>}</p>
-            {empty ? <Button primary icon="play" title={managedReason || accountReason} disabled={busy || !!managedReason || !!accountReason} onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => launch(selected.accountId, selected.cwd)}>{t("새 작업 시작")}</Button>
-              : <Button primary icon="play" title={restartReason} aria-describedby={`reconnect-limit-${id}`} disabled={busy || !!restartReason} onClick={reconnect}>{t("재접속해서 이어가기")}</Button>}
+            <p>{t("터미널 화면 기록이 없습니다. 화면 기록은 앱을 종료하면 지워집니다.")}{selected.transcript && !empty && !selected.error && <><br/>{t("대화는 남아 있어 ‘이어가기’를 누르면 계속됩니다.")}</>}</p>
+            {empty && <Button primary icon="plus" title={managedReason || accountReason} disabled={busy || !!managedReason || !!accountReason} onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => launch(selected.accountId, selected.cwd)}>{t("새 작업 시작")}</Button>}
           </>}/>
-        <div className="terminal-footer"><Icon name="terminal"/><span>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'} · {selected.nativeId ? t("대화 ID {0}", [selected.nativeId.slice(0, 8)]) : t("대화 기록을 기다리는 중")}{!writable && <> · {t("읽기 전용 터미널 기록")}</>}</span><TerminalShortcut/></div></>}</div>; })}
-        {!selectedVisible && <div className="quiet-empty"><Icon name="terminal"/><p>{selected ? (selected.archivedAt ? t("선택한 작업은 보관함에 있습니다. 대화는 그대로 남아 있습니다.") : t("선택한 작업이 지금 목록에 없습니다. 실행 중이면 그대로 계속됩니다.")) : latestActive && activeCount > 0 ? t("실행 중인 작업 {0}개가 있습니다. 목록에서 선택하거나 아래 버튼으로 바로 여세요.", [activeCount]) : t("목록에서 작업을 선택해 주세요.")}</p>{selected ? <Button onClick={() => { revealSelection.current = selected.id; setQuery(''); setView(selected.archivedAt ? 'archived' : 'all'); }}>{t("선택한 작업 보기")}</Button> : latestActive && <Button onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => select(latestActive.id)}>{t("최근 활성 작업 열기")}</Button>}</div>}
+        <div className="terminal-footer"><span className="terminal-record" title={selected.nativeId ?? undefined}>{selected.provider === 'claude' ? 'Claude Code' : 'Codex'} · {selected.nativeId ? t("대화 ID {0}", [selected.nativeId.slice(0, 8)]) : t("대화 기록을 기다리는 중")}{!writable && <> · {t("읽기 전용 터미널 기록")}</>}</span>
+          {resumeId && <button type="button" className="text-button" disabled={busy || !!managedReason}
+            title={managedReason || (ended(selected) ? t("현재 계정 폴더의 이 대화를 지정합니다. 앱 작업과 터미널 기본 계정은 바뀌지 않습니다.")
+              : t("외부 터미널에서 이어 쓰기 전에 이 작업을 종료하세요. 함께 쓰면 대화가 갈라질 수 있습니다."))} onClick={() => {
+              void run(id, { type: 'terminal.copyCommand', id: selected.accountId, resume: true, sourceId: selected.accountId, nativeId: resumeId, cwd: selected.cwd },
+                ended(selected) ? t("이 계정의 원본 대화를 이어가는 명령을 복사했습니다. 외부 터미널에 붙여넣으세요.")
+                  : t("이 계정의 원본 대화를 이어가는 명령을 복사했습니다. 이 작업을 종료한 뒤 외부 터미널에 붙여넣으세요."));
+            }}><Icon name="copy"/>{t("원본 대화 이어가기 명령 복사")}</button>}<TerminalShortcut/></div></>}</div>; })}
+        {!selectedVisible && <div className="quiet-empty"><Icon name="terminal"/><p>{selected ? (selected.archivedAt ? t("선택한 작업은 보관함에 있습니다. 대화는 그대로 남아 있습니다.") : t("선택한 작업이 지금 목록에 없습니다. 실행 중이면 그대로 계속됩니다.")) : latestActive && activeCount > 0 ? t("실행 중인 작업 {0}개가 있습니다. 목록에서 선택하거나 아래 버튼으로 바로 여세요.", [activeCount]) : visible.length ? t("목록에서 작업을 선택해 주세요.") : t("작업을 시작하면 터미널이 여기에 표시됩니다.")}</p>{selected ? <Button onClick={() => { revealSelection.current = selected.id; setQuery(''); setView(selected.archivedAt ? 'archived' : 'all'); }}>{t("선택한 작업 보기")}</Button> : latestActive && <Button onPointerEnter={preloadTerminal} onFocus={preloadTerminal} onClick={() => select(latestActive.id)}>{t("최근 활성 작업 열기")}</Button>}</div>}
       </div></div>
     {!managedReason && sessionNotice}
-    {confirmation && <Modal title={confirmation.title} description={<>{displayMessage(confirmation.message)}{confirmation.ids && <> {confirmation.confirmedRemovals === undefined ? t("정리 대상 {0}개", [confirmation.ids.length]) : t("정리 확인 {0}개 · 재시도 대상 {1}개", [confirmation.confirmedRemovals, confirmation.ids.length])}</>}</>} pending={confirmingAction} close={() => { if (!confirming.current) { setModalError(''); setConfirmation(null); } }}>
-      {modalError && <p className="inline-error" role="alert">{displayMessage(modalError)}</p>}
+    {confirmation && <Modal title={confirmation.title} description={<>{displayMessage(confirmation.message)}{confirmation.ids && <> {confirmation.confirmedRemovals === undefined ? t("정리 대상 {0}개", [confirmation.ids.length]) : t("정리 확인 {0}개 · 재시도 대상 {1}개", [confirmation.confirmedRemovals, confirmation.ids.length])}</>}</>} pending={confirmingAction} close={() => { if (!confirming.current) { setModalError(null); setConfirmation(null); } }}>
+      {modalError && <p className="inline-error" role="alert">{displayMessage(modalError.message)}</p>}
       {confirmation.folders && <>
         <p className="form-help">{t("CLI가 새 폴더를 신뢰하는지 물으면 터미널에서 답하세요.")}</p>
         <div className="folder-preview"><Icon name="folder"/><div><span>{t("이전 위치")}</span><code>{displayPath(confirmation.folders.from, state.home)}</code></div></div>
         <div className="folder-preview"><Icon name="folder"/><div><span>{t("새 위치")}</span><code>{displayPath(confirmation.folders.to, state.home)}</code></div></div>
       </>}
       <div className="modal-actions">
-        <Button data-initial-focus disabled={confirmingAction} onClick={() => { setModalError(''); setConfirmation(null); }}>{t("취소")}</Button>
+        <Button data-initial-focus disabled={confirmingAction} onClick={() => { setModalError(null); setConfirmation(null); }}>{t("취소")}</Button>
         <Button primary danger={!confirmation.folders} icon={confirmingAction ? 'refresh' : undefined} disabled={disabled} aria-busy={confirmingAction || undefined} onClick={event => {
           // At higher zoom the new button can appear under the opening double-click.
           if (event.detail <= 1) void confirm();
-        }}>{confirmingAction ? (confirmation.command ? t("진행 중") : t("정리 중…")) : confirmCommand?.type === 'session.relocate' ? t("위치 변경") : confirmation.folders ? t("재접속해서 이어가기") : t("확인")}</Button>
+        }}>{confirmingAction ? (confirmation.command ? t("진행 중") : t("정리 중…")) : confirmCommand?.type === 'session.relocate' ? t("위치 변경") : confirmCommand ? confirmationName(confirmCommand) : t("목록에서 제거")}</Button>
       </div>
     </Modal>}
   </>;

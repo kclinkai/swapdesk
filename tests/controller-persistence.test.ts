@@ -123,9 +123,9 @@ test('automatic cleanup that cannot read its settings leaves one record instead 
 test('a refresh that cannot save usage warns on screen until something is saved again', async t => {
   const { c, a, updates } = fixture(t);
   c.store.commit({ accounts: [a] });
-  const io = (c.store as unknown as { writer: { io: StateFileOperations } }).writer.io, { fsyncSync } = io;
-  io.fsyncSync = () => { throw Object.assign(new Error('ENOSPC: no space left on device, fsync'), { code: 'ENOSPC' }); };
-  try { await c.refreshAll('startup'); } finally { io.fsyncSync = fsyncSync; }
+  const io = (c.store as unknown as { writer: { io: StateFileOperations } }).writer.io, { fsync } = io;
+  io.fsync = async () => { throw Object.assign(new Error('ENOSPC: no space left on device, fsync'), { code: 'ENOSPC' }); };
+  try { await c.refreshAll('startup'); } finally { io.fsync = fsync; }
   await nextTurn();
   assert.match(updates.at(-1)!.storageError ?? '', /이전 사용량을 표시합니다.*\(디스크에 남은 공간이 없습니다\. 공간을 확보한 뒤 다시 시도하세요\.\)$/);
   assert.equal(c.store.writable, true);

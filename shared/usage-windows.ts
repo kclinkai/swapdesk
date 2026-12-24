@@ -62,3 +62,14 @@ export function quotaWindows(provider: Provider, windows: UsageWindow[]) {
     return window ? [window] : [];
   });
 }
+
+/** What is left of a limit, as every window, menu and notification of the app shows it. */
+export function quotaReading(usedPercent: number) {
+  const remaining = Math.max(0, Math.min(100, 100 - usedPercent));
+  const rounded = Number(remaining.toFixed(1));
+  // Don't round a positive balance to zero or across the low-usage filter boundary.
+  const percent = remaining > 0 && remaining < 1 ? '<1%' :
+    remaining > 20 && rounded === 20 ? '>20%' :
+    remaining < 100 && rounded === 100 ? '<100%' : `${rounded}%`;
+  return { remaining, percent };
+}

@@ -34,6 +34,13 @@ test('file augmentation preserves native dirname, original bytes and mode and on
   owner.abort(); assert.equal(existsSync(overlay), false); assert.deepEqual(readdirSync(join(data, 'claude-settings-overlays')), []); assert.equal(readFileSync(file, 'utf8'), original);
 });
 
+test('Finder window settings in the folder of the overlays are not reported', t => {
+  const root = temporary(t), { data } = setup(root), overlays = new ClaudeSettingsOverlays(data), folder = join(data, 'claude-settings-overlays');
+  writeFileSync(join(folder, '.DS_Store'), 'window'); overlays.recover(); assert.deepEqual(overlays.warnings, []);
+  writeFileSync(join(folder, 'note.txt'), 'mine'); overlays.recover(); assert.equal(overlays.warnings.length, 1);
+  assert.equal(readFileSync(join(folder, 'note.txt'), 'utf8'), 'mine');
+});
+
 test('recovery preserves a managed spawn whose execution identity was not durably published', t => {
   const root = temporary(t), { data, file } = setup(root), crashed = createCrash(data, file, 'managed-starting'); assert.equal(crashed.signal, 'SIGKILL', crashed.stderr);
   const path = crashed.stdout.trim(), recovery = new ClaudeSettingsOverlays(data); recovery.recover();

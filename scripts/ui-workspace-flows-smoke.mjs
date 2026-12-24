@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync
 import { randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, join, resolve } from 'node:path';
-import { ownedUIEnvironment, observeOwnedCommands, restartOwnedSession, captureOwnedUIFailure, previewOwnedSwitch } from './owned-ui-harness.mjs';
+import { ownedUIEnvironment, observeOwnedCommands, restartOwnedSession, captureOwnedUIFailure, ownedSwitchButton, previewOwnedSwitch } from './owned-ui-harness.mjs';
 import { installOwnedClipboard, cleanupOwnedResources } from './owned-clipboard.mjs';
 
 const root = realpathSync(mkdtempSync(join(tmpdir(), 'swapdesk-workspace-flows-'))), output = resolve('artifacts/ui/workspace-flows');
@@ -41,9 +41,9 @@ async function started(name) {
   await expect.poll(async () => { const session = (await snapshot()).sessions.find(session => session.name === name); return session?.state === 'idle' && !!session.nativeId && session.codexBinding?.status === 'verified'; }).toBe(true);
   return (await snapshot()).sessions.find(session => session.name === name);
 }
-async function executePreview(region) {
-  const receipt = await submit(region.getByRole('button', { name: '확인한 작업 전환 실행', exact: true }), 'session.switch.execute');
-  const check = page.getByRole('dialog').getByRole('button', { name: '선택한 작업 전환 확인', exact: true });
+async function executePreview() {
+  const receipt = await submit(ownedSwitchButton(page), 'session.switch.execute');
+  const check = page.getByRole('dialog').getByRole('button', { name: '가져올 내용 보기', exact: true });
   if (receipt.status === 'fulfilled') {
     await expect(check).toBeDisabled();
     await expect(page.getByRole('dialog').getByRole('checkbox', { checked: true })).toHaveCount(0);
@@ -61,9 +61,9 @@ try {
   await accountPage(); await page.locator('header').getByRole('button', { name: '계정 추가', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Codex', exact: true }).click();
   await page.getByRole('dialog').getByLabel('계정 이름', { exact: true }).fill('First connected');
-  await page.getByRole('dialog').getByRole('button', { name: '계정 등록', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '계정 추가', exact: true }).click();
   const onboarding = page.getByRole('region', { name: 'First connected 시작 안내', exact: true });
-  await expect(onboarding).toBeVisible(); await onboarding.getByRole('button', { name: '로그인 시작', exact: true }).click();
+  await expect(onboarding).toBeVisible(); await onboarding.getByRole('button', { name: '로그인 연결', exact: true }).click();
   await expect.poll(async () => (await snapshot()).accounts.find(account => account.name === 'First connected')?.auth).toBe('connected');
   const source = (await snapshot()).accounts.find(account => account.name === 'First connected');
   const oldId = randomUUID(), oldJob = randomUUID();
@@ -79,7 +79,10 @@ try {
   await onboarding.getByRole('button', { name: '사용량 확인', exact: true }).click();
   await expect(onboarding.getByRole('status').filter({ hasText: /조회 실패/ })).toBeVisible();
   const launch = onboarding.getByRole('button', { name: '프로젝트 선택하고 작업 시작', exact: true });
-  await expect(launch).toBeEnabled(); await expect(onboarding).toContainText('터미널에 /resume을 입력하세요.'); await launch.click();
+  await expect(launch).toBeEnabled();
+  const earlier = onboarding.getByRole('button', { name: '이전 대화 열기', exact: true });
+  await earlier.press('Enter'); await expect(page.getByRole('dialog', { name: '이전 대화 열기' })).toBeVisible();
+  await page.keyboard.press('Escape'); await expect(earlier).toBeFocused(); await launch.click();
   const first = await started('First work');
   const paste = await page.locator('.xterm-helper-textarea:visible').evaluate(async element => {
     const transfer = new DataTransfer(); transfer.setData('text/plain', 'x'.repeat(10_000));
@@ -116,30 +119,37 @@ try {
   await page.locator('.xterm-helper-textarea:visible').focus(); await page.keyboard.type('j');
   await expect.poll(async () => (await invoke({ type: 'session.buffer', id: second.id })).data.split('\x1b[?25l').length).toBe(3);
   await expect(secondRow).toContainText('응답 필요'); await page.keyboard.type('y');
-  await expect(secondRow).toContainText('실행 중'); assert.equal((await snapshot()).waitingSessions, undefined);
+  await expect(secondRow).toContainText('입력 대기'); assert.equal((await snapshot()).waitingSessions, undefined);
   await page.getByLabel('작업 세션 검색', { exact: true }).fill('no such owned work');
   await expect(page.getByText('선택한 작업이 지금 목록에 없습니다. 실행 중이면 그대로 계속됩니다.', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '선택한 작업 보기', exact: true })).toBeVisible();
   await page.getByRole('button', { name: '선택한 작업 보기', exact: true }).click();
   await expect(page.getByLabel('작업 세션 검색', { exact: true })).toHaveValue('');
-  // A stale settings draft survives navigation without overwriting independently changed fields.
+  // Settings that are easy to put back are saved as they change.
   await settings();
   const general = page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 연결', exact: true }) });
   const base = (await snapshot()).settings;
-  const background = general.getByRole('checkbox', { name: '창을 닫아도 백그라운드에서 실행', exact: false });
-  const limits = general.getByRole('checkbox', { name: '한도 알림', exact: false });
+  const display = page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 표시와 스킬', exact: true }) }), startup = page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: '실행과 연결', exact: true }) });
+  const alerts = page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: '알림', exact: true }) }), appearance = page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: '화면', exact: true }) });
+  const background = startup.getByRole('switch', { name: '창을 닫아도 백그라운드에서 실행', exact: false });
+  const limits = alerts.getByRole('switch', { name: '한도 알림', exact: false });
   assert.equal(base.quotaAlerts, true); await limits.setChecked(false);
-  const workAlerts = general.getByRole('checkbox', { name: '작업 알림', exact: false });
+  const workAlerts = alerts.getByRole('switch', { name: '작업 알림', exact: false });
   assert.equal(base.workAlerts, true); await workAlerts.setChecked(false);
-  const menuBar = general.getByRole('checkbox', { name: '메뉴 막대에 남은 한도 표시', exact: false });
+  const menuBar = appearance.getByRole('switch', { name: '메뉴 막대에 남은 한도 표시', exact: false });
   assert.equal(base.trayQuota, false); await menuBar.setChecked(true);
-  const emails = general.getByRole('checkbox', { name: '이메일 가리기', exact: false });
+  const emails = appearance.getByRole('switch', { name: '이메일 가리기', exact: false });
   assert.equal(base.hideEmails, false); await emails.setChecked(true);
-  await background.setChecked(!base.closeToTray); await page.locator('nav').getByRole('button', { name: '대시보드', exact: true }).click();
-  await invoke({ type: 'settings.update', settings: { accountBanner: !base.accountBanner }, expected: { accountBanner: base.accountBanner } });
-  await settings(); await expect.poll(() => background.isChecked()).toBe(!base.closeToTray);
-  await general.getByRole('button', { name: '설정 저장', exact: true }).click();
+  await background.setChecked(!base.closeToTray);
   await expect.poll(async () => (await snapshot()).settings.closeToTray).toBe(!base.closeToTray);
+  for (const form of [startup, alerts, appearance]) { await expect(form.locator('[aria-busy=true]')).toHaveCount(0); await expect(form.getByRole('alert')).toHaveCount(0); }
+  // A stale settings draft survives navigation without overwriting independently changed fields.
+  const statusline = display.getByRole('checkbox', { name: '공통 상태줄 사용', exact: false });
+  await statusline.setChecked(!base.unifiedStatusline); await page.locator('nav').getByRole('button', { name: '대시보드', exact: true }).click();
+  await invoke({ type: 'settings.update', settings: { accountBanner: !base.accountBanner }, expected: { accountBanner: base.accountBanner } });
+  await settings(); await expect(statusline).toBeChecked({ checked: !base.unifiedStatusline });
+  await display.getByRole('button', { name: '설정 저장', exact: true }).click();
+  await expect.poll(async () => (await snapshot()).settings.unifiedStatusline).toBe(!base.unifiedStatusline);
   assert.equal((await snapshot()).settings.accountBanner, !base.accountBanner);
   assert.equal((await snapshot()).settings.quotaAlerts, false); await expect(limits).not.toBeChecked();
   assert.equal((await snapshot()).settings.trayQuota, true); await expect(menuBar).toBeChecked();
@@ -188,9 +198,9 @@ try {
   await fileChoice.getByRole('button', { name: '닫기', exact: true }).first().click();
   await targetCard.getByRole('button', { name: '작업 가져오기', exact: true }).click();
   const switchDialog = page.getByRole('dialog');
-  await expect(switchDialog.getByRole('button', { name: '선택한 작업 전환 확인', exact: true })).toBeDisabled();
+  await expect(switchDialog.getByRole('button', { name: '가져올 내용 보기', exact: true })).toBeDisabled();
   assert.ok((await snapshot()).sessions.filter(session => [first.id, second.id].includes(session.id)).every(session => session.accountId === source.id));
-  const preview = await previewOwnedSwitch(page); await expect(preview).toContainText('전환 가능');
+  const preview = await previewOwnedSwitch(page); await expect(preview).toContainText('가져올 수 있음');
   assert.ok((await snapshot()).sessions.filter(session => [first.id, second.id].includes(session.id)).every(session => session.accountId === source.id));
   assert.equal((await snapshot()).active.codex, source.id);
   await app.evaluate(({ app }, { directory, nativeId }) => {
@@ -204,13 +214,13 @@ try {
       return original.call(this, binary, args, env, ...options);
     };
   }, { directory: target.directory, nativeId: second.nativeId });
-  const execution = await executePreview(preview);
+  const execution = await executePreview();
   if (execution.status === 'rejected') {
     assert.equal(execution.message, '작업 상태가 변경되었습니다. 전환 영향을 다시 확인하세요.');
     assert.equal((await snapshot()).switchOperations.length, 0);
     assert.ok((await snapshot()).sessions.filter(session=>[first.id,second.id].includes(session.id)).every(session=>session.accountId===source.id));
-    const refreshed = await previewOwnedSwitch(page);
-    const confirmed = await executePreview(refreshed);
+    await previewOwnedSwitch(page);
+    const confirmed = await executePreview();
     assert.equal(confirmed.status, 'fulfilled', confirmed.message);
   }
   await expect.poll(async () => (await snapshot()).switchOperations.at(-1)?.status).toBe('recovery-required');
@@ -259,7 +269,7 @@ try {
   await expect(page.locator('.toast')).toContainText('작업 2개를 보관 해제했습니다.');
   assert.equal(await archivedCount(), 0);
   await page.getByRole('button', { name: '목록에서 제거', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '확인', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '목록에서 제거', exact: true }).click();
   await expect.poll(async () => (await snapshot()).sessions.some(session => session.id === second.id)).toBe(false);
   assert.deepEqual(readFileSync(transcript), bytes); assert.ok(existsSync(project));
   await accountPage(); await sourceCard().getByRole('button', { name: '새 작업', exact: true }).click();
@@ -287,6 +297,8 @@ try {
   await expect(page.getByRole('dialog').getByText(`상위 폴더 ${recentPath}의 기본 계정 · Switch destination`, { exact: true })).toBeVisible();
   await page.getByRole('dialog').getByRole('button', { name: '취소', exact: true }).click();
   assert.equal((await snapshot()).active.codex, source.id);
+  const accountOrder = () => page.getByLabel('계정 정렬', { exact: true });
+  await page.keyboard.press('Meta+2'); await accountOrder().selectOption('name');
   await app.close();
   const stateFile = join(root, '.swapdesk', 'state.json'), persistedBytes = readFileSync(stateFile), persisted = JSON.parse(persistedBytes.toString('utf8'));
   assert.deepEqual(persisted.folderAccounts, folderAccounts);
@@ -302,6 +314,7 @@ try {
   await app.evaluate(({ app }) => { app.setLoginItemSettings = () => {}; });
   page = await app.firstWindow(); page.setDefaultTimeout(15000); page.on('pageerror', error => { errors.push(error.message); console.error(error.stack); });
   await expect(page.getByRole('heading', { name: '대시보드.', exact: true })).toBeVisible();
+  await page.keyboard.press('Meta+2'); await expect(accountOrder()).toHaveValue('name');
   await page.locator('nav').getByRole('button', { name: /작업 세션/ }).click();
   await page.locator('.session-list').getByRole('button').filter({ hasText: 'First work' }).click();
   await expect.poll(async () => ['success', 'error'].includes((await invoke({ type: 'accounts.refresh' })).results.find(result => result.accountId === savedWork.accountId)?.status)).toBe(true);
@@ -310,7 +323,7 @@ try {
   await expect.poll(async () => (await snapshot()).sessions.find(session => session.id === first.id)?.state, { timeout: 12000 }).toBe('idle');
   assert.equal(existsSync(interrupted), false);
   // Typing continues in the terminal. The Enter that pressed Reconnect, or a click elsewhere meanwhile, does not.
-  const terminal = page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea'), reconnect = page.getByRole('button', { name: '재접속', exact: true });
+  const terminal = page.locator('.terminal-panel:visible > div:not([hidden]) .xterm-helper-textarea'), reconnect = page.getByRole('button', { name: '이어가기', exact: true });
   const inputs = () => app.evaluate(() => globalThis.__swapdeskOwnedCommands.filter(record => record.type === 'session.input').length);
   await expect(terminal).toBeFocused();
   await page.keyboard.type('x'); await expect.poll(inputs).toBe(1);
@@ -334,7 +347,7 @@ try {
   mkdirSync(join(forked.directory, 'sessions'), { recursive: true }); writeFileSync(join(forked.directory, copyPath), branch);
   await accountPage();
   await page.locator('.account-card').filter({ has: page.getByRole('heading', { name: forked.name, exact: true }) }).getByRole('button', { name: '작업 가져오기', exact: true }).click();
-  const refused = await previewOwnedSwitch(page), forkSwitch = page.getByRole('dialog', { name: `${forked.name} 계정 사용`, exact: true });
+  const refused = await previewOwnedSwitch(page), forkSwitch = page.getByRole('dialog', { name: `${forked.name} 계정으로 작업 가져오기`, exact: true });
   await expect(refused).toContainText(`${forked.name}: 같은 대화의 기록이 갈라졌습니다`);
   await refused.getByRole('button', { name: `${forked.name} 계정의 충돌 확인`, exact: true }).click();
   const forkDetail = page.getByRole('dialog', { name: forked.name, exact: true }), fork = forkDetail.getByRole('region', { name: '공통 파일 충돌', exact: true });
@@ -350,8 +363,8 @@ try {
   assert.equal(readFileSync(sharedFile, 'utf8'), history);
   assert.equal(readFileSync(join(forked.directory, `.swapdesk-workspace-originals-${forked.id}`, copyPath), 'utf8'), branch);
   await forkDetail.getByRole('button', { name: '취소', exact: true }).click();
-  await forkSwitch.getByRole('button', { name: '선택한 작업 전환 확인', exact: true }).click();
-  await expect(forkSwitch.getByRole('region', { name: '전환 미리보기', exact: true })).toContainText('전환 가능');
+  await forkSwitch.getByRole('button', { name: '다시 확인', exact: true }).click();
+  await expect(forkSwitch.getByRole('region', { name: '가져올 작업 미리보기', exact: true })).toContainText('가져올 수 있음');
   assert.deepEqual(errors, []);
   console.log('PASS: first registration→login→usage failure→project→work, shared transcript/native ID on account switch, explicit preview/default isolation, partial PTY-start recovery without completed-work replay, recent project reuse/removal, session filter owner, archive/restore/remove original preservation, a forked conversation settled from its refused switch and field-wise settings draft/conflict/cancel. Owned fixture providers only.');
 } catch (error) { failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); throw error; }

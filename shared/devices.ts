@@ -30,7 +30,7 @@ export type DeviceWork = z.infer<typeof deviceWorkSchema>;
 export type DeviceWire = z.infer<typeof deviceWireSchema>;
 export class DeviceExportError extends Error {
   constructor(readonly reason: 'invalid' | 'too-large' | 'window-limit' = 'invalid', cause?: unknown) {
-    super(reason === 'window-limit' ? `사용량 구간이 계정당 ${DEVICE_LIMITS.windows}개를 넘어 이 기기의 현황을 공유할 수 없습니다. 로컬 계정은 계속 사용할 수 있습니다.`
+    super(reason === 'window-limit' ? `사용 구간이 계정당 ${DEVICE_LIMITS.windows}개를 넘어 이 기기의 현황을 공유할 수 없습니다. 로컬 계정은 계속 사용할 수 있습니다.`
       : reason === 'too-large' ? '기기 공유 데이터가 2MiB 전송 상한을 넘었습니다. 공유할 데이터가 줄어들면 자동으로 복구됩니다. 로컬 계정은 계속 사용할 수 있습니다.'
       : '이 기기의 데이터를 공유할 수 없습니다. 공유 형식의 지원 범위를 넘었거나 상태를 확인할 수 없습니다. 로컬 계정은 계속 사용할 수 있습니다.', { cause });
   }
@@ -55,6 +55,8 @@ export type DevicesSnapshot = {
   enabled: boolean; id: string; name: string; address: string; port: number; addresses: string[];
   listening: boolean; error?: string; omittedRoutes?: number; pendingPair?: { attempt:string; requiresPairing:boolean; address: string; port: number; expiresAt: number | null };
   pairing: { code: string; expiresAt: number } | null;
+  /** Failed attempts used up the last code. */
+  pairingBlocked?: true;
   peers: { id: string; name: string; address: string; port: number; group?: boolean; requiresPairing?: boolean }[];
   viewers: { id: string; name: string; createdAt: number; requiresPairing?: boolean }[];
   devices: DeviceView[];

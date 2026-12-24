@@ -3,9 +3,9 @@ import { DatabaseSync, type SQLInputValue } from 'node:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parse } from 'smol-toml';
 import { codexConfigOverrides } from './codex-arguments';
-import { openReadonlySqliteSnapshot, readReadonlySqlite } from './sqlite-readonly';
+import { parseSettingsFile } from './profile-settings';
+import { openReadonlySqliteSnapshot, readReadonlySqlite, sqliteDamaged } from './sqlite-readonly';
 
 const fields = ['thread_id', 'goal_id', 'objective', 'status', 'token_budget', 'tokens_used', 'time_used_seconds', 'created_at_ms', 'updated_at_ms'];
 const hashes = ['8ce6280244a0b4b39c7c37c7f67aff1670ec963d2401cdf2abcfea9904102db6cd99b7bedf366267791a45eb12f17713', 'f3ff7de2fd89914820bef371081e885fd17df18a6fbdc432399a83255a8a01aa32fb7eea5e4de21a17bda3da16c49584'];
@@ -46,6 +46,12 @@ function closeFailures(errors: unknown[]) {
   if (errors.length) throw new AggregateError(errors, 'Goal 준비와 저장소 정리를 완료하지 못했습니다.');
 }
 
+const goalRecord = (home: string) => join(home, '.swapdesk', 'codex-goals.sqlite');
+/** Damage in SwapDesk's own record names the way out. A Goal file of Codex keeps its own error. */
+function ownRecord<T>(use: () => T): T {
+  try { return use(); }
+  catch (error) { throw sqliteDamaged(error) ? new Error('Codex Goal 기록 파일이 손상되었습니다. SwapDesk 창 위쪽 안내에서 원본을 보관하고 다시 만드세요.', { cause: error }) : error; }
+}
 function regular(path: string) {
   let stat;
   try { stat = lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false; throw error; }
@@ -114,29 +120,26 @@ function write(db: DatabaseSync, changes: { id: string; selected: Snapshot }[]) 
 }
 
 export function assertCodexGoalStorage(profile: string, args: string[] = []) {
-  const config = join(profile, 'config.toml'), text = existsSync(config) ? readFileSync(config, 'utf8') : '';
-  let home: unknown;
-  // A TOML error quotes the line, which can be a credential.
-  try { home = parse(text).sqlite_home; } catch { throw new Error('프로필 설정을 읽을 수 없습니다. 기존 설정 파일을 확인하세요.'); }
+  const config = join(profile, 'config.toml'), { sqlite_home: home } = parseSettingsFile(config, existsSync(config) ? readFileSync(config) : undefined);
   if (home !== undefined
-    || codexConfigOverrides(args).some(override => override.key[0] === 'sqlite_home')) throw new Error('사용자 지정 sqlite_home에서는 Goal 자동 이전을 지원하지 않습니다. 원래 계정에서 재개하세요.');
+    || codexConfigOverrides(args).some(override => override.key[0] === 'sqlite_home')) throw new Error('사용자 지정 sqlite_home에서는 Goal 자동 이전을 지원하지 않습니다. 원래 계정에서 이어가세요.');
 }
 function databasePath(profile: string, args: string[]) {
   assertCodexGoalStorage(profile, args);
   return join(profile, 'goals_1.sqlite');
 }
 export function hasPendingGoalReview(home: string, root: string, role: 'target' | 'participant') {
-  const ledger = join(home, '.swapdesk', 'codex-goals.sqlite');
+  const ledger = goalRecord(home);
   if (!regular(ledger)) {
     if (regular(`${ledger}-wal`) || regular(`${ledger}-shm`) || regular(`${ledger}-journal`)) throw new Error('Goal 동기화 저장소의 본 파일이 없습니다. 보존 기록을 확인하세요.');
     return false;
   }
   const path = join(root, 'goals_1.sqlite');
-  return readReadonlySqlite(ledger, role === 'target' ? [home, root] : [home], db => {
+  return ownRecord(() => readReadonlySqlite(ledger, role === 'target' ? [home, root] : [home], db => {
     if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='goal_reviews'").get()) return false;
     if (role === 'target') return !!db.prepare('SELECT 1 FROM goal_reviews WHERE target=? LIMIT 1').get(path);
     return !!db.prepare('SELECT 1 FROM goal_reviews, json_each(goal_reviews.profiles) WHERE value=? LIMIT 1').get(path);
-  });
+  }));
 }
 
 export function assertSharedGoalReviewsComplete(home: string, root: string) {
@@ -156,7 +159,7 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
   if (!ids.length) return noGoals();
   const targetDirectory = realpathSync(target), directories = [...new Set([targetDirectory, ...profiles.map(path => realpathSync(path))])];
   const paths = directories.map(profile => databasePath(profile, profile === targetDirectory ? args : []));
-  const targetPath = paths[0], ledgerPath = join(home, '.swapdesk', 'codex-goals.sqlite');
+  const targetPath = paths[0], ledgerPath = goalRecord(home);
   const forbiddenRoots = [home, ...directories], readGoals = (path: string) => read(path, ids, forbiddenRoots);
   const captured = paths.map(readGoals), ledgerExists = regular(ledgerPath);
   if (readOnly && !ledgerExists && (regular(`${ledgerPath}-wal`) || regular(`${ledgerPath}-shm`) || regular(`${ledgerPath}-journal`))) throw new Error('Goal 동기화 저장소의 본 파일이 없습니다. 보존 기록을 확인하세요.');
@@ -181,21 +184,23 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
     mkdirSync(join(home, '.swapdesk'), { recursive: true, mode: 0o700 });
     if (!existsSync(ledgerPath)) { try { writeFileSync(ledgerPath, '', { flag: 'wx', mode: 0o600 }); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error; } }
   }
-  const readonlyLedger = readOnly && ledgerExists ? openReadonlySqliteSnapshot(ledgerPath, forbiddenRoots) : undefined;
+  const readonlyLedger = readOnly && ledgerExists ? ownRecord(() => openReadonlySqliteSnapshot(ledgerPath, forbiddenRoots)) : undefined;
   const ledger = readOnly ? readonlyLedger?.db : open(ledgerPath, false);
   try {
-    if (!readOnly) ledger!.exec('CREATE TABLE IF NOT EXISTS goals (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL); BEGIN IMMEDIATE');
-    const table = ledger?.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='goals'").get();
     const savedStates = new Map<string, string>(), pending = new Set<string>();
-    const hasPending = ledger?.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='goal_reviews'").get();
-    if (ledger) for (const batch of batches(ids)) {
-      if (table) for (const row of rows(ledger, `SELECT thread_id,state FROM goals WHERE thread_id IN (${params(batch)})`, ...batch)) savedStates.set(String(row.thread_id), String(row.state));
-      if (hasPending) for (const row of rows(ledger, `SELECT thread_id,profiles FROM goal_reviews WHERE target=? AND thread_id IN (${params(batch)})`, targetPath, ...batch)) {
-        const profiles = JSON.parse(String(row.profiles));
-        if (!Array.isArray(profiles) || profiles.some(path => !paths.includes(path))) throw new Error('가장 최근 Goal이 있는 계정 폴더를 찾을 수 없습니다. 원래 계정을 연결한 뒤 재개하세요.');
-        pending.add(String(row.thread_id));
+    ownRecord(() => {
+      if (!readOnly) ledger!.exec('CREATE TABLE IF NOT EXISTS goals (thread_id TEXT PRIMARY KEY, state TEXT NOT NULL); BEGIN IMMEDIATE');
+      const table = ledger?.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='goals'").get();
+      const hasPending = ledger?.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='goal_reviews'").get();
+      if (ledger) for (const batch of batches(ids)) {
+        if (table) for (const row of rows(ledger, `SELECT thread_id,state FROM goals WHERE thread_id IN (${params(batch)})`, ...batch)) savedStates.set(String(row.thread_id), String(row.state));
+        if (hasPending) for (const row of rows(ledger, `SELECT thread_id,profiles FROM goal_reviews WHERE target=? AND thread_id IN (${params(batch)})`, targetPath, ...batch)) {
+          const profiles = JSON.parse(String(row.profiles));
+          if (!Array.isArray(profiles) || profiles.some(path => !paths.includes(path))) throw new Error('가장 최근 Goal이 있는 계정 폴더를 찾을 수 없습니다. 원래 계정을 연결한 뒤 이어가세요.');
+          pending.add(String(row.thread_id));
+        }
       }
-    }
+    });
     const plans = ids.flatMap(id => {
       const values = captured.map(profile => profile.get(id)!), digests = values.map(digest);
       let resolution = resolutions?.[id];
@@ -219,7 +224,7 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
       // A rejected transcript's Goal may be the sole changed (or populated) value.
       if (divergent) candidates = values;
       if (!candidates.length) {
-        if (previous && previous.current !== noGoalHash) throw new Error('가장 최근 Goal이 있는 계정 폴더를 찾을 수 없습니다. 원래 계정을 연결한 뒤 재개하세요.');
+        if (previous && previous.current !== noGoalHash) throw new Error('가장 최근 Goal이 있는 계정 폴더를 찾을 수 없습니다. 원래 계정을 연결한 뒤 이어가세요.');
         candidates.push(empty());
       }
       if (!resolution && new Set(candidates.map(digest)).size > 1) {
@@ -308,9 +313,12 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
             verifySources(); linkSync(temp, targetPath); chmodSync(targetPath, 0o600);
           } finally { if (existsSync(temp)) unlinkSync(temp); }
         } else verifySources();
-        for (const batch of batches(states)) ledger.prepare(`INSERT INTO goals (thread_id,state) VALUES ${batch.map(() => '(?,?)').join(',')} ON CONFLICT(thread_id) DO UPDATE SET state=excluded.state`).run(...batch.flat());
-        for (const batch of batches([...pending])) ledger.prepare(`DELETE FROM goal_reviews WHERE target=? AND thread_id IN (${params(batch)})`).run(targetPath, ...batch);
-        ledger.exec('COMMIT'); return changes.length > 0;
+        ownRecord(() => {
+          for (const batch of batches(states)) ledger.prepare(`INSERT INTO goals (thread_id,state) VALUES ${batch.map(() => '(?,?)').join(',')} ON CONFLICT(thread_id) DO UPDATE SET state=excluded.state`).run(...batch.flat());
+          for (const batch of batches([...pending])) ledger.prepare(`DELETE FROM goal_reviews WHERE target=? AND thread_id IN (${params(batch)})`).run(targetPath, ...batch);
+          ledger.exec('COMMIT');
+        });
+        return changes.length > 0;
       },
     };
   } catch (error) {
@@ -324,14 +332,14 @@ export function prepareCodexGoals(home: string, target: string, profiles: string
 }
 
 export function retainedCodexGoalIds(home: string, target: string, profile: string): string[] {
-  const ledger = join(home, '.swapdesk', 'codex-goals.sqlite');
+  const ledger = goalRecord(home);
   if (!regular(ledger)) return [];
   const paths = [target, profile].map(path => join(realpathSync(path), 'goals_1.sqlite'));
-  return readReadonlySqlite(ledger, [home, target, profile], db => {
+  return ownRecord(() => readReadonlySqlite(ledger, [home, target, profile], db => {
     if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='goals'").get()) return [];
     return db.prepare('SELECT thread_id,state FROM goals').all().flatMap(row => {
       const state = JSON.parse(String(row.state)) as Ledger;
       return paths.every(path => typeof state.profiles[path] === 'string') ? [String(row.thread_id)] : [];
     });
-  });
+  }));
 }

@@ -105,8 +105,12 @@ export class DeviceService {
   private server?: Server;
   private startingServer?: Server;
   private closingServers = new Set<Promise<void>>();
-  private pairing: { code: string; expiresAt: number; attempts: number } | null = null;
+  /** Too many failed attempts block the code until the user makes a new one. */
+  private pairing: { code: string; expiresAt: number; attempts: number } | 'blocked' | null = null;
+  // The server, a save and a check fail on their own, and each one clears its problem when it works again.
   private error?: string;
+  private saveError?: string;
+  private pollError?: string;
   private exportError?: string;
   private groupExportError?: string;
   private analyticsError?: string;
@@ -127,6 +131,7 @@ export class DeviceService {
   private views = new Map<string, DeviceView>();
   private activePoll?: Poll;
   private pollStartup?: object;
+  private pollFlight?: Promise<void>;
   private pollCursor?: string;
   private mutation?: Mutation;
   private incomingPair?: object;
@@ -215,8 +220,9 @@ export class DeviceService {
       try { local = { id: c.id, name: c.name, local: true, online: true, fetchedAt: Date.now(), data: this.exportLocal() }; }
       catch { local = { id: c.id, name: c.name, local: true, online: false, fetchedAt: null, error: this.exportError }; }
     }
-    return { configStatus: this.configError ? 'invalid' : 'ready', enabled, id: c.id, name: c.name, address: c.address, port: c.port, addresses: this.addresses(), listening: !!this.server?.listening, error: this.configError ?? this.error ?? (enabled ? this.exportError ?? this.groupExportError ?? this.analyticsError : undefined),
-      pairing: this.pairing && this.pairing.expiresAt > Date.now() ? { code: this.pairing.code, expiresAt: this.pairing.expiresAt } : null,
+    return { configStatus: this.configError ? 'invalid' : 'ready', enabled, id: c.id, name: c.name, address: c.address, port: c.port, addresses: this.addresses(), listening: !!this.server?.listening, error: this.configError ?? this.error ?? this.saveError ?? this.pollError ?? (enabled ? this.exportError ?? this.groupExportError ?? this.analyticsError : undefined),
+      ...(this.pairing === 'blocked' ? { pairing: null, pairingBlocked: true as const }
+        : { pairing: this.pairing && this.pairing.expiresAt > Date.now() ? { code: this.pairing.code, expiresAt: this.pairing.expiresAt } : null }),
       peers: c.peers.length ? c.peers.map(p => ({ id: p.id, name: p.name, address: p.address, port: p.port, group: p.group, ...(reconnect?.has(p.id) ? { requiresPairing: true } : {}) })) : [],
       viewers: c.viewers.length ? c.viewers.map(v => ({ id: v.id, name: v.name, createdAt: v.createdAt, ...(reconnect?.has(v.id) ? { requiresPairing: true } : {}) })) : [],
       ...(routes.length > 127 ? { omittedRoutes: routes.length - 127 } : {}),
@@ -301,7 +307,7 @@ export class DeviceService {
     const updateCache = this.config.peers.length > 0 || candidate.peers.length > 0;
     this.config = candidate; this.analyticsCache=undefined; this.localExportCache=undefined; apply();
     if (updateCache) this.queueCache();
-    if (warning) this.error = warning.message;
+    this.saveError = warning?.message;
     return warning;
   }
   async start(inheritedOwner?: Mutation) {
@@ -313,7 +319,7 @@ export class DeviceService {
       if (!this.valid(this.config.address) || !this.addresses().includes(this.config.address)) throw new Error('이 기기의 Tailscale IP를 확인하세요. Tailscale 연결 후 다시 시도합니다.');
       server = createServer((req, res) => { void this.handle(req, res).catch(error => {
         if (error instanceof StatePublicationError) {
-          this.error = explained('다른 기기의 연결 요청을 저장하지 못했습니다.', error).message; this.changed();
+          this.saveError = explained('다른 기기의 연결 요청을 저장하지 못했습니다.', error).message; this.changed();
         }
         if (!res.headersSent) this.reply(res, 400, { error: '요청을 처리할 수 없습니다.' }); else res.destroy(); }); });
       const ownedServer = server;
@@ -351,10 +357,9 @@ export class DeviceService {
       this.assertOwner(owner);
       if (this.server !== server || this.stopped || !this.config.enabled) throw new Error('기기 연결 상태가 변경되었습니다. 다시 시도하세요.');
       const address = server.address();
-      let warning: StatePublicationError | undefined;
-      if (typeof address === 'object' && address && this.config.port === 0 && this.allowLoopback) warning = this.commit({ ...this.config, port: address.port });
-      if (!this.config.cacheEpoch) warning = this.commit(this.config) ?? warning;
-      this.error = warning?.message;
+      if (typeof address === 'object' && address && this.config.port === 0 && this.allowLoopback) this.commit({ ...this.config, port: address.port });
+      if (!this.config.cacheEpoch) this.commit(this.config);
+      this.error = undefined;
     } catch (error) {
       if (server) { if (this.server === server) this.server = undefined; await this.stopServer(server); }
       if (!owner || this.mutation === owner) this.error = (error as NodeJS.ErrnoException).code === 'EADDRINUSE' ? '이 포트는 사용 중입니다. 다른 포트로 저장하세요.' : (error as NodeJS.ErrnoException).code ? 'Tailscale IP에 연결하지 못했습니다. 네트워크와 포트를 확인하세요.' : (error as Error).message;
@@ -402,11 +407,12 @@ export class DeviceService {
       let closed: Promise<void> = Promise.resolve();
       const warning = this.commit({ ...this.config, incoming: undefined, ...(!input.enabled ? { outgoing: undefined,analyticsGeneration:(this.config.analyticsGeneration??0)+1 } : {}), enabled: input.enabled, name: input.name.trim(), address: input.address, port: input.port }, () => {
         closed = this.closeServer(); this.pairing = null; this.stopped = false;
+        this.error = undefined; this.pollError = undefined;
         this.views = new Map([...this.views].map(([id, view]) => [id, { ...view, online: false }]));
       });
       await closed;
       await this.start(owner);
-      if (warning) { this.error = warning.message; throw warning; }
+      if (warning) { this.saveError = warning.message; throw warning; }
     } finally { this.release(owner); this.changed(); }
   }
   createPairing() {
@@ -541,8 +547,16 @@ export class DeviceService {
     } finally { this.release(owner); this.changed(); }
     await this.poll();
   }
+  /** A running check may have asked a device before the user did, so its answer can be the old one. */
+  async refresh() {
+    if (this.polling) await this.pollFlight;
+    if (this.polling) await this.pollFlight; else await this.poll();
+  }
   async poll() {
     if (!this.enabled || this.polling || this.stopped || this.mutation) return;
+    await (this.pollFlight = this.runPoll());
+  }
+  private async runPoll() {
     const startup = {}; this.pollStartup = startup;
     let owner: Poll | undefined, budget: NodeJS.Timeout | undefined;
     try {
@@ -584,8 +598,9 @@ export class DeviceService {
           if (!cycle.flush) cycle.flush = setTimeout(() => { cycle.flush = undefined; this.publishObservations(cycle); }, 100);
         }
       }));
+      if (this.pollError && this.pollCurrent(cycle)) { this.pollError = undefined; this.changed(); }
       this.publishObservations(cycle);
-    } catch (error) { if (this.pollStartup === startup || owner && this.activePoll === owner) this.error = errorMessage(error); }
+    } catch (error) { if (this.pollStartup === startup || owner && this.activePoll === owner) this.pollError = errorMessage(error); }
     finally {
       if (budget) clearTimeout(budget);
       if (this.pollStartup === startup) { this.pollStartup = undefined; this.changed(); }
@@ -617,7 +632,7 @@ export class DeviceService {
       }
       if (changed) this.changed();
     } catch (error) {
-      if (this.activePoll === owner) { this.error = errorMessage(error); this.cancelPoll(owner); this.changed(); }
+      if (this.activePoll === owner) { this.pollError = errorMessage(error); this.cancelPoll(owner); this.changed(); }
     }
   }
   private queueCache() {
@@ -745,7 +760,7 @@ export class DeviceService {
             finish(Object.assign(new Error(res.statusCode === 409 && kind === 'pairing-busy' ? '양쪽 기기에서 연결을 동시에 처리 중입니다. 한쪽 기기에서 잠시 후 재시도하세요.'
               : res.statusCode === 409 && kind === 'device-limit' ? '직접 연결할 기기는 최대 32대입니다. 기존 연결을 먼저 해제하세요.'
               : res.statusCode === 503 && kind === 'export-too-large' ? '상대 기기의 공유 데이터가 전송 크기 한도를 넘었습니다. 공유할 계정이나 연결 수를 줄인 뒤 새로고침하세요.'
-              : res.statusCode === 503 && kind === 'export-unavailable' ? '상대 기기가 현황을 공유할 수 없습니다. 해당 기기의 ‘고급 설정 · 여러 기기 연결’에서 원인을 확인하세요.'
+              : res.statusCode === 503 && kind === 'export-unavailable' ? '상대 기기가 현황을 공유할 수 없습니다. 해당 기기의 ‘설정 → 여러 기기 연결’에서 원인을 확인하세요.'
               : res.statusCode === 401 ? '연결 코드가 만료되었거나 접근 권한이 해제되었습니다. 다시 연결하세요.'
               : res.statusCode === 429 ? '연결 시도가 많습니다. 상대 기기에서 새 코드를 만드세요.'
               : [404, 409].includes(res.statusCode ?? 0) ? '두 기기의 SwapDesk를 업데이트하고 새 연결 코드로 다시 연결하세요.' : '기기 연결이 거절되었습니다.'),{status:res.statusCode})); return;
@@ -856,6 +871,7 @@ export class DeviceService {
     }
     if (req.method === 'GET' && req.url === '/v3/pair/ready') {
       if (this.mutation || this.incomingPair) this.reply(res, 409, { error: 'pairing-busy', retryable: true });
+      else if (this.pairing === 'blocked') this.reply(res, 429, {});
       else if (!this.pairing || this.pairing.expiresAt <= Date.now()) this.reply(res, 401, {});
       else this.reply(res, 200, { version: 3 });
       return;
@@ -893,8 +909,9 @@ export class DeviceService {
     if (req.method === 'POST' && (req.url === '/v2/pair' || req.url === '/v3/pair/prepare')) {
       if (this.mutation || this.incomingPair) { this.reply(res, 409, { error: 'pairing-busy', retryable: true }); req.resume(); return; }
       const pairing = this.pairing, server = this.server, epoch = this.configEpoch;
+      if (pairing === 'blocked') { this.reply(res, 429, {}); req.resume(); return; }
       if (!pairing || pairing.expiresAt <= Date.now()) { this.reply(res, 401, {}); req.resume(); return; }
-      if (++pairing.attempts > 10) { this.reply(res, 429, {}); req.resume(); return; }
+      pairing.attempts++;
       const reservation = {}; this.incomingPair = reservation;
       let owner: Mutation | undefined;
       try {
@@ -915,7 +932,10 @@ export class DeviceService {
         this.reply(res, 200, { id: this.config.id, name: this.config.name, token });
       } finally {
         if (this.incomingPair === reservation) this.incomingPair = undefined;
-        if (owner) { this.release(owner); this.changed(); }
+        const blocked = this.pairing === pairing && pairing.attempts >= 10;
+        if (blocked) this.pairing = 'blocked';
+        if (owner) this.release(owner);
+        if (owner || blocked) this.changed();
       }
       return;
     }

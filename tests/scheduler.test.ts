@@ -1,8 +1,8 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { Store } from '../electron/store';
 import { Scheduler } from '../electron/scheduler';
-import { normalizeCodexUsage, scheduleReadback } from '../electron/domain';
+import { normalizeCodexUsage, scheduleReadback, unknownBeforeQuit } from '../electron/domain';
 import { account as createAccount, temporary, readStoredState } from './helpers';
 import type { Account } from '../shared/types';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,9 +13,11 @@ import { USAGE_MAX_AGE } from '../shared/usage-status';
 
 function account(root: string, overrides: Partial<Account> = {}) {
   const a = createAccount(root, overrides);
-  a.usage.windows = [{ key: a.provider === 'claude' ? 'five_hour' : 'codex:secondary:10080', label: '', usedPercent: 0, resetsAt: a.schedule.nextRunAt }];
+  a.usage.windows = [{ key: a.provider === 'claude' ? 'five_hour' : 'codex:secondary:10080', label: '', usedPercent: 0, resetsAt: ended(a.provider) }];
   return a;
 }
+/** The reset that a provider reports for a limit that ended without a new message: Claude names none, Codex one that stays a week away. */
+const ended = (provider: Account['provider']) => provider === 'claude' ? null : Date.now() + 7 * 24 * 60 * 60_000;
 
 test('automatic Codex kickoff uses only main windows even when another limit ID includes a colon', async t => {
   const root = temporary(t), store = new Store(root), a = account(root, { provider: 'codex' });
@@ -128,6 +130,7 @@ test('closing after the send marker preserves uncertain state and prevents an au
   const running = scheduler.execute(a, true), rejected = assert.rejects(running, /종료/); await ready;
   const drain = scheduler.shutdown(); release(); await rejected; await drain;
   const restarted = readStoredState(root).accounts[0]; assert.equal(restarted.schedule.state, 'uncertain'); assert.equal(restarted.schedule.enabled, false); assert.equal(restarted.schedule.nextRunAt, null);
+  assert.equal(restarted.schedule.error, unknownBeforeQuit);
   const next = new Scheduler(new Store(root), { refresh: async () => {}, send: async () => { sends++; } }, () => {}); await next.tick(); assert.equal(sends, 1);
 });
 
@@ -220,7 +223,7 @@ test('a usage refresh before a due tick cannot make an already active window sen
 });
 for (const provider of ['claude', 'codex'] as const) test(`${provider} cannot reuse a reset predating a confirmed kickoff after restart`, async t => {
   const root = temporary(t), store = new Store(root), a = account(root, { provider });
-  let now = Date.now(), sends = 0, reset = now - 6000;
+  let now = Date.now(), sends = 0, reset = ended(provider);
   t.mock.method(Date, 'now', () => now);
   const driver = {
     refresh: async (current: Account) => { current.usage.windows[0].resetsAt = reset; },
@@ -230,7 +233,7 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} cannot re
   store.commit({ accounts: [a] });
   await first.tick();
   assert.equal(sends, 1);
-  assert.equal(a.schedule.nextRunAt, reset + 3000);
+  assert.equal(a.schedule.nextRunAt, reset! + 3000);
   await first.shutdown();
   const restored = new Store(root), current = restored.state.accounts[0];
   const scheduler = new Scheduler(restored, driver, () => {});
@@ -248,9 +251,10 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} cannot re
   reset = sentAt + 1000;
   await driver.refresh(current);
   scheduler.reconcileReadback(current);
+  reset = ended(provider);
   await Promise.all([scheduler.tick(), scheduler.tick()]);
   assert.equal(sends, 2);
-  assert.equal(current.schedule.nextRunAt, reset + 3000);
+  assert.equal(current.schedule.nextRunAt, reset! + 3000);
   now = current.schedule.nextRunAt! + 86400000;
   reset = current.schedule.lastRunAt! - 1000;
   await scheduler.tick();
@@ -271,7 +275,7 @@ test('a manual kickoff after clock rollback cannot make a previously consumed re
     const driver = {
       refresh: async (current: Account) => {
         current.usage.updatedAt = now;
-        current.usage.windows[0].resetsAt = sends === 1 && now === first ? first + 3600000 : first - 60000;
+        current.usage.windows[0].resetsAt = !sends ? ended(provider) : sends === 1 && now === first ? first + 3600000 : first - 60000;
       },
       send: async () => { sends++; },
     };
@@ -295,14 +299,13 @@ test('a manual kickoff after clock rollback cannot make a previously consumed re
   }
 });
 test('a clock change during a send cannot make an old reset confirm it and allow a replay', async t => {
-  const root = temporary(t), store = new Store(root), a = account(root);
+  const root = temporary(t), store = new Store(root), a = account(root, { provider: 'codex' });
   let now = Date.now(), sends = 0;
   t.mock.method(Date, 'now', () => now);
-  a.usage.windows[0].resetsAt = now - 60000;
-  scheduleReadback(a);
   store.commit({ accounts: [a] });
   const sentAt = now;
-  const scheduler = new Scheduler(store, { refresh: async () => {}, send: async () => { sends++; now -= 1800000; } }, () => {});
+  const refresh = async (current: Account) => { if (sends) current.usage.windows[0].resetsAt = sentAt - 60000; };
+  const scheduler = new Scheduler(store, { refresh, send: async () => { sends++; now -= 1800000; } }, () => {});
   await scheduler.tick();
   now = sentAt + 60000;
   await scheduler.tick();
@@ -373,6 +376,95 @@ test('manual kickoff rejects expired preflight and keeps the reservation until a
   assert.equal(sends, 1);
   assert.equal(a.schedule.lastRunAt, now);
 });
+/** A provider with its own correct clock, and a Mac whose clock is ahead of it. A limit ends at its reset and only a message opens the next one. */
+function clockAhead(t: TestContext, provider: Account['provider'], limits: Record<string, { used: number; reset: number | null }>) {
+  const hour = 3_600_000, first = Object.keys(limits)[0], span = provider === 'claude' ? 5 * hour : 168 * hour;
+  let time = Date.now(), ahead = 0;
+  for (const limit of Object.values(limits)) if (limit.reset !== null) limit.reset += time;
+  t.mock.method(Date, 'now', () => time + ahead);
+  const root = temporary(t), store = new Store(root), a = account(root, { provider }), sent: number[] = [];
+  const read = (current: Account) => {
+    for (const limit of Object.values(limits)) if (limit.reset !== null && limit.reset <= time) Object.assign(limit, { used: 0, reset: null });
+    const previous = { ...current, schedule: { ...current.schedule } };
+    current.usage = { ...current.usage, updatedAt: Date.now(), windows: Object.entries(limits).map(([key, { used, reset }]) =>
+      ({ key, label: '', usedPercent: used, resetsAt: reset ?? (provider === 'codex' ? time + span : null) })) };
+    scheduler.reconcileReadback(current, Date.now(), previous);
+  };
+  const scheduler = new Scheduler(store, {
+    refresh: async current => read(current),
+    send: async (_, check) => { check(); sent.push(time); if (limits[first].reset === null) limits[first] = { used: 1, reset: time + span }; },
+  }, () => {});
+  read(a); scheduleReadback(a); store.commit({ accounts: [a] });
+  return { a, store, scheduler, sent, read: () => read(a), time: () => time, set: (by: number) => { ahead = by; },
+    async pass(ms: number) { for (const end = time + ms; time < end;) { time += 15_000; await scheduler.tick(); } } };
+}
+const minutes = (count: number) => count * 60_000;
+
+const openLimits: [string, Account['provider'], Parameters<typeof clockAhead>[2]][] = [
+  ['a 5-hour limit', 'claude', { five_hour: { used: 40, reset: minutes(30) } }],
+  // One start message can leave the limit at 0%.
+  ['a 5-hour limit without visible use', 'claude', { five_hour: { used: 0, reset: minutes(30) } }],
+  ['a Codex weekly limit', 'codex', { 'codex:secondary:10080': { used: 40, reset: minutes(30) } }],
+  ['a Codex weekly limit without visible use', 'codex', { 'codex:secondary:10080': { used: 0, reset: minutes(30) } }],
+  ['another exhausted limit', 'claude', { five_hour: { used: 40, reset: minutes(15) }, seven_day: { used: 100, reset: minutes(30) } }],
+];
+for (const [title, provider, limits] of openLimits) test(`a clock that is ahead sends nothing while ${title} still runs at the provider`, async t => {
+  const mac = clockAhead(t, provider, structuredClone(limits)), ends = mac.time() + minutes(30);
+  mac.set(minutes(10));
+  await mac.pass(minutes(29));
+  assert.deepEqual(mac.sent, []);
+  assert.equal(mac.a.schedule.enabled, true); assert.equal(mac.a.schedule.state, 'scheduled');
+  assert.match(mac.a.schedule.error!, /날짜와 시간/);
+  assert.equal(mac.store.state.activities.length, 1);
+  await mac.pass(minutes(10));
+  assert.equal(mac.sent.length, 1);
+  assert(mac.sent[0] >= ends);
+  assert.equal(mac.a.schedule.enabled, true); assert.equal(mac.a.schedule.state, 'scheduled'); assert.equal(mac.a.schedule.error, undefined);
+});
+
+test('a start that waits for an open limit keeps its short retry when the clock is corrected', async t => {
+  const mac = clockAhead(t, 'claude', { five_hour: { used: 40, reset: minutes(30) } }), ends = mac.time() + minutes(30);
+  mac.set(minutes(3 * 24 * 60));
+  await mac.pass(minutes(15));
+  mac.set(0);
+  mac.read();
+  assert(mac.a.schedule.nextRunAt! <= mac.time() + minutes(5));
+  await mac.pass(minutes(25));
+  assert.equal(mac.sent.length, 1);
+  assert(mac.sent[0] >= ends);
+  assert.equal(mac.a.schedule.enabled, true);
+});
+
+test('starts continue after a clock that was ahead for days is corrected', async t => {
+  const hour = minutes(60), mac = clockAhead(t, 'claude', { five_hour: { used: 40, reset: minutes(1) } });
+  await mac.pass(minutes(1) - 15_000);
+  mac.set(72 * hour);
+  await mac.pass(minutes(10));
+  assert.equal(mac.sent.length, 1);
+  // The new reset has passed on this clock, so the result stays for the user to check.
+  assert.equal(mac.a.schedule.state, 'uncertain'); assert.equal(mac.a.schedule.enabled, false);
+  mac.set(0);
+  mac.read();
+  assert(mac.a.schedule.lastRunAt! <= mac.time());
+  mac.a.schedule.enabled = true; scheduleReadback(mac.a);
+  assert.equal(mac.a.schedule.nextRunAt, mac.sent[0] + 5 * hour + 3000);
+  await mac.pass(6 * hour);
+  assert.equal(mac.sent.length, 2);
+  assert.equal(mac.a.schedule.enabled, true); assert.equal(mac.a.schedule.state, 'scheduled');
+});
+
+test('a manual start after a clock that was ahead is corrected confirms its new reset', async t => {
+  const hour = minutes(60), mac = clockAhead(t, 'claude', { five_hour: { used: 0, reset: null } });
+  mac.set(72 * hour);
+  await mac.scheduler.execute(mac.a, true);
+  assert.equal(mac.a.schedule.state, 'uncertain');
+  mac.set(0);
+  await mac.scheduler.execute(mac.a, true);
+  assert.equal(mac.sent.length, 2);
+  assert.equal(mac.a.schedule.state, 'off'); assert.equal(mac.a.schedule.error, undefined);
+  assert.equal(mac.a.schedule.lastRunAt, mac.time());
+});
+
 test('ambiguous send is not retried, including after app restart', async t => {
   const root = temporary(t), store = new Store(root), a = account(root); store.state.accounts.push(a); let sends = 0;
   const driver = { refresh: async () => {}, send: async () => { sends++; throw new Error('network disconnected after sending'); } };
@@ -606,7 +698,7 @@ test('a refused manual kickoff cannot advance the automatic target to an earlier
     const driver = {
       refresh: async (current: Account) => {
         if (now >= other) current.usage.windows[1].usedPercent = 0;
-        if (sends) current.usage.windows[0].resetsAt = now + 3600000;
+        if (sends || now > target) current.usage.windows[0].resetsAt = sends ? now + 3600000 : ended(provider);
       },
       send: async () => { sends++; },
     };
@@ -729,12 +821,12 @@ test('a kickoff whose result cannot be saved stays off and never repeats the pai
       if (full && fstatSync(fd).isFile()) throw Object.assign(new Error('ENOSPC: no space left on device, fsync'), { code: 'ENOSPC' });
       fsyncSync(fd);
     } });
-    const a = account(root), due = Date.now() + (manual ? 60_000 : -1000);
-    a.schedule.nextRunAt = due; a.usage.windows[0].resetsAt = due;
+    const a = account(root, { provider: 'codex' }), due = Date.now() + (manual ? 60_000 : -1000);
+    a.schedule.nextRunAt = due;
     store.commit({ accounts: [a] });
     const driver = {
-      // The provider still reports an unused window after the send.
-      refresh: async (current: Account) => { current.usage = { ...current.usage, updatedAt: Date.now() }; },
+      // The provider reports the ended window after the send.
+      refresh: async (current: Account) => { current.usage = { ...current.usage, updatedAt: Date.now(), windows: [{ ...current.usage.windows[0], resetsAt: sends ? due : ended('codex') }] }; },
       send: async () => { sends++; full = true; if (outcome === 'unclear') throw new Error('network disconnected after sending'); },
     };
     const scheduler = new Scheduler(store, driver, () => {});
@@ -753,4 +845,28 @@ test('a kickoff whose result cannot be saved stays off and never repeats the pai
     await new Scheduler(new Store(root), driver, () => {}).tick(due + 1000);
     assert.equal(sends, 1, label);
   }
+});
+
+test('turning starts on for a Codex week that no message has opened asks for the first start instead of planning a week ahead', async t => {
+  const WEEK = 7 * 24 * 60 * 60_000, root = temporary(t), store = new Store(root), a = account(root, { provider: 'codex' }); let now = Date.now(), opened: number | undefined, sends = 0;
+  t.mock.method(Date, 'now', () => now); store.commit({ accounts: [a] });
+  const read = () => { a.usage.updatedAt = now; a.usage.windows = [{ key: 'codex:secondary:10080', label: '', usedPercent: 0, resetsAt: (opened ?? now) + WEEK }]; };
+  const scheduler = new Scheduler(store, { refresh: async () => read(), send: async (_, check) => { check(); sends++; opened = now; } }, () => {});
+  const plan = () => [a.schedule.state, a.schedule.nextRunAt, sends];
+  read(); a.schedule = { ...a.schedule, enabled: true, nextRunAt: null, lastRunAt: null }; scheduleReadback(a);
+  assert.deepEqual(plan(), ['waiting', null, 0]); assert.match(a.schedule.error!, /지금 한 번 개시/);
+  for (let hour = 1; hour <= 3; hour++) { now += 60 * 60_000; read(); scheduler.reconcileReadback(a, now); await scheduler.tick(now); assert.deepEqual(plan(), ['waiting', null, 0]); }
+  // The first start opens the week. The report just after it looks the same, and the next reset is known.
+  await scheduler.execute(a, true, now); assert.deepEqual(plan(), ['scheduled', opened! + WEEK + 3000, 1]); assert.equal(a.schedule.error, undefined);
+  for (const later of [10_000, 60 * 60_000]) { now += later; const previous = structuredClone(a); read(); scheduler.reconcileReadback(a, now, previous); assert.deepEqual(plan(), ['scheduled', opened! + WEEK + 3000, 1]); }
+});
+
+test('a Codex week that ordinary work opens plans the start that waited for it', async t => {
+  const WEEK = 7 * 24 * 60 * 60_000, root = temporary(t), store = new Store(root), a = account(root, { provider: 'codex' }); let now = Date.now();
+  t.mock.method(Date, 'now', () => now); store.commit({ accounts: [a] });
+  const scheduler = new Scheduler(store, { refresh: async () => {}, send: async () => assert.fail('nothing may be sent') }, () => {});
+  const read = (resetsAt: number, usedPercent: number) => { const previous = structuredClone(a); a.usage.updatedAt = now; a.usage.windows = [{ key: 'codex:secondary:10080', label: '', usedPercent, resetsAt }]; scheduler.reconcileReadback(a, now, previous); };
+  a.usage.updatedAt = now; a.schedule = { ...a.schedule, enabled: true, nextRunAt: null, lastRunAt: null }; scheduleReadback(a); assert.equal(a.schedule.state, 'waiting');
+  const reset = now + WEEK; now += 5 * 60_000; read(reset, 0);
+  assert.deepEqual([a.schedule.state, a.schedule.nextRunAt, a.schedule.error], ['scheduled', reset + 3000, undefined]);
 });

@@ -25,6 +25,8 @@ export { protectedThreads } from './codex-storage-helpers';
 const receiptSpaceError = z.enum(['before', 'after']).optional();
 const location = z.object({
   receiptSpaceError,
+  /** Why the clock of this Mac cannot decide which conversations are old. A due check waits. */
+  clockIssue: z.enum(['ahead', 'unconfirmed']).optional(),
   id: key, kind: z.enum(['default', 'environment', 'account', 'shared', 'unavailable']),
   manualOnly: z.literal(true).optional(),
   path: z.string().max(4096), accounts: z.array(z.string().max(512)), rule: codexRuleSchema.optional(),

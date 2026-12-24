@@ -1,15 +1,26 @@
 import type { DeviceAccount, DeviceView, DeviceWork } from './devices';
 import { quotaWindows } from './usage-windows';
-import { currentWindows, USAGE_MAX_AGE, type UsageStatus } from './usage-status';
+import { currentWindows, USAGE_CLOCK_SKEW, USAGE_MAX_AGE, type UsageStatus } from './usage-status';
 
 export type DeviceQuota = { usageAt: number | null; usageStatus: UsageStatus; windows: DeviceAccount['windows']; notOffered?: DeviceAccount['notOffered'] };
 export type DeviceAccountMember = { device: DeviceView; account: DeviceAccount; work: DeviceWork[]; profileQuota?: DeviceQuota };
 export type DeviceAccountGroup = DeviceQuota & { key: string; account: DeviceAccount; localRegistered: boolean; members: DeviceAccountMember[] };
 export const DEVICE_MAX_AGE = 30_000;
 export const deviceIsCurrent = (device: DeviceView, now: number) => device.online && device.fetchedAt !== null && device.fetchedAt > now - DEVICE_MAX_AGE && device.fetchedAt <= now + 60_000;
+/**
+ * When the usage was read, as a time of this Mac. The clock of the other Mac can differ, so only the age at its answer counts.
+ * A read later than the answer has no known age, because that clock changed in between.
+ */
+export function deviceUsageAt(device: DeviceView, account: DeviceAccount) {
+  if (account.usageAt === null || device.fetchedAt === null || !device.data || account.usageAt > device.data.at + USAGE_CLOCK_SKEW) return null;
+  return device.fetchedAt - Math.max(0, device.data.at - account.usageAt);
+}
 export function deviceUsageStatus(device: DeviceView, account: DeviceAccount, now: number): UsageStatus {
-  return account.auth === 'signed-out' ? 'signed-out' : account.usageStatus !== 'ready' ? account.usageStatus ?? 'unknown'
-    : !deviceIsCurrent(device, now) || account.usageAt === null || now - account.usageAt > USAGE_MAX_AGE || account.usageAt > (device.fetchedAt ?? 0) + 60_000 ? 'stale' : 'ready';
+  const usageAt = deviceUsageAt(device, account);
+  // An account that was never signed in has no failure to report. A CLI that runs without its profile is only unknown.
+  const signedOut = account.auth === 'signed-out' || account.auth === 'unknown' && account.usageStatus === 'unknown' && !account.id.startsWith('launch:');
+  return signedOut ? 'signed-out' : account.usageStatus !== 'ready' ? account.usageStatus ?? 'unknown'
+    : !deviceIsCurrent(device, now) || usageAt === null || now - usageAt > USAGE_MAX_AGE ? 'stale' : 'ready';
 }
 // A verified provider ID wins. Email fallback is merged only when it is unambiguous.
 export function groupDeviceAccounts(devices: DeviceView[], now = Date.now(), orderByLogin=true): DeviceAccountGroup[] {
@@ -55,13 +66,13 @@ export function groupDeviceAccounts(devices: DeviceView[], now = Date.now(), ord
     let hasQuota = false;
     for (const member of group.members) {
       const { device, account } = member;
-      const status = deviceUsageStatus(device, account, now);
+      const status = deviceUsageStatus(device, account, now), usageAt = deviceUsageAt(device, account);
       const windows = status === 'ready' ? currentWindows(account.windows, now) : [];
-      if (separate) member.profileQuota = { usageStatus: status, usageAt: status === 'ready' ? account.usageAt : null, windows, notOffered: account.notOffered };
-      if (status === 'ready' && account.usageAt !== null) {
+      if (separate) member.profileQuota = { usageStatus: status, usageAt: status === 'ready' ? usageAt : null, windows, notOffered: account.notOffered };
+      if (status === 'ready' && usageAt !== null) {
         const usable = quotaWindows(account.provider, windows).length > 0;
-        if (usable && !hasQuota || usable === hasQuota && (group.usageAt === null || account.usageAt > group.usageAt)) {
-          group.usageAt = account.usageAt;
+        if (usable && !hasQuota || usable === hasQuota && (group.usageAt === null || usageAt > group.usageAt)) {
+          group.usageAt = usageAt;
           group.windows = windows; group.notOffered = account.notOffered;
           group.usageStatus = 'ready';
           hasQuota = usable;

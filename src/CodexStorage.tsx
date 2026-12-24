@@ -1,6 +1,6 @@
 import { useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { StorageEntry, StorageLocation, StorageOutcome, StorageProgress, StorageReason, StorageReview, StorageScan } from '../shared/codex-storage';
-import { protectedThreads } from '../shared/codex-storage-helpers';
+import { protectedThreads, storageClockAhead } from '../shared/codex-storage-helpers';
 import { Button } from './Button';
 import { useDialog } from './Modal';
 import { displayPath } from '../shared/display-path';
@@ -51,7 +51,7 @@ function terminalHelp(hold?: StorageReason) {
 
 function locationName(location: StorageLocation) {
   switch (location.kind) {
-    case 'shared': return location.manualOnly ? t("기본 Codex에 연결된 공통 저장소") : t("공통 저장소");
+    case 'shared': return location.manualOnly ? t("원래 Codex에 연결된 공통 저장소") : t("공통 저장소");
     case 'default': return t("기본 저장소");
     case 'environment': return 'CODEX_HOME';
     case 'account': return t("계정 저장소");
@@ -60,8 +60,11 @@ function locationName(location: StorageLocation) {
 }
 
 function Folder({ location, home }: { location: StorageLocation; home: string }) {
-  return <span className="cs-folder"><strong>{locationName(location)}</strong>
-    {!!location.accounts.length && <span>{location.accounts.join(' · ')}</span>}
+  const kind = locationName(location), accounts = location.accounts.join(' · ');
+  // Many rows can be the storage of an account, so there the account is the name.
+  const named = accounts && (location.kind === 'account' || location.kind === 'unavailable');
+  return <span className="cs-folder"><strong>{named ? accounts : kind}</strong>
+    {accounts && <span>{named ? kind : accounts}</span>}
     <code>{displayPath(location.path, home)}</code>
     {location.kind === 'unavailable' && <small>{location.rule && !location.accounts.length
       ? t("연결된 Codex 계정이 없어 대화 조회와 자동 삭제를 멈췄습니다. 대화 파일은 그대로 있으며 Codex 계정을 추가하면 다시 사용할 수 있습니다.")
@@ -70,7 +73,9 @@ function Folder({ location, home }: { location: StorageLocation; home: string })
       ? pausedRule(location)
         ? t("저장 공간이 부족해 자동 삭제를 시작하지 못했습니다. 공간을 확보한 뒤 예약을 확인하고 재개하세요.")
         : t("저장 공간이 부족해 자동 삭제를 시작하지 못했습니다. 공간을 확보하면 다시 시도할 수 있습니다.")
-      : t("저장 공간이 부족해 자동 삭제 결과 기록을 마치지 못했습니다. 공간을 확보한 뒤 남은 대화와 예약을 확인하세요.")}</small>}</span>;
+      : t("저장 공간이 부족해 자동 삭제 결과 기록을 마치지 못했습니다. 공간을 확보한 뒤 남은 대화와 예약을 확인하세요.")}</small>}
+    {location.clockIssue && <small>{location.clockIssue === 'ahead' ? t(storageClockAhead)
+      : t("마지막 검사 뒤 이틀이 넘어 이 Mac의 날짜가 맞는지 먼저 확인합니다. 계정 사용량을 조회하면 자동 삭제를 이어서 실행합니다. 조회할 수 없으면 날짜를 확인한 뒤 자동 삭제를 껐다가 다시 켜세요.")}</small>}</span>;
 }
 
 function pausedRule(location: StorageLocation) {
@@ -116,7 +121,7 @@ function Days({ label, value, change, optional }: {
 
 function Space({ bytes, allocatedBytes }: { bytes: number; allocatedBytes: number }) {
   return <div className="cs-space">
-    <span>{t("디스크 할당량")} <strong>{size(allocatedBytes)}</strong></span>
+    <span>{t("디스크 사용 크기")} <strong>{size(allocatedBytes)}</strong></span>
     <span>{t("파일 크기")} <strong>{size(bytes)}</strong></span>
   </div>;
 }
@@ -291,7 +296,7 @@ function Browser({ inventory, home, review, keep, release }: {
   };
   return <>
     <div className="cs-summary">
-      <div><span>{t("전체 {0}개 · 디스크 할당량", [count(rows.length)])}</span><strong>{size(total)}</strong></div>
+      <div><span>{t("전체 {0}개 · 디스크 사용 크기", [count(rows.length)])}</span><strong>{size(total)}</strong></div>
       <div><span>{t("삭제 후보 {0}개", [count(eligible.length)])}</span><strong>{size(available)}</strong></div>
       <div><span>{t("선택 {0}개", [count(selected.size)])}</span><strong>{size(chosen)}</strong></div>
       <div className="cs-bar" aria-hidden="true"><span style={{ transform: 'scaleX(' + available / (total || 1) + ')' }}/>
@@ -310,7 +315,7 @@ function Browser({ inventory, home, review, keep, release }: {
         <option value="eligible">{t("삭제 후보")}</option><option value="kept">{t("보존 중")}</option>
       </select>
       <select aria-label={t("정렬")} value={order} onChange={e => setOrder(e.target.value)}>
-        <option value="size">{t("할당량 큰 순")}</option><option value="oldest">{t("오래된 순")}</option>
+        <option value="size">{t("크기 큰 순")}</option><option value="oldest">{t("오래된 순")}</option>
       </select>
     </div>
     <div className="cs-line">
@@ -408,8 +413,8 @@ function Policy({ location, inventory, home, save, protect, inspect, back }: {
         last.status === 'uncertain' ? t("결과 미확인") : last.status === 'paused' ? t("일시 중지") : t("사용 불가")}
       {last.status === 'uncertain' ? <>
         <p>{t("최종 삭제 수와 용량을 확인할 수 없습니다.")}</p>
-        {last.deleted > 0 && <p>{t("확인된 삭제 {0}개", [count(last.deleted)])} · {t("디스크 할당량")} {size(last.allocatedBytes)}</p>}
-      </> : <p>{t("삭제 {0}개 · 건너뜀 {1}개", [count(last.deleted), count(last.skipped)])} · {t("디스크 할당량")} {size(last.allocatedBytes)}</p>}
+        {last.deleted > 0 && <p>{t("확인된 삭제 {0}개", [count(last.deleted)])} · {t("디스크 사용 크기")} {size(last.allocatedBytes)}</p>}
+      </> : <p>{t("삭제 {0}개 · 건너뜀 {1}개", [count(last.deleted), count(last.skipped)])} · {t("디스크 사용 크기")} {size(last.allocatedBytes)}</p>}
       {last.deleted > 0 && <small>{allocationNote()}</small>}
     </div>}
     {last?.status === 'paused' && <p className="cs-note">{t("요청에 따라 자동 삭제를 일시 중지했습니다. 재개하기 전에는 자동으로 삭제하지 않습니다.")}</p>}
@@ -597,7 +602,7 @@ function Progress({ job, initial, source, home, finished }: {
       {(job === 'deleting' || initial) && <p>{t("중지해도 이미 삭제한 파일은 복구되지 않습니다.")}
         {job === 'deleting' && activeRule(source) && <> {t("이번 삭제를 중지해도 자동 삭제 예약은 유지됩니다.")}</>}</p>}
       {!progress?.operation && <small>{t("진행 상태를 확인한 뒤 중지할 수 있습니다.")}</small>}
-      <Button icon="pause" disabled={stopping || !progress?.operation} onClick={stop}>{stopping ? t("중지 요청됨") : initial ? t("자동 삭제 일시 중지") : t("중지")}</Button>
+      <Button icon={initial ? 'pause' : undefined} disabled={stopping || !progress?.operation} onClick={stop}>{stopping ? t("중지 요청됨") : initial ? t("자동 삭제 일시 중지") : t("중지")}</Button>
       {elapsed >= 3 && progress?.operation && <small>{t("{0}초 경과", [count(elapsed)])}</small>}
     </div>}
     {error && <p role="alert">{error}</p>}
@@ -998,7 +1003,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
       {!job && automatic && <Progress initial={automatic} finished={pauseLocation => openLocations(!!receipt, pauseLocation)} home={home} source={locations.find(item => item.id === automatic.location)}/>}
       {!job && !automatic && error && !receipt && <div className="cs-sheet"><p className="cs-alert cs-recovery" role="alert" tabIndex={-1}><Icon name="alert"/><span>{error} {unverified && holdWarning()}</span></p>
         <div className="cs-actions">
-          <Button icon="folder" onClick={load}>{t("저장 위치 다시 조회")}</Button>
+          <Button icon="refresh" onClick={load}>{t("저장 위치 다시 조회")}</Button>
           {inventory && !unverified && <Button icon="refresh" onClick={refresh}>{t("다시 조회")}</Button>}
         </div></div>}
       {!job && !automatic && !error && !overlay && (listError || unverified) && <div className="cs-line">
@@ -1007,7 +1012,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
         </p>
         {unverified ? <>
           <Button small icon="refresh" onClick={verifyHold}>{t("대기 상태 다시 확인")}</Button>
-          <Button small icon="folder" onClick={load}>{t("저장 위치 다시 조회")}</Button>
+          <Button small icon="refresh" onClick={load}>{t("저장 위치 다시 조회")}</Button>
         </> : <Button small icon="refresh" onClick={refresh}>{t("다시 조회")}</Button>}
       </div>}
       {!!notice && <p className="cs-note" role="status">{notice}</p>}
@@ -1015,10 +1020,9 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
         <p>{t("조회할 위치를 선택하세요. 일반·보관 대화를 함께 표시하며 대화 본문은 표시하지 않습니다.")} {t("SwapDesk에는 Claude 대화를 정리하는 기능이 없습니다.")}</p>
         <div className="cs-locations">{locations.map(target => <div key={target.id} className="cs-line" data-location={target.id}>
           <button className="cs-target" disabled={target.kind === 'unavailable'} title={target.kind === 'unavailable' ? t("저장 위치를 확인할 수 없습니다.") : undefined} onClick={() => scan(target)}>
-            <Icon name="folder"/><Folder location={target} home={home}/><Icon name="chevron"/>
+            <Icon name="folder"/><Folder location={target} home={home}/>{!target.rule?.days && <small>{ruleName(target)}</small>}<Icon name="chevron"/>
           </button>
-          {target.rule?.days ? <Button small icon="clock" onClick={() => setOverlay({ mode: 'policy', target })}>{ruleName(target)}</Button>
-            : <small>{ruleName(target)}</small>}
+          {!!target.rule?.days && <Button small icon="settings" onClick={() => setOverlay({ mode: 'policy', target })}>{ruleName(target)}</Button>}
         </div>)}</div>
         {!locations.length && <p role="status">{t("조회할 저장소가 없습니다.")}</p>}
         <div className="cs-actions"><Button icon="refresh" onClick={load}>{t("새로고침")}</Button></div>
@@ -1026,7 +1030,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
       {!job && ((!error && !unverified) || receipt) && location && <div className="cs-line cs-source">
         <Folder location={location} home={home}/>
         {!overlay && <>
-          {location.manualOnly ? <small>{ruleName(location)}</small> : <Button small icon="clock" onClick={() => { remember('list'); setNotice(''); setOverlay({ mode: 'policy', target: location }); }}>{ruleName(location)}</Button>}
+          {location.manualOnly ? <small>{ruleName(location)}</small> : <Button small icon="settings" onClick={() => { remember('list'); setNotice(''); setOverlay({ mode: 'policy', target: location }); }}>{ruleName(location)}</Button>}
           <Button small icon="folder" onClick={load}>{t("위치 변경")}</Button>
           {help ? <div className="cs-line cs-terminal">
             <small id="cs-terminal-help">{help}</small>
@@ -1061,7 +1065,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
             {result && <p id="cs-count">{uncertain ? t("확인된 삭제 {0}개", [count(result.deleted)]) :
               t("삭제 {0}개 · 건너뜀 {1}개", [count(result.deleted), count(result.skipped + receipt.skipped.length)])}</p>}
           </div>
-          {activeSchedule && <Button icon="clock" aria-describedby="cs-disable"
+          {activeSchedule && <Button aria-describedby="cs-disable"
             onClick={() => policy(activeSchedule, null)}>{t("자동 삭제 끄기")}</Button>}
         </div>
         {(showWarning || schedule) && <p className={showWarning ? 'cs-alert' : 'cs-note'} role={showWarning ? 'alert' : 'status'}>
@@ -1086,7 +1090,7 @@ export function CodexStorage({ close, home }: { close: () => void; home: string 
         <Exclusions title={t("검토에서 제외")} items={receipt.skipped} inventory={inventory} home={home}/>
         {result && <Exclusions title={t("삭제 단계 상세")} items={result.omitted} inventory={inventory} home={home}/>}
         <div className="cs-actions"><Button onClick={close}>{t("닫기")}</Button>
-          {!automatic && <Button icon="folder" onClick={load}>{t("저장 위치 다시 조회")}</Button>}
+          {!automatic && <Button icon="refresh" onClick={load}>{t("저장 위치 다시 조회")}</Button>}
           {!automatic && unverified && heldView.current && <Button icon="refresh" onClick={verifyHold}>{t("대기 상태 다시 확인")}</Button>}
           {!automatic && !unverified && <Button icon="refresh" primary onClick={refresh}>{t("다시 조회")}</Button>}</div>
       </div>}

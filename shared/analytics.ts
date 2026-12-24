@@ -3,6 +3,12 @@ import { analyticsComparisonSchema, count, groupKey, id } from './analytics-quer
 import { priceOverridesSchema } from './pricing';
 
 const name = z.string().max(160);
+/**
+ * No token count of one response can be larger. The context window holds the input, the cache and the output,
+ * and the largest one of Claude takes 1M tokens. This leaves a thousandfold for other and later models, and
+ * millions of responses at the limit still add up to an exact number.
+ */
+export const responseTokenLimit = 1_000_000_000;
 export const usageEventSchema = z.object({
   id: z.string().regex(/^[a-f0-9]{64}$/), origin: z.string().uuid(), provider: z.enum(['claude', 'codex']), nativeId: id,parentNativeId:id.nullable(),
   requestId: id, at: count, model: id.nullable(), accountId: z.string().uuid().nullable(), accountName: name,
@@ -25,7 +31,7 @@ export type QuotaSample = z.infer<typeof quotaSampleSchema>;
 export const usageProblemsSchema = z.array(z.object({ path: z.string().max(4096), reason: z.string().max(400) }).strict()).max(5);
 export type UsageProblem = z.infer<typeof usageProblemsSchema>[number];
 export const analyticsReportSchema = z.object({
-  origin: z.string().uuid(), collectedAt: count.nullable(), collecting: z.boolean(), pending:z.boolean().optional(), loss:z.boolean().optional(), error: z.string().max(4096).optional(), problems: usageProblemsSchema.optional(), partial: z.boolean(),
+  origin: z.string().uuid(), collectedAt: count.nullable(), collecting: z.boolean(), pending:z.boolean().optional(), remaining: count.optional(), loss:z.boolean().optional(), error: z.string().max(4096).optional(), problems: usageProblemsSchema.optional(), partial: z.boolean(),
   total: analyticsRowSchema, projects: z.array(analyticsRowSchema).max(500), accounts: z.array(analyticsRowSchema).max(500), models: z.array(analyticsRowSchema).max(500), devices: z.array(analyticsRowSchema).max(128), days: z.array(analyticsRowSchema).max(367),
   comparison: z.object({ group: analyticsComparisonSchema.shape.group, series: z.array(z.object({ total: analyticsRowSchema, days: z.array(analyticsRowSchema).max(367) }).strict()).max(6) }).strict().optional(),
   activeWorkCosts:z.array(z.object({workId:id,total:analyticsRowSchema.nullable()}).strict()).optional(),

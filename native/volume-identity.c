@@ -38,6 +38,23 @@ static napi_value directory_volume_identity(napi_env env, napi_callback_info inf
   return result;
 }
 
+// Opening a folder can make macOS ask for access and hold the app until the user answers, so read only its attributes.
+static napi_value volume_uuid(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t count = 1;
+  char path[PATH_MAX], volume[37];
+  struct attrlist attributes = { .bitmapcount = ATTR_BIT_MAP_COUNT, .volattr = ATTR_VOL_INFO | ATTR_VOL_UUID };
+  struct { uint32_t length; uuid_t uuid; } data;
+  if (napi_get_cb_info(env, info, &count, &arg, NULL, NULL) != napi_ok || count != 1 || !string_argument(env, arg, path, sizeof path)) {
+    napi_throw_type_error(env, NULL, "Expected a path");
+    return NULL;
+  }
+  if (getattrlist(path, &attributes, &data, sizeof data, 0) || uuid_is_null(data.uuid))
+    return napi_get_null(env, &result) == napi_ok ? result : NULL;
+  uuid_unparse_lower(data.uuid, volume);
+  return napi_create_string_utf8(env, volume, NAPI_AUTO_LENGTH, &result) == napi_ok ? result : NULL;
+}
+
 static napi_value file_stamp(napi_env env, napi_callback_info info) {
   napi_value args[5], result;
   size_t count = 5;
@@ -804,6 +821,8 @@ NAPI_MODULE_INIT() {
   napi_value fn;
   if (napi_create_function(env, "directoryVolumeIdentity", NAPI_AUTO_LENGTH, directory_volume_identity, NULL, &fn) != napi_ok ||
       napi_set_named_property(env, exports, "directoryVolumeIdentity", fn) != napi_ok ||
+      napi_create_function(env, "volumeUuid", NAPI_AUTO_LENGTH, volume_uuid, NULL, &fn) != napi_ok ||
+      napi_set_named_property(env, exports, "volumeUuid", fn) != napi_ok ||
       napi_create_function(env, "fileStamp", NAPI_AUTO_LENGTH, file_stamp, NULL, &fn) != napi_ok ||
       napi_set_named_property(env, exports, "fileStamp", fn) != napi_ok ||
       napi_create_function(env, "rolloutUse", NAPI_AUTO_LENGTH, file_in_use, NULL, &fn) != napi_ok ||

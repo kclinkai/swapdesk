@@ -86,7 +86,16 @@ try {
   await panel.getByRole('button', { name: '편집 취소·최신 값 불러오기', exact: true }).click();
   await expect(model).toHaveValue('opus');
   await panel.screenshot({ path: join(output, 'settings.png') });
-  const copied = await invoke({ type: 'account.add', provider: 'claude', name: 'Imported exceptions', settingsSource: a.id });
+  await page.locator('nav').getByRole('button', { name: /^계정 \d+$/ }).click();
+  await page.locator('header').getByRole('button', { name: '계정 추가', exact: true }).click();
+  const adding = page.getByRole('dialog');
+  await adding.getByRole('button', { name: 'Claude Code', exact: true }).click();
+  await adding.getByLabel('계정 이름', { exact: true }).fill('Imported exceptions');
+  await adding.getByLabel('초기 설정', { exact: true }).selectOption(a.id);
+  await adding.getByRole('button', { name: '계정 추가', exact: true }).click();
+  await expect(page.locator('.toast')).toContainText('공통값을 사용합니다: model, promptCacheTtl, subagentPromptCacheTtl');
+  await page.screenshot({ path: join(output, 'imported.png') });
+  const copied = (await invoke({ type: 'snapshot' })).accounts.find(item => item.name === 'Imported exceptions');
   const importedValues = { model: 'sonnet', promptCacheTtl: '5m', subagentPromptCacheTtl: '1h' };
   assert.deepEqual(config(copied), importedValues);
   const d = await invoke({ type: 'account.add', provider: 'claude', name: 'New inherits' }); assert.equal(config(d).subagentPromptCacheTtl, '1h');
@@ -146,7 +155,9 @@ try {
   await expect(save).toHaveAccessibleDescription(/예외 1개 · 계정 1개/);
   const profile = join(a.directory, 'settings.json'), original = readFileSync(profile);
   await page.locator('nav').getByRole('button', { name: '대시보드', exact: true }).click();
-  writeFileSync(profile, JSON.stringify({ ...config(a), subagentPromptCacheTtl: '1h' }));
+  // An exception cannot hold a deleted value, so this account has to be checked again.
+  const { subagentPromptCacheTtl: _, ...deleted } = config(a);
+  writeFileSync(profile, JSON.stringify(deleted));
   await page.getByRole('button', { name: /^설정 v/ }).click();
   await expect(save).toHaveAccessibleDescription(/다시 확인할 계정 1개는 해제 대상에서 제외/);
   writeFileSync(profile, original);
@@ -169,7 +180,7 @@ try {
   await page.locator('nav').getByRole('button', { name: /^작업 세션/ }).click();
   const ended = (await invoke({ type: 'snapshot' })).sessions.find(session => session.accountId === b.id && session.kind === 'work');
   await page.locator(`button[data-session-id="${ended.id}"]`).click();
-  await page.getByRole('button', { name: '재접속', exact: true }).click();
+  await page.getByRole('button', { name: '이어가기', exact: true }).click();
   const refused = page.locator('main').getByRole('alert').filter({ hasText: 'cleanupPeriodDays' });
   await refused.getByRole('button', { name: '설정에서 값 고르기', exact: true }).click();
   await expect(resumed.getByRole('group', { name: 'cleanupPeriodDays · settings.json', exact: true })).toBeVisible();
@@ -217,7 +228,20 @@ try {
   await resumed.getByRole('button', { name: '공통 설정 다시 따르기', exact: true }).click();
   await expect(resumed.getByText(/이 계정에서만 유지하는 항목/)).toHaveCount(0);
   await work(b); assert.equal(config(b).outputStyle, 'Explanatory');
+  // Opening the settings shares nothing, so a model changed in one file can still be kept for that account alone.
+  await page.locator('nav').getByRole('button', { name: '대시보드', exact: true }).click();
+  const others = config(b);
+  edit(a, { model: 'haiku' });
+  await page.getByRole('button', { name: /^설정 v/ }).click();
+  await expect(resumed.getByText(/설정 파일에서 직접 바꾼 값\(model\)/)).toBeVisible();
+  assert.deepEqual(config(b), others);
+  await scope.selectOption(a.id);
+  await page.screenshot({ path: join(output, 'edited-in-file.png'), animations: 'disabled' });
+  await resumed.getByRole('button', { name: '이 계정의 현재값을 예외로 유지', exact: true }).click();
+  await expect(resumed.getByRole('status').filter({ hasText: '설정을 저장했습니다.' })).toBeVisible();
+  await work(a); await work(b);
+  assert.deepEqual([config(a).model, config(b).model], ['haiku', others.model]);
   assert.equal(readFileSync(join(root, '.claude/settings.json'), 'utf8'), '{"model":"original-default"}'); assert.deepEqual(errors, []);
-  console.log('PASS: common CLI settings UI save, explicit account exception, imported and new profile inheritance after restart, app PTY and managed terminal launcher cache settings while the app is running, and settings edited in two accounts settled from the failed launch; provider requests 0, owned fixture only.');
+  console.log('PASS: common CLI settings UI save, explicit account exception, imported and new profile inheritance after restart, app PTY and managed terminal launcher cache settings while the app is running, settings edited in two accounts settled from the failed launch, and a model edited in one file kept for that account; provider requests 0, owned fixture only.');
 } catch (error) { failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); throw error; }
 finally { await cleanupOwnedResources([() => app?.close()], () => rmSync(root, { recursive: true, force: true }), failure); }

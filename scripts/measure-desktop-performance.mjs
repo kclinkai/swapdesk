@@ -168,7 +168,7 @@ async function navigation(trace = false) {
   const pages = [
     ['계정', '.account-card'], ['작업 세션', '.session-list .session-item'],
     ['사용량·비용', '.analytics .summary-grid'], ['자동 개시', '.automation-row'],
-    ['리셋권', '.reset-summary strong'], ['활동 기록', 'section[aria-label="활동 기록"] input[type="search"]'],
+    ['리셋권', '.credits-grid, .page[data-page=resets] .empty'], ['활동 기록', 'section[aria-label="활동 기록"] input[type="search"]'],
     ['설정', 'select[aria-label="CLI 설정 적용 범위"]'], ['대시보드', '.dashboard-accounts tbody tr'],
   ];
   for (const [homeIndex, count] of [1, 1000, 1000, 1].entries()) {

@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline/promises';
-import { formatLocales, type Locale } from '../shared/locale';
+import type { Locale } from '../shared/locale';
 import { translate, type MessageValues } from '../shared/localization';
 import { workspaceGoalDescription } from '../shared/goal-presentation';
 import type { Account } from '../shared/types';
@@ -15,7 +15,7 @@ export async function chooseCodexGoal(error: CodexGoalConflict, home: string, ta
   error.choices.forEach((choice, index) => {
     const view = codexGoalView(choice);
     if (view.status !== null) view.objective = terminalText(view.objective, 180);
-    const summary = workspaceGoalDescription(view, t, formatLocales[language]);
+    const summary = workspaceGoalDescription(view, t, language);
     output.write(`\n  ${index + 1}. ${labelFor(choice.profile)} · ${summary}\n`);
   });
   const input = createInterface({ input: process.stdin, output });

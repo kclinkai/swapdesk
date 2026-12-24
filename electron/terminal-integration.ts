@@ -1,3 +1,4 @@
+import { conversationId } from '../shared/conversation-id';
 import { shellQuote } from '../shared/shell-quote';
 import { constants, accessSync, existsSync, mkdirSync, statSync, realpathSync, lstatSync } from 'node:fs';
 import { dirname, join, basename } from 'node:path';
@@ -7,7 +8,8 @@ import { createHash } from 'node:crypto';
 import * as z from 'zod';
 import { entry, managedContent, editIntegrationFiles, assertTerminalRecoveryReady, recoverIntegrationTransactions, inspectIntegrationRecovery, restoredIntegrationHistory, integrationRecoveryRecord, verifyIntegrationRecoverySources, markIntegrationRecoveryResolved, bindLegacyIntegrationVolumes, integrationConfigIdentity, integrationFileBytes, integrationProfileBytes, terminalFilesBinary, TerminalFileNative, type FileEdit, type IntegrationFileReceipt, type TerminalFileCheckpoint, type TerminalFileStamp } from './integration-files';
 import type { Account, Provider, TerminalIntegrationStatus, TerminalShell } from '../shared/types';
-import { StateFileWriter, StatePublicationError } from './state-file';
+import { replaceDamaged, StateFileWriter, StatePublicationError } from './state-file';
+import { parseRecord, RecordError } from './state-records';
 import { directoryIdentity } from './file-publication';
 import { filesystemIdentityMatches, stableDirectoryIdentity, volumeIdentitySchema } from './volume-identity';
 import type { Stats } from 'node:fs';
@@ -35,34 +37,137 @@ const configSchema = z.object({ version: z.literal(1), home: z.string(), stateFi
 }).strict();
 type Profile = z.infer<typeof profileSchema>;
 type Config = z.infer<typeof configSchema>;
+export function parseTerminalConfig(file: string, bytes: Uint8Array): Config {
+  const damaged = `터미널 연동 기록이 손상되었습니다. SwapDesk 창 위쪽 안내에서 원본을 보관하고 다시 만드세요: ${file}`, config = parseRecord(file, bytes, configSchema, damaged);
+  if (config.stateFile !== join(dirname(file), 'state.json')) throw new RecordError('damaged', damaged);
+  return config;
+}
 type InstallCheck = () => Promise<{ providers: Partial<Record<Provider, string>>; automatic: readonly Provider[]; enabled: readonly Provider[] }>;
 const hash = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const sameStamp = (a: TerminalFileStamp | null, b: TerminalFileStamp | null) => a === null ? b === null : !!b && filesystemIdentityMatches(a, b) && a.digest === b.digest && a.metadata === b.metadata && a.mode === b.mode && a.ctimeNs === b.ctimeNs && a.nlink === b.nlink;
 const blockChanged = () => new Error('직접 변경한 터미널 연동 설정이 있어 자동 수정하지 않았습니다.');
-function ownedRange(bytes: Buffer, profile?: Profile) {
+const editedBlock = (path: string, line: number) => new Error(`${path} ${line}번째 줄에 있는 SwapDesk 연동 설정이 앱이 만든 내용과 달라 그대로 두었습니다. 파일을 열어 ‘${start}’ 줄부터 ‘${end}’ 줄까지 모두 지운 뒤 다시 시도하세요.`);
+/** The first line with a marker, and the block when there is exactly one with both markers. */
+function findBlock(bytes: Buffer) {
   const starts: number[] = [], ends: number[] = [];
+  let line = 0, first = 0;
   for (let offset = 0; offset < bytes.length;) {
     const newline = bytes.indexOf(10, offset), limit = newline < 0 ? bytes.length : newline;
     const begin = offset === 0 && bytes.subarray(0, 3).equals(Buffer.from([0xef, 0xbb, 0xbf])) ? 3 : offset;
-    const contentEnd = limit > begin && bytes[limit - 1] === 13 ? limit - 1 : limit, line = bytes.subarray(begin, contentEnd);
-    if (line.equals(Buffer.from(start))) starts.push(begin);
-    if (line.equals(Buffer.from(end))) ends.push(contentEnd);
+    const contentEnd = limit > begin && bytes[limit - 1] === 13 ? limit - 1 : limit, text = bytes.subarray(begin, contentEnd);
+    line++;
+    if (text.equals(Buffer.from(start))) { starts.push(begin); first ||= line; }
+    if (text.equals(Buffer.from(end))) { ends.push(contentEnd); first ||= line; }
     offset = newline < 0 ? bytes.length : newline + 1;
   }
-  if (!starts.length && !ends.length) return;
-  if (starts.length !== 1 || ends.length !== 1 || starts[0] >= ends[0] || !profile || !bytes.subarray(starts[0], ends[0]).equals(Buffer.from(profile.block))) throw blockChanged();
-  return { start: starts[0], end: ends[0] };
+  if (!first) return;
+  const single = starts.length === 1 && ends.length === 1 && starts[0] < ends[0];
+  return { line: first, start: starts[0], end: ends[0], block: single ? bytes.subarray(starts[0], ends[0]) : undefined };
 }
-function laterPathEdit(bytes: Buffer, offset: number) {
-  const suffix = bytes.subarray(offset).toString('utf8');
-  // Only flag recognizable shell statements. A plain append leaves the
-  // current search order intact and needs no change to the user's file.
-  const assignment = /(?:^|[;&|])\s*(?:(?:then|do)\s+)?(?:(?:export|declare|typeset)\s+(?:-\w+\s+)*)?(?:PATH=(?!"?\$(?:PATH|\{PATH\})"?(?::|\s|$))|path=\()/;
-  const fish = /(?:^|[;&|])\s*(?:set(?:env)?\s+(?:-\w+\s+)*PATH\b|fish_add_path\b)/;
-  return suffix.split('\n').some(line => !/^\s*#/.test(line) && (assignment.test(line) || fish.test(line)));
+function ownedRange(bytes: Buffer, profile: Pick<Profile, 'path' | 'block'>) {
+  const found = findBlock(bytes);
+  if (found && !found.block?.equals(Buffer.from(profile.block))) throw editedBlock(profile.path, found.line);
+  return found;
+}
+// Lines and files after the block can change PATH, so the shell checks the order once more right before its first
+// prompt, or before the command of a shell without a prompt. It runs the helper again only when the order changed.
+// These lines are also pasted into open terminals, where zsh refuses comments.
+function activationLines(shell: TerminalShell, bin: string) {
+  const command = shellQuote(join(bin, 'swapdesk-native')), first = shellQuote(bin), path = `${command} --activation-path ${first}`;
+  if (shell === 'fish') return `function _swapdesk_path
+  if test -x ${command}
+    set -l found (${path}); and set -gx PATH (string split -- : "$found")
+  end
+end
+_swapdesk_path
+if test "$PATH[1]" = ${first}
+  function _swapdesk_ready --on-event fish_prompt
+    functions -e _swapdesk_ready
+    test "$PATH[1]" = ${first}; or _swapdesk_path
+    functions -e _swapdesk_path
+  end
+else
+  functions -e _swapdesk_path
+end`;
+  const activate = `_swapdesk_path() {
+  local found
+  if [ -x ${command} ] && found="$(${path})"; then export PATH="$found"; fi
+  hash -r
+}`;
+  if (shell === 'zsh') return `${activate}
+_swapdesk_ready() {
+  emulate -L zsh
+  precmd_functions=(\${precmd_functions:#_swapdesk_ready})
+  [[ "$PATH:" = ${first}:* ]] || _swapdesk_path
+  unfunction _swapdesk_path _swapdesk_ready
+}
+_swapdesk_path
+if [[ "$PATH:" != ${first}:* ]]; then
+  unfunction _swapdesk_path _swapdesk_ready
+elif [[ -z "\${ZSH_EXECUTION_STRING-}" ]]; then
+  typeset -ga precmd_functions
+  precmd_functions=(_swapdesk_ready "\${precmd_functions[@]}")
+elif [[ "$(trap)" != *DEBUG* ]]; then
+  trap '[[ "$ZSH_EVAL_CONTEXT" = *file* ]] || { trap - DEBUG; _swapdesk_ready; }' DEBUG
+fi`;
+  // A tool may have saved PROMPT_COMMAND and call its first value at every prompt, so an empty function stays defined.
+  return `${activate}
+_swapdesk_ready() {
+  local code=$? name
+  for name in '_swapdesk_ready;' ';_swapdesk_ready' _swapdesk_ready; do PROMPT_COMMAND="\${PROMPT_COMMAND/$name/}"; done
+  case "$PATH:" in ${first}:*) ;; *) _swapdesk_path ;; esac
+  unset -f _swapdesk_path
+  _swapdesk_ready() { return $?; }
+  return $code
+}
+_swapdesk_path
+case "$PATH:" in
+  ${first}:*)
+    if [ -n "\${BASH_EXECUTION_STRING-}" ]; then
+      [ -n "$(trap -p DEBUG)" ] || trap '[ -n "\${BASH_SOURCE-}" ] || { trap - DEBUG; _swapdesk_ready; }' DEBUG
+    else
+      case "\${PROMPT_COMMAND-}" in *_swapdesk_ready*) ;; *) PROMPT_COMMAND="_swapdesk_ready\${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;; esac
+    fi ;;
+  *) unset -f _swapdesk_path _swapdesk_ready ;;
+esac`;
+}
+// What earlier versions wrote, so that an unchanged block can be replaced.
+function earlierActivationLines(shell: TerminalShell, bin: string) {
+  const command = shellQuote(join(bin, 'swapdesk-native')), first = shellQuote(bin), path = `${command} --activation-path ${first}`, needed = `${command} --path-needed`, clean = `${command} --clean-path ${first}`;
+  return shell === 'fish' ? [
+    `if test -x ${command}\n  set -l _swapdesk_path (${path}); and set -gx PATH (string split -- : "$_swapdesk_path")\nend`,
+    `if ${needed} 2>/dev/null\n  fish_add_path --path --prepend --move ${first}\nelse if test -x ${command}\n  set -l _swapdesk_clean (${clean}); and set -gx PATH (string split -- : "$_swapdesk_clean")\nend`,
+    `fish_add_path --path --prepend --move ${first}`,
+  ] : [
+    `if [ -x ${command} ] && _swapdesk_path="$(${path})"; then\n  export PATH="$_swapdesk_path"\n  unset _swapdesk_path\nfi\nhash -r`,
+    `if ${needed} 2>/dev/null; then\n  export PATH=${first}:"$PATH"\nelif [ -x ${command} ] && _swapdesk_clean="$(${clean})"; then\n  export PATH="$_swapdesk_clean"\n  unset _swapdesk_clean\nfi\nhash -r`,
+    `export PATH=${first}:"$PATH"\nhash -r`,
+  ];
 }
 function activationBlock(activation: string) {
   return [start, activation, end].join('\n');
+}
+/** The folder of the CLIs in a block that this or an earlier version wrote for any home. One changed character makes it the user's. */
+function writtenFor(shell: TerminalShell, block: Buffer | undefined) {
+  const command = block && /'(?:[^']|'"'"')*'/.exec(block.toString())?.[0];
+  if (!command) return;
+  const bin = command.slice(1, -1).replaceAll(`'"'"'`, "'").replace(/\/swapdesk-native$/, '');
+  if (!bin.endsWith('/.swapdesk/bin')) return;
+  const written = [activationLines(shell, bin), ...earlierActivationLines(shell, bin)].map(activationBlock);
+  return written.some(text => block.equals(Buffer.from(text)) || block.equals(Buffer.from(text.replaceAll('\n', '\r\n')))) ? bin : undefined;
+}
+function launcherText(provider: Provider, command: string, target: string) {
+  return `#!/bin/sh\n${marker}
+if [ "\${SWAPDESK_NATIVE_PID:-}" = "$$" ]; then printf '%s\\n' 'SwapDesk: recursive native CLI shim refused.' >&2; exit 126; fi
+if [ ! -x ${command} ]; then printf '%s\\n' 'SwapDesk: native helper unavailable. Use the original CLI path in terminal settings.' >&2; exit 126; fi
+exec ${command} --dispatch ${provider} ${target} "$@"
+`;
+}
+/** The contents when this app wrote the executable, wherever the app was at that time. */
+function writtenLauncher(provider: Provider, bytes: Buffer) {
+  const quoted = `'(?:[^']|'"'"')*'`, text = bytes.toString();
+  const [, command, target] = new RegExp(`^exec (${quoted}) --dispatch ${provider} (${quoted} ${quoted} ${quoted}) "\\$@"$`, 'm').exec(text) ?? [];
+  return command && bytes.equals(Buffer.from(launcherText(provider, command, target))) ? text : undefined;
 }
 function removeBlock(bytes: Buffer, profile: Profile) {
   const range = ownedRange(bytes, profile);
@@ -75,11 +180,10 @@ function removeBlock(bytes: Buffer, profile: Profile) {
   return Buffer.concat([bytes.subarray(0, begin), bytes.subarray(finish)]);
 }
 class UnreadableRouteError extends Error {
-  constructor(files: string[]) { super(`터미널 실행 방식 기록을 읽지 못해 새 CLI가 SwapDesk 계정 대신 기본 계정으로 실행됩니다. 아래 파일을 다른 폴더로 옮긴 뒤 터미널 기본 계정을 다시 선택하세요. ${files.join(', ')}`); }
+  constructor(files: string[]) { super(`터미널 실행 방식 기록을 읽지 못해 새 CLI가 SwapDesk 계정 대신 원래 CLI 계정으로 실행됩니다. 아래 파일을 다른 폴더로 옮긴 뒤 터미널 기본 계정을 다시 선택하세요. ${files.join(', ')}`); }
 }
 class TerminalClosingError extends Error { constructor() { super('앱 종료 중에는 터미널 연동을 변경할 수 없습니다.'); } }
 
-const pathConflict = '셸 설정에서 연동 뒤에 실행 경로가 바뀝니다. 해당 셸에 연동을 다시 적용하고 새 터미널에서 실행 경로를 확인하세요.';
 const helperUnavailable = '터미널 연동 실행 파일을 확인하지 못했습니다. 원본 CLI 경로로 실행하고 터미널 연동 파일을 확인하세요.';
 
 export class TerminalIntegration {
@@ -117,25 +221,26 @@ export class TerminalIntegration {
       }), changed, () => this.retainedPaths, 'adaptive');
   }
   private parseConfig(bytes: Buffer): Config {
-    try {
-      const config = configSchema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes)));
-      if (config.home !== this.home || config.stateFile !== join(this.directory, 'state.json')) throw new Error();
-      return config;
-    } catch (cause) { throw new Error(unreadableConfig, { cause }); }
+    const config = parseTerminalConfig(this.configFile, bytes);
+    if (config.home !== this.home) throw new Error(unreadableConfig);
+    return config;
+  }
+  private emptyConfig(): Config {
+    return { version: 1, home: this.home, stateFile: join(this.directory, 'state.json'), runtime: this.runtime, entry: this.entry, providers: {}, profiles: [], launchers: {} };
   }
   private read(): Config {
     try {
       if (this.storageError) throw new Error(this.storageError);
       assertTerminalRecoveryReady(this.directory, this.native.binary, paths => { this.retainedPaths = paths; });
       const bytes = this.writer.read();
-      if (!bytes) return { version: 1, home: this.home, stateFile: join(this.directory, 'state.json'), runtime: this.runtime, entry: this.entry, providers: {}, profiles: [], launchers: {} };
+      if (!bytes) return this.emptyConfig();
       const config = this.parseConfig(bytes);
       this.statusPaths = config.profiles.map(profile => profile.path);
       const recovery = join(this.directory, 'terminal-recovery');
       for (const provider of ['claude', 'codex'] as const) { const identity = config.launcherIdentities?.[provider]; if (identity) config.launcherIdentities![provider] = integrationConfigIdentity(join(this.bin, provider), identity, recovery, this.native.binary); }
       for (const profile of config.profiles) if (profile.createdIdentity) profile.createdIdentity = integrationConfigIdentity(profile.path, profile.createdIdentity, recovery, this.native.binary);
       return config;
-    } catch (cause) { throw new Error(unreadableConfig, { cause }); }
+    } catch (cause) { throw cause instanceof RecordError ? cause : new Error(unreadableConfig, { cause }); }
   }
   private async save(value: Config, expected: Buffer | null, verifyFiles?: () => Promise<void>) {
     try {
@@ -155,7 +260,9 @@ export class TerminalIntegration {
     catch (error) { if (error instanceof StatePublicationError && error.publication === 'publication-unknown') this.storageError = error.message; throw error; }
   }
   private launcherContent(config: Config, provider: Provider) {
-    const path = join(this.bin, provider), bytes = managedContent(path, config.launchers[provider]), current = entry(path), identity = config.launcherIdentities?.[provider];
+    const path = join(this.bin, provider), current = entry(path), bytes = current?.isFile() && integrationFileBytes(path) || undefined, expected = config.launchers[provider];
+    if (current && (expected === undefined || !bytes?.equals(Buffer.from(expected)))) throw new Error(`${path} 파일이 SwapDesk가 만든 실행 파일과 달라 그대로 두었습니다. 파일을 다른 폴더로 옮긴 뒤 다시 시도하세요.`);
+    const identity = config.launcherIdentities?.[provider];
     if (identity && current && !this.ownedIdentity(path, current, identity)) throw new Error('터미널 실행 파일이 교체되었습니다. 사용자 파일을 보존하고 연동 설정을 확인하세요.');
     return bytes;
   }
@@ -200,6 +307,7 @@ export class TerminalIntegration {
   pruneRuns() { return this.routing.pruneRuns(); }
   inspectRuns() { return this.routing.inspectRuns(); }
   holdManagedLaunches() { return this.routing.holdManagedLaunches(); }
+  releaseManagedLaunches() { this.routing.releaseManagedLaunches(); }
   prepareNative(providers: Partial<Record<Provider, string>> = {}, automatic?: readonly Provider[], selected?: readonly Provider[], revisions?: RouteRevisions) {
     try {
       this.binGuard()();
@@ -272,10 +380,7 @@ export class TerminalIntegration {
       const checkInstallation = (current: Config) => {
         checkBin();
         if (!this.launcherAvailable()) throw new Error('앱의 CLI 실행 도구를 찾지 못했습니다. 앱을 다시 설치하세요.');
-        const overridden = new Set<TerminalShell>();
-        const available = this.installedShells(current, overridden);
-        if (overridden.size) throw new Error(pathConflict);
-        if (!available.length || !this.launcherContent(current, provider)) throw blockChanged();
+        if (!this.installedShells(current).length || !this.launcherContent(current, provider)) throw blockChanged();
         accessSync(join(this.bin, provider), constants.X_OK);
       };
       checkInstallation(config);
@@ -305,16 +410,45 @@ export class TerminalIntegration {
     const status = await this.statusCache.refresh(true, { subscribe: !this.closing });
     return this.editing ? this.statusCache.checking() : status;
   }
-  private installedShells(config: Config, overridden = new Set<TerminalShell>()) {
+  private installedShells(config: Config) {
     return shells.filter(shell => config.profiles.some(p => p.shell === shell) && this.targets(shell).every(path => {
       const profile = config.profiles.find(p => p.shell === shell && p.path === path);
       if (!profile) return false;
-      const bytes = integrationProfileBytes(path);
-      const range = bytes && ownedRange(bytes, profile);
-      if (!bytes || !range) return false;
-      if (laterPathEdit(bytes, range.end)) { overridden.add(shell); return false; }
-      return true;
+      const bytes = integrationProfileBytes(path), found = bytes && findBlock(bytes);
+      if (!found) return false;
+      if (found.block?.equals(Buffer.from(profile.block))) return true;
+      if (writtenFor(shell, found.block)) return false; // Applying the integration again takes it over.
+      throw editedBlock(path, found.line);
     }));
+  }
+  /** Records the lines this app wrote that the record does not have: after a reinstall, or in a shell file shared with another Mac. */
+  private adoptBlocks(config: Config, shell: TerminalShell) {
+    for (const path of this.targets(shell)) {
+      const bytes = integrationProfileBytes(path), found = bytes && findBlock(bytes), recorded = config.profiles.find(profile => profile.path === path);
+      if (!found || recorded && found.block?.equals(Buffer.from(recorded.block))) continue;
+      if (!found.block || !writtenFor(shell, found.block)) throw editedBlock(path, found.line);
+      const block = found.block.toString();
+      if (recorded) recorded.block = block;
+      else config.profiles.push({ shell, path, block, eol: block.includes('\r\n') ? '\r\n' : '\n', trailingEol: true });
+    }
+  }
+  /** Records the executables this app wrote that the record does not have. */
+  private adoptLaunchers(config: Config) {
+    for (const provider of ['claude', 'codex'] as const) {
+      const path = join(this.bin, provider), bytes = config.launchers[provider] === undefined && entry(path)?.isFile() && integrationFileBytes(path), content = bytes && writtenLauncher(provider, bytes);
+      if (content) config.launchers[provider] = content;
+    }
+  }
+  /** Starts a damaged record over from what this app wrote to the shell files and `bin`. Nothing changes while the user's own edits are there. */
+  rebuild(damaged: Buffer) {
+    return this.operation(async () => {
+      const config = this.emptyConfig();
+      this.binGuard()();
+      for (const shell of shells) this.adoptBlocks(config, shell);
+      this.adoptLaunchers(config);
+      for (const provider of ['claude', 'codex'] as const) this.launcherContent(config, provider);
+      return replaceDamaged(this.configFile, damaged, JSON.stringify(configSchema.parse(config)));
+    });
   }
   private recoveryPending() {
     try { assertTerminalRecoveryReady(this.directory, this.native.binary); return false; } catch { return true; }
@@ -329,12 +463,11 @@ export class TerminalIntegration {
       const unreadable = (['claude', 'codex'] as const).filter(provider => registered && terminalRoutingSelection(this.directory, provider) === 'unreadable');
       if (unreadable.length) throw new UnreadableRouteError(unreadable.map(provider => terminalRoutingFile(this.directory, provider)));
       this.binGuard()();
-      const overridden = new Set<TerminalShell>();
-      const installedShells = this.installedShells(config, overridden);
+      const installedShells = this.installedShells(config);
       const ready = config.profiles.length > 0 && (['claude', 'codex'] as const).every(p => { const path = join(this.bin, p); if (!this.launcherContent(config, p)) return false; try { accessSync(path, constants.X_OK); return true; } catch { return false; } });
-      const installed = ready && installedShells.length > 0 && !overridden.size;
-      const error = overridden.size ? pathConflict : registered && !installed ? '연동 파일이 변경됐습니다. 원본을 확인한 뒤 다시 적용하거나 연동을 끄세요.' : config.warning;
-      return { installed, registered, shells: installedShells, ...(overridden.size ? { pathConflicts: [...overridden] } : {}), defaultShell: shells.includes(defaultShell as TerminalShell) ? defaultShell as TerminalShell : 'zsh', bin: this.bin, ...(error ? { error } : {}) };
+      const installed = ready && installedShells.length > 0;
+      const error = registered && !installed ? '연동 파일이 변경됐습니다. 원본을 확인한 뒤 다시 적용하거나 연동을 끄세요.' : config.warning;
+      return { installed, registered, shells: installedShells, defaultShell: shells.includes(defaultShell as TerminalShell) ? defaultShell as TerminalShell : 'zsh', bin: this.bin, ...(error ? { error } : {}) };
     } catch (error) {
       const pending = this.recoveryPending(), recoveryRequired = pending || error instanceof UnreadableRouteError;
       const message = pending ? terminalRecoveryMessage : errorMessage(error);
@@ -407,6 +540,20 @@ export class TerminalIntegration {
     await recoverIntegrationTransactions(join(this.directory, 'terminal-recovery'), this.native);
     this.storageError = undefined;
     if (!existsSync(this.configFile)) return;
+    const { config, refused } = await this.updateFiles(providers);
+    if (this.closing) throw new TerminalClosingError();
+    if (config.profiles.length && this.launcherAvailable() && this.installedShells(config).length) {
+      await this.routing.claimOwnerAsync();
+      if (this.closing) throw new TerminalClosingError();
+    }
+    const suspended = this.routing.suspendedProviders();
+    if (suspended.length && config.profiles.length && this.launcherAvailable()) {
+      if (!this.installedShells(config).length) throw blockChanged();
+      await this.routing.restore(suspended.filter(provider => !!config.launchers[provider])); this.refreshRouting();
+    }
+    if (refused) throw refused;
+  }
+  private async updateFiles(providers: Partial<Record<Provider, string>>, shellLines = true): Promise<{ config: Config; refused?: unknown }> {
     const config = this.read();
     let changed = config.runtime !== this.runtime || config.entry !== this.entry
       || (['claude', 'codex'] as const).some(provider => config.providers[provider] !== providers[provider]);
@@ -423,17 +570,15 @@ export class TerminalIntegration {
       changed ||= expected !== config.launchers[provider] || (statSync(path).mode & 0o777) !== 0o700;
       edits.push({ path, content: config.launchers[provider]!, mode: 0o700, managed: true, expected, expectedIdentity: config.launcherIdentities?.[provider] });
     }
-    for (const profile of config.profiles) {
-      const legacy = profile.shell === 'fish' ? `fish_add_path --path --prepend --move ${shellQuote(this.bin)}` : `export PATH=${shellQuote(this.bin)}:"$PATH"\nhash -r`;
-      const block = activationBlock(this.activation(profile.shell));
-      if (profile.block === block) continue;
-      const saved = profile.block.replaceAll('\r\n', '\n');
-      if (saved !== activationBlock(legacy) && saved !== activationBlock(this.activation(profile.shell, true)) && saved !== block) continue;
+    const launchers = edits.length;
+    if (shellLines) for (const profile of config.profiles) {
+      const block = activationBlock(this.activation(profile.shell)), saved = integrationProfileBytes(profile.path), found = saved && findBlock(saved);
+      // A shell file shared between Macs can hold the lines of another version. Lines for another home wait for the user.
+      if (!found?.block || writtenFor(profile.shell, found.block) !== this.bin || profile.block === block && found.block.equals(Buffer.from(block))) continue;
       const current = entry(profile.path);
-      if (!current && !this.targets(profile.shell).includes(profile.path)) continue;
       const ownedCreated = !!profile.createdIdentity && !!current?.isFile() && this.ownedIdentity(profile.path, current, profile.createdIdentity);
       changed = true;
-      const prior = { ...profile };
+      const prior = { ...profile, block: found.block.toString() };
       edits.push({ path: profile.path, ownedCreated, transform: bytes => {
         const range = bytes && ownedRange(bytes, prior);
         if (!range || !bytes) throw blockChanged();
@@ -442,17 +587,15 @@ export class TerminalIntegration {
       } });
     }
     if (!changed) { for (const edit of edits) accessSync(edit.path, constants.X_OK); }
-    else await this.editFiles(edits, config, files => this.recordCreatedProfiles(config, files));
-    if (this.closing) throw new TerminalClosingError();
-    if (config.profiles.length && this.launcherAvailable() && this.installedShells(config).length) {
-      await this.routing.claimOwnerAsync();
-      if (this.closing) throw new TerminalClosingError();
+    else {
+      try { await this.editFiles(edits, config, files => this.recordCreatedProfiles(config, files)); }
+      catch (refused) {
+        if (this.closing || edits.length === launchers) throw refused;
+        // A shell file that refuses the new lines, such as a locked one, still has the earlier ones. They keep working.
+        return { config: (await this.updateFiles(providers, false)).config, refused };
+      }
     }
-    const suspended = this.routing.suspendedProviders();
-    if (suspended.length && config.profiles.length && this.launcherAvailable()) {
-      if (!this.installedShells(config).length) throw blockChanged();
-      await this.routing.restore(suspended.filter(provider => !!config.launchers[provider])); this.refreshRouting();
-    }
+    return { config };
   }
   private invocationArgs(provider: Provider) {
     return `${shellQuote(this.runtime)} ${shellQuote(this.entry)} ${shellQuote(this.configFile)} ${provider}`;
@@ -477,25 +620,9 @@ export class TerminalIntegration {
     return this.invocation(provider);
   }
   private launcher(provider: Provider) {
-    const escape = shellQuote(this.routing.command);
-    return `#!/bin/sh\n${marker}
-if [ "\${SWAPDESK_NATIVE_PID:-}" = "$$" ]; then printf '%s\\n' 'SwapDesk: recursive native CLI shim refused.' >&2; exit 126; fi
-if [ ! -x ${escape} ]; then printf '%s\\n' 'SwapDesk: native helper unavailable. Use the original CLI path in terminal settings.' >&2; exit 126; fi
-exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(this.entry)} ${shellQuote(this.configFile)} "$@"
-`;
+    return launcherText(provider, shellQuote(this.routing.command), [this.runtime, this.entry, this.configFile].map(shellQuote).join(' '));
   }
-  activation(shell: TerminalShell, previous = false) {
-    const command = shellQuote(this.routing.command), bin = shellQuote(this.bin), necessary = `${command} --path-needed`, clean = `${command} --clean-path ${bin}`;
-    if (!previous) {
-      const path = `${command} --activation-path ${bin}`;
-      return shell === 'fish'
-        ? `if test -x ${command}\n  set -l _swapdesk_path (${path}); and set -gx PATH (string split -- : "$_swapdesk_path")\nend`
-        : `if [ -x ${command} ] && _swapdesk_path="$(${path})"; then\n  export PATH="$_swapdesk_path"\n  unset _swapdesk_path\nfi\nhash -r`;
-    }
-    return shell === 'fish'
-      ? `if ${necessary} 2>/dev/null\n  fish_add_path --path --prepend --move ${bin}\nelse if test -x ${command}\n  set -l _swapdesk_clean (${clean}); and set -gx PATH (string split -- : "$_swapdesk_clean")\nend`
-      : `if ${necessary} 2>/dev/null; then\n  export PATH=${bin}:"$PATH"\nelif [ -x ${command} ] && _swapdesk_clean="$(${clean})"; then\n  export PATH="$_swapdesk_clean"\n  unset _swapdesk_clean\nfi\nhash -r`;
-  }
+  activation(shell: TerminalShell) { return activationLines(shell, this.bin); }
   targets(shell: TerminalShell) {
     if (shell === 'fish') return [join(this.home === homedir() ? process.env.XDG_CONFIG_HOME || join(this.home, '.config') : join(this.home, '.config'), 'fish/conf.d/swapdesk.fish')];
     if (shell === 'bash') return [join(this.home, '.bashrc'), ['.bash_profile', '.bash_login', '.profile'].map(name => join(this.home, name)).find(path => entry(path)) ?? join(this.home, '.bash_profile')];
@@ -542,14 +669,17 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
       assertCurrent();
       await this.whileEditing(async () => {
         await this.prepareNativeAsync(checked.providers, checked.automatic, revisions); assertCurrent();
-        const first = await this.performInstall(shell, checked.providers); assertCurrent();
-        await this.routing.claimOwnerAsync();
-        if (first) {
+        const route = async (enabled: 'managed' | 'managed-on-restart') => {
           for (const provider of services) {
             if (superseded(provider) || this.routing.revision(provider) !== revisions[provider]) continue;
-            await this.routing.setModeAsync(checked.enabled.includes(provider) ? 'managed' : 'unassigned', [provider], revisions);
+            await this.routing.setModeAsync(checked.enabled.includes(provider) ? enabled : 'unassigned', [provider], revisions);
           }
-        } else {
+        };
+        // Once the shell lines are saved, the next start finishes a setup that ends before its routes are.
+        const first = await this.performInstall(shell, checked.providers, async () => { await route('managed-on-restart'); assertCurrent(); }); assertCurrent();
+        await this.routing.claimOwnerAsync();
+        if (first) await route('managed');
+        else {
           const suspended = this.routing.suspendedProviders().filter(provider => !superseded(provider));
           if (suspended.length) await this.routing.restore(suspended);
         }
@@ -557,7 +687,7 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
       });
     }).then(() => { assertCurrent(); });
   }
-  private async performInstall(shell: TerminalShell, providers: Partial<Record<Provider, string>>) {
+  private async performInstall(shell: TerminalShell, providers: Partial<Record<Provider, string>>, beforeFirst: () => Promise<void>) {
     await recoverIntegrationTransactions(join(this.directory, 'terminal-recovery'), this.native);
     this.storageError = undefined;
     if (!this.launcherAvailable()) throw new Error('앱의 CLI 실행 도구를 찾지 못했습니다. 앱을 다시 설치하세요.');
@@ -565,27 +695,26 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
     const targets = this.targets(shell);
     config.profiles = config.profiles.filter(profile => profile.shell !== shell || targets.includes(profile.path) || entry(profile.path));
     this.binGuard()();
+    this.adoptBlocks(config, shell); this.adoptLaunchers(config);
     const edits: FileEdit[] = targets.map(path => {
       const previous = config.profiles.find(p => p.path === path);
       const initial = entry(path), ownedCreated = !!previous?.createdIdentity && !!initial?.isFile() && this.ownedIdentity(path, initial, previous.createdIdentity);
       return { path, ownedCreated, transform: bytes => {
-        const original = bytes ?? Buffer.alloc(0), range = ownedRange(original, previous);
-        const move = !!range && laterPathEdit(original, range.end);
-        const eol = !move && previous?.eol || '\n';
+        const original = bytes ?? Buffer.alloc(0), range = ownedRange(original, previous ?? { path, block: '' });
+        const eol = previous?.eol ?? '\n';
         const block = activationBlock(activation), blockBytes = Buffer.from(block), eolBytes = Buffer.from(eol);
         const current = entry(path), retainedIdentity = previous?.createdIdentity && current?.isFile() && this.ownedIdentity(path, current, previous.createdIdentity) ? previous.createdIdentity : undefined;
         const profile: Profile = { shell, path, block, eol, trailingEol: true, ...(retainedIdentity ? { createdIdentity: retainedIdentity } : {}) };
         let result: Buffer;
-        if (range && !move) {
+        if (range) {
           const oldEol = Buffer.from(previous!.eol ?? '\n'), ownsTrailing = !!previous!.trailingEol && original.subarray(range.end, range.end + oldEol.length).equals(oldEol);
           profile.trailingEol = ownsTrailing;
           if (previous!.separator) profile.separator = previous!.separator;
           result = Buffer.concat([original.subarray(0, range.start), blockBytes, ...(ownsTrailing ? [eolBytes] : []), original.subarray(range.end + (ownsTrailing ? oldEol.length : 0))]);
         } else {
-          const prefix = move ? removeBlock(original, previous!) : original;
-          const needsSeparator = prefix.length > 0 && prefix.at(-1) !== 10;
-          if (needsSeparator) profile.separator = { prefixLength: prefix.length, prefixDigest: hash(prefix) };
-          result = Buffer.concat([prefix, ...(needsSeparator ? [eolBytes] : []), blockBytes, eolBytes]);
+          const needsSeparator = original.length > 0 && original.at(-1) !== 10;
+          if (needsSeparator) profile.separator = { prefixLength: original.length, prefixDigest: hash(original) };
+          result = Buffer.concat([original, ...(needsSeparator ? [eolBytes] : []), blockBytes, eolBytes]);
         }
         if (previous) config.profiles[config.profiles.indexOf(previous)] = profile;
         else config.profiles.push(profile);
@@ -598,6 +727,7 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
     config.providers = providers; config.runtime = this.runtime; config.entry = this.entry;
     const launcherEdits = (['claude', 'codex'] as const).map(provider => { const expected = config.launchers[provider]; config.launchers[provider] = this.launcher(provider); return { path: join(this.bin, provider), content: config.launchers[provider]!, mode: 0o700, managed: true, expected, expectedIdentity: config.launcherIdentities?.[provider] }; });
     config.warning = undefined;
+    if (first) await beforeFirst();
     await this.editFiles([...launcherEdits, ...edits], config, files => this.recordCreatedProfiles(config, files));
     return first;
   }
@@ -614,6 +744,7 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
     this.storageError = undefined;
     const config = this.read();
     this.binGuard()();
+    for (const shell of new Set(config.profiles.map(profile => profile.shell))) this.adoptBlocks(config, shell);
     const cleanupPaths = new Set(shells.flatMap(shell => this.targets(shell)));
     const edits: FileEdit[] = config.profiles.map(profile => ({ path: profile.path, transform: bytes => {
       if (bytes === null) return null;
@@ -686,7 +817,14 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
     if (config && !(previous && config.equals(Buffer.from(previous.bytes, 'base64')))) return this.parseConfig(config);
     return this.parseConfig(Buffer.from(record.prepared!.candidateConfig.bytes, 'base64'));
   }
-  recoveryInspect() { return this.operation(() => this.inspectRecovery(join(this.directory, 'terminal-recovery'))); }
+  recoveryInspect() {
+    return this.operation(async () => {
+      const inspection = await this.inspectRecovery(join(this.directory, 'terminal-recovery')), bytes = this.writer.read();
+      // Without anything to recover, a damaged record is the reason to say.
+      if (!inspection.transactions.length && bytes) this.parseConfig(bytes);
+      return inspection;
+    });
+  }
   recoveryResolve(id: string, revision: string, action: 'restore-original' | 'keep-current') { return this.operation(() => this.performRecoveryResolve(id, revision, action)); }
   private async performRecoveryResolve(id: string, revision: string, action: 'restore-original' | 'keep-current') {
     const recovery = join(this.directory, 'terminal-recovery'), restored = await this.inspectRestored(), inspection = restored?.inspection ?? await this.inspectRecovery(recovery);
@@ -725,7 +863,7 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
         if (bytes !== null) {
           const own = [original, historical, candidate].map(config => config?.profiles.find(value => value.path === profile.path)).filter((value): value is Profile => !!value);
           for (const previous of own) { try { bytes = removeBlock(bytes, previous); break; } catch {} }
-          ownedRange(bytes);
+          const left = findBlock(bytes); if (left) throw editedBlock(profile.path, left.line);
           const savedProof = file ? original?.profiles.find(value => value.path === profile.path)?.createdIdentity : profile.createdIdentity;
           const proof = savedProof ? integrationConfigIdentity(profile.path, savedProof, recovery, this.native.binary) : undefined;
           const source = file ? file.previous : expectedCurrent;
@@ -746,7 +884,7 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
       candidate.profiles = []; candidate.launchers = {}; candidate.warning = undefined;
     } else {
       for (const profile of candidate.profiles) { const path = realpathSync(profile.path), bytes = integrationFileBytes(path); if (!bytes || !ownedRange(bytes, profile)) throw blockChanged(); const inspected = selected.files.find(file => file.path === path), expectedCurrent = inspected ? inspected.current : await this.native.inspect(directoryIdentity(dirname(path)), path); if (!expectedCurrent || hash(bytes) !== expectedCurrent.digest) throw new Error('검사 후 현재 연동 파일이 변경되었습니다. 다시 검사하세요.'); edits.push({ path: profile.path, content: bytes, expectedCurrent, ownedCreated: !!profile.createdIdentity && this.ownedIdentity(profile.path, statSync(profile.path), profile.createdIdentity) }); }
-      if (!candidate.profiles.length) for (const file of files.filter(file => !file.sources.some(source => dirname(source.requested) === this.bin))) { const bytes = integrationFileBytes(file.path); if (bytes && ownedRange(bytes)) throw blockChanged(); edits.push({ path: file.sources[0].requested, content: bytes, expectedCurrent: selected.files.find(value => value.path === file.path)!.current }); }
+      if (!candidate.profiles.length) for (const file of files.filter(file => !file.sources.some(source => dirname(source.requested) === this.bin))) { const bytes = integrationFileBytes(file.path), left = bytes && findBlock(bytes); if (left) throw editedBlock(file.path, left.line); edits.push({ path: file.sources[0].requested, content: bytes, expectedCurrent: selected.files.find(value => value.path === file.path)!.current }); }
       for (const provider of ['claude', 'codex'] as const) { const path = join(this.bin, provider), expected = candidate.launchers[provider], inspected = selected.files.find(file => file.path === join(realpathSync(this.bin), provider)); const expectedCurrent = inspected ? inspected.current : await this.native.inspect(directoryIdentity(realpathSync(this.bin)), path); if (expected === undefined) { if (entry(path)) throw blockChanged(); edits.push({ path, content: null, managed: true, expectedCurrent }); } else { if (!managedContent(path, expected)) throw blockChanged(); accessSync(path, constants.X_OK); edits.push({ path, content: expected, mode: 0o700, managed: true, expected, expectedCurrent }); } }
     }
     const again = await this.inspectRecovery(recovery); if (again.revision !== activeRevision) throw new Error('검사 후 연동 파일이 변경되었습니다. 다시 검사하세요.');
@@ -765,7 +903,7 @@ exec ${escape} --dispatch ${provider} ${shellQuote(this.runtime)} ${shellQuote(t
   }
   command(account: Account, providers: Partial<Record<Provider, string>>, resume = false, descriptor?: { sourceId: string; nativeId: string }) {
     return this.operation(async () => {
-      if (descriptor && (!resume || !z.string().uuid().safeParse(descriptor.sourceId).success || !z.string().uuid().safeParse(descriptor.nativeId).success)) throw new Error('원본 계정과 명시적인 대화 ID를 확인하세요.');
+      if (descriptor && (!resume || !z.string().uuid().safeParse(descriptor.sourceId).success || !conversationId.safeParse(descriptor.nativeId).success)) throw new Error('원본 계정과 명시적인 대화 ID를 확인하세요.');
       const expected = this.writer.read(), config = this.read(); config.providers = providers; config.runtime = this.runtime; config.entry = this.entry;
       const serialized = Buffer.from(JSON.stringify(configSchema.parse(config)));
       if (!expected?.equals(serialized)) await this.save(config, expected);

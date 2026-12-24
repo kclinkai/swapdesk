@@ -9,6 +9,7 @@ const catalogs: Partial<Record<Exclude<Locale, 'ko'>, LocaleCatalog>> = {};
 const EN_SINGULARS: Record<string, string> = {
   accounts: 'account',
   bytes: 'byte',
+  conversations: 'conversation',
   credits: 'credit',
   days: 'day',
   devices: 'device',
@@ -234,21 +235,14 @@ function search(message: string, templates?: Template[], best?: Match): Match | 
   }
   return best;
 }
+function matchTemplate(message: string) {
+  const match = search(message, byEnd.get(message.slice(-1)), search(message, byStart.get(message[0])));
+  return search(message, unanchored, match);
+}
 
 const removalStages = new Map<string, number>([
   [removalIssues.confirmed, 1], [removalIssues.cli, 1], [removalIssues.workspace, 2],
   [removalIssues.skills, 3], [removalIssues.registry, 4],
-]);
-const removalReasons = new Set([
-  '공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.',
-  '파일을 교체한 뒤 저장 결과를 확인하지 못했습니다. 원본을 보존하고 앱을 다시 시작하세요.',
-  '파일을 교체했지만 디렉터리 저장 동기화를 완료하지 못했습니다. 저장 결과를 다시 확인하세요.',
-  '상태 저장 폴더 또는 임시 파일이 변경되었습니다. 저장 결과를 확인하세요.',
-  '다른 프로세스가 상태를 저장하고 있습니다.',
-  '등록한 폴더를 확인할 수 없어 스킬 연결을 보존했습니다.',
-  '등록한 폴더를 확인할 수 없습니다.',
-  '연결 이후 스킬 폴더가 변경되어 자동 복원하지 않았습니다. 백업을 확인하세요.',
-  '원본 스킬 백업이 없어 연결을 유지합니다.',
 ]);
 
 // A name or filename can equal a short label, so only text with a sentence end counts as a message.
@@ -274,10 +268,7 @@ function computeLocalizedMessage(message: string, language: Locale): string {
         if (!order || order <= previous || !previous && stage === removalIssues.registry) return message;
         previous = order;
         lines[i] = translateWithCatalog(stage, language);
-        const rawReason = lines[i + 1];
-        const reason = hasSource(rawReason) && !slot.test(rawReason)
-          ? rawReason : (ensureIndexed(), canonical.get(rawReason));
-        if (reason && removalReasons.has(reason)) lines[i + 1] = translateWithCatalog(reason, language);
+        if (sentence.test(lines[i + 1])) lines[i + 1] = computeLocalizedMessage(lines[i + 1], language);
       }
       return lines.join('\n');
     }
@@ -298,9 +289,7 @@ function computeLocalizedMessage(message: string, language: Locale): string {
       .map(part => hasSource(part) && !slot.test(part) ? part : canonical.get(part));
     if (parts[0] && parts[1]) return parts.map(part => translateWithCatalog(part!, language)).join(language === 'zh-CN' ? '' : ' ');
   }
-  let match = search(message, byStart.get(message[0]));
-  match = search(message, byEnd.get(message.slice(-1)), match);
-  match = search(message, unanchored, match);
+  const match = matchTemplate(message);
   // A work can be named like an app label such as '샌드박스: {0}'. Then a message follows instead of a value.
   const label = match && /^[^{}]+: \{0\}[^.!?]*$/.test(match.source);
   if (match && !label) {

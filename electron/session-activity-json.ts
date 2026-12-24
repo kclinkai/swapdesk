@@ -3,7 +3,7 @@ import type { Provider } from '../shared/types';
 type Selection = true | { [key: string]: Selection } | [Selection];
 const textContent: Selection = [{ type: true, text: true }];
 const selection: Selection = {
-  type: true, uuid: true, parentUuid: true, timestamp: true, isMeta: true, subtype: true,
+  type: true, uuid: true, parentUuid: true, timestamp: true, cwd: true, isMeta: true, subtype: true,
   isApiErrorMessage: true, isCompactSummary: true, rowSource: true, turnOrigin: true, promptSource: true, operation: true, content: true,
   attachment: { type: true, prompt: textContent },
   message: { content: textContent, stop_reason: true },
@@ -21,6 +21,7 @@ export function isActivityLongText(value: unknown): value is ActivityLongText { 
 export function isActivityContent(value: unknown): value is ActivityContent { return !!value && typeof value === 'object' && (value as ActivityContent).activityContent === true; }
 
 // Retain activity fields while validating every byte of ignored tool payloads.
+// Like the official CLI, skip a row that its writer left unfinished.
 export class ActivityJSONL {
   private frames: Frame[] = [];
   private token?: Token;
@@ -68,6 +69,10 @@ export class ActivityJSONL {
     if (this.position === 0 && text.startsWith('\uFEFF')) { this.position += 3; i++; }
     while (i < text.length) {
       const char = text[i];
+      if (char === '\n' && (this.frames.length || this.token?.kind === 'string')) {
+        this.frames = []; this.token = undefined;
+        i++; this.position++; this.lastLineEnd = this.position; continue;
+      }
       if (this.token?.kind === 'string') {
         const token = this.token;
         if (token.unicode) {
@@ -87,7 +92,9 @@ export class ActivityJSONL {
         if (token.raw !== undefined) token.raw = token.raw.length + part.length <= 300002 ? token.raw + part : undefined;
         this.position += Buffer.byteLength(part); i = end;
         if (!match) continue;
-        const control = text[i++]; this.position++;
+        const control = text[i];
+        if (control === '\n') continue;
+        i++; this.position++;
         if (control < ' ') throw new Error('Control character in activity string');
         if (token.raw !== undefined) token.raw += control;
         if (control === '\\') { token.escape = true; continue; }
@@ -122,7 +129,7 @@ export class ActivityJSONL {
         i++; this.position++; continue;
       }
       if (char === '\n') {
-        if (this.frames.length || this.provider !== 'claude' && !this.hasRoot && this.position !== this.lastLineEnd) throw new Error('Incomplete activity line');
+        if (this.provider !== 'claude' && !this.hasRoot && this.position !== this.lastLineEnd) throw new Error('Incomplete activity line');
         i++; this.position++; this.lastLineEnd = this.position;
         if (this.hasRoot) events.push({ value: this.root, end: this.position });
         this.hasRoot = false; this.root = undefined; this.blankNonJsonWhitespace = false; continue;
@@ -162,13 +169,4 @@ export class ActivityJSONL {
     }
     return events;
   }
-}
-
-export function activityText(buffer: Buffer) {
-  let end = buffer.length;
-  for (let start = Math.max(0, end - 3); start < end; start++) {
-    const byte = buffer[start], length = byte >= 0xc2 && byte <= 0xdf ? 2 : byte >= 0xe0 && byte <= 0xef ? 3 : byte >= 0xf0 && byte <= 0xf4 ? 4 : 0;
-    if (length && start + length > end) { end = start; break; }
-  }
-  return { text: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, end)), tail: Buffer.from(buffer.subarray(end)) };
 }

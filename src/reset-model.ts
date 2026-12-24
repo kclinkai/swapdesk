@@ -12,6 +12,14 @@ export type ResetRow = {
   status: UsageStatus;
 };
 
+// A credit without a known date can expire at any time, but only a date says which one to use first.
+const soonestFirst = (a: ResetRow, b: ResetRow) =>
+  (a.credit?.expiresAt ?? Number.MAX_SAFE_INTEGER) - (b.credit?.expiresAt ?? Number.MAX_SAFE_INTEGER);
+
+/** A credit that can be used now, or a note that is not used or expired. */
+export const usableRow = ({ kind, credit, count }: ResetRow, now: number) =>
+  (kind === 'manual' || kind === 'server' && !!count) && (!credit || creditAvailable(credit, now));
+
 export const pendingResetRowId = (accountId: string) => `${accountId}/pending`;
 
 export function resetOverview(accounts: readonly Account[], now: number) {
@@ -44,7 +52,7 @@ export function resetOverview(accounts: readonly Account[], now: number) {
       (count && creditAvailable(credit, now) ? server : past).push({ ...base, id: `${account.id}/server/${credit.id}`, kind: 'server', credit, count });
     }
   }
-  return { pending: pending.length, unknown: unknown.length, serverCount, manualCount, rows: [...pending, ...server, ...manual, ...unknown, ...past] };
+  return { pending: pending.length, unknown: unknown.length, serverCount, manualCount, rows: [...pending, ...[...server, ...manual].sort(soonestFirst), ...unknown, ...past] };
 }
 
 const canRetryPending = (account: Account) => !!account.identity?.trim();

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { account, temporary } from './helpers';
 import { normalizeCodexUsage } from '../electron/domain';
-import { canConfirmReset, redemptionRequest, resetOverview, sameResetRequest } from '../src/reset-model';
+import { canConfirmReset, redemptionRequest, resetOverview, sameResetRequest, usableRow } from '../src/reset-model';
 import { parseExpiryInput } from '../src/ResetCredits';
 
 const detail = { id: 'selected', grantedAt: 1, resetType: 'codexRateLimits', status: 'available' };
@@ -22,10 +22,23 @@ test('reset view keeps confirmed quantities, manual notes and blocked readbacks 
   const { rows, serverCount, manualCount, unknown, pending } = resetOverview([byCount, specific, mismatch, stale], now);
   assert.deepEqual([serverCount, manualCount, unknown, pending], [4, 1, 2, 0]);
   assert.equal(new Set(rows.map(item => item.id)).size, rows.length);
+  // The filters show what their numbers count: an account with three credits, one with details and a note.
+  assert.deepEqual(rows.filter(row => usableRow(row, now)).map(row => row.credit?.title ?? row.count), [3, 'Codex 리셋권', 'Manual']);
   assert.deepEqual(rows.map(row => redemptionRequest(row, now)).filter(Boolean), [
     { type: 'reset.use', id: byCount.id, creditId: undefined, expectedTarget: { identity: null, workspaceId: null } },
     { type: 'reset.use', id: specific.id, creditId: detail.id, expectedTarget: { identity: null, workspaceId: null } },
   ]);
+});
+
+test('usable credits of both kinds are listed by expiry, and those without a date follow', t => {
+  const root = temporary(t), now = Date.now(), hour = 3_600_000;
+  const note = (title: string, expiresAt: number | null) => ({ id: title, title, status: 'available', source: 'manual' as const, expiresAt });
+  const notes = account(root, { provider: 'claude' }), server = account(root, { provider: 'codex',
+    usage: usage(2, [{ ...detail, id: 'server late', expiresAt: Math.floor(now / 1000) + 48 * 3600 }, { ...detail, id: 'server soon', expiresAt: Math.floor(now / 1000) + 2 * 3600 }]) });
+  notes.manualCredits.push(note('note undated', null), note('note later', now + 72 * hour), note('note first', now + hour), note('note past', now - hour));
+  const unread = account(root, { provider: 'codex' }), waiting = account(root, { provider: 'codex', pendingRedemption: { idempotencyKey: 'key' } });
+  assert.deepEqual(resetOverview([notes, unread, server, waiting], now).rows.map(row => row.credit?.id ?? row.kind),
+    ['pending', 'note first', 'server soon', 'server late', 'note later', 'note undated', 'unknown', 'note past']);
 });
 
 test('a new confirmation expires if the balance, credit identity or readback changes while open', t => {

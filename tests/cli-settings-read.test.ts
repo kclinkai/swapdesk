@@ -76,7 +76,7 @@ test('a shared read still checks each file and keeps same-size edits, parse fail
   assert.notEqual(view.observations![changed.id], view.observations![first.id]);
   for (const a of [codex, broken]) {
     assert.equal(view.observations![a.id], undefined);
-    assert.match(view.accounts.find(row => row.id === a.id)!.error!, /읽을 수 없습니다/);
+    assert.match(view.accounts.find(row => row.id === a.id)!.error!, /(settings\.json|config\.toml) 파일의 형식이 잘못되어 사용할 수 없습니다\./);
   }
   assert.equal(contents(changed), replacement);
   assert.equal(contents(broken), '{');
@@ -89,7 +89,7 @@ test('unchanged profiles reread each ledger but parse identical bytes once durin
   persist(state);
   const view = settings.inspect(accounts, root), originals = accounts.map(contents);
   const read = t.mock.method(StateFileWriter.prototype, 'read');
-  const parse = t.mock.method(cliSettingsSchema, 'parse');
+  const parse = t.mock.method(cliSettingsSchema, 'safeParse');
   const check = t.mock.fn(), verify = t.mock.fn(root);
   const result = settings.update<SettingsProfile>(accounts, 'claude', { model: 'base' }, 6, verify, undefined, false, undefined, false, view.observations, check);
   assert.equal(result.revision, 7);
@@ -97,8 +97,8 @@ test('unchanged profiles reread each ledger but parse identical bytes once durin
   assert.equal(check.mock.callCount(), 1);
   assert.equal(verify.mock.callCount(), 2 * accounts.length);
   assert.equal(read.mock.callCount(), accounts.length + 2);
-  // One initial read, one save validation, one read for the loop and one fresh final inspection.
-  assert.equal(parse.mock.callCount(), 4);
+  // One initial read, one read for the loop and one fresh final inspection.
+  assert.equal(parse.mock.callCount(), 3);
   assert.deepEqual(accounts.map(contents), originals);
   assert.deepEqual(current(), { ...state, revision: 7 });
   const bytes = readFileSync(ledger);
@@ -185,11 +185,11 @@ test('an empty common configuration preserves unmanaged profiles without parsing
   state.applied = {}; state.defaults.claude = {};
   persist(state);
   const originals = accounts.map(contents), before = settings.inspect(accounts, root);
-  const parse = t.mock.method(cliSettingsSchema, 'parse');
+  const parse = t.mock.method(cliSettingsSchema, 'safeParse');
   const result = settings.update(accounts, 'claude', {}, before.revision, root);
   assert.equal(result.revision, 7);
   assert.ok(result.accounts.every(a => a.applied));
-  assert.equal(parse.mock.callCount(), 4);
+  assert.equal(parse.mock.callCount(), 3);
   assert.deepEqual(accounts.map(contents), originals);
   assert.deepEqual(current(), { ...state, revision: 7 });
 });
@@ -220,7 +220,7 @@ test('a different provider’s invalid setting at the same revision is rejected 
   });
   assert.ok(injected);
   assert.deepEqual(view.accounts.map(row => row.applied), [true, false, true, true]);
-  assert.match(view.accounts[1].error!, /지원하지 않는 설정/);
+  assert.match(view.accounts[1].error!, /더 새로운 SwapDesk/);
   assert.equal(contents(second), original);
   assert.deepEqual(current(), { ...state, revision: 7 });
 });

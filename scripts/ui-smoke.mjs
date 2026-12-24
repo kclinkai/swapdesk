@@ -1,6 +1,6 @@
 import { prepareAccountRemoval } from '../shared/account-removal.ts';
 import { verifyDevelopmentBuild } from './release-inputs.mjs';
-import { ownedUIEnvironment, observeOwnedCommands, clickOwnedCommand, restartOwnedSession, captureOwnedUIFailure, openOwnedDetails, previewOwnedSwitch, assertOwnedDashboardGeometry } from './owned-ui-harness.mjs';
+import { ownedUIEnvironment, observeOwnedCommands, clickOwnedCommand, restartOwnedSession, captureOwnedUIFailure, openOwnedDetails, ownedSwitchButton, previewOwnedSwitch, assertOwnedDashboardGeometry } from './owned-ui-harness.mjs';
 import { _electron as electron, expect } from '@playwright/test';
 import { mkdtempSync, rmSync, readFileSync, writeFileSync, existsSync, mkdirSync, realpathSync, symlinkSync, unlinkSync, lstatSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -89,7 +89,7 @@ try {
   await page.getByRole('button', { name: /^설정 v/ }).click();
   await page.locator('form.settings-panel').getByLabel('Claude Code', { exact: true }).fill(claudeFixture);
   await page.locator('form.settings-panel').getByLabel('Codex', { exact: true }).fill(process.env.SWAPDESK_UI_BROKEN_CODEX === '1' ? '' : codexFixture);
-  await page.getByRole('button', { name: '설정 저장', exact: true }).click();
+  await page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 연결', exact: true }) }).getByRole('button', { name: '설정 저장', exact: true }).click();
   await expect(page.getByText('설정을 저장했습니다.', { exact: true })).toBeVisible({ timeout: 30000 });
   const savedCli = (await snapshot(page)).cli;
   for (const provider of ['claude', 'codex']) assert.equal(savedCli[provider].available, true, `${provider} version probe must find its runtime`);
@@ -104,7 +104,7 @@ try {
       await page.getByLabel('초기 설정', { exact: true }).selectOption('default');
       await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/profile-import.png' });
     }
-    await page.getByRole('button', { name: '계정 등록', exact: true }).click();
+    await page.getByRole('dialog').getByRole('button', { name: '계정 추가', exact: true }).click();
     await expect(page.getByRole('dialog')).toHaveCount(0);
     const onboarding = page.getByRole('region', { name: `${name} 시작 안내`, exact: true });
     await expect(onboarding).toBeVisible(); await onboarding.getByRole('button', { name: '나중에 하기', exact: true }).click();
@@ -134,11 +134,11 @@ try {
   assert.match(readFileSync(join(root, '.codex-studio/config.toml'), 'utf8'), /approval_policy = "never"/);
   await page.getByRole('button', { name: '닫기', exact: true }).click();
   await page.getByRole('button', { name: 'Claude Personal 설정', exact: true }).click();
-  await openOwnedDetails(page, '리셋권 수동 등록');
+  await openOwnedDetails(page, '리셋권 메모 추가');
   await page.getByLabel('리셋권 이름', { exact: true }).fill('주간 리셋');
   await page.getByLabel('만료 시각', { exact: true }).fill('2027-01-31T23:59');
-  await page.getByRole('dialog').getByRole('button', { name: '리셋권 등록', exact: true }).click();
-  await expect(page.getByText('리셋권을 등록했습니다.', { exact: true })).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: '리셋권 메모 추가', exact: true }).click();
+  await expect(page.getByText('리셋권 메모를 추가했습니다.', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '닫기', exact: true }).click();
   const claudeMode = join(root, '.claude-claude-personal', '.fixture-login-mode');
   for (const name of ['Personal', 'Studio', 'Claude Personal']) {
@@ -159,6 +159,8 @@ try {
       writeFileSync(claudeMode, 'code');
       await page.getByRole('button', { name: '다시 로그인', exact: true }).click();
       await expect(page.getByRole('button', { name: '로그인 주소 복사', exact: true })).toBeVisible();
+      // The address is needed first, and the code only sometimes.
+      assert.equal(await page.locator('.login-url').evaluate(link => Boolean(link.compareDocumentPosition(document.querySelector('.login-code input')) & Node.DOCUMENT_POSITION_FOLLOWING)), true);
       await app.evaluate(async ({ clipboard, ClipboardItem }) => {
         await clipboard.write([new ClipboardItem({ 'text/plain': 'fixture-clipboard-roundtrip', 'text/html': '<b>owned fixture</b>' })]);
         const copied = await Promise.all((await clipboard.read()).filter(item => item.types.length > 0).map(async item => new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type => [type, await item.getType(type)]))))));
@@ -169,7 +171,7 @@ try {
       await page.getByRole('button', { name: '로그인 주소 복사', exact: true }).click();
       const url = 'https://claude.ai/oauth/authorize?client_id=swapdesk-fixture&state=fixture-state&code_challenge=fixture-challenge-abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz0123456789';
       await expect.poll(() => app.evaluate(({ clipboard }) => clipboard.readText())).toBe(url);
-      await expect(page.getByText('로그인 주소를 복사했습니다.', { exact: true })).toBeVisible();
+      await expect(page.getByText('로그인 주소를 복사했습니다. 이 계정의 브라우저에 붙여넣으세요.', { exact: true })).toBeVisible();
       await app.evaluate(({ clipboard }) => clipboard.clear());
       await page.getByRole('button', { name: '붙여넣기', exact: true }).click();
       await expect(page.getByText('클립보드가 비어 있습니다.', { exact: true })).toBeVisible();
@@ -204,7 +206,7 @@ try {
   const presentationAccounts = (await snapshot(page)).accounts;
   await page.getByRole('button', { name: /^설정 v/ }).click();
   for (const label of ['공통 상태줄 사용', '시작할 때 계정 표시', '기본 폴더의 스킬 공유']) await page.getByRole('checkbox', { name: new RegExp(label) }).uncheck();
-  await page.getByRole('button', { name: '설정 저장', exact: true }).click();
+  await page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 표시와 스킬', exact: true }) }).getByRole('button', { name: '설정 저장', exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).settings.sharedSkills).toBe(false);
   await expect.poll(async () => (await snapshot(page)).skillLinks.every(link => link.status === 'local')).toBe(true);
   const skillAccount = presentationAccounts.find(a => a.name === 'Personal');
@@ -214,7 +216,7 @@ try {
   const originalConfig = '# Existing config must survive\n[tui]\nstatus_line = ["model-name"]\n';
   writeFileSync(join(skillAccount.directory, 'config.toml'), originalConfig);
   for (const label of ['공통 상태줄 사용', '시작할 때 계정 표시', '기본 폴더의 스킬 공유']) await page.getByRole('checkbox', { name: new RegExp(label) }).check();
-  await page.getByRole('button', { name: '설정 저장', exact: true }).click();
+  await page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 표시와 스킬', exact: true }) }).getByRole('button', { name: '설정 저장', exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).skillLinks.find(link => link.accountId === skillAccount.id).status).toBe('conflict');
   // The alert names the account, and the skill list gives the reason once.
   await expect(page.locator('form.settings-panel').getByRole('alert').filter({ hasText: skillAccount.name })).toBeVisible();
@@ -254,9 +256,9 @@ try {
   await page.locator('nav').getByRole('button', { name: '활동 기록', exact: true }).click();
   await page.getByLabel('활동 계정', { exact: true }).selectOption('removed');
   await page.getByLabel('활동 서비스', { exact: true }).selectOption('claude');
-  const removedRegistration = page.locator('.activity-row').filter({ hasText: preparingAccount.directory.replace(root, '~') }).filter({ hasText: '계정을 등록했습니다.' });
+  const removedRegistration = page.locator('.activity-row').filter({ hasText: preparingAccount.directory.replace(root, '~') }).filter({ hasText: '계정을 추가했습니다.' });
   await expect(removedRegistration).toContainText(`${preparingAccount.name} · 제거된 계정 (Claude)`);
-  await expect(removedRegistration.locator('p')).toHaveAttribute('title', preparingAccount.directory);
+  await expect(removedRegistration.locator('code')).toHaveAttribute('title', preparingAccount.directory);
   await page.getByLabel('활동 서비스', { exact: true }).selectOption('codex');
   await expect(removedRegistration).toHaveCount(0);
   await expect(page.locator('nav').getByRole('button', { name: '계정 3', exact: true })).toBeVisible();
@@ -291,7 +293,7 @@ try {
   const secondWork = (await snapshot(page)).sessions.find(s => s.kind === 'work' && s.id !== work.id);
   // Hold the next fixture turn before its native start record while invoking through the renderer.
   await page.getByRole('button', { name: '종료', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '확인', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '작업 종료', exact: true }).click();
   writeFileSync(join(skillAccount.directory, '.fixture-session-mode'), 'delayed');
   await restartOwnedSession(app, page, secondWork.id);
   await expect.poll(async () => (await snapshot(page)).sessions
@@ -305,16 +307,17 @@ try {
   await page.locator('.account-card').filter({ has: page.getByRole('heading', { name: 'Studio', exact: true }) }).getByRole('button', { name: '작업 가져오기', exact: true }).click();
   const blockedPreview = await previewOwnedSwitch(page);
   await expect(blockedPreview).toContainText(/응답 또는 도구 실행|작업 완료|진행 중/);
-  await expect(blockedPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true })).toBeDisabled();
+  await expect(ownedSwitchButton(page)).toBeDisabled();
+  await expect(page.getByRole('dialog').getByRole('button', { name: '다시 확인', exact: true })).toBeEnabled();
   await page.getByRole('dialog').getByRole('button', { name: '닫기', exact: true }).last().click();
   assert.deepEqual((await snapshot(page)).sessions.filter(s => s.kind === 'work').map(s => [s.id, s.accountId, s.nativeId]), beforeBlockedSwitch);
   writeFileSync(join(skillAccount.directory, '.fixture-start-turn'), 'go'); writeFileSync(join(skillAccount.directory, '.fixture-complete-turn'), 'go');
   await expect.poll(async () => (await snapshot(page)).sessions.filter(s => s.kind === 'work' && s.state === 'idle').length, { timeout: 12000 }).toBe(2);
   writeFileSync(join(skillAccount.directory, '.fixture-session-mode'), 'long');
   await page.locator('.account-card').filter({ has: page.getByRole('heading', { name: 'Studio', exact: true }) }).getByRole('button', { name: '작업 가져오기', exact: true }).click();
-  const switchPreview = await previewOwnedSwitch(page);
+  await previewOwnedSwitch(page);
   const beforeSwitchExecute = await app.evaluate(() => globalThis.__swapdeskOwnedCommands.length);
-  await switchPreview.getByRole('button', { name: '확인한 작업 전환 실행', exact: true }).click();
+  await ownedSwitchButton(page).click();
   let switchExecution;
   await expect.poll(async () => {
     switchExecution = await app.evaluate((_, before) => globalThis.__swapdeskOwnedCommands.find(record => record.sequence >= before && record.type === 'session.switch.execute'), beforeSwitchExecute);
@@ -336,7 +339,7 @@ try {
   await studioToggle.focus(); await page.keyboard.press('Space');
   await expect(firstSchedule).toContainText('주간 한도가 리셋될 때마다 Studio 계정에서 짧은 메시지를 자동으로 보냅니다. 보낼 때마다 구독 사용량을 씁니다.');
   assert.equal((await snapshot(page)).accounts.find(a => a.name === 'Studio').schedule.enabled, false);
-  await firstSchedule.getByRole('button', { name: '확인', exact: true }).click(); await expect(firstSchedule).toHaveCount(0); await expect(studioToggle).toBeChecked();
+  await firstSchedule.getByRole('button', { name: '자동 개시 켜기', exact: true }).click(); await expect(firstSchedule).toHaveCount(0); await expect(studioToggle).toBeChecked();
   assert.equal((await snapshot(page)).accounts.find(a => a.name === 'Studio').schedule.enabled, true);
   await studioToggle.click(); await expect(studioToggle).not.toBeChecked();
   assert.equal((await snapshot(page)).accounts.find(a => a.name === 'Studio').schedule.enabled, false);
@@ -348,6 +351,7 @@ try {
   await expect(page.getByRole('switch', { name: 'Claude Personal Claude 자동 개시', exact: true })).toBeEnabled();
   await page.getByRole('button', { name: 'Claude Personal Claude 설정', exact: true }).click();
   await page.getByRole('button', { name: '사용량 새로고침', exact: true }).click();
+  await expect(page.getByRole('button', { name: '사용량 새로고침', exact: true })).toBeEnabled();
   await expect(page.getByRole('dialog')).toContainText('88%'); await expect(page.getByRole('dialog')).toContainText('조회할 때 메시지는 보내지 않습니다.');
   await page.getByRole('button', { name: '닫기', exact: true }).click();
   await page.getByRole('button', { name: '대시보드', exact: true }).click();
@@ -368,11 +372,11 @@ try {
   await page.getByRole('button', { name: '필터 초기화', exact: true }).click();
   await expect(serviceFilter.getByRole('button', { name: '전체', exact: true })).toHaveAttribute('aria-pressed', 'true');
   await openOwnedDetails(page, '필터 및 정렬');
-  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('low');
+  await page.getByLabel('남은 한도 필터', { exact: true }).selectOption('low');
   await expect(page.locator('.quota-table tbody tr')).toHaveCount(1);
   await expect(page.getByRole('row', { name: 'Studio Codex', exact: true })).toBeVisible();
   await openOwnedDetails(page, '필터 및 정렬');
-  await page.getByLabel('잔여량 필터', { exact: true }).selectOption('unknown');
+  await page.getByLabel('남은 한도 필터', { exact: true }).selectOption('unknown');
   await expect(page.getByText('조건에 맞는 계정이 없습니다.', { exact: true })).toBeVisible();
   const claudeAccount = (await snapshot(page)).accounts.find(a => a.provider === 'claude'), unreported = join(claudeAccount.directory, '.fixture-usage.json');
   writeFileSync(unreported, 'null'); await page.evaluate(id => window.relay.invoke({ type: 'account.refresh', id }), claudeAccount.id);
@@ -381,7 +385,7 @@ try {
   await openOwnedDetails(page, '필터 및 정렬');
   await page.getByLabel('대시보드 계정 검색', { exact: true }).fill('not an account');
   await expect(page.getByText('조건에 맞는 계정이 없습니다.', { exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '전체 계정 보기', exact: true }).click();
+  await page.locator('.quiet-empty').getByRole('button', { name: '전체 보기', exact: true }).click();
   await expect(page.locator('.quota-table tbody tr')).toHaveCount(3);
   await page.getByRole('button', { name: 'Claude Personal Claude 설정', exact: true }).click();
   await page.getByLabel('표시 이름', { exact: true }).fill('Personal');
@@ -402,13 +406,13 @@ try {
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-dashboard.png' });
   await page.getByRole('button', { name: '터미널 연동', exact: true }).click();
   await page.getByLabel('연동할 셸', { exact: true }).selectOption('zsh');
-  const installed = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000 });
+  const installed = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000, waitForEnabled: false });
   assert.equal(installed.status, 'fulfilled', installed.message);
   await expect.poll(async () => (await snapshot(page)).terminalIntegration.installed).toBe(true);
   state = await snapshot(page);
   const selectedPersonal = state.accounts.find(a => a.provider === 'codex' && a.name === 'Personal');
   const selectedStudio = state.accounts.find(a => a.name === 'Studio');
-  await page.getByLabel('Codex 터미널 계정', { exact: true }).selectOption(selectedPersonal.id);
+  await page.getByLabel('Codex 터미널 기본 계정', { exact: true }).selectOption(selectedPersonal.id);
   await expect.poll(async () => (await snapshot(page)).active.codex).toBe(selectedPersonal.id);
   const externalProbe = (native = false) => {
     const probeEnv = { ...env, CODEX_HOME: join(root, '.codex') };
@@ -417,11 +421,12 @@ try {
     assert.equal(result.status, 0, result.stderr); return JSON.parse(result.stdout);
   };
   assert.deepEqual(externalProbe(), { home: selectedPersonal.directory, cwd: realpathSync(root), args: ['argument with spaces'] });
-  await page.getByLabel('Codex 터미널 계정', { exact: true }).selectOption(selectedStudio.id);
+  await page.getByLabel('Codex 터미널 기본 계정', { exact: true }).selectOption(selectedStudio.id);
   await expect.poll(async () => (await snapshot(page)).active.codex).toBe(selectedStudio.id);
   assert.equal(externalProbe().home, selectedStudio.directory);
   assert.deepEqual((await snapshot(page)).sessions.filter(s => s.kind === 'work').map(s => s.nativeId), state.sessions.filter(s => s.kind === 'work').map(s => s.nativeId));
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-terminal-integration.png' });
+  await openOwnedDetails(page, '터미널 연동 끄기');
   await page.getByRole('button', { name: '셸 연동만 제거', exact: true }).click();
   await expect(page.getByRole('dialog').getByRole('status').filter({ hasText: '셸 연동을 제거했습니다. 공유 데이터와 계정 연결은 유지됩니다.' })).toBeVisible();
   await expect(page.getByRole('button', { name: '터미널 연동 켜기', exact: true })).toBeEnabled();
@@ -430,12 +435,12 @@ try {
   const foreignLauncher = join(root, 'foreign-launcher'); symlinkSync(foreignLauncher, join(root, '.swapdesk/bin/codex'));
   const beforeRejectedInstall = readFileSync(join(root, '.swapdesk/terminal.json'));
   const rejectedInstall = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000 });
-  assert.equal(rejectedInstall.status, 'rejected'); assert.match(rejectedInstall.message, /덮어쓰지/);
-  await expect(page.locator('.terminal-integration').getByRole('alert').filter({ hasText: /덮어쓰지/ })).toBeVisible();
+  assert.equal(rejectedInstall.status, 'rejected'); assert.match(rejectedInstall.message, /실행 파일과 달라 그대로 두었습니다/);
+  await expect(page.locator('.terminal-integration').getByRole('alert').filter({ hasText: /~\/\.swapdesk\/bin\/codex 파일이 SwapDesk가 만든 실행 파일과 달라/ })).toBeVisible();
   assert.ok(lstatSync(join(root, '.swapdesk/bin/codex')).isSymbolicLink()); assert.ok(!existsSync(foreignLauncher));
   assert.deepEqual(readFileSync(join(root, '.swapdesk/terminal.json')), beforeRejectedInstall);
   unlinkSync(join(root, '.swapdesk/bin/codex'));
-  const reinstalled = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000 });
+  const reinstalled = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { timeout: 15000, waitForEnabled: false });
   assert.equal(reinstalled.status, 'fulfilled');
   await expect.poll(async () => (await snapshot(page)).terminalIntegration.installed).toBe(true);
   await page.getByRole('button', { name: '현재 터미널 설정 명령 복사', exact: true }).click();
@@ -451,8 +456,8 @@ try {
   await page.getByRole('button', { name: '닫기', exact: true }).click();
   const claudeSelection = (await snapshot(page)).active.claude;
   const sessionsBeforeSelection = (await snapshot(page)).sessions.filter(s => s.kind === 'work');
-  const choosePersonal = page.getByRole('button', { name: 'Personal Codex CLI 계정 선택', exact: true });
-  const chooseStudio = page.getByRole('button', { name: 'Studio Codex CLI 계정 선택', exact: true });
+  const choosePersonal = page.getByRole('button', { name: 'Personal Codex · 터미널 기본 계정으로 선택', exact: true });
+  const chooseStudio = page.getByRole('button', { name: 'Studio Codex · 터미널 기본 계정으로 선택', exact: true });
   await expect(chooseStudio).toHaveAttribute('aria-pressed', 'true');
   await choosePersonal.click(); await expect(choosePersonal).toHaveAttribute('aria-pressed', 'true'); await expect(chooseStudio).toHaveAttribute('aria-pressed', 'false');
   assert.equal(externalProbe().home, selectedPersonal.directory);
@@ -473,22 +478,22 @@ try {
   assert.equal(readFileSync(legacyRollout, 'utf8'), legacyHistory);
 
   await page.getByRole('button', { name: '리셋권', exact: true }).click();
-  await expect(page.locator('.reset-summary strong')).toHaveText(['6', '1', '0']);
-  await expect(page.getByRole('heading', { name: '주간 리셋', exact: true })).toBeVisible();
+  await expect(page.locator('.segmented button:nth-child(-n+4) .segmented-count')).toHaveText(['6', '1', '0']);
+  await expect(page.getByText('주간 리셋 · Claude Code', { exact: true })).toBeVisible();
   const balanceCard = page.getByRole('article', { name: 'Personal Codex 리셋권', exact: true });
   await expect(balanceCard).toBeVisible();
-  await expect(balanceCard.getByText('리셋권 3개', { exact: true })).toBeVisible();
+  await expect(balanceCard.getByText('Codex 리셋권 3개', { exact: true })).toBeVisible();
   await balanceCard.getByRole('button', { name: '리셋권 사용', exact: true }).click();
   await expect(page.getByRole('dialog')).toContainText('Personal');
   await page.getByRole('dialog').getByRole('button', { name: '취소', exact: true }).click();
   const manualCard = page.getByRole('article', { name: 'Personal Claude Code 주간 리셋', exact: true });
   await manualCard.getByRole('button', { name: '사용 완료 표시', exact: true }).click();
   await expect(manualCard.getByText('사용 완료', { exact: true })).toBeVisible();
-  await expect(page.locator('.reset-summary strong')).toHaveText(['6', '0', '0']);
+  await expect(page.locator('.segmented button:nth-child(-n+4) .segmented-count')).toHaveText(['6', '0', '0']);
   assert.equal((await snapshot(page)).accounts.find(a => a.provider === 'claude').manualCredits[0].status, 'used');
   writeFileSync(join(root, '.codex-personal', '.fixture-reset-credits.json'), JSON.stringify({ availableCount: 1, credits: [{ id: 'fixture-full-reset', title: 'Full reset', grantedAt: Math.floor(Date.now() / 1000), resetType: 'codexRateLimits', status: 'available', expiresAt: Math.floor(Date.now() / 1000) + 86400 }] }));
   await page.getByRole('button', { name: '대시보드', exact: true }).click();
-  await expect(page.getByRole('row', { name: 'Personal Claude', exact: true }).locator('td.table-credits').getByText('0개', { exact: true })).toBeVisible();
+  await expect(page.getByRole('row', { name: 'Personal Claude', exact: true }).locator('td.table-credits').getByText('메모 없음', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Personal Codex 설정', exact: true }).click();
   await page.getByRole('button', { name: '사용량 새로고침', exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).accounts.find(a => a.id === selectedPersonal.id).usage.resetCount).toBe(1);
@@ -496,7 +501,7 @@ try {
   await page.getByRole('button', { name: '리셋권', exact: true }).click();
   await expect(balanceCard).toHaveCount(0);
   await expect(page.getByRole('article', { name: 'Personal Codex Full reset', exact: true })).toBeVisible();
-  await expect(page.locator('.reset-summary strong')).toHaveText(['4', '0', '0']);
+  await expect(page.locator('.segmented button:nth-child(-n+4) .segmented-count')).toHaveText(['4', '0', '0']);
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-reset-cards.png' });
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 740));
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -504,7 +509,6 @@ try {
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1380, 940));
   await page.getByRole('button', { name: /^설정 v/ }).click();
   await page.getByLabel('테마', { exact: true }).selectOption('light');
-  await page.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
   await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe('light');
   await assertQuotaColors(page);
   await page.getByRole('button', { name: '리셋권', exact: true }).click();
@@ -536,10 +540,10 @@ try {
   assert.equal(state.terminalIntegration.installed, true);
   await expect.poll(async () => (await snapshot(page)).terminalIntegration.routing, { timeout: 15000 }).toBe('managed');
   assert.equal(externalProbe(true).home, selectedStudio.directory);
-  await expect(page.getByRole('button', { name: 'Studio Codex CLI 계정 선택', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'Studio Codex · 터미널 기본 계정으로 선택', exact: true })).toHaveAttribute('aria-pressed', 'true');
   const routing = provider => readFileSync(join(root, `.swapdesk/terminal-routing-${provider}`), 'utf8').split('\n')[0];
   const routeSnapshot = () => ['claude', 'codex'].map(provider => [provider, routing(provider)]);
-  const nativeAfterRestart = await clickOwnedCommand(app, page.locator('.topbar').getByRole('button', { name: '기본 CLI로 돌아가기', exact: true }), 'terminal.native', { waitForEnabled: false });
+  const nativeAfterRestart = await clickOwnedCommand(app, page.locator('.topbar').getByRole('button', { name: '터미널 연동 끄기', exact: true }), 'terminal.native', { waitForEnabled: false });
   assert.equal(nativeAfterRestart.status, 'fulfilled', nativeAfterRestart.message);
   await expect.poll(routeSnapshot).toEqual([['claude', 'native'], ['codex', 'native']]);
   const restartWork = (await snapshot(page)).sessions.filter(session => session.kind === 'work');
@@ -547,7 +551,7 @@ try {
     const authBefore = readFileSync(join(account.directory, '.fixture-auth.json'));
     const historyBefore = account.provider === 'codex' ? { bytes: readFileSync(originalTranscript), ino: lstatSync(originalTranscript).ino } : null;
     const providerLabel = account.provider === 'claude' ? 'Claude' : 'Codex';
-    const button = page.getByRole('button', { name: `${account.name} ${providerLabel} CLI 계정 선택`, exact: true });
+    const button = page.getByRole('button', { name: `${account.name} ${providerLabel} · 터미널 기본 계정으로 선택`, exact: true });
     const receipt = await clickOwnedCommand(app, button, 'terminal.select', { timeout: 15000 });
     assert.equal(receipt.status, 'fulfilled', receipt.message);
     await expect(button).toHaveAttribute('aria-pressed', 'true');
@@ -577,15 +581,15 @@ try {
   }
   await selectAndProbeManaged(selectedPersonal);
   assert.equal(routing('claude'), 'native');
-  await page.locator('.topbar').getByRole('button', { name: '기본 CLI로 돌아가기', exact: true }).click();
+  await page.locator('.topbar').getByRole('button', { name: '터미널 연동 끄기', exact: true }).click();
   await expect.poll(routeSnapshot).toEqual([['claude', 'native'], ['codex', 'native']]);
   await selectAndProbeManaged(selectedPersonal);
   assert.equal(routing('claude'), 'native');
-  await page.locator('.topbar').getByRole('button', { name: '기본 CLI로 돌아가기', exact: true }).click();
+  await page.locator('.topbar').getByRole('button', { name: '터미널 연동 끄기', exact: true }).click();
   await expect.poll(routeSnapshot).toEqual([['claude', 'native'], ['codex', 'native']]);
   await selectAndProbeManaged(state.accounts.find(account => account.provider === 'claude'));
   assert.equal(routing('codex'), 'native');
-  await page.locator('.topbar').getByRole('button', { name: '기본 CLI로 돌아가기', exact: true }).click();
+  await page.locator('.topbar').getByRole('button', { name: '터미널 연동 끄기', exact: true }).click();
   await expect.poll(routeSnapshot).toEqual([['claude', 'native'], ['codex', 'native']]);
   await selectAndProbeManaged(selectedStudio);
   assert.equal(routing('claude'), 'native');
@@ -605,7 +609,7 @@ try {
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-usage-unavailable.png' });
   await page.getByRole('button', { name: '닫기', exact: true }).click();
   await page.getByRole('button', { name: '리셋권', exact: true }).click();
-  await expect(page.locator('.reset-summary strong')).toHaveText(['0', '0', '2']);
+  await expect(page.locator('.segmented button:nth-child(-n+4) .segmented-count')).toHaveText(['0', '0', '2']);
   await expect(page.getByRole('article', { name: 'Personal Codex Full reset', exact: true })).toHaveCount(0);
   await expect(page.getByRole('article', { name: 'Personal Codex 리셋권', exact: true }).getByText('수량 확인 필요', { exact: true })).toBeVisible();
   const personalPending = { idempotencyKey: 'fixture-personal-retry', creditId: 'fixture-full-reset' };
@@ -648,7 +652,7 @@ try {
     if (id === selectedPersonal.id) {
       assert.ok(retryResult.usage.error);
       assert.equal(persistedRetry.usage.error, retryResult.usage.error);
-      await expect(page.getByText('리셋권 사용은 확인됐지만 최신 잔량을 확인하지 못했습니다.', { exact: true }).first()).toBeVisible();
+      await expect(page.getByText('리셋권 사용은 확인됐지만 남은 리셋권 수를 확인하지 못했습니다.', { exact: true }).first()).toBeVisible();
       assert.deepEqual(personalAttempts().slice(previousAttempts), [personalPending, personalPending]);
       unlinkSync(join(root, '.codex-personal', '.fixture-usage-error'));
       await page.getByRole('button', { name: '사용량 새로고침', exact: true }).click();
@@ -666,10 +670,10 @@ try {
   await expect.poll(async () => (await page.evaluate(id => window.relay.invoke({ type: 'session.buffer', id }), work.id)).data).toContain('Conversation resumed.');
   assert.equal(resumedWork.nativeId, originalNativeId); assert.equal(resumedWork.codexBinding.originator, work.codexBinding.originator);
   await page.getByRole('button', { name: '종료', exact: true }).click();
-  await page.getByRole('dialog').getByRole('button', { name: '확인', exact: true }).click();
+  await page.getByRole('dialog').getByRole('button', { name: '작업 종료', exact: true }).click();
   await expect.poll(async () => (await snapshot(page)).sessions.find(s => s.id === work.id)?.state).toBe('stopped');
   await page.locator('.session-list button').filter({ has: page.getByText('이전 버전 대화', { exact: true }) }).click();
-  await page.getByRole('button', { name: '재접속', exact: true }).click();
+  await page.getByRole('button', { name: '이어가기', exact: true }).click();
   await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-error[role="alert"]')).toContainText('원본 대화를 선택');
   assert.equal((await snapshot(page)).sessions.find(s => s.id === legacyWork.id).nativeId, legacyWork.nativeId);
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-session-recovery.png' });
@@ -776,7 +780,6 @@ try {
   await expect(page.getByRole('region', { name: '알림 목록' }).getByText(recurringNotice.message, { exact: true })).toBeVisible();
   await page.keyboard.press('Escape');
   await page.getByRole('button', { name: /^설정 v/ }).click(); await page.getByLabel('테마', { exact: true }).selectOption('dark');
-  await page.getByRole('button', { name: '화면 설정 저장', exact: true }).click();
   await page.getByRole('button', { name: '대시보드', exact: true }).click();
   await page.getByRole('button', { name: /^알림(?: · 읽지 않음)/ }).click();
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-notifications-dark.png' });

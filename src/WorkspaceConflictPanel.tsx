@@ -3,10 +3,10 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import type { Command, WorkspaceGoalView, WorkspaceInspection } from '../shared/types';
 import type { WorkspaceCopy } from '../shared/workspace-copy';
 import { Button } from './Button';
-import { displayMessage, formatFullDateTime, intlLocale, t } from './i18n';
+import { displayMessage, formatFullDateTime, t, useLocale } from './i18n';
 
 function GoalVersion({ goal }: { goal: WorkspaceGoalView }) {
-  return <small>{workspaceGoalDescription(goal, t, intlLocale())} · <code>{goal.path}</code></small>;
+  return <small>{workspaceGoalDescription(goal, t, useLocale())} · <code>{goal.path}</code></small>;
 }
 
 function CopyDetails({ copy }: { copy: WorkspaceCopy }) {

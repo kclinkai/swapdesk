@@ -8,6 +8,7 @@ import { directoryIdentity } from '../electron/file-publication';
 import { failureDetail, operationError } from '../electron/operation-error';
 import { StatePublicationError } from '../electron/state-file';
 import { directoryVolumeIdentity } from '../electron/volume-identity';
+import { localizeMessage } from '../shared/localization';
 import { temporary } from './helpers';
 
 // Handlers that drop an error without saying which failure they expect. Existing ones were each reviewed.
@@ -60,6 +61,14 @@ test('a denied folder, a full disk and an unopened database name the cause, and 
   // The temporary name changes on every attempt, so the same failure would read as a new one.
   assert.equal(operationError(Object.assign(new Error(full), { code: 'ENOSPC', path: '/private/tmp/swapdesk-cli-capability-cRusNh' })).message, `${noSpace} 위치: /private/tmp`);
   assert.equal(operationError(caught(() => new DatabaseSync(join(root, 'none', 'usage.db')))).message, '저장된 기록 파일을 열지 못했습니다. 디스크에 남은 공간과 폴더 권한을 확인한 뒤 다시 시도하세요.');
+  const failing = '디스크에서 읽거나 쓰지 못했습니다. 디스크의 연결과 상태를 확인한 뒤 다시 시도하세요.', readOnly = '읽기 전용 디스크라 저장할 수 없습니다. 디스크의 연결과 상태를 확인한 뒤 다시 시도하세요.';
+  for (const [code, message] of [['EIO', failing], ['EROFS', readOnly]] as const) {
+    const error = Object.assign(new Error(`${code}: original, fsync`), { code });
+    assert.equal(operationError(new StatePublicationError('not-published', error)).message, message);
+    assert.match(failureDetail(error), new RegExp(`\\n${code}: original, fsync$`));
+    assert.equal(operationError(Object.assign(error, { path: '/Volumes/Work/data/state.json.1.tmp' })).message, `${message} 위치: /Volumes/Work/data`);
+    for (const locale of ['en', 'zh-CN'] as const) assert.doesNotMatch(localizeMessage(operationError(error).message, locale), /[가-힣]/);
+  }
   const unwritten = Object.assign(new Error('disk I/O error'), { code: 'ERR_SQLITE_ERROR', errcode: 778 });
   assert.equal(operationError(unwritten).message, '기록 파일을 읽거나 쓰지 못했습니다. 디스크에 남은 공간과 연결을 확인한 뒤 다시 시도하세요.');
   assert.match(failureDetail(unwritten), /\ndisk I\/O error$/);

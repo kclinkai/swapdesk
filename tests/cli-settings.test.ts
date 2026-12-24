@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, unlinkSync, mkdirSync, writeFileSync, readFileSync, renameSync, symlinkSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, unlinkSync, mkdirSync, writeFileSync, readFileSync, renameSync, symlinkSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse } from 'smol-toml';
 import { Controller, commandSchema } from '../electron/controller';
 import { CliSettings, assertCliSettingsSupport } from '../electron/cli-settings';
-import type { Account } from '../shared/types';
+import type { Account, ManagedSession } from '../shared/types';
 import type { CliSettingsView } from '../shared/cli-settings';
 import { cliValuesSchema } from '../shared/cli-values';
 import { unwrapCommandResult } from '../shared/response-schema';
@@ -61,7 +61,7 @@ test('a pending CLI save admits snapshots, holds fresh reads and refuses competi
   assert.equal(existsSync(ledger), false);
   for (const other of [
     command, { type: 'account.add', provider: 'codex', name: 'Other' }, { type: 'account.update', id: a.id, name: 'Other' },
-    { type: 'session.start', id: a.id, cwd: a.directory, name: 'Other' }, { type: 'settings.update', settings: { claudePath: '/changed' } },
+    { type: 'settings.update', settings: { claudePath: '/changed' } },
   ]) await assert.rejects(c.invoke(other), { code: 'conflict', retryable: true });
   const [saved, current] = await Promise.all([pending, waiting]);
   assert.equal(saved.revision, 1); assert.equal(current.revision, 1);
@@ -72,6 +72,36 @@ test('a pending CLI save admits snapshots, holds fresh reads and refuses competi
   await assert.rejects(c.invoke(command), /변경/);
   await c.invoke({ type: 'account.update', id: a.id, name: 'Ready' });
   assert.equal(a.name, 'Ready');
+});
+
+for (const outcome of ['saved', 'failed'] as const) test(`a work opened during a CLI save starts once the save has ${outcome}`, async t => {
+  const { c } = controller(t);
+  const a = await c.invoke({ type: 'account.add', provider: 'claude', name: 'Waiting' }) as Account;
+  writeFileSync(join(a.directory, 'settings.json'), '{}');
+  const cwd = join(c.home, 'project'); mkdirSync(cwd);
+  const session = { id: 'work' } as ManagedSession, seen: unknown[] = [];
+  t.mock.method(c as unknown as { prepareSession(id: string): Promise<ManagedSession> }, 'prepareSession', async (id: string) => { seen.push([id, read(a).model]); return session; });
+  const save = c.invoke({ type: 'cliSettings.update', provider: 'claude', values: { model: 'common' }, expected: outcome === 'saved' ? 0 : 7 });
+  const start = c.invoke({ type: 'session.start', id: a.id, cwd, name: 'Next' });
+  await assert.rejects(c.invoke({ type: 'account.update', id: a.id, name: 'Other' }), { code: 'conflict', retryable: true });
+  assert.deepEqual(seen, []);
+  if (outcome === 'saved') await save; else await assert.rejects(save, /변경/);
+  assert.equal(await start, session);
+  assert.deepEqual(seen, [[a.id, outcome === 'saved' ? 'common' : undefined]]);
+});
+
+test('a work waiting for a CLI save keeps the chosen folder and ends with the app', async t => {
+  for (const change of ['folder', 'quit'] as const) {
+    const { c } = controller(t);
+    const a = await c.invoke({ type: 'account.add', provider: 'claude', name: 'Waiting' }) as Account;
+    const cwd = join(c.home, 'project'); mkdirSync(cwd);
+    const prepare = t.mock.method(c as unknown as { prepareSession(): Promise<void> }, 'prepareSession', async () => {});
+    const save = c.invoke({ type: 'cliSettings.update', provider: 'claude', values: { model: 'common' }, expected: 0 });
+    const start = c.invoke({ type: 'session.start', id: a.id, cwd, name: 'Next' });
+    if (change === 'folder') { renameSync(cwd, cwd + '-before'); mkdirSync(cwd); await Promise.all([save, assert.rejects(start, /폴더/)]); }
+    else await Promise.all([assert.rejects(save, /종료/), assert.rejects(start, /종료/), c.shutdown()]);
+    assert.equal(prepare.mock.callCount(), 0);
+  }
 });
 
 test('an edit after dispatch is compared against the last inspection when explicit observations are absent', async t => {
@@ -356,7 +386,8 @@ test('profile publication preserves malformed input and skips Finder metadata al
   writeFileSync(join(receipts, '.DS_Store'), 'Finder metadata');
   assert.equal((await update(2, 'second')).accounts[0].applied, true);
   writeFileSync(join(receipts, 'unknown.json'), '{}');
-  assert.equal((await update(3, 'third')).accounts[0].applied, false);
+  const [blocked] = (await update(3, 'third')).accounts;
+  assert.equal(blocked.applied, false); assert.ok(blocked.error?.includes(join(receipts, 'unknown.json')), blocked.error);
   assert.equal(read(a).model, 'second');
 });
 
@@ -366,7 +397,7 @@ test('only an empty Claude file published by the app from an absent path is reco
   const driver = c.cliSettings, f = join(account.directory, 'settings.json');
   const root = (a: Account) => c.profileRoots.access(a, [account]);
   writeFileSync(f, '');
-  assert.throws(() => c.workspace.settings.validate(account), /읽을 수/);
+  assert.throws(() => c.workspace.settings.validate(account), /settings\.json 파일의 형식이 잘못되어/);
   assert.equal(existsSync(f), true);
   unlinkSync(f);
   prepareFilePublication(account.directory, f, Buffer.alloc(0), null, [], driver.entry, 'config').publish();
@@ -512,6 +543,27 @@ test('first native publication recovers its original after an interrupted ledger
   }
 });
 
+test('a save stopped after its file changed is recognized on the next start, even without the preserved original', async t => {
+  for (const deleted of [false, true]) {
+    const { c } = controller(t);
+    const a = await c.invoke({ type: 'account.add', provider: 'claude', name: 'Stopped' }) as Account;
+    writeFileSync(join(a.directory, 'settings.json'), '{"model":"initial"}');
+    const root = (item: Account) => c.profileRoots.access(item, [a]), write = StateFileWriter.prototype.write;
+    const fault = t.mock.method(StateFileWriter.prototype, 'write', function(this: StateFileWriter, ...args: Parameters<typeof write>) {
+      if (this.file.endsWith('/cli-settings.json') && read(a).model === 'edited') throw new Error('stopped after the swap');
+      return write.apply(this, args);
+    });
+    c.cliSettings.update([a], 'claude', { model: 'edited' }, 0, root); fault.mock.restore();
+    const records = join(a.directory, '.swapdesk-publications'), [record] = readdirSync(records).map(name => join(records, name));
+    const saved = JSON.parse(readFileSync(record, 'utf8')); writeFileSync(record, JSON.stringify({ ...saved, phase: 'swapped' }));
+    if (deleted) rmSync(join(a.directory, saved.retained));
+    const fresh = new CliSettings(c.store.directory, c.cliSettings.entry); fresh.apply(a, root);
+    const view = fresh.inspect([a], root); assert.equal(view.accounts[0].error, undefined);
+    fresh.update([a], 'claude', { model: 'next' }, view.revision, root);
+    assert.equal(read(a).model, 'next');
+  }
+});
+
 test('an unsupported first value stops sharing and a deleted managed field stays deleted', async t => {
   const { c } = controller(t);
   const add = (name: string) => c.invoke({ type: 'account.add', provider: 'claude', name }) as Promise<Account>;
@@ -580,8 +632,11 @@ test('Claude write conflicts leave a concurrent Codex refresh and its status ind
   writeFileSync(join(a.directory, 'settings.json'), '{"model":"one"}');
   writeFileSync(join(b.directory, 'settings.json'), '{"model":"two"}');
   writeFileSync(join(x.directory, 'config.toml'), 'model="codex-edited"\n');
+  c.cliSettings.prepareShared(accounts, a, root, { selectedOnly: true });
+  assert.throws(() => c.cliSettings.prepareShared(accounts, b, root, { selectedOnly: true }), /다르게 편집/);
+  c.cliSettings.prepareShared(accounts, x, root, { selectedOnly: true });
   const view = await c.invoke({ type: 'cliSettings.get' }) as CliSettingsView;
-  assert.ok(view.accounts.filter(row => row.provider === 'claude').every(row => row.error?.includes('다르게 편집')));
+  assert.deepEqual(view.accounts.filter(row => row.provider === 'claude').map(row => [row.id, row.applied, !!row.error?.includes('사용할 값을 고르세요')]), [[a.id, true, false], [b.id, false, true]]);
   assert.ok(view.accounts.filter(row => row.provider === 'codex').every(row => row.applied && !row.error));
   assert.equal(read(y).model, 'codex-edited');
 });

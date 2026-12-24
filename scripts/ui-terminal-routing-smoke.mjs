@@ -34,7 +34,7 @@ async function launch() {
 async function savePath(path) {
   await page.locator('form.settings-panel').getByLabel('Codex', { exact: true }).fill(path);
   const before = await app.evaluate(() => globalThis.__swapdeskOwnedCommands.length);
-  await page.getByRole('button', { name: '설정 저장', exact: true }).click();
+  await page.locator('form.settings-panel').filter({ has: page.getByRole('heading', { name: 'CLI 연결', exact: true }) }).getByRole('button', { name: '설정 저장', exact: true }).click();
   let result;
   await expect.poll(async () => {
     result = await app.evaluate((_, before) => globalThis.__swapdeskOwnedCommands.find(record => record.sequence >= before && record.type === 'settings.update'), before);
@@ -57,7 +57,7 @@ try {
     accounts[provider] = account;
   }
   await page.locator('header').getByRole('button', { name: '터미널 연동', exact: true }).click();
-  const installed = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install');
+  const installed = await clickOwnedCommand(app, page.getByRole('button', { name: '터미널 연동 켜기', exact: true }), 'terminal.install', { waitForEnabled: false });
   assert.equal(installed.status, 'fulfilled', installed.message);
   await app.close(); app = undefined;
   assert.equal(route().split('\n')[0], 'native');
@@ -111,14 +111,14 @@ try {
   await savePath(old); assert.equal(version(), 'Old CLI');
   for (const account of Object.values(accounts)) await invoke({ type: 'terminal.select', id: account.id });
   await page.locator('nav').getByRole('button', { name: '대시보드', exact: true }).click();
-  const selection = (provider, device = false) => page.getByRole('button', { name: `${device ? 'Owned routing device ' : ''}${accounts[provider].name} ${provider === 'claude' ? 'Claude' : 'Codex'} CLI 계정 선택`, exact: true });
+  const selection = (provider, device = false) => page.getByRole('button', { name: `${device ? 'Owned routing device ' : ''}${accounts[provider].name} ${provider === 'claude' ? 'Claude' : 'Codex'} · 터미널 기본 계정으로 선택`, exact: true });
   const applied = async (provider, selected, device = false) => {
-    await expect(selection(provider, device)).toHaveText(selected ? '선택됨' : '미적용');
+    await expect(selection(provider, device)).toHaveText(selected ? '선택됨' : '터미널에 적용');
     await expect(selection(provider, device)).toHaveAttribute('aria-pressed', String(selected));
     await expect(selection(provider, device)).toBeEnabled();
   };
   await applied('claude', true); await applied('codex', true);
-  const native = await clickOwnedCommand(app, page.locator('.topbar').getByRole('button', { name: '기본 CLI로 돌아가기', exact: true }), 'terminal.native', { waitForEnabled: false });
+  const native = await clickOwnedCommand(app, page.locator('.topbar').getByRole('button', { name: '터미널 연동 끄기', exact: true }), 'terminal.native', { waitForEnabled: false });
   assert.equal(native.status, 'fulfilled', native.message);
   await applied('claude', false); await applied('codex', false);
   await page.screenshot({ animations: 'disabled', path: join(output, 'dashboard-native-routing.png') });

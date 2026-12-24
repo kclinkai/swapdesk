@@ -343,6 +343,9 @@ test('in-process appearance updates cache static token assets and Controller ski
   await controller.invoke({ type: 'appearance.update', appearance: { mode: 'light', density: 'compact', reduceMotion: false } });
   assert.equal(inProcessSpy.mock.callCount(), 1, 'Controller must use AppearanceStore.resolveInProcess() by default');
   assert.equal(controller.appearance.value.mode, 'light');
+  await controller.invoke({ type: 'appearance.update', appearance: { density: 'spacious' } });
+  const { mode, density, reduceMotion } = controller.appearance.value;
+  assert.deepEqual({ mode, density, reduceMotion }, { mode: 'light', density: 'spacious', reduceMotion: false });
 });
 
 test('AppearanceStore uses a single generation directory fsync and supports deferred serialized retention', async t => {

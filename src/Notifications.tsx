@@ -1,7 +1,11 @@
 import { formatShortDateTime, t, displayMessage, useLocale } from './i18n';
 import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { accountLabels } from '../shared/account-label';
-import type { AccountNotification, Command, Snapshot } from '../shared/types';
+import type { Account, AccountNotification, Command, Snapshot } from '../shared/types';
+import { usageStatus } from '../shared/usage-status';
+import { unconfirmedStartStep } from '../shared/schedule-change';
+import { startTone, usageTone } from './AccountUsage';
+import { ActivityIcon, type ActivityTone } from './ActivityIcon';
 import { Icon } from './icons';
 import { groupNotifications, type NotificationGroup } from './notification-groups';
 import { claudeUnanswered } from '../shared/operation-error';
@@ -17,9 +21,15 @@ type BulkAction = 'notifications.read' | 'notifications.dismiss';
 const titles = { access: '사용 한도 확인', auth: '로그인 확인', usage: '사용량 조회 확인', schedule: '자동 개시 확인' };
 const causes = { connection: '인터넷 연결 확인', cli: 'CLI 연결 확인', usage: titles.usage };
 const failedTogether = '사용량을 조회하지 못했습니다. 인터넷 연결을 확인한 뒤 전체 새로고침(⇧⌘R)을 실행하세요. 계속 실패하는 계정은 계정 화면에서 이유를 확인하세요.';
+const icons = { access: 'alert', auth: 'link', usage: 'chart', schedule: 'bolt' } as const;
+/** The same colors as the state of the account: red for a failure, yellow for something the user still has to do. */
+function tone(kind: AccountNotification['kind'], account: Account | undefined): ActivityTone {
+  if (kind === 'schedule') return account && startTone(account.schedule.state) === 'danger' ? 'error' : 'warning';
+  return kind === 'access' || account && usageTone[usageStatus(account)] === 'warning' ? 'warning' : 'error';
+}
 const title = ({ cause, items: [item] }: NotificationGroup) => t(cause ? causes[cause] : titles[item.kind]);
 export const Notifications = memo(function Notifications({ state, busy, act, details }: {
-  state: Snapshot; busy: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean | (() => boolean)) => Promise<unknown>; details: (id: string) => void;
+  state: Snapshot; busy: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean | (() => boolean)) => Promise<unknown>; details: (id: string, focusSection?: 'schedule') => void;
 }) {
   useLocale();
   const panel = useRef<HTMLDivElement>(null), generation = useRef(0);
@@ -75,7 +85,7 @@ export const Notifications = memo(function Notifications({ state, busy, act, det
       }
     }
     panel.current?.hidePopover();
-    details(item.accountId);
+    details(item.accountId, item.kind === 'schedule' ? 'schedule' : undefined);
   }
   function bulkButton(type: BulkAction, label: string, disabled: boolean) {
     // An alert arriving between press and release belongs to the next action.
@@ -117,19 +127,21 @@ export const Notifications = memo(function Notifications({ state, busy, act, det
           const { key, items: [item] } = group, ids = group.items.map(item => item.id), read = group.items.every(item => item.read);
           const names = group.items.map(item => labels?.get(item.accountId) ?? t("계정"));
           const subject = ids.length > 1 ? t("계정 {0}개", [ids.length]) : names[0];
+          const account = accounts.find(({ id }) => id === item.accountId);
           const dismissLabel = t("{0} {1} 알림 삭제", [subject, title(group)]);
           return <article data-index={index} className={`notification-item ${read ? '' : 'unread'}`} key={key}>
-          <div className="notification-item-heading"><strong tabIndex={-1}>{!read && <span className="timeline-dot" aria-hidden="true" style={{ display: 'inline-block', verticalAlign: 'middle', marginInlineEnd: 'var(--dos-space-3)' }}/>}{subject} · {title(group)}</strong><button className="icon-button" disabled={busy} aria-label={dismissLabel} title={dismissLabel} onClick={event => {
+          <div className="notification-item-heading"><ActivityIcon tone={tone(item.kind, account)} icon={icons[item.kind]}/><strong tabIndex={-1}>{subject} · {title(group)}</strong><button className="icon-button" disabled={busy} aria-label={dismissLabel} title={dismissLabel} onClick={event => {
             const row = event.currentTarget.closest('article');
             void submit({ type: 'notifications.dismiss', ids }, row?.nextElementSibling ?? row?.previousElementSibling);
           }}><Icon name="close"/></button></div>
           <p>{group.cause === 'usage' && group.items.some(({ message }) => message !== claudeUnanswered) ? t(failedTogether) : displayMessage(item.message)}</p>
+          {item.kind === 'schedule' && account?.schedule.state === 'uncertain' && <p>{t(unconfirmedStartStep)}</p>}
           {ids.length > 1 && <p>{names.join(' · ')}</p>}
-          <div className="notification-item-actions"><span>{read ? t("읽음") : t("읽지 않음")}</span><time dateTime={new Date(item.at).toISOString()}>{formatShortDateTime(item.at)}</time>{ids.length === 1 && <button className="text-button" disabled={busy} aria-haspopup="dialog"
+          <div className="notification-item-actions">{!read && <span className="timeline-dot" aria-hidden="true"/>}<span>{read ? t("읽음") : t("읽지 않음")}</span><time dateTime={new Date(item.at).toISOString()}>{formatShortDateTime(item.at)}</time>{ids.length === 1 && <button className="text-button" disabled={busy} aria-haspopup="dialog"
             aria-label={[t("계정 확인"), names[0], title(group)].join(' · ')}
             onClick={event => void checkAccount(item, event.currentTarget)}>{t("계정 확인")}</button>}</div>
         </article>;
-        }) : <p className="notification-empty">{t("알림이 없습니다.")}</p>}
+        }) : <div className="quiet-empty"><Icon name="bell"/><p>{t("알림이 없습니다.")}</p></div>}
         {visible < groups.length && <button className="button small" style={{ marginTop: 'var(--dos-space-4)' }} onClick={() => setVisible(n => n + 24)}>{t("더 보기 ({0}/{1})", [visible, groups.length])}</button>}
       </div>
     </div>

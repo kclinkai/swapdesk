@@ -14,4 +14,7 @@ export function conflictAccount(message: string | undefined, accounts: Account[]
   return accounts.find(account => account.provider === failed.provider && text.startsWith(`${noticeAccountName(account, accounts)}: `)) ?? failed;
 }
 
+/** The app names the window that finds a conversation, so a failure can open it. */
+export const findsConversation = (message: string | undefined) => localizeMessageWithCatalog(message, 'ko').includes('이전 대화 열기');
+
 export const settingsDiffer = (message: string | undefined) => localizeMessageWithCatalog(message, 'ko').includes(settingsGuidance);

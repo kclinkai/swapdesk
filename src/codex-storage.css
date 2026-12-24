@@ -24,7 +24,6 @@ dialog.codex-storage {
   min-height: calc(var(--dos-space-15) + var(--dos-space-10));
 }
 .cs-body .cs-pages[data-single] { min-height: auto; }
-.cs-body:lang(ko) { word-break: keep-all; }
 .cs-heading, .cs-heading h2, .cs-target, .cs-line, .cs-line label,
 .cs-filters, .cs-actions, .cs-space, .cs-entry, .cs-alert, .cs-days, .cs-search {
   display: flex;
@@ -41,7 +40,7 @@ dialog.codex-storage {
 .cs-heading .icon, .cs-target > .icon:first-child { color: var(--dos-accent-text); }
 .cs-heading h2 .icon { width: var(--dos-space-8); height: var(--dos-space-8); }
 .cs-heading .icon-button .icon { color: var(--dos-text-secondary); }
-.cs-locations, .cs-rows { overflow: auto; scrollbar-width: thin; padding: var(--dos-space-2); }
+.cs-rows { overflow: auto; scrollbar-width: thin; padding: var(--dos-space-2); }
 dialog.codex-storage .cs-rows :is(button, input) { scroll-margin-block: var(--dos-space-2); }
 .cs-locations .cs-line, .cs-source {
   border: 1px solid var(--dos-border-hairline);
@@ -112,7 +111,6 @@ dialog.codex-storage .cs-rows :is(button, input) { scroll-margin-block: var(--do
 .cs-body .cs-search:not(.search-input) input[type=search] { width: 100%; padding-left: var(--dos-space-9); }
 .cs-days input { width: var(--dos-space-12); text-align: center; }
 .cs-short-days { display: none; }
-.cs-days input[aria-invalid=true] { border-color: var(--dos-status-danger-border); }
 .cs-body label:has(input[type=checkbox]:enabled) { cursor: pointer; }
 .cs-pages { gap: var(--dos-space-2); }
 .cs-pages .account-pages { flex-wrap: wrap; }

@@ -165,7 +165,7 @@ await publishElectronBuild('dist-electron', async output => {
     ['main', 'main', { external: ['electron', 'node-pty', 'electron-updater'], sourcemap: process.env.SWAPDESK_SOURCEMAP === '1', supported: { 'template-literal': false }, plugins: [packageVersionPlugin, sharedLocalization()] }],
     ['preload', 'preload', { external: ['electron'] }],
     ['launcher', 'launcher', { keepNames: false, plugins: [packageVersionPlugin, launcherChunks()] }], ['claude-relaunch-entry', 'claude-relaunch'],
-    ['conversation-worker'], ['cli-settings-worker'], ['device-cache-worker'], ['status-watch-worker'], ['usage-worker'], ['codex-storage-worker'], ['statusline', 'statusline', { keepNames: false }],
+    ['conversation-worker'], ['cli-settings-worker'], ['device-cache-worker'], ['status-watch-worker'], ['usage-worker'], ['codex-storage-worker'], ['conversation-list-worker'], ['statusline', 'statusline', { keepNames: false }],
   ]) {
     const plugins = options?.plugins ? options.plugins : [packageVersionPlugin];
     await build({ entryPoints: [`electron/${entry}.ts`], outfile: join(output, `${name}.cjs`), bundle: true, platform: 'node', format: 'cjs', minify: true, keepNames: true, define: baseDefine, ...options, plugins });

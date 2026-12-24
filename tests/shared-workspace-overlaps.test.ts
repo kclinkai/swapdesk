@@ -146,6 +146,17 @@ test('retained transcripts compare by conversation ID across session directories
   assert.deepEqual(readFileSync(join(shared, receipt.retained)), old);
 });
 
+test('two files of one conversation in an account or in the shared folder are named with what to do', t => {
+  for (const doubled of ['original', 'shared']) {
+    const home = temporary(t), original = join(home, 'original'), shared = join(home, 'shared'), id = randomUUID(), text = message(id, 'first');
+    const paths = ['one', 'two'].map(folder => write(join(home, doubled), `projects/${folder}/${id}.jsonl`, text));
+    write(doubled === 'original' ? shared : original, `projects/one/${id}.jsonl`, text);
+    assert.throws(() => mergeWorkspaceFolder(original, shared, 'claude', 'projects', entry, home), (error: Error) =>
+      error.message.includes('이어갈 파일 하나만 남기고') && paths.every(path => error.message.includes(path)));
+    for (const path of paths) assert.equal(readFileSync(path, 'utf8'), text);
+  }
+});
+
 test('account conflict selection publishes an ordinary project file through the worker and preserves both originals', async t => {
   const home = realpathSync(temporary(t)), directory = join(home, '.swapdesk');
   mkdirSync(directory);

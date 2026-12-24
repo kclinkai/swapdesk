@@ -229,7 +229,7 @@ test('a terminal command stops an account whose settings differ and shares them 
   for (let attempt = 0; attempt < 2; attempt++) {
     const stopped = await run();
     assert.equal(stopped.status, 1);
-    assert.match(stopped.stderr, /settings \(theme\) differ from the shared settings\. Choose the values to use in Settings .*\nSwapDesk: Run default CLI directly/);
+    assert.match(stopped.stderr, /settings \(theme\) differ from the shared settings\. Choose the values to use in Settings .*\nSwapDesk: Run the original CLI directly/);
     assert.ok(stopped.stderr.includes(file(original)));
     assert.equal(readFileSync(file(original), 'utf8'), mine);
   }
@@ -288,7 +288,8 @@ for (const args of [['-p', 'hello'], ['plugin', 'marketplace', 'list']]) test(`c
     saved.accounts[item.id].links.plugins = { target: { requested: shared, path: shared, volume: saved.roots.claude.volume, ino: String(lstatSync(shared).ino) }, hadOriginal: false, phase: 'linked' };
   }
   writeFileSync(journal, JSON.stringify(saved));
-  const daemon = new LauncherDaemon({ home, directory, runtime: process.execPath, entry, configFile: integration.configFile, getState: () => store.state });
+  let conversations = 0;
+  const daemon = new LauncherDaemon({ home, directory, runtime: process.execPath, entry, configFile: integration.configFile, getState: () => store.state, onLaunch: () => conversations++ });
   t.after(() => daemon.close());
   daemon.start();
   assert.equal(await daemon.waitReady(), true);
@@ -298,6 +299,7 @@ for (const args of [['-p', 'hello'], ['plugin', 'marketplace', 'list']]) test(`c
   assert.match(first.stderr, /marketplaces that need credentials were not carried over.*\(team\)/); assert.doesNotMatch(second.stderr, /not carried over/);
   assert.equal(readFileSync(join(other.directory, 'plugins/known_marketplaces.json'), 'utf8'), '{}');
   assert.equal(readlinkSync(join(owner.directory, 'plugins')), shared);
+  assert.equal(conversations, args[0] === '-p' ? 2 : 0);
 });
 
 test('LauncherDaemon + swapdesk-native --dispatch executes Claude and Codex in <25ms with isolated dirs, scrubbed env, and active lease/usage recording', async t => {
@@ -681,21 +683,37 @@ test('a command started by launcher.cjs keeps its complete output for a slow rea
   assert.deepEqual({ status: result.status, size: Number(result.stdout) }, { status: 0, size });
 });
 
-test('commands started together through launcher.cjs all start, also while another process saves the shared settings', async t => {
-  const home = shortTemp(t), directory = join(home, '.swapdesk'), store = new Store(directory), bin = join(home, 'fast-claude');
-  const target = account(home, { provider: 'claude', email: 'a@example.test', identity: 'claude-id-a' });
-  writeFastShellCli(bin, 'claude', 'a@example.test', 'claude-id-a');
-  store.commit({ accounts: [target], active: { claude: target.id }, settings: { ...store.state.settings, language: 'en', claudePath: bin } });
+test('commands started together through launcher.cjs all start on the first use of two accounts, after a settings edit and while another process saves the shared settings', async t => {
+  const home = shortTemp(t), directory = join(home, '.swapdesk'), store = new Store(directory);
+  const accounts = (['claude', 'codex'] as const).map(provider => account(home, { provider, email: 'a@example.test', identity: 'id-a' }));
+  const [claude, codex] = accounts, providers = { claude: join(home, 'fast-claude'), codex: join(home, 'fast-codex') };
+  for (const { provider } of accounts) writeFastShellCli(providers[provider], provider, 'a@example.test', 'id-a');
+  store.commit({ accounts, active: { claude: claude.id, codex: codex.id }, settings: { ...store.state.settings, language: 'en', claudePath: providers.claude, codexPath: providers.codex } });
+  // The app registers the folder of an account when it adds the account.
+  accounts.forEach(new ProfileRoots(home, directory, resolve('dist-electron/launcher.cjs')).accessBatch(accounts));
   const integration = new TerminalIntegration(home, directory, process.execPath, resolve('dist-electron/launcher.cjs'));
   t.after(() => integration.terminateOwned());
-  await integration.install('zsh', { claude: bin });
-  const run = async () => { const { status, stdout, stderr } = await runAsync(join(integration.bin, 'claude'), ['-p', 'hello'], { cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 30_000 }); return { status, stderr, args: parseKv(stdout).args }; };
-  const started = { status: 0, stderr: '', args: ['-p', 'hello'] };
-  assert.deepEqual(await run(), started);
-  assert.deepEqual(await Promise.all(Array.from({ length: 6 }, run)), Array(6).fill(started));
+  await integration.install('zsh', providers);
+  const run = async (target: Account) => {
+    const { status, stdout, stderr } = await runAsync(join(integration.bin, target.provider), ['exec', 'hello'], { cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 60_000 });
+    const { fields, args } = parseKv(stdout);
+    return { status, stderr, args, directory: fields.CLAUDE_CONFIG_DIR || fields.CODEX_HOME };
+  };
+  const together = async (count: number) => {
+    const targets = Array.from({ length: count }, () => accounts).flat();
+    assert.deepEqual(await Promise.all(targets.map(run)), targets.map(target => ({ status: 0, stderr: '', args: ['exec', 'hello'], directory: target.directory })));
+  };
+  await together(5);
+  const settings = join(claude.directory, 'settings.json'), config = join(codex.directory, 'config.toml');
+  const read = (file: string) => existsSync(file) ? readFileSync(file, 'utf8') : '';
+  writeFileSync(settings, JSON.stringify({ ...JSON.parse(read(settings) || '{}'), cleanupPeriodDays: 41 }));
+  writeFileSync(config, 'personality = "friendly"\n' + read(config));
+  await together(5);
+  assert.equal(JSON.parse(readFileSync(join(directory, 'workspaces/claude/settings.json'), 'utf8')).cleanupPeriodDays, 41);
+  assert.match(readFileSync(join(directory, 'workspaces/codex/config.toml'), 'utf8'), /personality = "friendly"/);
   const saving = openSync(join(directory, 'cli-settings.json.lock'), constants.O_RDONLY | constants.O_NONBLOCK | 0x20 /* O_EXLOCK */);
   setTimeout(() => closeSync(saving), 1_500);
-  assert.deepEqual(await run(), started);
+  await together(1);
 });
 
 test('launcher.cjs refuses a Claude login that moved to another organization with the same email', async t => {
@@ -713,7 +731,24 @@ test('launcher.cjs refuses a Claude login that moved to another organization wit
   writeFileSync(organization, 'personal\n');
   const other = await run();
   assert.notEqual(other.status, 0); assert.equal(other.stdout, '');
-  assert.match(other.stderr, /another organization \(personal\) instead of the registered one \(Company Team\)/);
+  assert.match(other.stderr, /another organization \(personal\) instead of the original one \(Company Team\)/);
+});
+
+test('launcher.cjs explains a system error like the app does, without a temporary file name', async t => {
+  const home = shortTemp(t), directory = join(home, '.swapdesk'), store = new Store(directory), bin = join(home, 'fast-claude');
+  const target = account(home, { provider: 'claude', email: 'a@example.test', identity: 'a@example.test' });
+  writeFastShellCli(bin, 'claude', 'a@example.test', 'company');
+  store.commit({ accounts: [target], active: { claude: target.id }, settings: { ...store.state.settings, language: 'en', claudePath: bin } });
+  const integration = new TerminalIntegration(home, directory, process.execPath, resolve('dist-electron/launcher.cjs'));
+  t.after(() => integration.terminateOwned());
+  await integration.install('zsh', { claude: bin });
+  const run = () => runAsync(join(integration.bin, 'claude'), ['-p', 'hello'], { cwd: home, env: { HOME: home, PATH: '/usr/bin:/bin' }, timeout: 30_000 });
+  assert.equal((await run()).status, 0);
+  const runs = join(directory, 'terminal-runs');
+  chmodSync(runs, 0o500);
+  const refused = await run().finally(() => chmodSync(runs, 0o700));
+  assert.equal(refused.status, 1); assert.equal(refused.stdout, '');
+  assert.equal(refused.stderr.split('\n')[0], `SwapDesk: No permission to open this file or folder. Check its permissions, then try again. Location: ${runs}`);
 });
 
 test('launcher.cjs hands the user NODE_OPTIONS to the CLI even when the app runtime itself refuses the value', async t => {
@@ -956,7 +991,7 @@ test('UDS fastpath fails closed on credential swap and Keychain drift, and close
   const swappedClaude = await runAsync(nativeDispatch, ['--dispatch', 'claude', process.execPath, entry, integration.configFile, '-p', 'must-fail'], { cwd: home, env });
   assert.equal(swappedClaude.status, 1, 'Swapped Claude credentials must fail closed');
   assert.doesNotMatch(swappedClaude.stdout, /CLAUDE_CONFIG_DIR=/);
-  assert.match(swappedClaude.stderr, /Run default CLI directly:/);
+  assert.match(swappedClaude.stderr, /Run the original CLI directly:/);
 
   writeFileSync(codexOverride, 'LOGGED_OUT\n');
   seedCredentials(codexAccount, 'cred-v2-logged-out');

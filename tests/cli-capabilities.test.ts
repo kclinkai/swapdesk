@@ -274,6 +274,38 @@ test('a refresh finds a CLI that was installed again and does not check a workin
   }
 });
 
+test('finding a CLI again reads the accounts that could not be checked without it', async t => {
+  let controller!: Controller;
+  const root = temporary(t, () => controller.shutdown()), log = join(root, 'calls');
+  controller = new Controller(root, join(root, '.swapdesk'), host, () => {});
+  const install = (name: string) => {
+    writeFileSync(join(root, name), `#!${process.execPath}\nrequire('node:fs').appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(' ') + '\\n');\nimport(${JSON.stringify(pathToFileURL(resolve('tests/fixtures/fake-cli.mjs')).href)});\n`, { mode: 0o700 });
+    return join(root, name);
+  };
+  const calls = (command: string) => readFileSync(log, 'utf8').split('\n').filter(line => line.startsWith(command) && !line.includes('--help')).length;
+  const accounts = ['First', 'Second'].map(name => account(root, { provider: 'codex', name }));
+  for (const { directory } of accounts) writeFileSync(join(directory, '.fixture-auth.json'), '{}');
+  controller.store.commit({ accounts, settings: { ...controller.store.state.settings, codexPath: install('codex') } });
+  const [first, second] = accounts, failures = () => accounts.map(a => a.authError ?? a.usage.error);
+  const recovered = async () => {
+    const end = Date.now() + 15_000;
+    while (failures().some(Boolean) || controller.snapshot().refreshingAccountIds.length) { assert.ok(Date.now() < end, String(failures())); await delay(25); }
+  };
+  for (const find of [
+    () => { install('codex'); return controller.invoke({ type: 'cli.refresh' }); },
+    () => controller.invoke({ type: 'settings.update', settings: { codexPath: install('moved') }, expected: { codexPath: join(root, 'codex') } }),
+  ]) {
+    unlinkSync(join(root, 'codex')); await controller.invoke({ type: 'accounts.refresh' });
+    assert.ok(failures().every(Boolean));
+    await find(); await recovered();
+    assert.ok(first.usage.windows.length && second.usage.windows.length);
+  }
+  // Accounts that were read are left alone, and nothing was sent to a model.
+  const reads = calls('app-server');
+  await controller.invoke({ type: 'cli.refresh' });
+  assert.deepEqual(controller.snapshot().refreshingAccountIds, []); assert.equal(calls('app-server'), reads); assert.equal(calls('exec'), 0);
+});
+
 test('a CLI that cannot be used says whether it is gone, not executable or never found', async t => {
   const root = temporary(t), scope = new ChildScope(); t.after(() => scope.shutdown());
   const binary = join(root, 'bin/codex'), settings = new Store(join(root, '.swapdesk')).state.settings;

@@ -13,6 +13,7 @@ import { directoryIdentity } from '../electron/file-publication';
 import { operationError } from '../electron/operation-error';
 import { localizeMessage } from '../shared/localization';
 import { Store } from '../electron/store';
+import { parseStoredState } from '../electron/state-schema';
 import { account, claudeLimit, readStoredState, temporary, removeAccount } from './helpers';
 import type { Account, ManagedSession, Provider, Snapshot, SwitchOperation, SwitchPreview, WorkspaceInspection } from '../shared/types';
 import { unwrapCommandResult, validateSnapshot } from '../shared/response-schema';
@@ -25,6 +26,8 @@ import type { StateFileOperations } from '../electron/state-file';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { activityTone } from '../src/ActivityIcon';
+import { unconfirmedResetMessage } from '../shared/reset-credits';
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin: () => {}, copyText: async () => {}, readText: async () => '' };
 
 function temporaryController(t: TestContext, testHost: Host = host) {
@@ -115,6 +118,7 @@ test('automatic CLI selection uses the compatible binary for provider work and t
   const explicit = await c.invoke({ type: 'settings.update', settings: { codexPath: candidates.first }, expected: { codexPath: '' } }) as Snapshot;
   assert.equal(explicit.cli.codex.path, candidates.first); assert.equal(explicit.cli.codex.unsupported, true);
   await assert.rejects(c.invoke({ type: 'account.login', id: a.id }), (error: unknown) => (error as { code?: string }).code === 'unsupported');
+  assert.equal(c.store.state.activities[0].title, '로그인 연결을 확인하지 못했습니다.');
   await c.invoke({ type: 'account.refresh', id: a.id });
   assert.equal(a.auth, 'connected'); assert.equal(a.usage.error, undefined); assert.equal(c.snapshot().cli.codex.unsupported, true);
   calls = readFileSync(candidates.log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
@@ -326,8 +330,8 @@ for (const change of ['edit', 'replace', 'move root', 'alias profile', 'replace 
   assert.equal(rows[0].status, 'conflict');
   assert.equal(perRow.mock.callCount(), 1);
   if (change === 'edit') assert.match(rows[0].error!, /등록/);
-  if (change === 'move root') assert.ok(rows.every(row => row.error?.includes('등록 기록의 폴더')));
-  if (change === 'alias profile') assert.match(rows[1].error!, /같은 프로필/);
+  if (change === 'move root') assert.ok(rows.every(row => row.error?.includes('등록 기록이 있는 폴더')));
+  if (change === 'alias profile') assert.match(rows[1].error!, /같은 계정 폴더/);
   if (change === 'move source') assert.ok((await c.sharedSkills.refreshStatus(accounts)).every(row => row.status === 'conflict'));
   if (change === 'replace') assert.equal((await c.sharedSkills.refreshStatus(accounts))[0].status, 'shared');
 });
@@ -957,7 +961,7 @@ for (const directory of [false, true]) test(`reset ENOSPC reports ${phase} after
     assert.equal(failure.code, 'storage');
     assert.equal(failure.retryable, false);
     const reason = phase === 'before-send' ? /보내지 않았습니다/ : phase === 'noCredit' ? /사용 가능한 리셋권이 없/
-      : phase === 'nothingToReset' ? /초기화할 한도가 없/ : /리셋권 사용을 확인했습니다/;
+      : phase === 'nothingToReset' ? /리셋할 한도가 없/ : /리셋권 사용을 확인했습니다/;
     assert.match(failure.message, reason);
     for (const [locale, space, keyHint] of [
       ['ko', /저장 공간/, /같은 요청 번호/], ['en', /disk space/, /original request ID/], ['zh-CN', /磁盘空间/, /原请求编号/],
@@ -1049,7 +1053,7 @@ for (const outcome of ['reset', 'alreadyRedeemed'] as const) test(`confirmed ${o
   assert.ok(failed);
   for (const current of [returned, a, readStoredState(c.dataDirectory).accounts[0]]) {
     assert.equal(current.pendingRedemption, undefined); assert.equal(current.usage.resetCount, null);
-    assert.match(current.usage.error!, /최신 잔량/); assert.deepEqual(visibleUsageWindows(current), []);
+    assert.match(current.usage.error!, /남은 리셋권 수/); assert.deepEqual(visibleUsageWindows(current), []);
     assert.deepEqual(current.usage.codexAccess, before.codexAccess);
   }
   await assert.rejects(c.invoke({ type: 'reset.use', id: a.id, expectedKey: keys[0] }), /변경/);
@@ -1421,7 +1425,7 @@ for (const publication of ['not-published', 'published-verified', 'publication-u
 test('an old detail-form schedule request cannot reactivate an ambiguous send', async t => {
   const root = temporary(t), c = new Controller(root, join(root, '.swapdesk'), host, () => {}), a = account(root);
   c.store.state.accounts.push(a);
-  a.usage.windows = [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: Date.now() - 1000 }];
+  a.usage.windows = [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: null }];
   const oldForm = { enabled: a.schedule.enabled, model: a.schedule.model };
   let sends = 0;
   c.scheduler.driver.refresh = async () => {};
@@ -1441,6 +1445,29 @@ test('an old detail-form schedule request cannot reactivate an ambiguous send', 
   await assert.rejects(c.invoke({ type: 'schedule.update', id: a.id, expected, enabled: true }), /이전 전송/);
   assert.equal(sends, 1); assert.deepEqual(a.schedule, stopped);
   assert.equal(readStoredState(c.store.directory).accounts[0].name, 'Renamed');
+});
+
+test('a request without a confirmed result is recorded once, as something to check', async t => {
+  const { root, c } = temporaryController(t), claude = account(root), codex = account(root, { provider: 'codex' });
+  c.store.state.accounts.push(claude, codex);
+  claude.usage.windows = [{ key: 'five_hour', label: '', usedPercent: 0, resetsAt: null }];
+  c.scheduler.driver.refresh = async () => {};
+  c.scheduler.driver.prepare = async () => {};
+  c.scheduler.driver.send = async () => { throw new Error('transport lost after submission'); };
+  const recorded = () => c.store.state.activities.splice(0).map(entry => [entry.title, activityTone(entry)]);
+  const run = () => c.invoke({ type: 'schedule.run', id: claude.id, expected: scheduleExpectation(claude.schedule), acknowledgeUncertain: true });
+  recorded();
+  await assert.rejects(run(), /transport lost/);
+  assert.deepEqual(recorded(), [['자동 개시 결과 확인이 필요합니다.', 'warning']]);
+  // Nothing was sent this time, so the refusal is a failure of its own.
+  c.scheduler.driver.refresh = async () => { throw new Error('readback failed'); };
+  await assert.rejects(run(), /readback failed/);
+  assert.deepEqual(recorded(), [['작업을 완료하지 못했습니다.', 'error']]);
+  codex.pendingRedemption = { idempotencyKey: 'sent before' };
+  await assert.rejects(c.invoke({ type: 'reset.use', id: codex.id }), /결과를 먼저 확인/);
+  assert.deepEqual(recorded(), [['리셋권 사용 결과 확인이 필요합니다.', 'warning']]);
+  // Records of earlier versions have the title of a failure.
+  assert.equal(activityTone({ level: 'error', title: '작업을 완료하지 못했습니다.', detail: `${unconfirmedResetMessage}\nlost reply` }), 'warning');
 });
 
 for (const type of ['schedule.update', 'account.update'] as const) test(`${type} remembers that an automatic start has been on`, async t => {
@@ -1469,6 +1496,53 @@ for (const type of ['schedule.update', 'account.update'] as const) test(`${type}
   assert.equal(firstSchedule(c.store.state), false);
 });
 
+test('"Pause all" saves its list with the starts it turns off, and only the user turns them on again', async t => {
+  const { root, data, c } = temporaryController(t), rows = Array.from({ length: 4 }, () => account(root));
+  c.store.commit({ accounts: rows });
+  const saved = () => readStoredState(data), ids = rows.map(row => row.id);
+  const change = (id: string, fields: { enabled: boolean; paused?: true; acknowledgeUncertain?: true }) =>
+    c.invoke({ type: 'schedule.update', id, expected: scheduleExpectation(c.account(id).schedule), ...fields });
+  // Each file on disk holds both, so an app that ends at any moment keeps them together.
+  for (const [index, id] of ids.entries()) {
+    await change(id, { enabled: false, paused: true });
+    assert.deepEqual(saved().pausedStarts, ids.slice(0, index + 1));
+    assert.equal(saved().accounts[index].schedule.enabled, false);
+  }
+  const reopened = new Store(data);
+  assert.deepEqual(reopened.state.pausedStarts, ids);
+  assert.ok(reopened.state.accounts.every(({ schedule }) => !schedule.enabled && schedule.nextRunAt === null));
+
+  // One turned on and off by hand, one with an unknown result, one removed.
+  await change(ids[0], { enabled: true });
+  await change(ids[0], { enabled: false });
+  assert.deepEqual(saved().pausedStarts, ids.slice(1));
+  const unknown = c.account(ids[1]);
+  c.store.commitAccount(unknown, { ...unknown, schedule: { ...unknown.schedule, state: 'uncertain', error: 'unknown' } });
+  assert.deepEqual(saved().pausedStarts, ids.slice(2));
+  c.store.commit({ accounts: c.store.state.accounts.filter(row => row.id !== ids[2]) });
+  assert.deepEqual(saved().pausedStarts, [ids[3]]);
+
+  // The list of the earlier window adds only starts that are off and settled.
+  await change(ids[3], { enabled: true });
+  assert.ok(!('pausedStarts' in saved()));
+  await c.invoke({ type: 'schedule.adoptPaused', ids: [ids[0], ids[1], ids[3]] });
+  assert.deepEqual(saved().pausedStarts, [ids[0]]);
+  assert.deepEqual(saved().accounts.map(({ schedule }) => schedule.enabled), [false, false, true]);
+  assert.deepEqual((await c.invoke({ type: 'snapshot' }) as Snapshot).pausedStarts, [ids[0]]);
+  for (const pausedStarts of [[], [randomUUID()], [ids[0], ids[0]]]) assert.throws(() => parseStoredState({ ...saved(), pausedStarts }));
+});
+
+test('interrupted work that is left closed leaves the list, and later interruptions stay on it', async t => {
+  const { root, data, c } = temporaryController(t), a = account(root);
+  const sessions = Array.from({ length: 3 }, (): ManagedSession => ({ id: randomUUID(), kind: 'work', accountId: a.id, provider: a.provider, name: 'work', cwd: root, nativeId: null, transcript: null, state: 'stopped', startedAt: 1 }));
+  const [first, second, third] = sessions.map(({ id }) => id);
+  c.store.commit({ accounts: [a], sessions, interruptedWork: [first, second, third] });
+  const snapshot = await c.invoke({ type: 'session.leaveClosed', ids: [first, third] }) as Snapshot;
+  assert.deepEqual([snapshot.interruptedWork, readStoredState(data).interruptedWork], [[second], [second]]);
+  await c.invoke({ type: 'session.leaveClosed', ids: [second] });
+  assert.ok(!('interruptedWork' in readStoredState(data)));
+});
+
 test('account metadata and schedule changes commit together only against the expected schedule', async t => {
   const root = temporary(t), c = new Controller(root, join(root, '.swapdesk'), host, () => {}), a = account(root);
   c.store.state.accounts.push(a);
@@ -1489,6 +1563,10 @@ test('account metadata and schedule changes commit together only against the exp
   await assert.rejects(c.invoke({ type: 'schedule.update', id: a.id, expected: latest, enabled: true }), /이전 전송/);
   await c.invoke({ type: 'schedule.update', id: a.id, expected: latest, enabled: true, acknowledgeUncertain: true });
   assert.equal(a.schedule.enabled, true); assert.equal(readStoredState(c.store.directory).accounts[0].name, 'Metadata only');
+  await c.invoke({ type: 'account.update', id: a.id, schedule: { expected: scheduleExpectation(a.schedule), enabled: false, model: 'haiku' } });
+  // Each entry says what changed from what, and an unchanged part keeps its one value.
+  assert.deepEqual(c.store.state.activities.filter(({ title }) => title === '자동 개시 설정을 변경했습니다.').map(({ detail }) => detail),
+    ['자동 개시 켜짐 → 꺼짐 · 모델 sonnet → haiku', '자동 개시 꺼짐 → 켜짐 · 모델 sonnet', `자동 개시 꺼짐 · 모델 ${original.schedule.model} → sonnet`]);
   await assert.rejects(c.invoke({ type: 'account.update', id: a.id, schedule: { expected: scheduleExpectation(a.schedule), enabled: 'true' } }));
   await assert.rejects(c.invoke({ type: 'account.update', id: a.id, schedule: { expected: scheduleExpectation(a.schedule), unexpected: true } }));
 });
@@ -1523,10 +1601,10 @@ test('work preparation reserves the account before identity readback and release
   const starting = c.invoke({ type: 'session.start', id: a.id, cwd: root, name: 'Race' });
   const failed = assert.rejects(starting, /controlled readback failure/);
   await waiting;
+  let preview!: Promise<SwitchPreview>;
   try {
     await assert.rejects(removeAccount(c, a.id), /진행 중/);
     await assert.rejects(c.invoke({ type: 'session.start', id: a.id, cwd: root, name: 'Duplicate' }), /진행 중/);
-    await assert.rejects(c.invoke({ type: 'session.switch.preview', targetId: other.id, sessionIds: [] }), /진행 중/);
     const independent = account(root, { provider: 'codex' }); c.store.state.accounts.push(independent);
     signInFixture(independent);
     c.store.state.settings.codexPath = resolve('tests/fixtures/fake-cli.mjs');
@@ -1534,7 +1612,9 @@ test('work preparation reserves the account before identity readback and release
     assert.ok(c.sessions.terminals.has(independentSession.id));
     await c.invoke({ type: 'session.stop', id: independentSession.id }); await removeAccount(c, independent.id);
     assert.equal(c.store.state.sessions.length, 0); assert.equal(c.sessions.terminals.size, 0);
+    preview = c.invoke({ type: 'session.switch.preview', targetId: other.id, sessionIds: [] }) as Promise<SwitchPreview>;
   } finally { release(); await failed; }
+  assert.deepEqual((await preview).sessions, []);
   c.providers.identity = async () => ({ connected: true, subscription: true, email: a.email, identity: a.identity, plan: 'max' });
   const session = await c.invoke({ type: 'session.start', id: a.id, cwd: root, name: 'Retry' }) as { id: string };
   assert.ok(c.sessions.terminals.has(session.id)); assert.equal(c.store.state.accounts.length, 2);
@@ -1764,6 +1844,7 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} work whos
   await c.invoke({ type: 'session.stop', id });
   const { nativeId, transcript } = current(), original = readFileSync(transcript!), saved = () => readStoredState(data).sessions[0];
 
+  await c.invoke({ type: 'folder.account.set', cwd: project, id: a.id });
   renameSync(project, moved);
   const missing = { message: /기존 프로젝트 폴더/ };
   await assert.rejects(c.invoke({ type: 'session.restart', id }), missing);
@@ -1776,6 +1857,8 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} work whos
 
   await c.invoke({ type: 'session.restart', id, cwd: moved });
   assert.equal(current().cwd, moved); assert.equal(saved().cwd, moved); assert.equal(saved().error, undefined);
+  assert.deepEqual(readStoredState(data).recentProjects?.map(item => item.cwd), [moved], 'new work opens in the new location');
+  assert.deepEqual(readStoredState(data).folderAccounts, [{ cwd: moved, accountId: a.id }], 'and with the account of the folder');
   await waitFor(() => /Conversation resumed/.test(output()));
   c.sessions.input(id, 'after the move\r'); await waitFor(says('after the move'));
   assert.deepEqual([current().nativeId, current().transcript, current().error], [nativeId, transcript, undefined]);
@@ -1828,6 +1911,7 @@ for (const provider of ['claude', 'codex'] as const) test(`${provider} work whos
 
   await c.invoke({ type: 'session.relocate', id, cwd: moved });
   assert.deepEqual([saved().cwd, saved().error, saved().nativeId, saved().transcript, saved().accountId], [moved, undefined, nativeId, transcript, a.id]);
+  assert.deepEqual(readStoredState(data).recentProjects?.map(item => item.cwd), [moved], 'new work opens in the new location');
   assert.equal(c.sessions.terminals.size, 0);
   assert.deepEqual(readFileSync(transcript!), original);
   const preview = await check();
@@ -2106,7 +2190,7 @@ for (const provider of ['claude', 'codex'] as const) test(`a linked default ${pr
   c.store.state.settings[provider === 'claude' ? 'claudePath' : 'codexPath'] = resolve('tests/fixtures/fake-cli.mjs');
   const add = () => c.invoke({ type: 'account.add', provider, name: 'Default', existing: true }) as Promise<Account>;
   await assert.rejects(add(), (error: Error) => {
-    assert.equal(error.message, `기본 CLI 폴더(~/.${provider})가 링크이거나 일반 폴더가 아니어서 연결할 수 없습니다. 실제 폴더로 바꾼 뒤 다시 연결하거나, 새 계정을 추가해 로그인하세요.`);
+    assert.equal(error.message, `원래 CLI 폴더(~/.${provider})가 링크이거나 일반 폴더가 아니어서 추가할 수 없습니다. 실제 폴더로 바꾼 뒤 다시 추가하거나, 새 계정을 추가해 로그인하세요.`);
     for (const language of ['en', 'zh-CN'] as const) {
       const text = localizeMessage(error.message, language);
       assert.match(text, new RegExp(`~/\\.${provider}`)); assert.doesNotMatch(text, /[가-힣]/);
@@ -2258,10 +2342,10 @@ for (const provider of ['codex', 'claude'] as const) test(`${provider} preserves
     t.mock.method(c as any, 'ensureCli', async () => {});
     c.providers.identity = c.providers.assertExecutionIdentity = async () => identity;
     c.providers.readAccount = async () => ({ identity, usage: normalizeCodexUsage({ rateLimits: {
-      limitId: 'codex', primary: omitted ? null : { usedPercent: 100, windowDurationMins: 300, resetsAt: reset === null ? null : reset / 1000 },
+      limitId: 'codex', primary: omitted ? null : { usedPercent: now < release ? 100 : 0, windowDurationMins: 300, resetsAt: reset === null ? null : reset / 1000 },
       secondary: { usedPercent: sends, windowDurationMins: 10080, resetsAt: target / 1000 },
     } }) });
-    c.providers.usage = async () => normalizeClaudeUsage([claudeLimit('session', sends, sends ? target : null), ...(omitted ? [] : [claudeLimit('weekly_all', 100, reset)])]);
+    c.providers.usage = async () => normalizeClaudeUsage([claudeLimit('session', sends, sends ? target : null), ...(omitted ? [] : [claudeLimit('weekly_all', now < release ? 100 : 0, reset)])]);
     c.providers.kickoff = async (current, check) => { check?.(); assert.equal(current.schedule.model, model); sends++; };
   }
   open();
@@ -2367,7 +2451,7 @@ test('the final provider check restores the unsent reservation when its readback
     const identity = { connected: true, subscription: true, email: null, identity: a.identity, plan: a.plan };
     let reads = 0;
     c.providers.readAccount = async () => {
-      const first = ++reads === 1, reset = first ? (elapsed === 2000 ? now + 1000 : now - 60000) : now + 3600000;
+      const first = ++reads === 1, reset = first ? now + (elapsed === 2000 ? 1000 : 7 * 86400000) : now + 3600000;
       return { identity, usage: normalizeCodexUsage({ rateLimits: { secondary: { usedPercent: first ? 0 : 2, windowDurationMins: 10080, resetsAt: reset / 1000 } } }) };
     };
     c.providers.assertExecutionIdentity = async () => {
@@ -2524,6 +2608,24 @@ test(`a queued switch ${retry ? 'retry' : 'execution'} holds only its current PT
   assert.equal(work.accountId, a.id);
 });
 
+test('only a selected account that is the one of the original CLI is noted for terminals without the app', async t => {
+  const { c, root } = temporaryController(t), noted = () => existsSync(join(c.dataDirectory, 'terminal-original-account-codex'));
+  const own = account(root, { provider: 'codex', name: 'Own' }), standard = account(root, { provider: 'codex', name: 'Default', slug: 'default', directory: join(root, '.codex'), owned: false });
+  c.store.commit({ accounts: [own, standard] });
+  for (const selected of [own, standard, own]) {
+    await c.invoke({ type: 'terminal.select', id: selected.id });
+    assert.equal(noted(), selected === standard);
+  }
+  // The note is gone before another account is saved, and a terminal setup that fails does not leave an old one.
+  await c.invoke({ type: 'terminal.select', id: standard.id });
+  const commit = c.store.commit.bind(c.store); let kept: boolean | undefined;
+  c.store.commit = ((...args: Parameters<typeof commit>) => { if ('active' in args[0]) kept = noted(); return commit(...args); }) as typeof commit;
+  await c.invoke({ type: 'terminal.select', id: own.id }); assert.equal(kept, false);
+  writeFileSync(join(c.dataDirectory, 'terminal-original-account-codex'), '');
+  t.mock.method(c.terminalIntegration, 'sync', async () => { throw new Error('The shell file is locked'); });
+  await c.invoke({ type: 'cli.refresh' }); assert.equal(noted(), false);
+});
+
 test('manual reset update/remove, session rename, and per-provider terminal.native validate inputs and persist state', async t => {
   const { c, root } = temporaryController(t);
   const claude = account(root, { provider: 'claude', name: 'Claude A' });
@@ -2540,11 +2642,16 @@ test('manual reset update/remove, session rename, and per-provider terminal.nati
   assert.equal(updated.accounts[0].manualCredits[0].title, 'Renamed credit');
   assert.equal(updated.accounts[0].manualCredits[0].expiresAt, null);
   assert.equal(commandSchema.safeParse({ type: 'reset.update', id: claude.id, creditId, title: '   ', expiresAt: null }).success, false);
-  await assert.rejects(c.invoke({ type: 'reset.update', id: claude.id, creditId: 'missing', title: 'X', expiresAt: null }), /수동 등록한 리셋권/);
+  await assert.rejects(c.invoke({ type: 'reset.update', id: claude.id, creditId: 'missing', title: 'X', expiresAt: null }), /리셋권 메모를 찾을 수 없습니다/);
+  const markCmd = { type: 'reset.mark', id: claude.id, creditId } as const;
+  for (const [command, status] of [[markCmd, 'used'], [{ ...markCmd, undo: true }, 'available']] as const) {
+    const marked = unwrapCommandResult(command, { ok: true, value: await c.invoke(command) });
+    assert.deepEqual(marked.accounts[0].manualCredits, [{ ...updated.accounts[0].manualCredits[0], status }]);
+  }
   const removeCmd = { type: 'reset.remove', id: claude.id, creditId } as const;
   const removed = unwrapCommandResult(removeCmd, { ok: true, value: await c.invoke(removeCmd) });
   assert.equal(removed.accounts[0].manualCredits.length, 0);
-  await assert.rejects(c.invoke({ type: 'reset.remove', id: claude.id, creditId }), /수동 등록한 리셋권/);
+  await assert.rejects(c.invoke({ type: 'reset.remove', id: claude.id, creditId }), /리셋권 메모를 찾을 수 없습니다/);
 
   // session.rename
   const renameCmd = { type: 'session.rename', id: work.id, name: '  Focused session  ' } as const;

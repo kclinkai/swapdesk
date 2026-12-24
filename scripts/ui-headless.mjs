@@ -13,6 +13,8 @@ import { storageSelection } from './owned-storage-flow.mjs';
 const button = (scope, name) => scope.getByRole('button', { name, exact: true });
 const label = (scope, name) => scope.getByLabel(name, { exact: true });
 const wait = { timeout: 15000 };
+/** A dialog moves while it opens. */
+const opened = dialog => dialog.evaluate(node => Promise.all(node.getAnimations().map(animation => animation.finished)));
 
 // The saved state reaches the window before the reply. Collect every alert shown until the save ends.
 async function alertsWhileSaving(page, type, save) {
@@ -47,7 +49,7 @@ async function settings({ page, snapshot, system }) {
   assert.ok(await fitsPage());
   await language.focus();
   const welcome = page.locator('.welcome-panel');
-  for (const name of ['Connect your first account', /^Claude Code/, /^Codex/]) {
+  for (const name of ['Add your first account', /^Claude Code/, /^Codex/]) {
     await page.keyboard.press('Tab');
     const action = welcome.getByRole('button', { name });
     await expect(action).toBeFocused();
@@ -64,7 +66,7 @@ async function settings({ page, snapshot, system }) {
   await helpButton.press('Enter');
   const help = page.getByRole('dialog'), search = help.getByRole('searchbox');
   await search.fill('zz-no-help-result');
-  await button(help, 'Browse all help').press('Enter');
+  await button(help, 'Show all').press('Enter');
   await expect(search).toBeFocused();
   await expect(search).toBeInViewport({ ratio: 1 });
   await page.keyboard.type('CLI');
@@ -134,7 +136,7 @@ async function settings({ page, snapshot, system }) {
     await expect(index.locator('[aria-current=location]')).toHaveAccessibleName(`${name} 설정 위치로 이동`);
   };
   const devices = page.locator('.device-settings');
-  await jump('기기 연결');
+  await jump('여러 기기 연결');
   await expect(devices.locator('summary')).toBeFocused();
   const deviceName = label(devices, '이 기기 이름');
   await deviceName.fill('Unsubmitted test draft');
@@ -142,7 +144,7 @@ async function settings({ page, snapshot, system }) {
   for (const [name, target] of [
     ['공통 CLI 설정', 'common'], ['앱 언어', 'language'], ['화면', 'appearance'],
     ['앱 업데이트', 'updates'], ['CLI 연결', 'cli-paths'], ['데이터 저장 위치', 'data'], ['Codex 대화 저장 공간', 'conversations'],
-    ['알림', 'alerts'], ['실행과 연결', 'launch'],
+    ['알림', 'alerts'], ['터미널 연동', 'terminal'], ['CLI 표시와 스킬', 'cli-display'], ['실행과 연결', 'launch'],
   ]) {
     await jump(name);
     await expect(page.locator(`[data-focus="${target}"]`)).toBeFocused();
@@ -155,9 +157,29 @@ async function settings({ page, snapshot, system }) {
       await expect(page.locator('[data-focus=conversations]')).toBeFocused();
     }
   }
-  const login = page.getByRole('checkbox', { name: /^Mac 로그인 시 실행/ });
+  // A pointer shows where the reader is, so only the keyboard draws a ring around the heading it reached.
+  const launch = page.locator('[data-focus=launch]'), ring = () => launch.evaluate(heading => getComputedStyle(heading).boxShadow !== 'none');
+  assert.equal(await ring(), false);
+  await shortcut('실행과 연결').press('Enter');
+  await expect(launch).toBeFocused();
+  assert.equal(await ring(), true);
+  // The setup page needs no sign-in, so it opens in the browser of the Mac.
+  for (const guide of await button(page, '설치 안내 열기').all()) await guide.click();
+  await expect.poll(() => system.openedLinks).toEqual(['https://code.claude.com/docs/en/setup', 'https://developers.openai.com/codex/cli/']);
+  const login = page.getByRole('switch', { name: /^Mac 로그인 시 실행/ });
+  // Settings that are easy to put back are saved as they change.
   await login.check();
+  await expect.poll(async () => (await snapshot()).settings.launchAtLogin).toBe(true);
+  assert.equal(system.login, true);
+  await expect(login).toBeChecked();
+  await expect(page.locator('.save-draft')).toHaveCount(0);
+  const banner = page.getByRole('checkbox', { name: /^시작할 때 계정 표시/ }), { accountBanner } = (await snapshot()).settings;
+  await banner.setChecked(!accountBanner);
   await expect(page.locator('.save-draft')).toContainText('변경 1개 · 저장 전');
+  // The list marks the panel with the draft, and each of its places leads to a panel of its own.
+  await expect(shortcut('CLI 표시와 스킬').locator('.settings-index-dirty')).toBeVisible();
+  await expect(shortcut('CLI 연결').locator('.settings-index-dirty')).toHaveCount(0);
+  assert.ok(await page.locator('.settings-stack h2[data-focus]').evaluateAll(titles => new Set(titles.map(title => title.closest('.panel'))).size === titles.length));
   await expect(page.locator('.save-draft')).toBeInViewport();
   await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
   await expect.poll(() => page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
@@ -167,18 +189,17 @@ async function settings({ page, snapshot, system }) {
   await expect(page.locator('nav [aria-current=page]')).toHaveText('대시보드');
   await openSettings();
   await expect(devices).toHaveJSProperty('open', false);
-  await jump('기기 연결');
+  await jump('여러 기기 연결');
   await expect(deviceName).toHaveValue('Unsubmitted test draft');
   await button(devices, '기기 편집 취소').click();
   await expect(deviceName).not.toHaveValue('Unsubmitted test draft');
-  await expect(login).toBeChecked();
-  assert.equal((await snapshot()).settings.launchAtLogin, false);
+  await expect(banner).toBeChecked({ checked: !accountBanner });
+  assert.equal((await snapshot()).settings.accountBanner, accountBanner);
   assert.deepEqual(await alertsWhileSaving(page, 'settings.update', async () => {
-    await button(page, '설정 저장').click();
+    await button(page.locator('form').filter({ has: banner }), '설정 저장').click();
     await expect(page.getByText('설정을 저장했습니다.', { exact: true })).toBeVisible(wait);
   }), []);
-  assert.equal(system.login, true);
-  assert.equal((await snapshot()).settings.launchAtLogin, true);
+  assert.equal((await snapshot()).settings.accountBanner, !accountBanner);
   const size = page.viewportSize();
   await shortcut('CLI 연결').focus();
   await page.setViewportSize({ width: 980, height: 700 });
@@ -226,7 +247,7 @@ async function settings({ page, snapshot, system }) {
   await button(page.locator('nav'), '활동 기록').press('Enter');
   await publish();
   for (const [name, target, query = name] of [['공통 CLI 설정', page.locator('[data-focus=common]')], ['알림', page.locator('[data-focus=alerts]')],
-    ['알림', page.locator('[data-focus=alerts]'), '한도 알림'], ['기기 연결', devices.locator('summary')]]) {
+    ['알림', page.locator('[data-focus=alerts]'), '한도 알림'], ['여러 기기 연결', devices.locator('summary')]]) {
     await page.keyboard.press('Meta+k');
     const input = page.getByRole('dialog').getByRole('combobox');
     await input.fill(query);
@@ -235,7 +256,7 @@ async function settings({ page, snapshot, system }) {
     await expect(target).toBeFocused();
     await expect(target).toBeInViewport({ ratio: 1 });
     await expect(menu).toContainText(name);
-    await expect(devices).toHaveJSProperty('open', name === '기기 연결');
+    await expect(devices).toHaveJSProperty('open', name === '여러 기기 연결');
   }
   const panel = page.locator('.cli-settings'), model = label(panel, '모델');
   const save = button(panel, '공통 설정 저장');
@@ -289,15 +310,15 @@ async function account({ page, root, snapshot, system, commands, invoke }) {
   await button(dialog, 'Codex').click();
   await expect(label(dialog, '계정 이름')).toBeFocused();
   await label(dialog, '계정 이름').fill('Headless');
-  await button(dialog, '계정 등록').click();
+  await button(dialog, '계정 추가').click();
   const guide = page.getByRole('region', { name: 'Headless 시작 안내' });
   await button(guide, '나중에 하기').click();
   const [registered] = (await snapshot()).accounts;
   assert.equal(registered.directory, join(root, '.codex-headless'));
   const card = page.locator('.account-card');
   await button(card, 'Headless 설정').click();
-  await expect(dialog).toContainText('로그인 폴더를 다시 연결할 수 없습니다');
-  await expect(dialog.getByText('로그인 폴더 다시 연결', { exact: true })).toHaveCount(0);
+  await expect(dialog).toContainText('계정 폴더를 다시 연결할 수 없습니다');
+  await expect(dialog.getByText('계정 폴더 다시 연결', { exact: true })).toHaveCount(0);
   await page.keyboard.press('Escape');
   await button(card, '로그인 연결').click();
   await expect.poll(async () => (await snapshot()).sessions.find(s => s.kind === 'login')?.loginState, wait).toBe('complete');
@@ -318,7 +339,7 @@ async function account({ page, root, snapshot, system, commands, invoke }) {
   await page.setViewportSize({ width: 490, height: 350 });
   await page.keyboard.press('Enter');
   await expect(label(dialog, '표시 이름')).toHaveValue('Headless');
-  await expect(dialog.getByText('로그인 폴더 다시 연결', { exact: true })).toBeVisible();
+  await expect(dialog.getByText('계정 폴더 다시 연결', { exact: true })).toBeVisible();
   assert.equal(await page.evaluate(() => window.scrollY), initialScroll);
   await page.keyboard.press('Escape');
   await expect(trigger).toBeFocused();
@@ -460,6 +481,8 @@ async function quickJump({ page, snapshot, commands }) {
   await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
   await expect(label(dialog, '표시 이름')).toBeVisible();
+  await button(dialog, '새 작업').click();
+  await expect(dialog.locator('.launch-identity code')).toHaveText('~/.codex-headless');
   await page.keyboard.press('Escape');
   const initialCalls = commands.length;
   await page.keyboard.press('Meta+k');
@@ -468,25 +491,30 @@ async function quickJump({ page, snapshot, commands }) {
   await page.keyboard.down('Meta');
   await page.keyboard.down('Enter');
   await page.keyboard.up('Meta');
-  await expect(label(dialog, '작업 이름')).toBeFocused();
+  await expect(label(dialog, '프로젝트 폴더')).toBeFocused();
   await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
-  await expect(label(dialog, '작업 이름')).toBeFocused();
+  await expect(label(dialog, '프로젝트 폴더')).toBeFocused();
   await expect(dialog.locator('.launch-identity code')).toHaveText('~/.codex-headless');
   await page.keyboard.press('Escape');
   assert.ok(!commands.slice(initialCalls).some(type => type === 'session.start' || type === 'terminal.select'));
   await page.keyboard.press('Meta+6');
   await expect(page.locator('.page-heading h1')).toHaveText('리셋권.');
-  await button(page.locator('header'), '리셋권 등록').click();
+  await button(page.locator('header'), '리셋권 메모 추가').click();
   await expect(label(dialog, '리셋권 이름')).toBeFocused();
   await label(dialog, '리셋권 이름').fill('Test note');
-  await button(dialog, '리셋권 등록').click();
-  await expect(page.locator('.reset-summary strong')).toHaveText(['3', '1', '0']);
+  await button(dialog, '리셋권 메모 추가').click();
+  await expect(page.locator('.segmented button:nth-child(-n+4) .segmented-count')).toHaveText(['3', '1', '0']);
   await expect(page.locator('.credit-card.manual')).toBeFocused();
   await button(page, '사용 완료 표시').click();
-  await expect(page.locator('.reset-summary strong')).toHaveText(['3', '0', '0']);
+  await expect(page.locator('.segmented button:nth-child(-n+4) .segmented-count')).toHaveText(['3', '0', '0']);
   await expect(page.locator('.credit-card.manual')).toBeFocused();
   assert.equal((await snapshot()).accounts[0].manualCredits[0].status, 'used');
+  // A used note leaves the filter of unused notes and stays under all.
+  await button(page, '미사용 메모').click();
+  await expect(page.locator('.credit-card')).toHaveCount(0);
+  await button(page, '전체').click();
+  await expect(page.locator('.credit-card.manual')).toHaveCount(1);
   const credits = label(page, '계정, 이메일, 리셋권 이름 검색');
   await credits.fill('Ｔｅｓｔ Ｎｏｔｅ');
   await expect(page.locator('.credit-card')).toHaveCount(1);
@@ -495,8 +523,11 @@ async function quickJump({ page, snapshot, commands }) {
   await expect(page.locator('.credit-card')).toHaveCount(2);
   await page.locator('.credit-card.manual .credit-account').click();
   await expect(label(dialog, '표시 이름')).toHaveValue('Renamed');
-  await page.evaluate(() => window.dispatchRelayEvent({ type: 'show-expiring-credits' }));
-  await expect(dialog).toBeVisible();
+  // Notifications close a dialog on the way, but not one with an unsaved edit.
+  await label(dialog, '표시 이름').fill('Unsaved');
+  for (const type of ['show-expiring-credits', 'show-accounts']) await page.evaluate(type => window.dispatchRelayEvent({ type }), type);
+  await expect(label(dialog, '표시 이름')).toHaveValue('Unsaved');
+  await label(dialog, '표시 이름').fill('Renamed');
   await page.keyboard.press('Escape');
   await expect(page.locator('.credit-card.manual .credit-account')).toBeFocused();
   await expect(credits).toHaveValue('Renamed');
@@ -509,14 +540,28 @@ async function quickJump({ page, snapshot, commands }) {
     await search.fill(words);
     await expect(dialog.getByRole('option').filter({ hasText: '완전 분리·삭제 준비' })).toBeVisible();
   }
+  for (const [words, action] of [['이어하기', '이전 대화 열기'], ['CLI를 못 찾아요', 'CLI 연결']]) {
+    await search.fill(words);
+    await expect(dialog.getByRole('option').filter({ hasText: action })).toBeVisible();
+  }
+  // The app has neither, so the words lead to the help that says so.
+  for (const [words, answer] of [['로그아웃', '로그아웃 기능이 없습니다'], ['백업', '백업 기능과']]) {
+    await search.fill(words);
+    await expect(dialog.getByRole('option')).toHaveCount(0);
+    await button(dialog, '도움말에서 찾기').click();
+    await expect(dialog.locator('.help-results button').first()).toBeVisible();
+    await expect(dialog).toContainText(answer);
+    await button(dialog, '닫기').click();
+    await button(page, '빠른 이동').click();
+  }
   await search.fill('앱 삭제');
   await dialog.getByRole('option').filter({ hasText: '완전 분리·삭제 준비' }).click();
   await expect(dialog.getByRole('heading', { name: '완전 분리·삭제 준비' })).toBeFocused();
   await expect(button(dialog, '분리할 데이터 확인')).toBeInViewport();
   await page.keyboard.press('Escape');
   await button(page, '빠른 이동').click();
-  await search.fill('CLI 기본 계정 선택');
-  await dialog.getByRole('option').filter({ hasText: 'CLI 기본 계정 선택' }).click();
+  await search.fill('터미널 기본 계정 선택');
+  await dialog.getByRole('option').filter({ hasText: '터미널 기본 계정 선택' }).click();
   await expect(dialog.getByRole('region', { name: '터미널 기본 계정' }).locator('select:focus, h3:focus')).toHaveCount(1);
   await page.keyboard.press('Escape');
   await button(page, '빠른 이동').click();
@@ -541,7 +586,7 @@ async function quickJump({ page, snapshot, commands }) {
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
   // The account of an earlier notification may be off the list. The open dialog stays and says so.
-  const removed = '제거한 계정의 알림입니다. 다시 쓰려면 ‘계정 추가’에서 등록하세요.', openRemoved = () => page.evaluate(id => window.dispatchRelayEvent({ type: 'open-account', id }), randomUUID());
+  const removed = '제거한 계정의 알림입니다. 다시 쓰려면 ‘계정 추가’를 누르세요.', openRemoved = () => page.evaluate(id => window.dispatchRelayEvent({ type: 'open-account', id }), randomUUID());
   await openAccount();
   await expect(dialog).toHaveAccessibleName(notified.name);
   await openRemoved();
@@ -551,17 +596,20 @@ async function quickJump({ page, snapshot, commands }) {
   await expect(dialog).toHaveCount(0);
   await openRemoved();
   await expect(page.locator('.toast')).toHaveText(removed);
+  await page.evaluate(id => window.dispatchRelayEvent({ type: 'open-session', id }), randomUUID());
+  await expect(page.locator('.toast.info')).toHaveText('목록에서 제거한 작업의 알림입니다.');
+  await expect(page.locator('.page-heading h1')).toHaveText('계정.');
 }
 
 // The first account starts with the service whose CLI is installed.
 async function firstService({ page, snapshot }) {
   const state = await snapshot(), { publish } = rendererActions(page, state), dialog = page.getByRole('dialog');
   const missing = { available: false, path: '', reason: 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.' };
-  const note = service => `${service} · ${missing.reason} 계정을 먼저 등록해도 됩니다.`;
+  const note = service => `${service} · ${missing.reason} 계정을 먼저 추가해도 됩니다.`;
   await page.keyboard.press('Meta+1');
   const chosen = async (cli, service, message) => {
     await publish({ ...state, cli: { ...state.cli, ...cli } });
-    await button(page, '첫 계정 연결하기').click();
+    await button(page, '첫 계정 추가하기').click();
     await expect(dialog.locator('.provider-picker [aria-pressed=true]')).toHaveAccessibleName(service);
     await expect(dialog.getByRole('status')).toHaveText(message ? [message] : []);
   };
@@ -576,7 +624,28 @@ async function firstService({ page, snapshot }) {
   // A check that has not finished says nothing about the installation.
   await chosen({ claude: { available: false, path: '' } }, 'Claude Code');
   await page.keyboard.press('Escape');
+  // The first screen itself can look again for a CLI. A result leads to the card of that service.
+  const { hold } = rendererActions(page, state), found = structuredClone(state);
+  await publish({ ...state, cli: { ...state.cli, claude: missing } });
+  const again = button(page, 'Claude Code · CLI 다시 찾기');
+  await expect(button(page, 'Codex · CLI 다시 찾기')).toHaveCount(0);
+  await expect(button(page, 'Claude Code · 실행 파일 선택')).toBeEnabled();
+  await hold('cli.refresh');
+  await again.press('Enter');
+  found.cli.claude = { ...found.cli.codex, available: true, path: '/mock/claude', reason: undefined };
+  await publish(found);
+  await page.evaluate(value => window.replyToAction(value), found);
+  await expect(again).toHaveCount(0);
+  await expect(page.locator('.provider-setup').first()).toBeFocused();
   await publish();
+  // The folder of the original CLI is offered, and nothing is chosen for the user.
+  await hold('account.folders');
+  await button(page, '첫 계정 추가하기').click();
+  await page.evaluate(() => window.replyToAction({ original: true, removed: [] }));
+  const offer = dialog.locator('.info-strip');
+  await expect(offer).toContainText('폴더가 이미 있습니다.');
+  await expect(offer.getByRole('checkbox', { name: /원래 CLI 계정 추가/ })).not.toBeChecked();
+  await page.keyboard.press('Escape');
 }
 
 async function work({ page, root, snapshot, invoke, commands, events }) {
@@ -589,10 +658,14 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
     JSON.stringify({ model: 'gpt-6.1-sol', input: 1000, output: 100, cacheRead: 200 }));
   const launch = button(page.locator('.account-card'), '새 작업');
   const dialog = page.getByRole('dialog');
-  const size = page.viewportSize();
+  const size = page.viewportSize(), checks = () => commands.filter(type => type === 'session.prepare').length, checked = checks();
   await page.setViewportSize({ width: 490, height: 350 });
   await launch.press('Enter');
   const name = label(dialog, '작업 이름');
+  // Without a folder yet, the one field the work needs comes first.
+  await expect(dialog.locator('#launch-cwd')).toBeFocused();
+  await expect(dialog.locator('#launch-cwd')).toBeInViewport({ ratio: 1 });
+  await page.keyboard.press('Shift+Tab');
   await expect(name).toBeFocused();
   await expect(name).toBeInViewport({ ratio: 1 });
   const close = dialog.locator('.modal-heading button');
@@ -614,7 +687,7 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   await page.setViewportSize(size);
   await launch.click();
   await expect(dialog.locator('.launch-identity code')).toHaveText('~/.codex-headless');
-  await expect(label(dialog, '작업 이름')).toBeFocused();
+  await expect(label(dialog, '프로젝트 폴더')).toBeFocused();
   await label(dialog, '작업 이름').fill('Headless work');
   // A folder name can end in a space. A picked one is sent as it is.
   const folder = label(dialog, '프로젝트 폴더'), { hold, reply } = rendererActions(page);
@@ -622,6 +695,13 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   await expect(folder).toHaveValue('');
   await expect(dialog).toContainText('프로젝트 폴더를 먼저 선택하거나 입력하세요.');
   await expect(button(dialog, '작업 시작')).toBeDisabled();
+  // Typing a folder brings its default account into view without moving what the user types in.
+  await opened(dialog);
+  const place = await folder.boundingBox();
+  await folder.fill(root);
+  await expect(button(dialog, '선택한 계정을 이 폴더의 기본으로 지정')).toBeVisible();
+  assert.deepEqual(await folder.boundingBox(), place);
+  await folder.clear();
   const requested = async () => {
     await hold('session.start');
     await button(dialog, '작업 시작').click();
@@ -635,9 +715,23 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   assert.deepEqual(await requested(), { cwd: join(root, 'Space '), typedCwd: undefined });
   await folder.fill(' ~/Typed ');
   assert.deepEqual(await requested(), { cwd: join(root, 'Typed '), typedCwd: true });
+  // A refused folder is explained at its own field, which takes the keyboard.
+  await expect(dialog.locator('.modal-feedback')).toContainText('Not started');
+  await hold('session.start');
+  await button(dialog, '작업 시작').click();
+  const missing = '존재하는 프로젝트 폴더를 선택하세요.';
+  await page.evaluate(message => window.replyToAction(null, { code: 'failed', message, retryable: false }), missing);
+  await expect(folder).toBeFocused();
+  await expect(folder).toHaveAccessibleDescription(missing);
+  await expect(folder).toHaveAttribute('aria-invalid', 'true');
+  await expect(dialog.getByRole('alert')).toHaveText(missing);
+  await expect(dialog.locator('.modal-feedback')).toHaveCount(0);
+  await folder.press('End'); await page.keyboard.type('x');
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
   await folder.fill(join(root, 'unselected'));
   await button(dialog, '선택').click();
   await expect(label(dialog, '프로젝트 폴더')).toHaveValue(root);
+  assert.equal(checks(), checked + 2, 'Each dialog checks its account once');
   await button(dialog, '작업 시작').click();
   await expect(dialog).toHaveCount(0, wait);
   const panel = page.locator('.terminal-panel:visible > div:not([hidden])');
@@ -650,8 +744,11 @@ async function work({ page, root, snapshot, invoke, commands, events }) {
   assert.equal(current.accountId, profile.id);
   assert.equal(current.cwd, root);
   const count = events.terminal;
+  // The app shortcuts are no input for the CLI, so they work in the terminal as well.
   await page.keyboard.press('Meta+k');
-  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('dialog').getByRole('combobox')).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(input).toBeFocused();
   await page.keyboard.type('headless turn');
   await page.keyboard.press('Enter');
   await expect(panel.locator('.xterm-rows')).toContainText('OK · test reply', wait);
@@ -716,7 +813,24 @@ async function usage({ page, csv, invoke, system }, id) {
   const period = label(analytics, '분석 기간');
   const save = button(analytics, 'CSV 저장');
   await expect(save).toBeEnabled(wait);
+  // A window left open past midnight. Only a date that was chosen stays.
+  const [today, tomorrow] = await page.evaluate(() => {
+    const Host = Date, day = at => new Host(at).toLocaleDateString('sv'), ahead = new Host();
+    ahead.setDate(ahead.getDate() + 1);
+    const days = [day(Host.now()), day(ahead)], shift = ahead - Host.now();
+    window.Date = class extends Host { constructor(...args) { super(...(args.length ? args : [Host.now() + shift])); } static now() { return Host.now() + shift; } };
+    window.returnToToday = () => { window.Date = Host; delete window.returnToToday; };
+    return days;
+  });
   await period.selectOption('custom');
+  await expect(label(analytics, '분석 시작일')).toHaveValue(tomorrow);
+  await expect(label(analytics, '분석 종료일')).toHaveValue(tomorrow);
+  await label(analytics, '분석 시작일').fill(today);
+  await page.evaluate(() => window.returnToToday());
+  await period.selectOption('7');
+  await period.selectOption('custom');
+  await expect(label(analytics, '분석 시작일')).toHaveValue(today);
+  await expect(label(analytics, '분석 종료일')).toHaveValue(today);
   await expect(save).toBeEnabled(wait);
   await label(analytics, '분석 시작일').fill('2020-01-01');
   await label(analytics, '분석 종료일').fill('2021-12-31');
@@ -750,6 +864,14 @@ async function usage({ page, csv, invoke, system }, id) {
   assert.ok(text.includes(`"${await saved.locator('code').innerText()}"`));
   assert.ok(text.includes(id) && text.includes('"event"') && text.includes('gpt-6.1-sol'));
   assert.ok(!text.includes('headless turn'));
+  // The button that clears a condition goes away, and the one that clears them all turns off, so the keyboard stays with the filters.
+  for (const clear of [analytics.getByRole('button', { name: new RegExp(`${id.slice(0, 8)} 조건 해제$`) }), button(analytics, '필터 초기화')]) {
+    await clear.press('Enter');
+    await expect(label(analytics, '분석 대화')).toHaveValue('');
+    await expect(analytics.locator('summary').filter({ hasText: '추가 필터' })).toBeFocused();
+    await period.selectOption('7');
+    await label(analytics, '분석 대화').selectOption(id);
+  }
   await priceSelectionDuringSave(page, analytics, invoke);
 }
 
@@ -761,12 +883,33 @@ async function priceSelectionDuringSave(page, analytics, invoke) {
   const rates = analytics.getByRole('region', { name: '공식 API 단가 보기', exact: true }).locator('td');
   await expect(rates.filter({ hasText: '$' }).first()).toBeVisible();
   assert.deepEqual((await rates.allTextContents()).filter(text => /\.\d{7}/.test(text)), []);
+  // Every price in a column has the same decimals and ends at the same edge.
+  const columns = await rates.locator('xpath=self::td[preceding-sibling::th]').evaluateAll(cells => cells.map(cell =>
+    `${cell.cellIndex}:${getComputedStyle(cell).textAlign}:${cell.textContent === '—' ? 'none' : cell.textContent.split('.')[1]?.length}`));
+  assert.equal(new Set(columns.filter(column => !column.endsWith('none'))).size, 5);
+  assert.ok(columns.every(column => column.includes(':right:')));
   const editor = analytics.locator('summary').filter({ hasText: '사용자 단가 조정' });
   await editor.click();
-  await label(analytics, '사용자 단가 모델').fill('fixture-model');
-  for (const field of ['입력 단가', '출력 단가', '캐시 읽기 단가', '5분 캐시 쓰기 단가', '1시간 캐시 쓰기 단가']) {
-    await label(analytics, field).fill('1');
-  }
+  // A known model starts from its current rates, so that one of them can change alone.
+  const names = ['입력 단가', '출력 단가', '캐시 읽기 단가', '5분 캐시 쓰기 단가', '1시간 캐시 쓰기 단가'];
+  const model = label(analytics, '사용자 단가 모델'), shown = () => Promise.all(names.map(name => label(analytics, name).inputValue()));
+  const note = editor.locator('xpath=..').getByRole('status');
+  await button(analytics, '최신 단가 불러오기').click();
+  await expect(note).toContainText('모델 ID를 고르면');
+  await model.fill('claude-opus-5');
+  assert.deepEqual(await shown(), ['5', '25', '0.5', '6.25', '10']);
+  await label(analytics, '출력 단가').fill('20');
+  await model.fill('claude-haiku-4-5');
+  assert.deepEqual(await shown(), ['1', '20', '0.1', '1.25', '2']);
+  await button(analytics, '최신 단가 불러오기').click();
+  await expect(note).toContainText('최신 단가를 확인했습니다.');
+  assert.deepEqual(await shown(), ['1', '5', '0.1', '1.25', '2']);
+  // Nothing above the button moves when it is pressed straight from the model.
+  await model.fill('fixture-model');
+  await button(analytics, '최신 단가 불러오기').click();
+  await expect(note).toContainText('최신 단가를 확인했습니다. 이 모델의 현재 단가를 모릅니다.');
+  assert.deepEqual(await shown(), ['', '', '', '', '']);
+  for (const name of names) await label(analytics, name).fill('1');
   await hold('analytics.prices.update');
   await button(analytics, '사용자 단가 저장').click();
   await version.selectOption(original.activeVersion);
@@ -795,14 +938,14 @@ async function resumeAndStop({ page, snapshot, commands }, id) {
   await page.keyboard.press('Escape');
   await expect(end).toBeFocused();
   await end.press('Enter');
-  await button(page.getByRole('dialog'), '확인').focus();
+  await button(page.getByRole('dialog'), '작업 종료').focus();
   await page.keyboard.down('Enter');
   await expect.poll(async () => (await snapshot()).sessions.find(s => s.id === id)?.state, wait).toBe('stopped');
-  await expect(page.locator('.terminal-panel:visible > div:not([hidden]) > .terminal-toolbar > .tag')).toBeFocused();
+  await expect(page.locator('.terminal-panel:visible > div:not([hidden]) > .terminal-toolbar .tag')).toBeFocused();
   await page.keyboard.down('Enter');
   await page.keyboard.up('Enter');
   await page.keyboard.press('Tab');
-  const retry = button(page, '재접속'), original = page.viewportSize();
+  const retry = button(page, '이어가기'), original = page.viewportSize();
   await expect(retry).toBeFocused();
   await page.setViewportSize({ width: 490, height: 350 });
   await expect(retry).toBeInViewport({ ratio: 1 });
@@ -896,6 +1039,61 @@ function rendererActions(page, state) {
   return { publish, hold, reply };
 }
 
+async function interruptedWork(page, state) {
+  const actions = rendererActions(page, state), [account] = state.accounts;
+  // A refused command reads the state again, which only the page has.
+  const publish = async () => { await page.evaluate(value => { window.pageState = value; }, state); await actions.publish(); };
+  const owner = (name, patch) => ({ ...account, id: randomUUID(), name, directory: `${account.directory}-${name}`, ...patch });
+  const first = owner('First', { id: account.id }), other = owner('Other'), out = owner('Out', { auth: 'signed-out' });
+  const work = (name, { id: accountId }, startedAt) => ({ id: randomUUID(), kind: 'work', provider: account.provider, accountId, name, cwd: join(state.home, 'project'), nativeId: randomUUID(), transcript: null, state: 'stopped', startedAt });
+  const [older, newer, second, blocked, kept] = [work('Same account', first, 1), work('Fails', first, 2), work('Opens', other, 3), work('No login', out, 4), work('Left closed', other, 5)];
+  state.accounts = [first, other, out]; state.sessions = [older, newer, second, blocked, kept, work('Ended by hand', first, 6)];
+  state.sessionCache = { id: randomUUID(), size: state.sessions.length, omitted: false };
+  state.interruptedWork = [older, newer, second, blocked, kept].map(({ id }) => id);
+  await page.evaluate(() => {
+    const host = window.hostController = window.invokeController; window.asked = [];
+    window.invokeController = (channel, command, ...rest) => command?.type === 'snapshot' ? Promise.resolve({ ok: true, value: window.pageState }) : command?.type === 'session.restart' ? new Promise(resolve => { window.asked.push({ command, resolve }); })
+      : command?.type === 'session.leaveClosed' ? (window.leftClosed = command.ids, Promise.resolve({ ok: false, error: { code: 'storage', message: '저장하지 못했습니다.', retryable: true } })) : host(channel, command, ...rest);
+  });
+  const asked = () => page.evaluate(() => window.asked.map(({ command }) => command.id));
+  const answer = async (session, error) => {
+    if (!error) { Object.assign(session, { state: 'idle' }); state.interruptedWork = state.interruptedWork.filter(id => id !== session.id); await publish(); }
+    await page.evaluate(({ id, session, error }) => window.asked.find(({ command }) => command.id === id).resolve(error ? { ok: false, error } : { ok: true, value: session }), { id: session.id, session, error });
+  };
+  await publish();
+  await page.keyboard.press('Meta+1');
+  const banner = page.locator('.info-strip').filter({ hasText: '작업 5개가 중단됐습니다' }), dialog = page.getByRole('dialog');
+  await button(banner, '골라서 다시 열기').click();
+  await expect(dialog.getByRole('checkbox')).toHaveCount(5);
+  const row = name => dialog.getByRole('checkbox', { name: new RegExp(`^${name}`) });
+  await expect(row('No login')).toBeDisabled(); await expect(row('No login')).not.toBeChecked();
+  await expect(row('No login')).toHaveAccessibleName(/로그인/);
+  await row('Left closed').uncheck();
+  await button(dialog, '3개 다시 열기').click();
+  // Two accounts start together. The second work of one account waits for the first.
+  await expect.poll(asked).toEqual([second.id, newer.id]);
+  await expect(row('Same account')).toHaveAccessibleName(/차례를 기다리고 있습니다/);
+  await answer(second);
+  await expect(row('Opens')).toHaveAccessibleName(/다시 열었습니다/);
+  assert.deepEqual(await asked(), [second.id, newer.id]);
+  await answer(newer, { code: 'conflict', message: 'Owned refusal', retryable: true });
+  await expect(dialog.getByRole('alert')).toContainText('Owned refusal');
+  await expect.poll(asked).toEqual([second.id, newer.id, older.id]);
+  await answer(older);
+  await expect(button(dialog, '1개 다시 열기')).toBeEnabled();
+  await expect(page.locator('.toast')).toHaveCount(0);
+  assert.ok(await page.evaluate(() => window.asked.every(({ command }) => Object.keys(command).every(key => ['type', 'id', 'cols', 'rows'].includes(key)))));
+  await button(dialog, '닫아 두기').click();
+  await expect(dialog.getByRole('alert').filter({ hasText: '저장하지 못했습니다' })).toBeVisible();
+  assert.ok(await page.evaluate(id => window.leftClosed.includes(id), kept.id));
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.info-strip').filter({ hasText: '작업 3개가 중단됐습니다' })).toBeVisible();
+  // One is continued from the card for recent work.
+  state.interruptedWork = [kept.id]; await publish();
+  await expect(button(page, '골라서 다시 열기')).toHaveCount(0);
+  await page.evaluate(() => { window.invokeController = window.hostController; });
+}
+
 async function schedulePresses(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const [account] = state.accounts, now = Date.now();
@@ -978,7 +1176,318 @@ async function schedulePresses(page, state) {
     const command = await reply();
     assert.equal(command.id, later.id);
     assert.equal(command.enabled, dashboard);
+    if (dashboard) await label(page, '자동 개시 필터').selectOption('all');
   }
+  // A narrow window scrolls the table sideways, and the keyboard brings back a button that its edge cuts off.
+  const size = page.viewportSize(), rows = page.locator('.automation-row');
+  await page.setViewportSize({ width: 490, height: 350 });
+  await set({});
+  await button(page, '전체 2').click();
+  await rows.first().getByRole('switch').focus();
+  await page.keyboard.press('Tab');
+  const next = rows.nth(1).locator('.table-account');
+  await expect(next).toBeFocused();
+  assert.ok(await next.evaluate(node => node.getBoundingClientRect().left >= node.closest('.table-panel').getBoundingClientRect().left));
+  await page.setViewportSize(size);
+}
+
+/** A start says what to do next when its result is unknown, and the result takes the focus that the request took from its button. */
+async function startResults(page, state) {
+  const { publish, hold, reply } = rendererActions(page, state);
+  const [account] = state.accounts, at = Date.now(), reset = at + 3_600_000, error = 'Claude 자동 개시 결과를 확인하지 못했습니다.';
+  const step = '사용량을 새로고침해 새 구간이 시작됐는지 먼저 확인하세요. 새로고침은 메시지를 보내지 않습니다.';
+  const window = { key: 'five_hour', label: '5시간', usedPercent: 0, resetsAt: reset };
+  Object.assign(account, { name: 'Start result', provider: 'claude', auth: 'connected', subscription: true, authError: undefined });
+  account.usage = { ...account.usage, source: 'claude', error: undefined, updatedAt: at, windows: [window] };
+  Object.assign(state, { accounts: [account], activities: [], notifications: [], sessions: [], active: {} });
+  const off = { ...account.schedule, enabled: false, state: 'off', nextRunAt: null, lastRunAt: null, lastWindow: null, error: undefined };
+  const uncertain = { ...off, state: 'uncertain', lastWindow: 'manual:1', error };
+  const dialog = page.getByRole('dialog', { name: account.name, exact: true }), result = dialog.locator('[data-result]');
+  const run = button(dialog, '지금 한 번 개시'), row = page.locator('.automation-row'), guide = page.locator('.schedule-bar details');
+  // A failed request reads the state again, and the controller does not have this account.
+  await page.evaluate(() => {
+    const host = window.invokeController;
+    window.invokeController = (channel, command, ...args) => channel === 'relay:command' && command.type === 'snapshot'
+      ? Promise.resolve({ ok: true, value: window.startState }) : host(channel, command, ...args);
+    window.restoreController = () => { window.invokeController = host; };
+  });
+  const set = async schedule => {
+    account.schedule = schedule;
+    await page.evaluate(value => { window.startState = value; }, state);
+    await publish();
+  };
+  const start = async (schedule, failure) => {
+    await hold('schedule.run');
+    await run.press('Enter');
+    await expect(run).toBeDisabled();
+    await set({ ...off, state: 'running', lastWindow: 'manual:1' });
+    await set(schedule);
+    await page.evaluate(([value, failure]) => window.replyToAction(value, failure), [state, failure && { code: 'failed', message: failure, retryable: false }]);
+  };
+  delete state.scheduleUsed;
+  await set(off);
+  await page.keyboard.press('Meta+5');
+  // The cost is explained in full until an automatic start has been on, and then on request.
+  await expect(page.locator('.feature-banner')).toContainText('보낼 때마다 구독 사용량을 씁니다.');
+  state.scheduleUsed = true;
+  await publish();
+  await expect(page.locator('.feature-banner')).toHaveCount(0);
+  await expect(guide.locator('p')).toBeHidden();
+  await guide.locator('summary').press('Enter');
+  await expect(guide).toContainText('보낼 때마다 구독 사용량을 씁니다.');
+  await row.locator('.model-chip').click();
+
+  await start(uncertain, error);
+  await expect(result).toBeFocused();
+  await expect(result).toContainText(step);
+  await expect(dialog.locator('.modal-feedback')).toHaveClass(/warning/);
+  // Sending again needs a confirmation. A second unknown result ends it, because it can no longer repeat that start.
+  await run.press('Enter');
+  const confirm = page.getByRole('dialog', { name: '개시 메시지를 다시 보낼까요?', exact: true });
+  await hold('schedule.run');
+  await button(confirm, '지금 한 번 개시').press('Enter');
+  await set({ ...uncertain, lastWindow: 'manual:2' });
+  await page.evaluate(([value, message]) => window.replyToAction(value, { code: 'failed', message, retryable: false }), [state, error]);
+  await expect(confirm).toHaveCount(0);
+  await expect(result).toBeFocused();
+  await set(off);
+  await start({ ...off, lastRunAt: at });
+  await expect(run).toBeFocused();
+  // Without a 5-hour limit the button stays disabled, and the reason takes the focus.
+  account.usage.windows = [{ ...window, key: 'seven_day', label: '주간' }];
+  await publish();
+  account.usage.windows = [window];
+  await publish();
+  await hold('schedule.run');
+  await run.press('Enter');
+  account.usage.windows = [{ ...window, key: 'seven_day', label: '주간' }];
+  await set({ ...off, lastRunAt: at + 1 });
+  await reply();
+  await expect(run).toBeDisabled();
+  await expect(result).toBeFocused();
+  await expect(result).toContainText('이 계정에는 5시간 한도가 없어');
+  account.usage.windows = [window];
+  await set(off);
+  // Focus that the user moved stays.
+  await hold('schedule.run');
+  await run.press('Enter');
+  const name = dialog.getByRole('textbox', { name: '표시 이름', exact: true });
+  await name.focus();
+  await set(uncertain);
+  await page.evaluate(([value, message]) => window.replyToAction(value, { code: 'failed', message, retryable: false }), [state, error]);
+  await expect(result).toContainText(step);
+  await expect(name).toBeFocused();
+
+  // The row shows only what was read after the start.
+  await page.keyboard.press('Escape');
+  await expect(row).toContainText(step);
+  await hold('account.refresh');
+  await button(row, '사용량 새로고침').press('Enter');
+  account.usage.updatedAt = Date.now();
+  await publish();
+  assert.equal((await reply()).id, account.id);
+  await expect(row).toContainText('새 구간이 시작됐으면 자동 개시를 다시 켜세요.');
+  await expect(row).not.toContainText(step);
+  // After the dialog closed, the notice leads to the same place.
+  await set(off);
+  await row.locator('.model-chip').click();
+  await hold('schedule.run');
+  await run.press('Enter');
+  await page.keyboard.press('Escape');
+  await set({ ...uncertain, lastWindow: 'manual:3' });
+  await page.evaluate(([value, message]) => window.replyToAction(value, { code: 'failed', message, retryable: false }), [state, error]);
+  const toast = page.locator('.toast.warning');
+  await expect(toast).toContainText(step);
+  await button(toast, '계정 확인').press('Enter');
+  await expect(dialog.getByRole('combobox', { name: '개시 모델' })).toBeFocused();
+  await page.keyboard.press('Escape');
+
+  // Notifications and activity tell a result to check from a failure.
+  state.notifications = [['schedule', error], ['usage', 'Lost']].map(([kind, message]) => ({ id: randomUUID(), at, accountId: account.id, kind, message, read: true, dismissed: false }));
+  state.activities = [['자동 개시 결과 확인이 필요합니다.', 'error'], ['작업을 완료하지 못했습니다.', 'error']]
+    .map(([title, level]) => ({ id: randomUUID(), at, accountId: account.id, provider: 'claude', level, title }));
+  account.usage.error = 'Lost';
+  await publish();
+  await page.locator('.notification-trigger').click();
+  const notices = page.locator('.notification-item');
+  await expect(notices.locator('.activity-icon.warning')).toHaveCount(1);
+  await expect(notices.locator('.activity-icon.error')).toHaveCount(1);
+  await expect(notices.filter({ hasText: '자동 개시 확인' })).toContainText(step);
+  await notices.filter({ hasText: '자동 개시 확인' }).locator('.notification-item-actions button').press('Enter');
+  await expect(dialog.getByRole('combobox', { name: '개시 모델' })).toBeFocused();
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Meta+7');
+  const events = page.locator('.activity-row.full');
+  // The page keeps the filters of an earlier visit.
+  for (const name of ['활동 서비스', '활동 계정']) await label(page, name).selectOption('all');
+  await label(page, '활동 결과').selectOption('warning');
+  await expect(events).toHaveCount(1);
+  await expect(events).toContainText('자동 개시 결과 확인이 필요합니다.');
+  await label(page, '활동 결과').selectOption('error');
+  await expect(events).toHaveCount(1);
+  await expect(events).toContainText('작업을 완료하지 못했습니다.');
+  await button(page, '필터 초기화').press('Enter');
+  await expect(events).toHaveCount(2);
+  await expect(label(page, '활동 검색')).toBeFocused();
+  // The app shortcuts change no text, so they work while a field has the focus.
+  for (const field of ['활동 결과', '활동 검색']) {
+    await label(page, field).focus();
+    await page.keyboard.press('Meta+1');
+    await expect(page.getByRole('heading', { level: 1, name: '대시보드.', exact: true })).toBeVisible();
+    await page.keyboard.press('Meta+7');
+    await expect(label(page, field)).toBeVisible();
+  }
+  await page.evaluate(() => window.restoreController());
+}
+
+/** The result of a request shows in its dialog wherever that is scrolled, moves nothing and is told once. */
+async function resultsInView(page, state) {
+  const { publish, hold } = rendererActions(page, state), [account] = state.accounts, at = Date.now();
+  Object.assign(account, { name: 'Result in view', provider: 'claude', auth: 'connected', subscription: true, authError: undefined });
+  account.usage = { ...account.usage, source: 'claude', error: undefined, updatedAt: at, windows: [{ key: 'five_hour', label: '5시간', usedPercent: 0, resetsAt: at + 3_600_000 }] };
+  account.schedule = { ...account.schedule, enabled: false, state: 'off', nextRunAt: null, lastRunAt: null, lastWindow: null, error: undefined };
+  Object.assign(state, { accounts: [account], activities: [], notifications: [], sessions: [], active: {} });
+  Object.assign(state.terminalIntegration, { installed: false, registered: false, checking: false, recoveryRequired: false, error: undefined });
+  await publish();
+  // A refused request reads the state again, and the controller does not have this account.
+  await page.evaluate(value => {
+    const host = window.invokeController;
+    window.invokeController = (channel, command, ...args) => channel === 'relay:command' && command.type === 'snapshot'
+      ? Promise.resolve({ ok: true, value }) : host(channel, command, ...args);
+    window.restoreController = () => { window.invokeController = host; };
+  }, state);
+  const dialog = page.getByRole('dialog'), notice = dialog.locator('.modal-feedback'), size = page.viewportSize();
+  const top = control => control.evaluate(node => Math.round(node.getBoundingClientRect().top));
+  const press = async (control, type, message, value = null) => {
+    await opened(dialog);
+    for (const block of ['start', 'center', 'end']) {
+      await control.evaluate((node, block) => node.scrollIntoView({ behavior: 'instant', block }), block);
+      await hold(type);
+      const before = await top(control);
+      await control.evaluate(node => { node.focus({ preventScroll: true }); node.click(); });
+      await page.waitForFunction(() => !!window.replyToAction);
+      await page.evaluate(value => window.replyToAction(value), value);
+      await expect(dialog.locator('[role=status], [role=alert]').filter({ hasText: message })).toHaveCount(1);
+      await expect(notice).toContainText(message);
+      await expect(notice).toBeInViewport({ ratio: 1 });
+      assert.ok(await notice.evaluate(node => { const { left, top, width, height } = node.getBoundingClientRect(); return node.contains(document.elementFromPoint(left + width / 2, top + height / 2)); }), 'Nothing covers the result');
+      assert.equal(await top(control), before, 'The result moves nothing');
+      if (block !== 'end') { await button(notice, '알림 닫기').click(); await expect(notice).toHaveCount(0); }
+    }
+  };
+  await page.setViewportSize({ width: 980, height: 700 });
+  await page.keyboard.press('Meta+2');
+  await page.locator('.account-card-title').click();
+  await expect(dialog).toHaveAccessibleName(account.name);
+  await press(button(dialog, '이 계정 실행 명령 복사'), 'terminal.copyCommand', '실행 명령을 복사했습니다.');
+  // A refused save keeps its place too, and the keyboard returns to the button.
+  await label(dialog, '표시 이름').fill('Renamed');
+  await dialog.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  await hold('account.update');
+  const save = button(dialog, '설정 저장'), field = label(dialog, '표시 이름'), place = await top(field);
+  await save.click();
+  await page.evaluate(() => window.replyToAction(null, { code: 'conflict', message: 'Not saved', retryable: false }));
+  await expect(notice).toContainText('Not saved');
+  await expect(notice).toBeInViewport({ ratio: 1 });
+  assert.ok(Math.abs(await top(field) - place) <= 1, 'A refused save moves nothing');
+  await expect(save).toBeFocused();
+  await field.fill(account.name);
+  // Sending again would use the subscription again, so this result waits for the user.
+  await press(button(dialog, '지금 한 번 개시'), 'schedule.run', '개시 결과를 확인했습니다.', state);
+  await page.waitForTimeout(5000);
+  await expect(notice).toContainText('개시 결과를 확인했습니다.');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.toast')).toHaveCount(0);
+
+  await button(page.locator('.page-heading'), '터미널 연동').click();
+  await dialog.locator('summary', { hasText: '앱 없이 원래 CLI 실행' }).evaluate(node => { for (let fold = node.closest('details'); fold; fold = fold.parentElement.closest('details')) fold.open = true; });
+  await press(button(dialog, '연동 끄기 명령 복사'), 'clipboard.copy', '연동 끄기 명령을 복사했습니다.');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await page.setViewportSize(size);
+  await page.evaluate(() => window.restoreController());
+}
+
+/** The saved state keeps the accounts that "모두 일시 정지" turned off, and only the user turns them on again. */
+async function pausedStarts(page, state) {
+  const [account] = state.accounts, off = { ...account.schedule, enabled: false, state: 'off', nextRunAt: null, error: undefined };
+  const on = { ...off, enabled: true, state: 'scheduled', nextRunAt: Date.now() + 3_600_000 };
+  state.scheduleUsed = true;
+  state.accounts = ['Paused', 'Turned off', 'Also paused'].map((name, i) => ({ ...account, id: i ? randomUUID() : account.id, name, directory: account.directory + '-' + i, schedule: on }));
+  const [first, second, last] = state.accounts;
+  // The page keeps the accounts across its own reload, as the app does.
+  await page.addInitScript(() => {
+    window.holdStarts = (snapshot, refused) => {
+      const host = window.invokeController, sent = window.sentStarts = [];
+      const publish = value => { snapshot = value; window.dispatchRelayEvent({ type: 'state', snapshot }); };
+      window.invokeController = async (channel, command, ...args) => {
+        if (channel !== 'relay:command' || !['snapshot', 'schedule.update', 'schedule.adoptPaused'].includes(command.type)) return host(channel, command, ...args);
+        const { pausedStarts = [] } = snapshot;
+        if (command.type === 'schedule.adoptPaused') {
+          sent.push(command.ids);
+          if (refused) return { ok: false, error: { code: 'storage', message: '저장하지 못했습니다.', retryable: true } };
+          publish({ ...snapshot, pausedStarts: command.ids });
+        } else if (command.type === 'schedule.update') {
+          sent.push([command.id, command.enabled, !!command.paused]);
+          const listed = command.paused ? [...pausedStarts, command.id] : pausedStarts.filter(id => id !== command.id);
+          publish({ ...snapshot, pausedStarts: listed.length ? listed : undefined,
+            accounts: snapshot.accounts.map(item => item.id !== command.id ? item
+              : { ...item, schedule: { ...item.schedule, enabled: command.enabled, state: command.enabled ? 'waiting' : 'off', nextRunAt: null } }) });
+        }
+        return { ok: true, value: snapshot };
+      };
+    };
+    const saved = sessionStorage.getItem('owned-starts');
+    sessionStorage.removeItem('owned-starts');
+    if (saved) window.holdStarts(...JSON.parse(saved));
+  });
+  const reopen = async (value, refused = false) => {
+    await page.evaluate(value => sessionStorage.setItem('owned-starts', JSON.stringify(value)), [value, refused]);
+    await page.reload();
+    await page.locator('nav').getByRole('button', { name: /^자동 개시/ }).click();
+    await expect(rows).toHaveCount(3);
+  };
+  const rows = page.locator('.automation-row'), row = name => page.getByRole('group', { name, exact: true });
+  const pause = button(page, '모두 일시 정지'), resume = button(page, '모두 재개'), sent = () => page.evaluate(() => window.sentStarts);
+  await reopen(state);
+  await pause.press('Enter');
+  await expect(resume).toBeEnabled();
+  await expect(resume).toBeFocused();
+  await expect(rows.filter({ hasText: '일시 정지' })).toHaveCount(3);
+  assert.deepEqual(await sent(), state.accounts.map(({ id }) => [id, false, true]));
+  const stopped = { ...state, accounts: state.accounts.map(item => ({ ...item, schedule: off })) }, listed = async () => {
+    await expect(resume).toBeEnabled();
+    for (const { name } of [first, last]) await expect(row(name)).toContainText('일시 정지');
+    await expect(row(second.name)).toContainText('예약 없음');
+  };
+  await reopen({ ...stopped, pausedStarts: [first.id, last.id] });
+  await listed();
+  assert.deepEqual(await sent(), []);
+  await resume.press('Enter');
+  await expect(resume).toHaveCount(0);
+  await expect(pause).toBeFocused();
+  assert.deepEqual(await sent(), [[first.id, true, false], [last.id, true, false]]);
+
+  // Versions through 0.3.38 kept the list in this window. It moves once, and a failed save does not lose it.
+  const kept = () => page.evaluate(() => localStorage.getItem('swapdesk.automation.paused'));
+  const list = [first.id, randomUUID(), last.id].join(' ');
+  await page.evaluate(list => localStorage.setItem('swapdesk.automation.paused', list), list);
+  await reopen(stopped, true);
+  await expect(page.locator('.toast')).toContainText('저장하지 못했습니다.');
+  assert.equal(await kept(), list);
+  await reopen(stopped);
+  await listed();
+  assert.deepEqual(await sent(), [[first.id, last.id]]);
+  await expect.poll(kept).toBeNull();
+  await reopen(stopped);
+  await expect(resume).toHaveCount(0);
+  // After the only account that can resume, neither button is left, and the filter in use takes the focus.
+  await reopen({ ...stopped, pausedStarts: [first.id] });
+  await resume.press('Enter');
+  await expect(resume).toHaveCount(0);
+  await expect(pause).toHaveCount(0);
+  await expect(page.locator('.segmented [aria-pressed=true]')).toBeFocused();
 }
 
 async function firstScheduleEnable(page, state) {
@@ -1002,7 +1511,7 @@ async function firstScheduleEnable(page, state) {
     await expect(toggle).not.toBeChecked();
     assert.equal(await waiting(), false);
     await toggle.click();
-    await button(dialog, '확인').click();
+    await button(dialog, '자동 개시 켜기').click();
     Object.assign(state, { scheduleUsed: true });
     account.schedule = { ...off, enabled: true, state: 'waiting' };
     assert.equal((await reply()).enabled, true);
@@ -1028,7 +1537,7 @@ async function firstScheduleEnable(page, state) {
   await expect(details.getByRole('checkbox', { name: /주간 자동 개시/ })).toBeChecked();
   assert.equal(await waiting(), false);
   await button(details, '설정 저장').click();
-  await button(dialog, '확인').click();
+  await button(dialog, '자동 개시 켜기').click();
   assert.equal((await reply()).schedule.enabled, true);
   await expect(page.getByRole('dialog')).toHaveCount(0);
 }
@@ -1060,7 +1569,7 @@ async function unreportedShortReset(page, state) {
     const row = page.locator('.automation-row', { hasText: account.name });
     await expect(row.getByText(reason, { exact: true })).toHaveCount(1);
     await expect(row.locator('.table-account')).toContainText('5시간 한도 없음');
-    await expect(row).not.toContainText(/확인 필요|실행 중단|대기/);
+    await expect(row).not.toContainText(/확인 필요|실행 오류|대기/);
     await expect(row.locator('.inline-error')).toHaveCount(0);
   }
   Object.assign(account.schedule, { enabled: false, state: 'off' }); await publish();
@@ -1102,7 +1611,9 @@ async function signedOutAccount(page, state) {
     state.sessions = [];
     await publish();
   };
-  await login(page.locator('.work-summary .attention'));
+  // The large card has the only step, so nothing beside it repeats the same one.
+  await expect(page.locator('.work-summary .attention')).toHaveCount(0);
+  await login(page.locator('.work-open'));
   const details = page.getByRole('dialog', { name: account.name, exact: true });
   const open = async () => { await page.keyboard.press('Meta+1'); await button(row, 'Signed out Codex 설정').click(); };
   await open();
@@ -1119,22 +1630,22 @@ async function signedOutAccount(page, state) {
   await publish();
   await open();
   await expect(details).toContainText('조회 실패');
-  await expect(details).toContainText('지금 표시할 잔여량이 없습니다.');
+  await expect(details).toContainText('지금 표시할 남은 한도가 없습니다.');
   await expect(details).toContainText('마지막으로 성공한 사용량 조회: ');
   await expect(details).not.toContainText('아직 확인하지 못했습니다');
   await expect(signIn).toHaveCount(0);
   await page.keyboard.press('Escape');
   // Details still explain a login that was found but could not be used.
-  Object.assign(account, { auth: 'error', authError: '등록한 계정과 다른 로그인입니다.' });
+  Object.assign(account, { auth: 'error', authError: '추가한 계정과 다른 로그인입니다.' });
   await publish();
-  await page.locator('.work-summary .attention').click();
-  await expect(details).toContainText('등록한 계정과 다른 로그인입니다.');
+  await page.locator('.work-open').click();
+  await expect(details).toContainText('추가한 계정과 다른 로그인입니다.');
   await page.keyboard.press('Escape');
 }
 
 async function reopenSetupGuide(page, state) {
   const { publish } = rendererActions(page, state);
-  const [account] = state.accounts;
+  const [account] = state.accounts, moved = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), accountId: account.id, state: 'idle' };
   Object.assign(account, { name: 'Unfinished', auth: 'connected', authError: undefined });
   Object.assign(state, { sessions: [], recentProjects: [] });
   await publish();
@@ -1150,6 +1661,17 @@ async function reopenSetupGuide(page, state) {
     await expect(page.locator('.page-heading h1')).toBeFocused();
     await expect(reopen).toBeVisible();
   }
+  // Running work ends the open guide of its account, also when it came from another account, and the guide stays closed after that work.
+  await reopen.press('Enter');
+  await expect(guide).toBeVisible();
+  for (const status of ['idle', 'stopped']) {
+    state.sessions = [{ ...moved, state: status }];
+    await publish();
+    await expect(guide).toHaveCount(0);
+  }
+  state.sessions = [];
+  await publish();
+  await expect(reopen).toBeVisible();
   // The guide ends with the first work, even after its record is deleted.
   state.recentProjects = [{ cwd: account.directory, lastUsedAt: Date.now() }];
   await publish();
@@ -1160,6 +1682,7 @@ async function focusAfterReadback(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const project = folder => join(state.home, folder, 'Workspace');
   state.recentProjects = ['first', 'second', 'third'].map(folder => ({ cwd: project(folder), lastUsedAt: Date.now() }));
+  mkdirSync(project('first'), { recursive: true });
   const first = state.accounts[0], dialog = page.getByRole('dialog');
   state.active = {};
   await publish();
@@ -1229,7 +1752,7 @@ async function focusAfterReadback(page, state) {
   await button(automation, '확인 필요 1').click();
   await automation.getByRole('switch').press('Space');
   await hold('schedule.update');
-  await button(dialog, '확인').click();
+  await button(dialog, '자동 개시 켜기').click();
   Object.assign(first.schedule, { enabled: true, state: 'scheduled', nextRunAt: Date.now() + 60_000 });
   await publish();
   await expect(dialog.getByRole('status')).toBeFocused();
@@ -1242,6 +1765,16 @@ async function focusAfterReadback(page, state) {
   await page.keyboard.press('Meta+6');
   const credits = label(page, '계정, 이메일, 리셋권 이름 검색');
   await credits.fill(next.name);
+  // Refreshing cannot sign in, so a signed-out card offers the step that can.
+  const { auth, owned } = next;
+  for (const [own, name, type] of [[true, '로그인 연결', 'account.login'], [false, '계정 상태 다시 확인', 'account.refresh']]) {
+    Object.assign(next, { auth: 'signed-out', owned: own }); await publish();
+    await expect(page.locator('.credit-card.unknown').getByRole('button')).toHaveText([next.name, name]);
+    await hold(type);
+    await button(page.locator('.credit-card.unknown'), name).click();
+    assert.deepEqual(await page.evaluate(() => window.replyToAction(null, { code: 'failed', retryable: true, message: 'Fixture failure' })), { type, id: next.id });
+  }
+  Object.assign(next, { auth, owned });
   const refresh = button(page, '사용량 새로고침'), result = page.locator('.credit-card.server');
   for (const order of ['moved', 'event-first', 'reply-first']) {
     next.usage.updatedAt = null; await publish();
@@ -1265,20 +1798,30 @@ async function focusAfterReadback(page, state) {
 
   await credits.fill('reminder');
   const mark = button(page, '사용 완료 표시').first();
-  const [expiring, future] = first.manualCredits;
+  const [soon, later] = first.manualCredits;
   await hold('reset.mark');
   await mark.click();
-  future.status = 'used';
-  assert.deepEqual(await reply(), { type: 'reset.mark', id: first.id, creditId: future.id });
-  await expect(page.locator('.credit-card').first()).toContainText(expiring.title);
+  soon.status = 'used';
+  assert.deepEqual(await reply(), { type: 'reset.mark', id: first.id, creditId: soon.id });
+  await expect(page.locator('.credit-card').first()).toContainText(later.title);
+  // A wrong press can be taken back. Undoing offers nothing more to undo.
+  for (const status of ['available', 'used']) {
+    const undo = status === 'available';
+    if (!undo) await expect(button(page.locator('.toast'), '되돌리기')).toHaveCount(0);
+    await hold('reset.mark');
+    await (undo ? button(page.locator('.toast'), '되돌리기') : button(page.locator('.credit-card').filter({ hasText: soon.title }), '사용 완료 표시')).click();
+    soon.status = status;
+    assert.deepEqual(await reply(), { type: 'reset.mark', id: first.id, creditId: soon.id, ...(undo && { undo }) });
+    if (undo) await expect(page.locator('.toast')).toContainText('사용 완료 표시를 되돌렸습니다.');
+  }
   await hold('reset.mark');
   await mark.hover();
   await page.mouse.down({ clickCount: 2 });
   await page.mouse.up({ clickCount: 2 });
   assert.equal(await page.evaluate(() => !!window.replyToAction), false);
   await mark.press('Enter');
-  expiring.status = 'used';
-  assert.deepEqual(await reply(), { type: 'reset.mark', id: first.id, creditId: expiring.id });
+  later.status = 'used';
+  assert.deepEqual(await reply(), { type: 'reset.mark', id: first.id, creditId: later.id });
 }
 
 async function savedTerminalChoice(page, state) {
@@ -1291,7 +1834,7 @@ async function savedTerminalChoice(page, state) {
   await publish();
   await page.keyboard.press('Meta+1');
   await button(page.locator('header'), '터미널 연동').press('Enter');
-  const dialog = page.getByRole('dialog'), choice = label(dialog, 'Codex 터미널 계정');
+  const dialog = page.getByRole('dialog'), choice = label(dialog, 'Codex 터미널 기본 계정');
   const close = button(dialog, '닫기');
   for (const account of [first, second]) {
     await hold('terminal.select');
@@ -1305,8 +1848,8 @@ async function savedTerminalChoice(page, state) {
     await expect(choice).toBeEnabled();
     await expect(account === first ? choice : close).toBeFocused();
     await expect(choice).toHaveValue('');
-    await expect(choice.locator('option:checked')).toHaveText('미적용');
-    await expect(choice).toHaveAccessibleDescription('저장된 선택 · ' + [account.name, 'Codex', account.email, basename(account.directory)].filter(Boolean).join(' · '));
+    await expect(choice.locator('option:checked')).toHaveText('아직 적용 안 됨');
+    await expect(choice).toHaveAccessibleDescription('선택한 계정 · ' + [account.name, 'Codex', account.email, basename(account.directory)].filter(Boolean).join(' · '));
   }
   // A saved account that an installed integration does not use shows how to apply it.
   const apply = dialog.getByRole('region', { name: '터미널 기본 계정' }).getByText('계정을 선택하면 설치된 터미널 연동이 다시 켜지고 새 CLI에 적용됩니다.');
@@ -1320,8 +1863,16 @@ async function savedTerminalChoice(page, state) {
   await page.keyboard.press('Escape');
   const select = page.locator('tr').filter({ has: page.locator('#table-account-' + first.id) }).locator('.cli-select');
   const saved = { ...state, active: { codex: first.id } };
+  // Only the cells whose values are being read turn. The account choice turns while it is saved.
+  const turning = () => page.locator('tr').filter({ has: page.locator('#table-account-' + first.id) }).locator('td[aria-busy=true], [aria-busy=true] > .icon')
+    .evaluateAll(cells => cells.map(cell => cell.dataset.label ?? cell.parentElement.className.trim()));
+  await publish({ ...state, refreshingAccountIds: [first.id] });
+  await expect.poll(turning).toEqual(['5시간', '주간']);
+  await publish();
+  await expect.poll(turning).toEqual([]);
   await hold('terminal.select');
   await select.click();
+  await expect.poll(turning).toEqual(['cli-select']);
   await reply({ ...saved, terminalIntegration: { ...state.terminalIntegration, checking: true, registered: true } });
   await expect(page.locator('.toast')).toContainText('터미널 연동에서 적용 상태를 확인하세요.');
   await expect(dialog).toHaveCount(0);
@@ -1339,10 +1890,37 @@ async function savedTerminalChoice(page, state) {
       await expect(page.locator('.toast')).toContainText('계정 선택이 적용되지 않았습니다.');
       await expect(dialog).toHaveCount(0);
     } else {
-      await expect(dialog).toContainText('적용하려면 터미널 연동을 설치하세요.');
+      await expect(dialog).toContainText('적용하려면 터미널 연동을 켜세요.');
       await page.keyboard.press('Escape');
     }
   }
+
+  // A card keeps its choice focused during the request, so closing the dialog that follows returns there.
+  await publish({ ...state, active: { codex: second.id } });
+  await page.keyboard.press('Meta+2');
+  const card = page.locator('.account-card', { has: page.locator('#account-card-' + first.id) }), pick = card.locator('.card-cli-select');
+  const choose = async () => {
+    await hold('terminal.select');
+    await pick.press('Enter');
+    await page.waitForFunction(() => !!window.replyToAction);
+    await expect(pick).toHaveAttribute('aria-disabled', 'true');
+    await expect(pick).toBeFocused();
+  };
+  await choose();
+  await publish(saved);
+  await reply(saved);
+  await expect(dialog).toContainText('적용하려면 터미널 연동을 켜세요.');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await expect(pick).toBeFocused();
+  // With an installed integration the choice leaves the card, and its name takes the focus.
+  const applied = { ...saved, terminalIntegration: { ...connected, routing: 'managed', routingByProvider: { claude: 'managed', codex: 'managed' } } };
+  await publish({ ...applied, active: { codex: second.id } });
+  await choose();
+  await publish(applied);
+  await expect(pick).toHaveCount(0);
+  await expect(card.locator('.account-card-title')).toBeFocused();
+  await reply(applied);
 }
 
 async function dashboardChoices(page, state, commands) {
@@ -1376,6 +1954,11 @@ async function dashboardChoices(page, state, commands) {
   const sort = table.locator('.weekly-order');
   await sort.press('Enter');
   await expect(rows.first()).toContainText('Second');
+  await expect(table.locator('[aria-sort]')).toHaveAttribute('aria-sort', 'descending');
+  // The order is a choice for this Mac. Opening the page again reads it back.
+  await page.keyboard.press('Meta+2');
+  await expect(table).toHaveCount(0);
+  await page.keyboard.press('Meta+1');
   await expect(table.locator('[aria-sort]')).toHaveAttribute('aria-sort', 'descending');
   await sort.press('Space');
   await expect(rows.first()).toContainText('First');
@@ -1459,10 +2042,10 @@ async function dashboardChoices(page, state, commands) {
   await expect(reason).toBeHidden();
   await hint.focus();
   await expect(reason).toBeVisible();
-  await page.keyboard.press('Tab');
+  await page.keyboard.press('Shift+Tab');
   await expect(button(rows.first(), '이어가기')).toBeFocused();
   await expect(reason).toBeHidden();
-  await page.keyboard.press('Shift+Tab');
+  await page.keyboard.press('Tab');
   await expect(reason).toBeVisible();
   const longReason = '필요한 기능을 지원하지 않습니다. ' + 'project-tools/'.repeat(16);
   const problem = { available: false, path: 'project-tools/codex', version: 'test', unsupported: true, reason: longReason };
@@ -1490,7 +2073,7 @@ async function dashboardChoices(page, state, commands) {
     stopped(preferred, 'uncertain'), stopped(third, 'error'),
   ] });
   await expect(rows.first().locator('.table-auto')).toContainText('2시간 후');
-  const review = button(table, '결과 점검 · Second Codex 자동 개시 설정');
+  const review = button(table, '결과 확인 필요 · Second Codex 자동 개시 설정');
   await expect(button(table, '실행 오류 · Third Codex 자동 개시 설정')).toBeVisible();
   await review.press('Enter');
   const details = page.getByRole('dialog', { name: 'Second', exact: true });
@@ -1509,6 +2092,23 @@ async function dashboardChoices(page, state, commands) {
   const another = page.locator('.work-new');
   await expect(another).toContainText(preferred.name);
   await expectDraft(another, preferred);
+  // The card and the row reconnect ended work at once, unless its account could not answer.
+  const usedUp = { ...first, usage: { ...first.usage, source: first.provider, updatedAt: Date.now(), windows: [
+    { key: 'codex:secondary:10080', label: '주간', usedPercent: 100, resetsAt: Date.now() + 3_600_000 },
+  ] } };
+  for (const [snapshot, reconnects] of [[recent, true], [{ ...recent, accounts: [usedUp, preferred, third] }, false]]) {
+    for (const resume of [page.locator('.work-open'), button(rows.first(), '이어가기')]) {
+      await publish(snapshot);
+      const from = commands.length;
+      if (reconnects) await hold('session.restart');
+      await resume.click();
+      if (reconnects) assert.deepEqual(await reply(recent.sessions[0]), { type: 'session.restart', id: previousWork.id });
+      else await expect(page.locator('.terminal-panel > div:not([hidden])')).toContainText('이어가도 리셋 전에는 응답을 받지 못합니다.');
+      if (!reconnects) assert.ok(!commands.slice(from).includes('session.restart'));
+      await button(page.locator('nav'), '대시보드').click();
+    }
+  }
+  await publish(recent);
   const depleted = { ...preferred, usage: { ...preferred.usage, windows: [
     { ...preferred.usage.windows[0], usedPercent: 100, resetsAt: Date.now() + 60_000 },
   ] } };
@@ -1521,6 +2121,15 @@ async function dashboardChoices(page, state, commands) {
   await publish({ ...limited, sessions: [] });
   await expect(page.locator('.work-open')).toContainText('주간 0% 남음');
   await expectDraft(page.locator('.work-open'), preferred);
+  // An account with usage left is offered beside the suggested one, which stays as the user chose it.
+  const offer = page.locator('.work-roomy');
+  await expect(offer).toHaveCount(0);
+  const roomy = { ...first, identity: 'roomy', usage: { ...first.usage, source: first.provider, updatedAt: Date.now(), windows: [{ ...depleted.usage.windows[0], usedPercent: 20 }] } };
+  for (const sessions of [[], limited.sessions]) {
+    await publish({ ...limited, sessions, accounts: [roomy, depleted, third] });
+    await expectDraft(sessions.length ? another : page.locator('.work-open'), preferred);
+    await expectDraft(offer, roomy);
+  }
   for (const update of [
     { updatedAt: Date.now() - 7 * 60_000 }, { error: 'offline' },
     { windows: [{ ...depleted.usage.windows[0], resetsAt: Date.now() - 1 }] },
@@ -1591,8 +2200,10 @@ async function dashboardChoices(page, state, commands) {
   await resume.focus();
   await publish({ ...state, sessions: [{ ...current, state: 'stopped' }, twin] });
   await expect(resume).toContainText('종료됨');
+  await hold('session.restart');
   await page.keyboard.press('Enter');
   await expect(target).toBeVisible();
+  assert.deepEqual(await reply(current), { type: 'session.restart', id: current.id });
   await page.keyboard.press('Meta+1');
   await publish();
   await page.keyboard.press('Meta+2');
@@ -1625,6 +2236,7 @@ async function dashboardChoices(page, state, commands) {
   const failed = { ...previousWork, accountId: first.id, state: 'error', error: 'Missing original' };
   const latest = join(state.home, 'unrelated');
   state.recentProjects = [{ cwd: latest, lastUsedAt: Date.now() }];
+  mkdirSync(latest);
   await publish({ ...state, sessions: [failed] });
   await page.locator('.session-item').click();
   await button(page, '새 작업 시작').click();
@@ -1634,19 +2246,44 @@ async function dashboardChoices(page, state, commands) {
   await newSession.click();
   await expect(page.locator('.launch-form select')).toHaveValue(preferred.id);
   await expect(page.locator('#launch-cwd')).toHaveValue(latest);
+  // In a short window the fields scroll and the buttons stay in view.
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 980, height: 440 });
+  await expect(button(page.getByRole('dialog'), '작업 시작')).toBeInViewport({ ratio: 1 });
+  await page.setViewportSize(size);
   await page.keyboard.press('Escape');
   // A missing folder is no reason to leave the conversation. Nothing changes until the chosen folder is confirmed.
   const missing = { ...failed, cwd: join(state.home, 'project'), state: 'stopped', error: projectUnavailable }, moved = join(state.home, 'moved');
-  const gone = { ...state, sessions: [missing] }, { park, fail } = failLater(page, gone);
-  await publish(gone);
+  const gone = { ...state, sessions: [missing] }, { park, fail, terminal } = failLater(page, gone);
   const panel = page.locator('.terminal-panel > div:not([hidden])');
+  // An empty terminal offers the saved conversation, unless the error above it already says why it cannot continue.
+  const saved = { ...missing, id: randomUUID(), transcript: join(state.home, 'saved.jsonl') }, keeps = panel.getByText('대화는 남아 있어');
+  await terminal(saved.id);
+  await publish({ ...state, sessions: [{ ...saved, error: undefined }] });
+  await page.locator('.session-item').click();
+  await expect(keeps).toBeVisible();
+  await publish({ ...state, sessions: [saved] });
+  await expect(panel.getByRole('alert')).toBeVisible();
+  await expect(keeps).toHaveCount(0);
+  await publish(gone);
+  await page.locator('.session-item').click();
   await expect(button(panel, '새 작업 시작')).toHaveCount(0);
   await expect(panel.getByRole('alert')).toContainText('기존 프로젝트 폴더가 원래 위치에 없습니다.');
   await hold('session.restart');
-  await button(panel, '재접속').click();
+  await button(panel, '이어가기').click();
   await park('folder');
   assert.deepEqual(await fail('folder', projectUnavailable), { type: 'session.restart', id: failed.id });
   await expect(page.locator('main [role=alert]')).toHaveCount(1);
+  // Resuming from the dashboard opens the work, which shows the same error by itself.
+  await publish({ ...gone, sessions: [{ ...missing, error: undefined }] });
+  await page.keyboard.press('Meta+1');
+  await hold('session.restart');
+  await page.locator('.work-open').click();
+  await park('dashboard');
+  await publish(gone);
+  await fail('dashboard', projectUnavailable);
+  await expect(panel.getByRole('alert')).toContainText('기존 프로젝트 폴더가 원래 위치에 없습니다.');
+  await expect(page.locator('.toast')).toHaveCount(0);
   const from = commands.length;
   for (const path of [null, moved]) {
     await hold('directory.pick');
@@ -1658,14 +2295,14 @@ async function dashboardChoices(page, state, commands) {
   await expect(move.locator('code')).toHaveText(['~/project', '~/moved']);
   assert.ok(!commands.slice(from).includes('session.restart'));
   await hold('session.restart');
-  await button(move, '재접속해서 이어가기').click();
+  await button(move, '이어가기').click();
   assert.deepEqual(await reply({ ...missing, cwd: moved, state: 'idle', error: undefined }), { type: 'session.restart', id: failed.id, cwd: moved });
   await expect(move).toHaveCount(0);
   // Its own account cannot reconnect, but another one can continue the work once the folder is right.
   const owner = state.accounts.find(item => item.id === failed.accountId), { auth } = owner;
   owner.auth = 'signed-out';
   await publish(gone);
-  await expect(button(panel, '재접속')).toBeDisabled();
+  await expect(button(panel, '이어가기')).toBeDisabled();
   await hold('directory.pick');
   await button(panel, '새 위치 고르기').click();
   await reply(moved);
@@ -1679,7 +2316,7 @@ async function dashboardChoices(page, state, commands) {
     id: randomUUID(), previewId: randomUUID(), targetId: preferred.id, provider: failed.provider, revision: 1, createdAt: 1, updatedAt: 1, status: 'recovery-required',
     entries: [{ sessionId: failed.id, name: failed.name, source: { accountId: failed.accountId, nativeId: null, transcript: null }, phase: 'recovery-required' }],
   }] });
-  await expect(button(panel, '재접속')).toBeDisabled();
+  await expect(button(panel, '이어가기')).toBeDisabled();
   await hold('directory.pick');
   await button(panel, '새 위치 고르기').click();
   await reply(moved);
@@ -1688,6 +2325,26 @@ async function dashboardChoices(page, state, commands) {
   await button(move, '위치 변경').click();
   assert.deepEqual(await reply(gone), { type: 'session.relocate', id: failed.id, cwd: moved });
   await expect(move).toHaveCount(0);
+  // Ended work that waits for its CLI offers the search and the settings where it stands.
+  const ended = { ...missing, cwd: moved, error: undefined }, withoutCli = { ...gone, sessions: [ended], cli: { ...state.cli, codex: { available: false, path: '', reason: 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.' } } };
+  for (const sessions of [[ended], []]) {
+    await publish({ ...withoutCli, sessions });
+    const place = sessions.length ? panel : page.locator('.session-list .quiet-empty');
+    await expect(place).toContainText('CLI를 찾지 못했습니다.');
+    await button(place, '설정 열기').press('Enter');
+    await expect(page.locator('.page [data-focus=cli-paths]')).toBeFocused();
+    await page.keyboard.press('Meta+3');
+    await hold('cli.refresh');
+    await button(place, 'CLI 다시 찾기').press('Enter');
+    await expect(button(place, '처리 중…')).toBeDisabled();
+    await publish({ ...gone, sessions });
+    assert.deepEqual(await reply({ ...gone, sessions }), { type: 'cli.refresh' });
+    await expect(button(place, 'CLI 다시 찾기')).toHaveCount(0);
+    if (sessions.length) {
+      await expect(button(panel, '이어가기')).toBeEnabled();
+      assert.ok(await panel.evaluate(node => node.contains(document.activeElement)));
+    } else await expect(button(place, '새 작업 시작')).toBeFocused();
+  }
   await publish({ ...state, sessions: [failed] });
   preferred.auth = 'signed-out';
   await publish();
@@ -1699,10 +2356,138 @@ async function dashboardChoices(page, state, commands) {
   await publish({ ...state, accounts: [], active: {} });
   await expect(page.locator('.session-list .quiet-empty')).toContainText('계정을 먼저 추가하세요.');
   await expect(newSession).toBeDisabled();
-  await button(page.locator('.quiet-empty'), '계정으로 이동').click();
-  await expect(page.locator('.page')).toHaveAttribute('data-page', 'accounts');
+  await button(page.locator('.quiet-empty'), '계정 추가').click();
+  await expect(page.getByRole('dialog', { name: '계정 추가' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  // Reset credits need an account first, so the page offers that step.
+  await page.keyboard.press('Meta+6');
+  await expect(page.locator('.empty')).toContainText('계정을 추가하면 남은 리셋권을 확인하고 메모를 남길 수 있습니다.');
+  await button(page.locator('.empty'), '계정 추가').click();
+  await expect(page.getByRole('dialog', { name: '계정 추가' })).toBeVisible();
+  await page.keyboard.press('Escape');
   await page.keyboard.press('Meta+1');
   assert.ok(!commands.slice(start).some(type => ['terminal.select', 'session.start', 'account.refresh'].includes(type)));
+}
+
+/** The account list is mounted only while it is shown. Coming back continues at the same page and height. */
+async function accountListPlace(page, state) {
+  const { publish } = rendererActions(page, state), [account] = state.accounts;
+  const all = Array.from({ length: 40 }, (_, i) => ({ ...account, id: i ? randomUUID() : account.id, name: `Listed ${i + 1}`, directory: `${account.directory}-${i}` }));
+  const nav = name => page.locator('nav').getByRole('button', { name: new RegExp('^' + name) }).click();
+  const pages = label(page, '계정 페이지').first(), top = () => page.evaluate(() => window.scrollY), cards = page.locator('.account-card');
+  const leaveAt = async height => { await page.evaluate(height => window.scrollTo(0, height), height); await expect.poll(top).toBe(height); await nav('활동 기록'); await expect.poll(top).toBe(0); };
+  const list = accounts => publish({ ...state, accounts }), alert = () => page.evaluate(() => window.dispatchRelayEvent({ type: 'show-accounts' }));
+  await list(all);
+  await alert();
+  // Many accounts can be compared without scrolling: two whole rows of cards, and one row in the smallest window.
+  const size = page.viewportSize();
+  for (const [width, height, whole] of [[1380, 940, 6], [980, 700, 2]]) {
+    await page.setViewportSize({ width, height });
+    await expect.poll(() => cards.evaluateAll(list => list.filter(card => card.getBoundingClientRect().bottom <= innerHeight).length)).toBe(whole);
+  }
+  await page.setViewportSize(size);
+  await label(page, '계정 정렬').selectOption('name');
+  await pages.selectOption('1');
+  await expect(cards.first()).toContainText('Listed 25');
+  await leaveAt(200);
+  await nav('계정');
+  await expect(cards.first()).toContainText('Listed 25');
+  await expect.poll(top).toBe(200);
+  await expect(page.locator('.page-heading h1')).toBeFocused();
+  // The menu item of the open screen still goes to its top.
+  await nav('계정');
+  await expect.poll(top).toBe(0);
+  await leaveAt(200);
+  // The page is gone. The remaining accounts start at the top.
+  await list(all.slice(0, 20));
+  await nav('계정');
+  await expect(cards).toHaveCount(20);
+  await expect.poll(top).toBe(0);
+  await list(all);
+  // A search and an alert about several accounts start the list again.
+  const search = label(page, '계정 검색');
+  for (const restart of [async () => { await search.fill('unknown-identity'); await expect(cards).toHaveCount(0); await search.fill(''); },
+    async () => { await leaveAt(200); await alert(); }, async () => { await page.evaluate(() => window.scrollTo(0, 200)); await alert(); }]) {
+    await pages.selectOption('1');
+    await expect(cards.first()).toContainText('Listed 25');
+    await restart();
+    await expect(cards).toHaveCount(24);
+    await expect(pages).toHaveValue('0');
+    await expect.poll(top).toBe(0);
+  }
+  await label(page, '계정 정렬').selectOption('default');
+}
+
+/** Gauges of different accounts are compared, so their place and width do not depend on the text next to them. */
+async function cardGauges(page, state) {
+  const { publish } = rendererActions(page, state), [account] = state.accounts, at = Date.now(), size = page.viewportSize(), hour = 3_600_000;
+  const limits = [[[88, 3 * hour], [34, 72 * hour]], [[100, 0.3 * hour], [88, 23.9 * hour]], [[0, 4.9 * hour], [9, 167.9 * hour]]];
+  state.accounts = limits.map(([short, weekly], index) => ({ ...account, id: randomUUID(), name: `Gauge ${index}`, provider: 'claude', auth: 'connected', subscription: true, authError: undefined, directory: `${account.directory}-gauge-${index}`,
+    usage: { ...account.usage, source: 'claude', error: undefined, updatedAt: at, windows: [['five_hour', '5시간', short], ['seven_day', '주간', weekly]].map(([key, label, [usedPercent, left]]) => ({ key, label, usedPercent, resetsAt: Math.round(at + left) })) } }));
+  Object.assign(state, { activities: [], notifications: [], sessions: [], active: {} });
+  const { language } = state.settings;
+  await page.keyboard.press('Meta+2');
+  for (const next of ['en', 'zh-CN', language]) {
+    state.settings.language = next;
+    await publish();
+    await expect(page.locator('html')).toHaveAttribute('lang', next);
+    for (const width of [980, 1280, 1380]) {
+      await page.setViewportSize({ width, height: 800 });
+      const places = await page.locator('.account-card').evaluateAll(cards => cards.flatMap(card => [...card.querySelectorAll('.meter')].filter(row => row.querySelector('.meter-track')).map(row => {
+        const { left, width } = row.querySelector('.meter-track').getBoundingClientRect(), time = row.querySelector('.meter-time');
+        return { left: Math.round(left - card.getBoundingClientRect().left), width: Math.round(width), lines: Math.round(time.getBoundingClientRect().height / parseFloat(getComputedStyle(time).lineHeight)), cut: row.scrollWidth > row.clientWidth };
+      })));
+      assert.equal(places.length, 6);
+      for (const place of places) assert.deepEqual(place, { ...places[0], lines: 1, cut: false }, `${next} ${width}`);
+    }
+  }
+  await page.setViewportSize(size);
+}
+
+/** The dashboard also continues where it was left, with the conditions that chose its page. */
+async function dashboardListPlace(page, state) {
+  const { publish } = rendererActions(page, state), [account] = state.accounts;
+  const accounts = Array.from({ length: 40 }, (_, i) => ({ ...account, id: i ? randomUUID() : account.id, name: `Listed ${i + 1}`, directory: `${account.directory}-${i}` }));
+  const nav = name => page.locator('nav').getByRole('button', { name: new RegExp('^' + name) }).click();
+  const table = label(page, '계정 사용량 표').first(), first = table.locator('.table-account').first();
+  const pages = label(page, '계정 페이지').first(), search = label(page, '대시보드 계정 검색'), top = () => page.evaluate(() => window.scrollY);
+  const leaveAndReturn = async height => {
+    await page.evaluate(height => window.scrollTo(0, height), height); await expect.poll(top).toBe(height);
+    await nav('활동 기록'); await expect.poll(top).toBe(0); await nav('대시보드');
+  };
+  await publish({ ...state, accounts });
+  await nav('대시보드');
+  // The smallest window shows the accounts below a low summary, and gives their names the width that the actions leave.
+  const size = page.viewportSize();
+  await page.setViewportSize({ width: 980, height: 700 });
+  const box = locator => locator.evaluate(node => { const { top, width } = node.getBoundingClientRect(); return { top, width }; });
+  await expect.poll(async () => (await box(first)).top).toBeLessThan(430);
+  assert.ok((await box(table.locator('.table-identity').first())).width > 130);
+  await page.setViewportSize(size);
+  await search.fill('Listed');
+  await pages.selectOption('1');
+  await expect(first).toContainText('Listed 25');
+  await leaveAndReturn(200);
+  await expect(first).toContainText('Listed 25');
+  await expect(search).toHaveValue('Listed');
+  await expect.poll(top).toBe(200);
+  await expect(page.locator('.page-heading h1')).toBeFocused();
+  await nav('대시보드');
+  await expect.poll(top).toBe(0);
+  // The filter of the overview above the table stays as well.
+  await page.locator('.ready-accounts').click();
+  await leaveAndReturn(200);
+  await expect(page.locator('.ready-accounts')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(table, '연결 · CLI 시작 가능 조건 해제')).toBeVisible();
+  await expect.poll(top).toBe(200);
+  await button(table, '연결 · CLI 시작 가능 조건 해제').click();
+  // The button turns off once nothing is left to reset, so the search takes its focus.
+  const options = table.locator('.dashboard-filter-options summary');
+  await options.press('Enter');
+  await button(table, '필터 초기화').press('Enter');
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('');
+  await options.press('Enter');
 }
 
 async function wholeTableHeadings(page, state) {
@@ -1716,26 +2501,38 @@ async function wholeTableHeadings(page, state) {
   await publish();
   await page.keyboard.press('Meta+1');
   const headings = page.locator('.dashboard-accounts thead th');
+  // The note about accounts without a 5-hour limit stays beside its heading.
+  const noteOffset = () => headings.nth(5).locator('.limit-heading').evaluate(heading => {
+    const middle = part => { const box = heading.querySelector(part).getBoundingClientRect(); return box.top + box.height / 2; };
+    return Math.round(middle('.limit-hint-btn') - middle('.short-order'));
+  });
+  const splitWords = () => headings.evaluateAll(cells => cells.flatMap(cell => {
+    const text = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT), split = [];
+    while (text.nextNode()) for (const { 0: word, index } of text.currentNode.data.matchAll(/\S+/g)) {
+      if (!text.currentNode.parentElement.checkVisibility()) continue;
+      const range = document.createRange();
+      range.setStart(text.currentNode, index); range.setEnd(text.currentNode, index + word.length);
+      const box = range.getBoundingClientRect(), edge = cell.getBoundingClientRect();
+      if (range.getClientRects().length > 1 || box.left < edge.left - 0.5 || box.right > edge.right + 0.5) split.push(word);
+    }
+    return split;
+  }));
   for (const width of [980, 1130, 1280]) {
     await page.setViewportSize({ width, height: 700 });
     await expect(headings.nth(4)).toHaveText('Automatic starts');
     await expect(headings.last()).toContainText('Fable');
-    assert.deepEqual(await headings.evaluateAll(cells => cells.flatMap(cell => {
-      const text = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT), split = [];
-      while (text.nextNode()) for (const { 0: word, index } of text.currentNode.data.matchAll(/\S+/g)) {
-        if (!text.currentNode.parentElement.checkVisibility()) continue;
-        const range = document.createRange();
-        range.setStart(text.currentNode, index); range.setEnd(text.currentNode, index + word.length);
-        const box = range.getBoundingClientRect(), edge = cell.getBoundingClientRect();
-        if (range.getClientRects().length > 1 || box.left < edge.left - 0.5 || box.right > edge.right + 0.5) split.push(word);
-      }
-      return split;
-    })), [], `${width}`);
+    assert.deepEqual(await splitWords(), [], `${width}`);
     // Every reset shows its whole time.
     const resets = page.locator('.dashboard-accounts .table-quota time');
     await expect(resets).toHaveCount(4);
     assert.deepEqual(await resets.evaluateAll(times => times.filter(time => time.scrollWidth > time.clientWidth).map(time => time.textContent)), [], `${width}`);
+    assert.equal(await noteOffset(), 0, `${width}`);
   }
+  await page.setViewportSize({ width: 980, height: 700 });
+  state.settings = { ...state.settings, language: 'zh-CN' }; await publish();
+  await expect(headings.nth(5)).toContainText('小时');
+  assert.equal(await noteOffset(), 0);
+  assert.deepEqual(await splitWords(), []);
   await page.setViewportSize(size);
 }
 
@@ -1805,9 +2602,10 @@ async function noticeActions(page, state) {
   await expect(action).toHaveAccessibleName(/계정 상세 열기.*Codex/);
   await action.focus();
   const event = state.activities[1];
-  event.title = 'Probe 2'; event.at -= 60_000;
+  event.title = 'Probe 2'; event.at -= 60_000; event.detail = 'First: /work/a\nSecond: /work/b';
   await publish();
   await expect(rows.first().locator('strong')).toHaveText(event.title);
+  await expect(rows.first().getByRole('listitem')).toHaveText(event.detail.split('\n'));
   await expect(rows.first().locator('time')).toHaveAttribute('datetime', new Date(event.at).toISOString());
   await expect(action).toBeFocused();
   event.accountId = state.activities[2].accountId;
@@ -1967,20 +2765,47 @@ async function noticeActions(page, state) {
   await publish();
 }
 
+// A button that a request disabled has focus again when the request ends, unless the user moved on.
+async function requestFocus(page, state) {
+  const { publish, hold, reply } = rendererActions(page, state);
+  const [account] = state.accounts, details = page.getByRole('dialog', { name: account.name, exact: true });
+  await publish();
+  await page.keyboard.press('Meta+2');
+  await page.getByRole('button', { name: new RegExp(`^${account.name}.* 설정$`) }).click();
+  const refresh = button(details, '사용량 새로고침'), copy = button(details, '이 계정 실행 명령 복사');
+  const dropped = () => expect.poll(() => page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  for (const [control, type] of [[refresh, 'account.refresh'], [copy, 'terminal.copyCommand']]) {
+    await hold(type);
+    await control.press('Enter');
+    await expect(control).toBeDisabled();
+    await dropped();
+    await reply();
+    await expect(control).toBeFocused();
+  }
+  const name = label(details, '표시 이름');
+  await hold('account.refresh');
+  await refresh.press('Enter');
+  await dropped();
+  await name.focus();
+  await reply();
+  await expect(refresh).toBeEnabled();
+  await expect(name).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(details).toHaveCount(0);
+}
+
 async function savedSettingsFocus(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   const refuse = () => page.evaluate(() => { window.replyToAction(undefined, { code: 'failed', message: 'Refused', retryable: true }); });
-  Object.assign(state.settings, { terminalScreenReaderMode: 'auto' });
-  Object.assign(state.appearance, { density: 'comfortable' });
+  Object.assign(state.settings, { terminalScreenReaderMode: 'auto', accountBanner: false });
+  Object.assign(state.appearance, { mode: 'dark', density: 'comfortable' });
   await publish();
   await page.keyboard.press('Meta+8');
-  const mode = label(page, '터미널 화면 읽기'), density = label(page, '화면 밀도'), devices = page.locator('.device-settings');
+  const banner = page.getByRole('checkbox', { name: /^시작할 때 계정 표시/ }), devices = page.locator('.device-settings');
   if (!await devices.evaluate(panel => panel.open)) await devices.locator('summary').press('Enter');
   const forms = [
-    { form: page.locator('form').filter({ has: mode }), save: '설정 저장', type: 'settings.update', result: '설정을 저장했습니다.',
-      edit: () => mode.selectOption('on'), saved: () => { state.settings.terminalScreenReaderMode = 'on'; } },
-    { form: page.locator('.appearance-panel'), save: '화면 설정 저장', type: 'appearance.update', result: '화면 설정을 적용했습니다.',
-      edit: () => density.selectOption('compact'), saved: () => { state.appearance.density = 'compact'; } },
+    { form: page.locator('form').filter({ has: banner }), save: '설정 저장', type: 'settings.update', result: '설정을 저장했습니다.',
+      edit: () => banner.check(), saved: () => { state.settings.accountBanner = true; } },
     { form: devices.locator('form').first(), save: '기기 설정 저장', type: 'devices.configure', result: '기기 연결 설정을 저장했습니다.',
       edit: () => label(devices, '이 기기 이름').fill('Desk'), saved: () => { state.devices.name = 'Desk'; } },
   ];
@@ -2007,7 +2832,7 @@ async function savedSettingsFocus(page, state) {
     await expect(message).toBeFocused();
     await expect(message).toBeInViewport({ ratio: 0.99 });
     // Someone who moved on while it was saving stays where they are.
-    state.settings.terminalScreenReaderMode = 'auto'; state.appearance.density = 'comfortable'; state.devices.name = 'Home';
+    state.settings.accountBanner = false; state.devices.name = 'Home';
     await publish();
     await edit();
     await expect(message).toHaveCount(0);
@@ -2022,56 +2847,161 @@ async function savedSettingsFocus(page, state) {
     await expect(elsewhere).toBeFocused();
   }
   // A search for the CLI leaves its button enabled again.
-  const search = button(forms[0].form, 'CLI 다시 찾기');
+  const search = button(page.locator('form.settings-panel'), 'CLI 다시 찾기');
   await hold('cli.refresh');
   await search.press('Enter');
   await expect(search).toBeDisabled();
   await reply();
+  // A disabled button can still count as focused until the next frame.
+  await expect(search).toBeEnabled();
   await expect(search).toBeFocused();
+  // An update option is off while it is saved, and keeps the keyboard as well.
+  const automatic = page.locator('.app-updates').getByLabel(/^새 버전 자동 확인/);
+  await hold('settings.update');
+  await automatic.press('Space');
+  await expect(automatic).toBeDisabled();
+  await reply();
+  await expect(automatic).toBeEnabled();
+  await expect(automatic).toBeFocused();
+
+  // These are saved as they change. A refused one shows the saved value and the reason beside it.
+  const mode = label(page, '터미널 화면 읽기'), theme = label(page, '테마'), density = label(page, '화면 밀도');
+  await mode.focus();
+  await hold('settings.update');
+  await mode.selectOption('on');
+  await expect(mode).toHaveValue('on');
+  // The app reads its state again after a refused command.
+  await hold('snapshot');
+  assert.deepEqual(await page.evaluate(() => window.replyToAction(undefined, { code: 'failed', message: 'Refused', retryable: true })),
+    { type: 'settings.update', settings: { terminalScreenReaderMode: 'on' }, expected: { terminalScreenReaderMode: 'auto' } });
+  await page.waitForFunction(() => !!window.replyToAction);
+  await reply();
+  await expect(mode).toHaveValue('auto');
+  await expect(mode).toBeFocused();
+  await expect(page.locator('.field:has(select[aria-label="터미널 화면 읽기"]) + [role=alert]')).toHaveText('Refused');
+  const appearance = page.locator('.appearance-panel');
+  await density.focus();
+  await hold('appearance.update');
+  await density.selectOption('compact');
+  await theme.selectOption('light');
+  await hold('appearance.update');
+  state.appearance.density = 'compact';
+  assert.deepEqual(await reply(), { type: 'appearance.update', appearance: { density: 'compact' } });
+  // The later choice keeps the earlier one.
+  await page.waitForFunction(() => !!window.replyToAction);
+  await expect(theme).toHaveValue('light');
+  await hold('snapshot');
+  assert.deepEqual(await page.evaluate(() => window.replyToAction(undefined, { code: 'failed', message: 'Refused', retryable: true })),
+    { type: 'appearance.update', appearance: { mode: 'light', density: 'compact' } });
+  await page.waitForFunction(() => !!window.replyToAction);
+  await reply();
+  await expect(theme).toHaveValue('dark');
+  await expect(density).toHaveValue('compact');
+  await expect(appearance.getByRole('alert')).toHaveText('Refused');
+  // The next change that is saved clears the reason.
+  await hold('appearance.update');
+  await theme.selectOption('light');
+  state.appearance.mode = 'light';
+  await reply();
+  await expect(theme).toHaveValue('light');
+  await hold('settings.update');
+  await mode.selectOption('on');
+  // A choice made while the last one is saved follows it.
+  await mode.selectOption('off');
+  await expect(mode).toHaveValue('off');
+  await hold('settings.update');
+  state.settings.terminalScreenReaderMode = 'on';
+  await reply();
+  await page.waitForFunction(() => !!window.replyToAction);
+  await expect(mode).toHaveValue('off');
+  state.settings.terminalScreenReaderMode = 'off';
+  assert.deepEqual(await reply(), { type: 'settings.update', settings: { terminalScreenReaderMode: 'off' }, expected: { terminalScreenReaderMode: 'on' } });
+  await expect(mode).toHaveValue('off');
+  await expect(page.locator('main').getByText('Refused')).toHaveCount(0);
+  // The page handles a reply before it draws the saved value. A choice made in between starts from that value.
+  const replyThenChoose = (name, choice) => page.evaluate(async ({ value, name, choice }) => {
+    const control = document.querySelector(`select[aria-label="${name}"]`);
+    window.replyToAction(value);
+    for (let i = 0; i < 100; i++) await null;
+    control.value = choice; control.dispatchEvent(new Event('change', { bubbles: true }));
+  }, { value: state, name, choice });
+  await hold('appearance.update');
+  await theme.selectOption('dark');
+  await hold('appearance.update');
+  state.appearance.mode = 'dark';
+  await replyThenChoose('화면 밀도', 'spacious');
+  await page.waitForFunction(() => !!window.replyToAction);
+  state.appearance.density = 'spacious';
+  assert.deepEqual(await reply(), { type: 'appearance.update', appearance: { density: 'spacious' } });
+  await expect(theme).toHaveValue('dark');
+  await expect(density).toHaveValue('spacious');
+  await hold('settings.update');
+  await mode.selectOption('auto');
+  await hold('settings.update');
+  state.settings.terminalScreenReaderMode = 'auto';
+  await replyThenChoose('터미널 화면 읽기', 'on');
+  await page.waitForFunction(() => !!window.replyToAction);
+  state.settings.terminalScreenReaderMode = 'on';
+  assert.deepEqual(await reply(), { type: 'settings.update', settings: { terminalScreenReaderMode: 'on' }, expected: { terminalScreenReaderMode: 'auto' } });
+  await expect(mode).toHaveValue('on');
 }
 
 async function settingsReadback(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
-  const mode = label(page, '터미널 화면 읽기'), form = page.locator('form').filter({ has: mode });
+  const form = page.locator('form').filter({ has: page.locator('[data-focus="cli-paths"]') }), path = label(form, 'Claude Code');
+  const display = page.locator('form').filter({ has: page.locator('[data-focus="cli-display"]') });
   const save = button(form, '설정 저장');
-  state.settings.terminalScreenReaderMode = 'auto';
+  state.settings.claudePath = '/saved';
   await publish();
   await page.keyboard.press('Meta+8');
-  await mode.selectOption('on');
+  await expect(path).toHaveValue('/saved');
+  await path.fill('/draft');
   const owner = state.accounts[0], links = state.skillLinks;
-  const login = form.getByRole('checkbox', { name: /^Mac 로그인 시 실행/ });
+  const statusline = display.getByRole('checkbox', { name: /^공통 상태줄 사용/ });
   state.skillLinks = [{ accountId: owner.id, status: 'conflict', error: 'Checking shared skills' }];
-  state.settings.launchAtLogin = !state.settings.launchAtLogin;
+  state.settings.unifiedStatusline = !state.settings.unifiedStatusline;
   await publish();
-  await expect(form.getByText(owner.name + ': Checking shared skills', { exact: true })).toBeVisible();
-  await expect(login).toBeChecked({ checked: state.settings.launchAtLogin });
-  await expect(mode).toHaveValue('on');
+  await expect(display.getByText(owner.name + ': Checking shared skills', { exact: true })).toBeVisible();
+  // A check that is still running is no error.
+  const again = button(display, '공유 스킬 다시 확인');
+  await expect(again).toBeVisible();
+  const { sharedSkills } = state.settings, failed = state.skillLinks;
+  state.skillLinks = state.accounts.map(a => ({ accountId: a.id, status: 'conflict', checking: true, error: '스킬 연결 상태를 확인하고 있습니다.' }));
+  state.settings.sharedSkills = true;
+  await publish();
+  await expect(display.getByText('스킬 연결 상태를 확인하고 있습니다.', { exact: true })).toHaveRole('status');
+  await expect(again).toHaveCount(0);
+  state.skillLinks = failed;
+  state.settings.sharedSkills = sharedSkills;
+  await publish();
+  await expect(statusline).toBeChecked({ checked: state.settings.unifiedStatusline });
+  await expect(path).toHaveValue('/draft');
   await expect(save).toBeEnabled();
   state.skillLinks = links;
-  state.settings.launchAtLogin = !state.settings.launchAtLogin;
+  state.settings.unifiedStatusline = !state.settings.unifiedStatusline;
   await page.keyboard.press('Meta+1');
-  await expect(mode).toBeHidden();
-  state.settings.terminalScreenReaderMode = 'off';
+  await expect(path).toBeHidden();
+  state.settings.claudePath = '/elsewhere';
   await publish();
   await page.keyboard.press('Meta+8');
-  await expect(mode).toHaveValue('on');
+  await expect(path).toHaveValue('/draft');
   await expect(save).toBeDisabled();
   await button(form, '편집 취소').click();
-  await expect(mode).toHaveValue('off');
-  await mode.selectOption('on');
+  await expect(path).toHaveValue('/elsewhere');
+  await path.fill('/draft');
   await hold('settings.update');
   await save.click();
-  await expect(mode).toBeDisabled();
+  await expect(path).toBeDisabled();
   await page.keyboard.press('Meta+1');
   await expect(page.locator('.page-heading h1')).toBeFocused();
-  state.settings.terminalScreenReaderMode = 'on';
+  state.settings.claudePath = '/draft';
   await publish();
-  assert.deepEqual(await reply(), { type: 'settings.update', settings: { terminalScreenReaderMode: 'on' }, expected: { terminalScreenReaderMode: 'off' } });
+  assert.deepEqual(await reply(), { type: 'settings.update', settings: { claudePath: '/draft' }, expected: { claudePath: '/elsewhere' } });
   await expect(page.locator('nav [aria-current=page]')).toHaveText('대시보드');
   await expect(page.locator('.page-heading h1')).toBeFocused();
   await page.keyboard.press('Meta+8');
-  await expect(mode).toHaveValue('on');
-  await expect(mode).toBeEnabled();
+  await expect(path).toHaveValue('/draft');
+  await expect(path).toBeEnabled();
   await expect(save).toBeDisabled();
 
   const devices = page.locator('.device-settings');
@@ -2139,7 +3069,18 @@ async function pairingReadback(page, state) {
     await reply();
     await expect(pendingPair ? cancel : join).toBeEnabled();
   };
+  // What is wrong with a field shows at that field, which also looks different from the others.
+  const border = field => field.evaluate(node => getComputedStyle(node).borderTopColor), problem = devices.getByRole('alert');
+  await join.press('Enter');
+  await expect(ip).toBeFocused();
+  await expect(ip).toHaveAttribute('aria-invalid', 'true');
+  await expect(ip).toHaveAccessibleDescription(await problem.innerText());
+  assert.notEqual(await border(ip), await border(port));
+  const [field, shown, next] = await Promise.all([ip, problem, code].map(part => part.boundingBox()));
+  assert.ok(shown.y >= field.y + field.height && shown.y + shown.height <= next.y, 'The error is between its field and the next one');
   await ip.fill(address);
+  await expect(problem).toHaveCount(0);
+  assert.equal(await border(ip), await border(port));
   await port.fill('49313');
   await code.fill('invalid');
   await rejected(undefined);
@@ -2241,7 +3182,7 @@ async function usageReadback(page, state) {
   await publish();
   const open = page.getByRole('button', { name: /^분석 대화 · / });
   const picker = page.getByRole('dialog', { name: '분석 대화' }), search = label(picker, '대화 검색');
-  const results = picker.locator('.analytics-work-results button');
+  const results = picker.locator('.analytics-work-results [aria-pressed]');
   await expect(open).toBeFocused();
   await open.press('Enter');
   await expect(search).toBeFocused();
@@ -2289,6 +3230,21 @@ async function usageReadback(page, state) {
   await showing(current);
 }
 
+// Work has the same name for its state here as in the work list.
+async function usageWorkState(page, state) {
+  const { publish } = rendererActions(page, state);
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name: 'Current project' };
+  state.sessions = [work];
+  await publish();
+  await page.keyboard.press('Meta+4');
+  const row = page.locator('.activity-row.full').filter({ has: button(page, work.name) });
+  for (const [status, waitingSessions, name] of [['busy', [work.id], '응답 필요'], ['busy', [], '응답 중'], ['idle', [], '입력 대기']]) {
+    work.state = status;
+    await publish({ ...state, waitingSessions });
+    await expect(row.locator('p')).toHaveText(new RegExp(` · ${name}$`), wait);
+  }
+}
+
 async function unavailableWorkspace(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
   state.cliSeparation = { status: 'unavailable', portableRoots: [], linkedAccounts: 0, error: 'Probe' };
@@ -2296,6 +3252,23 @@ async function unavailableWorkspace(page, state) {
   await page.keyboard.press('Meta+1');
   const recovery = page.getByRole('alert').filter({ hasText: 'shared-workspace.json' });
   await expect(button(recovery, '상태 폴더 열기')).toBeVisible();
+  // Notices under the heading keep one distance from each other and from the page, whichever of them is last.
+  const gap = await page.evaluate(() => parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--dos-space-8')));
+  const terminal = { terminalIntegration: { ...state.terminalIntegration, installed: true, registered: true, checking: false, recoveryRequired: true } };
+  const record = { recordProblems: [{ record: 'usage.sqlite', problem: 'damaged' }] }, connected = { cliSeparation: { ...state.cliSeparation, status: 'connected' } };
+  for (const [key, name] of [['Meta+2', '계정.'], ['Meta+3', '작업 세션.'], ['Meta+1', '대시보드.']]) {
+    await page.keyboard.press(key);
+    await expect(page.getByRole('heading', { level: 1, name, exact: true })).toBeVisible();
+    for (const [count, notices] of [[1, { ...terminal, ...connected }], [2, terminal], [3, { ...terminal, ...record }]]) {
+      await publish({ ...state, ...notices });
+      await expect.poll(() => page.evaluate(() => [...document.querySelectorAll('.page > .info-strip[role]')].map(notice => {
+        let next = notice.nextElementSibling;
+        while (!next.getClientRects().length) next = next.nextElementSibling;
+        return Math.round(next.getBoundingClientRect().top - notice.getBoundingClientRect().bottom);
+      })), name).toEqual(Array(count).fill(gap));
+    }
+  }
+  await publish();
   await button(recovery, '앱 다시 시작').press('Enter');
   await expect(page.getByRole('dialog')).toBeVisible();
   await page.keyboard.press('Escape');
@@ -2303,13 +3276,32 @@ async function unavailableWorkspace(page, state) {
   const dialog = page.getByRole('dialog');
   await expect(dialog.getByRole('alert').filter({ hasText: 'shared-workspace.json' })).toBeVisible();
   await expect(button(dialog, '분리할 데이터 확인')).toHaveCount(0);
-  await expect(button(dialog, '기본 CLI로 돌아가기')).toBeEnabled();
+  await expect(button(dialog, '터미널 연동 끄기')).toBeEnabled();
   state.cliSeparation.status = 'detaching';
   await publish();
   await expect(button(dialog, '분리할 데이터 확인')).toBeVisible();
 
+  // Work that a stopped separation blocks says why on the page, and opens where it can go on.
+  state.cliSeparation.error = '공통 작업 공간 작업이 진행 중입니다. 완료 후 다시 시도하세요.';
+  await publish();
+  await page.keyboard.press('Escape');
+  const stopped = page.locator('.info-strip.warning').filter({ hasText: '완전 분리가 끝나지 않았습니다.' });
+  await expect(stopped).toContainText(state.cliSeparation.error);
+  await button(stopped, '분리 마무리·다시 연결').press('Enter');
+  await expect(dialog.getByRole('heading', { name: '완전 분리·삭제 준비' })).toBeFocused();
+  await expect(button(dialog, '다시 연결할 데이터 확인')).toBeEnabled();
+  await page.keyboard.press('Escape');
+  await button(page.locator('header'), '터미널 연동').click();
+
   state.cliSeparation = { status: 'connected', portableRoots: [], linkedAccounts: 1 };
   state.skillLinks = [{ accountId: state.accounts[0].id, status: 'shared' }];
+  await publish();
+  // The caption under the accounts does not claim an integration that this Mac does not have.
+  const caption = page.locator('.table-caption');
+  for (const [installed, checking, text] of [[true, false, '설치된 터미널 연동이 다시 켜지고'], [false, false, '터미널 연동을 켜야 새 터미널에 적용됩니다.'], [false, true]]) {
+    await publish({ ...state, terminalIntegration: { ...state.terminalIntegration, installed, registered: installed, checking } });
+    if (text) await expect(caption).toContainText(text); else await expect(caption).toHaveCount(0);
+  }
   await publish();
   const openTerminal = button(page.locator('header'), '터미널 연동');
   const reopen = async () => {
@@ -2318,19 +3310,20 @@ async function unavailableWorkspace(page, state) {
     await openTerminal.press('Enter');
     await expect(button(dialog, '닫기')).toBeFocused();
   };
-  const openSeparation = async () => {
-    const summary = dialog.locator('summary', { hasText: '완전 분리·삭제 준비' });
+  const unfold = async title => {
+    const summary = dialog.locator('summary', { has: page.getByRole('heading', { name: title }) });
     if (await summary.count() && !(await summary.evaluate(node => node.closest('details')?.open))) await summary.click();
   };
+  const openSeparation = () => unfold('완전 분리·삭제 준비');
   const inspectFiles = button(dialog, '복구 파일 검사');
   const reviewData = button(dialog, '분리할 데이터 확인');
   const shell = label(dialog, '연동할 셸');
   for (const [type, action, progress] of [
-    ['terminal.install', '터미널 연동 켜기', '셸 연동을 설치하고 있습니다.'],
+    ['terminal.install', '터미널 연동 켜기', '터미널 연동을 켜고 있습니다.'],
     ['terminal.uninstall', '셸 연동만 제거', '셸 연동을 제거하고 있습니다.'],
   ]) {
     await publish({ ...state, terminalIntegration: { ...state.terminalIntegration, installed: type === 'terminal.uninstall', shells: [] } });
-    await openSeparation();
+    for (const title of ['터미널 연동 끄기', '터미널 파일 복구', '완전 분리·삭제 준비']) await unfold(title);
     await hold(type);
     await button(dialog, action).press('Enter');
     await page.waitForFunction(() => !!window.replyToAction);
@@ -2351,17 +3344,17 @@ async function unavailableWorkspace(page, state) {
     await expect(status).toHaveCount(0);
     await publish(applied);
     await expect(dialog).toContainText(installing ? '~/.zshrc에서 SwapDesk가 추가한 부분만 지워' : '연동을 켜면 ~/.zshrc에 SwapDesk 설정을 추가합니다.');
-    const complete = dialog.getByRole('status').filter({ hasText: installing ? '셸 설정 파일을 설치했습니다.' : '셸 연동을 제거했습니다.' });
+    const complete = dialog.getByRole('status').filter({ hasText: installing ? '터미널 연동을 켰습니다.' : '셸 연동을 제거했습니다.' });
     await expect(complete).toBeVisible();
     if (installing) {
       // Only services with a registered account are listed.
       assert(state.accounts.every(account => account.provider === 'codex'));
-      await expect(complete).toContainText('Codex: 지금은 기본 CLI로 실행됩니다.');
+      await expect(complete).toContainText('Codex: 지금은 원래 CLI로 실행됩니다.');
       await expect(complete).not.toContainText('Claude Code');
       await publish({ ...applied, active: { ...state.active, codex: state.accounts[0].id },
         terminalIntegration: { ...applied.terminalIntegration, routing: 'mixed', routingByProvider: { claude: 'native', codex: 'managed' } } });
       await expect(complete).toContainText(`새 터미널부터 이 계정을 사용합니다: Codex · ${state.accounts[0].name}`);
-      await expect(complete).not.toContainText('지금은 기본 CLI로 실행됩니다.');
+      await expect(complete).not.toContainText('지금은 원래 CLI로 실행됩니다.');
     }
     await publish({ ...state, terminalIntegration: { ...applied.terminalIntegration, checking: true, installed: false, shells: [] } });
     await expect(complete).toHaveCount(0);
@@ -2372,22 +3365,31 @@ async function unavailableWorkspace(page, state) {
     await expect(complete).toHaveCount(0);
     await expect(dialog.getByRole('alert')).toHaveText('Fixture launcher changed');
     await expect(dialog).toContainText('설정 파일만 확인된 셸: ' + selected);
-    await expect(button(dialog, '현재 터미널 설정 명령 복사')).toBeDisabled();
+    await expect(button(dialog, '현재 터미널 설정 명령 복사')).toHaveCount(0);
     await publish(applied);
     await expect(dialog.getByRole('alert')).toHaveCount(0);
     await expect(complete).toHaveCount(0);
     await expect(shell).toBeFocused();
   }
+  // The message comes to the reader, who pressed a button in a folded part far below it.
+  const { park, fail } = failLater(page, state);
+  await publish({ ...state, terminalIntegration: { ...state.terminalIntegration, installed: true, registered: true, shells: ['zsh'] } });
+  await hold('terminal.uninstall');
+  await button(dialog, '셸 연동만 제거').press('Enter');
+  await park('uninstall');
+  await fail('uninstall', 'The shell file is locked');
+  await expect(dialog.getByRole('alert')).toHaveText('The shell file is locked');
+  await expect(dialog.getByRole('alert')).toBeInViewport({ ratio: 1 });
   for (const [type, action] of [
-    ['terminal.native', '기본 CLI로 돌아가기'], ['terminal.nativeQuit', '기본 CLI로 돌리고 종료'],
+    ['terminal.native', '터미널 연동 끄기'], ['terminal.nativeQuit', '터미널 연동 끄고 종료'],
   ]) {
     await hold(type);
     await button(dialog, action).press('Enter');
     await page.waitForFunction(() => !!window.replyToAction);
-    await expect(dialog.getByRole('heading', { name: '기본 CLI로 돌아가기' })).toBeFocused();
+    await expect(dialog.getByRole('heading', { name: '터미널 연동 끄기' })).toBeFocused();
     await reopen();
-    await expect(button(dialog, '기본 CLI로 돌아가기')).toBeDisabled();
-    await expect(button(dialog, '기본 CLI로 돌리고 종료')).toBeDisabled();
+    await expect(button(dialog, '터미널 연동 끄기')).toBeDisabled();
+    await expect(button(dialog, '터미널 연동 끄고 종료')).toBeDisabled();
     assert.equal((await reply(type === 'terminal.nativeQuit' ? null : state)).type, type);
     await expect(button(dialog, action)).toBeEnabled();
     await expect(button(dialog, '닫기')).toBeFocused();
@@ -2470,6 +3472,26 @@ async function unavailableWorkspace(page, state) {
   assert.deepEqual(await reply(result), { type: 'separation.inspect' });
   await expect(button(dialog, '분리할 데이터 확인')).toBeEnabled();
   await expect(review).toHaveCount(0);
+  // A separation that still runs reads as detaching too. Only one that stopped asks to be finished.
+  await inspect();
+  await reply(result);
+  await hold('separation.apply');
+  await apply.click();
+  await park('separate');
+  const progress = dialog.getByRole('status').filter({ hasText: 'CLI 연동을 완전히 분리하고 있습니다.' });
+  const unfinished = dialog.getByRole('status').filter({ hasText: '분리를 마무리해야 합니다.' });
+  const reconnect = button(dialog, '다시 연결할 데이터 확인');
+  await expect(progress).toBeVisible();
+  state.cliSeparation = { ...state.cliSeparation, status: 'detaching' };
+  await publish();
+  await expect(button(dialog, '터미널 연동 끄기')).toBeVisible();
+  await expect(progress).toBeVisible();
+  await expect(unfinished).toHaveCount(0);
+  await expect(reconnect).toHaveCount(0);
+  await fail('separate', 'A shared file is open');
+  await expect(dialog.getByRole('alert')).toContainText('A shared file is open');
+  await expect(unfinished).toBeVisible();
+  await expect(reconnect).toBeEnabled();
   await page.keyboard.press('Escape');
 }
 
@@ -2485,6 +3507,13 @@ async function jumpWorkReadback(page, state) {
   const search = page.locator('.jump-dialog input'), row = page.getByRole('option');
   await search.fill(work.name);
   await expect(row).toContainText(first.name);
+  // The field stays put however many results there are.
+  const top = () => page.locator('.jump-dialog').evaluate(dialog => dialog.offsetTop), opened = await top();
+  await search.fill('');
+  await expect(row).not.toHaveCount(1);
+  assert.equal(await top(), opened);
+  await search.fill(work.name);
+  await expect(row).toHaveCount(1);
   first.name = 'New / name';
   await reuse();
   await expect(row).toContainText(first.name);
@@ -2506,19 +3535,20 @@ async function jumpWorkReadback(page, state) {
   state.sessionCache.id = randomUUID();
   await publish({ ...state, sessions: [work], sessionCache: { ...state.sessionCache, omitted: true,
     change: { baseId, id: work.id, index: state.sessions.indexOf(work) } } });
-  await expect(row).toContainText('Working');
+  await expect(row).toContainText('Responding');
   // The question arrives without a changed work entry, so only the waiting list can refresh it.
   state.waitingSessions = [work.id];
   await reuse();
-  await expect(row).toContainText('Needs your response');
+  await expect(row).toContainText('Needs reply');
+  await expect(row.locator('.icon.warning')).toBeVisible();
   delete state.waitingSessions;
   await reuse();
-  await expect(row).toContainText('Working');
+  await expect(row).toContainText('Responding');
   await page.keyboard.press('Escape');
   await page.keyboard.press('Meta+3');
   const listed = page.locator(`.session-item[data-session-id="${work.id}"]`), filter = page.getByLabel('Search work sessions', { exact: true });
   await expect(listed).toBeVisible();
-  await filter.fill('needs your response'); await expect(listed).toHaveCount(0);
+  await filter.fill('needs reply'); await expect(listed).toHaveCount(0);
   state.waitingSessions = [work.id];
   await reuse();
   await expect(listed).toBeVisible();
@@ -2550,7 +3580,17 @@ async function jumpFocusReadback(page, state) {
   await expect(selected).toBeInViewport({ ratio: 1 });
   await expect(button(page, '다음 검색 결과')).toBeInViewport({ ratio: 1 });
   await page.setViewportSize(size);
-  state.recentProjects = projects.filter((_, i) => i !== 8);
+  // Results on one page need no page buttons, and none at all offers the whole list again.
+  await search.fill('no such result');
+  await expect(button(page, '다음 검색 결과')).toHaveCount(0);
+  await button(dialog, '전체 보기').click();
+  await expect(search).toBeFocused();
+  await expect(search).toHaveValue('');
+  await expect(button(page, '다음 검색 결과')).toBeVisible();
+  await search.fill('최근 프로젝트');
+  await search.press('PageDown');
+  await expect(selected).toContainText('Project 9');
+  state.recentProjects = projects.filter((_, i) => i !== 9);
   await publish();
   await expect(selected).toHaveCount(0);
   state.recentProjects = projects;
@@ -2675,6 +3715,9 @@ async function jumpRecentProjects(page, state) {
   const projects = button(dialog, '최근 프로젝트'), selected = dialog.getByRole('option', { selected: true });
   const size = await selected.getAttribute('aria-setsize');
   assert.ok(Number(size) > 8);
+  // Without a search the work used last comes first, then the accounts, before and after the other work is listed.
+  const names = dialog.getByRole('option').locator('strong'), opening = [...[7, 6, 5, 4, 3, 2].map(i => 'Prior work ' + i), first.name, other.name];
+  await expect(names).toHaveText(opening);
   await projects.click();
   await expect(selected).toHaveAttribute('aria-setsize', '2');
   await search.press('ArrowDown');
@@ -2685,6 +3728,8 @@ async function jumpRecentProjects(page, state) {
   await search.press('PageDown');
   await expect(selected).toHaveAttribute('aria-posinset', '9');
   await expect(selected).toHaveAttribute('aria-setsize', size);
+  await search.press('PageUp');
+  await expect(names).toHaveText(opening);
   await search.press('Escape');
   await button(page, '빠른 이동').click();
   await projects.click();
@@ -2733,6 +3778,54 @@ async function jumpRecentProjects(page, state) {
   await expect(page.locator('#launch-cwd')).toHaveValue(state.recentProjects[0].cwd);
   await expect(page.locator('.launch-identity code')).toHaveText('~/.codex-second');
   await page.keyboard.press('Escape');
+
+  // Features are found by other names, in every language, after the work and accounts that carry the word themselves.
+  await button(page, '빠른 이동').click();
+  const found = name => dialog.getByRole('option').locator('strong').getByText(name, { exact: true });
+  for (const [name, ...words] of [['공통 CLI 설정', '모델', 'cache', '模型'], ['CLI 연결', '경로', 'path', '路径'], ['작업 세션', '보관', '종료', 'archive', '归档'],
+    ['화면', '다크', 'dark mode', '深色'], ['대시보드', '한도', 'quota', '额度'], ['계정 추가', 'sign in', '登录'], ['다른 계정으로 전환', '계정 전환', 'switch', '切换']])
+    for (const word of words) { await search.fill(word); await expect(found(name)).toBeVisible(); }
+  await search.fill('end');
+  await expect(found('사용량·비용')).toHaveCount(0);
+  await search.fill('work');
+  await expect(selected).toContainText('Prior work 7');
+  await search.fill('switch');
+  await expect(selected).toContainText('Prior work 7');
+  await search.press('Enter');
+  const move = page.getByRole('dialog', { name: '다른 계정으로 전환' });
+  await expect(move).toContainText('Prior work 7');
+  await page.keyboard.press('Escape');
+  await expect(move).toHaveCount(0);
+  // A word that no feature carries goes on to the help.
+  await button(page, '빠른 이동').click();
+  await search.fill('플러그인');
+  await expect(dialog.getByRole('option')).toHaveCount(0);
+  await search.press('Enter');
+  const help = page.getByRole('dialog', { name: '도움말과 용어' });
+  await expect(help.getByRole('searchbox')).toHaveValue('플러그인');
+  await expect(help.locator('.help-results button')).not.toHaveCount(0);
+  // A particle stays on the line of the quotation before it.
+  await help.getByRole('searchbox').fill('작업');
+  const viewport = page.viewportSize(), topics = help.locator('.help-results button').filter({ has: page.getByText('도움말', { exact: true }) });
+  for (const width of [980, 1130, 1380]) {
+    await page.setViewportSize({ width, height: 900 });
+    for (const topic of await topics.all()) {
+      await topic.click();
+      assert.deepEqual(await help.locator('.help-article').evaluate(article => {
+        const parted = [], walk = document.createTreeWalker(article, NodeFilter.SHOW_TEXT), letters = [];
+        for (let node = walk.nextNode(); node; node = walk.nextNode()) for (let at = 0; at < node.length; at++) letters.push([node, at]);
+        const box = ([node, at]) => { const range = document.createRange(); range.setStart(node, at); range.setEnd(node, at + 1); return range.getBoundingClientRect(); };
+        letters.forEach(([node, at], index) => {
+          const next = letters[index + 1];
+          if (next && '’”)'.includes(node.data[at]) && /[가-힣]/.test(next[0].data[next[1]]) && next[0].parentElement.closest('p, li') === node.parentElement.closest('p, li') &&
+            Math.abs(box([node, at]).bottom - box(next).bottom) > 4) parted.push(node.data.slice(0, at + 1).slice(-20));
+        });
+        return parted;
+      }), []);
+    }
+  }
+  await page.setViewportSize(viewport);
+  await button(help, '닫기').click();
 }
 
 async function folderDefaults(page, state) {
@@ -2750,7 +3843,17 @@ async function folderDefaults(page, state) {
   state.folderAccounts = [{ cwd: team, accountId: second.id }];
   await publish();
   await page.keyboard.press('Meta+3');
+  // A folder that is gone is not filled in. It stays when the user chooses it, and starting the work says why it cannot be used.
   await open();
+  await expect(folder).toHaveValue('');
+  await expect(button(dialog, '작업 시작')).toBeDisabled();
+  await recent('~/team/app');
+  await expect(folder).toHaveValue(app);
+  await expect(button(dialog, '작업 시작')).toBeEnabled();
+  await page.keyboard.press('Escape');
+  mkdirSync(app, { recursive: true });
+  await open();
+  await expect(folder).toHaveValue(app);
   await expect(account).toHaveValue(second.id);
   await expect(tag).toBeVisible();
   await expect(reading).toHaveText('상위 폴더 ~/team의 기본 계정 · Second');
@@ -2801,6 +3904,8 @@ async function folderDefaults(page, state) {
   await expect(once).toHaveCount(0);
   const clear = button(dialog, '~/team/app 기본 계정 지정 해제');
   await expect(clear).toBeFocused();
+  // The failed start leaves once something else is done here.
+  await expect(dialog.locator('.modal-feedback')).toHaveCount(0);
   await hold('folder.account.clear');
   await page.keyboard.press('Enter');
   state.folderAccounts = parent;
@@ -2862,6 +3967,7 @@ async function similarAccounts(page, state) {
     profile(quarter(4), 'company-shared-account-for-the-frontend-checkout-renewal-project-until-2026-q4', { provider: 'codex', directory: join(state.home, '.codex-company-shared-account-for-the-frontend-checkout-renewal-project-until-2026-q4') })];
   const [korea, japan, third, fourth] = state.accounts;
   const cwd = join(state.home, 'dev/customer projects/checkout renewal/frontend repository/packages/web-application');
+  mkdirSync(cwd, { recursive: true });
   const work = state.sessions.find(session => session.kind === 'work');
   const now = Date.now();
   state.sessions = [korea, japan, third, fourth].map((account, index) => ({ ...work, id: randomUUID(), provider: 'claude', accountId: account.id, name: `Work ${index + 1}`, cwd, state: 'stopped', startedAt: now - index }));
@@ -2893,7 +3999,7 @@ async function similarAccounts(page, state) {
     await expect(items.nth(0)).toContainText('work · Company Korea · work · Claude Code');
     await expect(items.nth(1)).toContainText('work-2 · Company Japan · work · Claude Code');
     await expect(items.nth(3)).toContainText(`Claude Code · ${quarter(4)}`);
-    await readable(items.filter({ hasText: 'Company shared' }).locator('.session-state > span'), 'Q3)', 'Q4)');
+    await readable(items.filter({ hasText: 'Company shared' }).locator('.session-state > span:first-child > span:first-child'), 'Q3)', 'Q4)');
     if (width === 1920) {
       await readable(items.locator('small:last-child'), ...Array(4).fill('/web-application'));
       assert.ok((await items.first().boundingBox()).width > 300, 'The work list kept its narrow width in a wide window.');
@@ -2902,7 +4008,8 @@ async function similarAccounts(page, state) {
   await page.setViewportSize({ width: 980, height: 700 });
   await nav(1);
   await page.locator('.work-new').click();
-  await expect(dialog.locator('.launch-identity')).toContainText('Claude Code · Company Japan · kim@example.com');
+  await expect(dialog.locator('.launch-identity')).toContainText('Company Japan · kim@example.com');
+  await expect(dialog.locator('.launch-identity').getByRole('img', { name: 'Claude Code', exact: true })).toBeVisible();
   const folder = page.locator('#launch-cwd'), offset = () => folder.evaluate(input => input.scrollLeft + input.clientWidth >= input.scrollWidth - 1 ? 'end' : input.scrollLeft ? 'middle' : 'start');
   await expect(label(dialog, '작업 이름')).toBeFocused();
   await expect.poll(offset).toBe('end');
@@ -3004,7 +4111,7 @@ async function hiddenEmails(page, state) {
   await expect(cards).toHaveAccessibleName(`Shared name · Codex · ${masked} · .codex-second`);
   await label(page, '계정 검색').clear();
   await button(cards.filter({ hasText: '.codex-headless' }), `Shared name · Codex · ${masked} · .codex-headless 설정`).click();
-  await dialog.locator('summary', { hasText: '로그인 폴더 다시 연결' }).click();
+  await dialog.locator('summary', { hasText: '계정 폴더 다시 연결' }).click();
   await hold('account.reconnect.preview');
   await button(dialog, '연결 폴더 검사').click();
   await reply({ revision: 'revision', directory: first.directory, identity: first.email });
@@ -3033,8 +4140,8 @@ async function hiddenEmails(page, state) {
 
   for (const index of [4, 5, 6]) { await nav(index); await concealed(page.locator('.page-heading h1')); }
   await page.keyboard.press('Meta+8');
-  await concealed(page.getByRole('checkbox', { name: '이메일 가리기' }));
-  await expect(page.getByRole('checkbox', { name: '이메일 가리기' })).toBeChecked();
+  await concealed(page.getByRole('switch', { name: '이메일 가리기' }));
+  await expect(page.getByRole('switch', { name: '이메일 가리기' })).toBeChecked();
   await nav(7);
   await concealed(page.locator('.activity-account'), page.getByText(`No access for ${masked}`));
   await label(page, '활동 검색').fill(email('two'));
@@ -3044,7 +4151,7 @@ async function hiddenEmails(page, state) {
   await label(page, '계정, 이메일, 리셋권 이름 검색').fill(email('two'));
   await expect(page.locator('.credit-card')).toHaveCount(1);
   await button(page, '리셋권 사용').click();
-  await concealed(dialog.getByText(new RegExp(`Codex · s\\*\\*\\*@example\\.com · .*\\.codex-second`)));
+  await concealed(dialog.locator('.modal-heading').getByText(masked), dialog.locator('.modal-heading').getByText('.codex-second'));
   await page.keyboard.press('Escape');
   await label(page, '계정, 이메일, 리셋권 이름 검색').clear();
 
@@ -3097,12 +4204,12 @@ function failLater(page, state) {
     return command;
   };
   // These sessions exist only in the renderer.
-  const terminal = (id, data = '') => page.evaluate(({ id, data }) => {
+  const terminal = (id, data = '', generation) => page.evaluate(({ id, data, generation }) => {
     const host = window.invokeController;
     window.invokeController = (channel, command, ...args) => command?.id !== id ? host(channel, command, ...args)
-      : command.type === 'session.buffer' ? Promise.resolve({ ok: true, value: { data, sequence: 1 } })
+      : command.type === 'session.buffer' ? Promise.resolve({ ok: true, value: { data, sequence: 1, generation } })
       : command.type === 'session.resize' ? Promise.resolve({ ok: true, value: null }) : host(channel, command, ...args);
-  }, { id, data });
+  }, { id, data, generation });
   return { publish, hold, reply, park, fail, terminal };
 }
 
@@ -3111,15 +4218,19 @@ async function failureAfterLeaving(page, state) {
   const { publish, hold, reply, park, fail } = failLater(page, state);
   await publish();
   await page.keyboard.press('Meta+1');
-  const native = button(page.locator('.topbar'), '기본 CLI로 돌아가기'), toast = page.locator('.toast');
+  const native = button(page.locator('.topbar'), '터미널 연동 끄기'), toast = page.locator('.toast');
   await hold('terminal.native');
   await native.click();
   await park('native');
   await page.keyboard.press('Meta+2');
   await fail('native', 'Routing is still on');
   await expect(toast).toHaveAttribute('role', 'alert');
-  await expect(toast).toContainText('기본 CLI로 돌아가기');
+  await expect(toast).toContainText('터미널 연동 끄기');
   await expect(toast).toContainText('Routing is still on');
+  await publish({ ...state, settings: { ...state.settings, language: 'en' } });
+  await expect(toast).toContainText('Turn off integration');
+  await publish();
+  await expect(toast).toContainText('터미널 연동 끄기');
   // A result the user did not wait for is only reported when it failed.
   await hold('terminal.native');
   await native.click();
@@ -3127,16 +4238,30 @@ async function failureAfterLeaving(page, state) {
   await reply();
   await expect(native).toBeEnabled();
   await expect(toast).toHaveCount(0);
+  // Turned off by mistake, the integration comes back for the accounts that were applied.
+  const [applied] = state.accounts, using = { ...state, active: { [applied.provider]: applied.id },
+    terminalIntegration: { ...state.terminalIntegration, routingByProvider: { claude: 'managed', codex: 'managed' } } };
+  await publish(using);
+  await hold('terminal.native');
+  await native.click();
+  await reply(using);
+  await expect(toast).toContainText('터미널 연동을 껐습니다.');
+  await hold('terminal.select');
+  await button(toast, '되돌리기').click();
+  assert.deepEqual(await reply(), { type: 'terminal.select', id: applied.id });
+  await expect(toast).toContainText('터미널 연동을 다시 켰습니다.');
+  await publish();
 }
 
 async function failureOfAnotherSession(page, state) {
-  const first = state.sessions.find(session => session.kind === 'work');
-  const second = { ...first, id: randomUUID(), name: 'Second work' };
-  first.name = 'First work';
+  // Failures stay with their work, so this flow has work of its own.
+  const base = state.sessions.find(session => session.kind === 'work');
+  const first = { ...base, id: randomUUID(), name: 'First work' };
+  const second = { ...base, id: randomUUID(), name: 'Second work' };
   state.sessions = [first, second];
   state.sessionCache = { id: randomUUID(), size: 2, omitted: false };
   const { publish, hold, park, fail, terminal } = failLater(page, state);
-  await terminal(second.id);
+  for (const work of [first, second]) await terminal(work.id);
   await publish();
   await page.keyboard.press('Meta+3');
   const sessions = page.locator('.page[data-page=sessions]'), toast = page.locator('.toast');
@@ -3162,6 +4287,60 @@ async function failureOfAnotherSession(page, state) {
   await expect(toast).toContainText('The name was not saved');
   await button(toast, '알림 닫기').click();
   await expect(toast).toHaveCount(0);
+  // Each failure waits with its own work until it is closed there.
+  const errors = sessions.getByRole('alert');
+  const shows = async (work, message) => {
+    await row(work).click();
+    await expect(errors).toHaveCount(1);
+    await expect(panel.getByRole('alert')).toContainText(message);
+  };
+  await shows(first, 'The name was not saved');
+  await shows(second, 'The folder is missing');
+  await page.keyboard.press('Meta+1');
+  await page.keyboard.press('Meta+3');
+  await expect(panel.getByRole('alert')).toContainText('The folder is missing');
+  await button(panel, '오류 닫기').press('Enter');
+  await expect(errors).toHaveCount(0);
+  assert.ok(await panel.evaluate(node => node.contains(document.activeElement)), 'the keyboard stays in the work');
+  await shows(first, 'The name was not saved');
+  // Work that starts again has left its failure behind.
+  first.startedAt = Date.now();
+  await publish();
+  await expect(errors).toHaveCount(0);
+  // A failure that belongs to no work stays in view for all of them, and can be closed.
+  await hold('session.archiveMany');
+  await button(sessions, /^종료된 작업 모두 보관/).click();
+  await park('archive');
+  await fail('archive', 'The archive was not saved');
+  for (const work of [second, first]) {
+    await row(work).click();
+    await expect(errors).toHaveText(/The archive was not saved/);
+    await expect(panel.getByRole('alert')).toHaveCount(0);
+  }
+  await button(sessions, '오류 닫기').press('Enter');
+  await expect(errors).toHaveCount(0);
+  await expect(label(sessions, '작업 세션 검색')).toBeFocused();
+}
+
+// Archiving all ended work takes its button away, so the keyboard goes on in the search beside it.
+async function archiveAllFocus(page, state) {
+  const base = state.sessions.find(session => session.kind === 'work');
+  state.sessions = ['First', 'Second'].map(name => ({ ...base, id: randomUUID(), name, state: 'stopped' }));
+  state.sessionCache = { id: randomUUID(), size: 2, omitted: false };
+  const { publish, hold, reply } = rendererActions(page, state);
+  await publish();
+  await page.keyboard.press('Meta+3');
+  const sessions = page.locator('.page[data-page=sessions]'), archive = button(sessions, '종료된 작업 모두 보관 (2)');
+  await hold('session.archiveMany');
+  await archive.press('Enter');
+  state.sessions = state.sessions.map(session => ({ ...session, archivedAt: Date.now() }));
+  state.sessionCache = { id: randomUUID(), size: 2, omitted: false };
+  await publish();
+  await reply();
+  await expect(archive).toHaveCount(0);
+  await expect(label(sessions, '작업 세션 검색')).toBeFocused();
+  await button(page.locator('.toast'), '알림 닫기').click();
+  await page.locator('.page-heading h1').focus();
 }
 
 async function failureAfterClosingTerminal(page, state) {
@@ -3176,7 +4355,7 @@ async function failureAfterClosingTerminal(page, state) {
   await button(page.locator('header'), '터미널 연동').click();
   const dialog = page.getByRole('dialog'), toast = page.locator('.toast');
   await hold('terminal.select');
-  await label(dialog, 'Codex 터미널 계정').selectOption(second.id);
+  await label(dialog, 'Codex 터미널 기본 계정').selectOption(second.id);
   await park('select');
   await page.keyboard.press('Escape');
   await expect(dialog).toHaveCount(0);
@@ -3269,28 +4448,163 @@ async function terminalCopyFailure(page, state) {
   await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
   const panel = page.locator('.terminal-panel > div:not([hidden])'), line = panel.locator('.xterm-rows > div').first();
   await expect(line).toContainText(url);
-  const follow = async () => {
-    await line.scrollIntoViewIfNeeded();
-    const { x, y, height } = await line.boundingBox();
-    await page.mouse.move(x + 40, y + height * 4);
-    await page.mouse.move(x + 40, y + height / 2);
-    await expect(panel.locator('.xterm-cursor-pointer')).toHaveCount(1);
-    await page.mouse.click(x + 40, y + height / 2);
-  };
-  for (const [copy, failed, copied] of [
-    [() => button(panel, '화면 출력 복사').click(), '터미널 출력을 복사하지 못했습니다.', '터미널 출력을 복사했습니다.'],
-    [follow, '주소를 복사하지 못했습니다.', '주소를 복사했습니다.'],
+  for (const [type, act, failed, done] of [
+    ['clipboard.copy', () => button(panel, '화면 출력 복사').click(), '터미널 출력을 복사하지 못했습니다.', '터미널 출력을 복사했습니다.'],
+    ['link.open', () => followLink(page, panel, 0), '브라우저를 열지 못했습니다.', '브라우저에서 주소를 열었습니다.'],
+    ['clipboard.copy', () => button(panel, '주소 복사').click(), '주소를 복사하지 못했습니다.', '주소를 복사했습니다.'],
   ]) {
-    await hold('clipboard.copy');
-    await copy();
-    await park('copy');
-    assert.equal((await fail('copy', 'The clipboard is unavailable', 'failed')).text.trim(), url);
+    await hold(type);
+    await act();
+    await park('act');
+    const command = await fail('act', 'The system refused', 'failed');
+    assert.equal((command.url ?? command.text).trim(), url);
     await expect(panel.getByRole('alert')).toContainText(failed);
-    await hold('clipboard.copy');
-    await copy();
+    await hold(type);
+    await act();
     await reply(null);
-    await expect(panel.getByRole('status').filter({ hasText: copied })).toBeVisible();
+    await expect(panel.getByRole('status').filter({ hasText: done })).toBeVisible();
     await expect(panel.getByRole('alert')).toHaveCount(0);
+  }
+}
+
+async function followLink(page, panel, row, column = 4) {
+  const line = panel.locator('.xterm-rows > div').nth(row);
+  await line.scrollIntoViewIfNeeded();
+  const { x, y, height } = await line.boundingBox(), left = x + column * 9;
+  // The terminal looks for links when the pointer enters another cell.
+  await page.mouse.move(left, y + height * 6);
+  await page.mouse.move(left, y + height / 2);
+  await expect(panel.locator('.xterm-cursor-pointer')).toHaveCount(1);
+  await page.mouse.click(left, y + height / 2);
+}
+
+async function terminalLinks(page, state) {
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name: 'Link work' };
+  state.sessions = [work];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  const { publish, hold, reply, terminal } = failLater(page, state), dialog = page.locator('dialog[open]');
+  const osc = (address, text) => `\x1b]8;;${address}\x1b\\${text}\x1b]8;;\x1b\\\r\n`;
+  await terminal(work.id, [
+    osc('https://swapdesk.test/same', 'https://swapdesk.test/same'), osc('https://other.test/hidden', 'https://swapdesk.test/shown'),
+    'https://claude.ai/oauth/authorize?code=true\r\n', osc('file:///etc/passwd', 'https://swapdesk.test/file'),
+  ].join(''));
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  const panel = page.locator('.terminal-panel > div:not([hidden])');
+  await expect(panel.locator('.xterm-rows')).toContainText('swapdesk.test/file');
+  // The text shows the very address, so one click opens it.
+  await hold('link.open');
+  await followLink(page, panel, 0);
+  assert.equal((await reply(null)).url, 'https://swapdesk.test/same');
+  await expect(dialog).toHaveCount(0);
+  // The text hides another site. The site shows before anything opens.
+  await followLink(page, panel, 1);
+  await expect(dialog.getByRole('definition').filter({ hasText: 'other.test' }).first()).toBeVisible();
+  await expect(dialog).toContainText('https://swapdesk.test/shown');
+  await expect(button(dialog, '취소')).toBeFocused();
+  await button(dialog, '취소').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(panel.locator('textarea')).toBeFocused();
+  await followLink(page, panel, 1);
+  await hold('link.open');
+  await button(dialog, '브라우저에서 열기').click();
+  assert.equal((await reply(null)).url, 'https://other.test/hidden');
+  await expect(dialog).toHaveCount(0);
+  // The browser may be signed in to another account.
+  await hold('clipboard.copy');
+  await followLink(page, panel, 2);
+  assert.equal((await reply(null)).text, 'https://claude.ai/oauth/authorize?code=true');
+  await expect(panel.getByRole('status').filter({ hasText: '로그인 주소를 복사했습니다.' })).toBeVisible();
+  // Another program than the browser would open this one.
+  await panel.locator('.xterm-rows > div').nth(3).click();
+  await expect(dialog).toHaveCount(0);
+  await expect(panel.getByRole('status').filter({ hasText: '로그인 주소를 복사했습니다.' })).toBeVisible();
+  // A notice that stays follows the language of the app.
+  const login = { ...work, id: randomUUID(), name: 'Link sign-in', kind: 'login', state: 'idle', loginState: 'waiting' };
+  state.sessions = [login];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  await terminal(login.id, 'https://claude.ai/oauth/authorize?code=true\r\n');
+  await publish();
+  await page.locator(`.session-item[data-session-id="${login.id}"]`).click();
+  await hold('clipboard.copy');
+  await panel.locator('.login-url').click();
+  assert.equal((await reply(null)).text, 'https://claude.ai/oauth/authorize?code=true');
+  await expect(panel).toContainText('로그인 주소를 복사했습니다.');
+  await publish({ ...state, settings: { ...state.settings, language: 'en' } });
+  await expect(panel).toContainText('Sign-in URL copied.');
+  await expect(panel).not.toContainText('로그인 주소를 복사했습니다.');
+  await publish();
+}
+
+async function terminalFind(page, state) {
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name: 'Find work' };
+  state.sessions = [work];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  const { publish, terminal } = failLater(page, state);
+  await terminal(work.id, Array.from({ length: 200 }, (_, line) => `${line} ${line % 60 ? 'plain' : '오류 Target'}`).join('\r\n') + '\r\n');
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  const panel = page.locator('.terminal-panel > div:not([hidden])'), rows = panel.locator('.xterm-rows'), input = panel.locator('textarea');
+  const find = panel.getByRole('search'), field = find.getByRole('searchbox', { name: '터미널 출력에서 찾기' }), count = find.getByRole('status');
+  await expect(rows).toContainText('199 plain');
+  const size = await panel.locator('.xterm-screen').boundingBox();
+  await input.focus();
+  await page.keyboard.press('Meta+f');
+  await expect(field).toBeFocused();
+  // The newest match shows first, and older ones follow.
+  await field.fill('target');
+  await expect(count).toHaveText('4 / 4');
+  await expect(rows).toContainText('180 오류 Target');
+  assert.deepEqual(await panel.locator('.xterm-screen').boundingBox(), size);
+  await page.keyboard.press('Enter');
+  await expect(count).toHaveText('3 / 4');
+  await expect(rows).toContainText('120 오류 Target');
+  await page.keyboard.press('Shift+Enter');
+  await expect(count).toHaveText('4 / 4');
+  await button(find, '다음 결과').click();
+  await expect(count).toHaveText('1 / 4');
+  await field.fill('오류');
+  await expect(count).toHaveText('1 / 4');
+  await field.fill('missing');
+  await expect(count).toHaveText('결과 없음');
+  await expect(button(find, '이전 결과')).toBeDisabled();
+  await page.keyboard.press('Escape');
+  await expect(find).toHaveCount(0);
+  await expect(input).toBeFocused();
+  // Elsewhere the same keys still go to the search of the page.
+  await page.locator('.page-heading h1').focus();
+  await page.keyboard.press('Meta+f');
+  await expect(find).toHaveCount(0);
+}
+
+/** Reaching the terminal by the keyboard after the window got lower keeps the output where it was. */
+async function terminalKeyboardEntry(page, state) {
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name: 'Entry work' };
+  state.sessions = [work];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  const { publish, terminal } = failLater(page, state), viewport = page.viewportSize();
+  await terminal(work.id, Array.from({ length: 200 }, (_, line) => `${line} plain`).join('\r\n') + '\r\n');
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  const panel = page.locator('.terminal-panel > div:not([hidden])'), rows = panel.locator('.xterm-rows'), input = panel.locator('textarea'), canvas = panel.locator('.terminal-canvas');
+  const lines = () => rows.locator('> div').count();
+  await expect(rows).toContainText('199 plain');
+  for (const reading of [false, true]) {
+    if (reading) { await canvas.hover(); await page.mouse.wheel(0, -900); await expect(rows).not.toContainText('199 plain'); }
+    await page.locator('.page-heading h1').focus();
+    const full = await lines();
+    await page.setViewportSize({ width: viewport.width, height: 640 });
+    await expect.poll(lines).toBeLessThan(full - 5);
+    const shown = await rows.innerText();
+    for (let presses = 0; presses < 40 && !await input.evaluate(node => node === document.activeElement); presses++) await page.keyboard.press('Tab');
+    await expect(input).toBeFocused();
+    assert.deepEqual(await canvas.evaluate(node => [node.scrollTop, node.scrollLeft]), [0, 0]);
+    assert.equal(await rows.innerText(), shown);
+    await page.setViewportSize(viewport);
+    await expect.poll(lines).toBe(full);
   }
 }
 
@@ -3308,13 +4622,229 @@ async function externalResume(page, state) {
     const running = status !== 'stopped';
     work.state = status;
     await publish();
-    await expect(copy).toHaveAccessibleDescription(running ? /외부 터미널에서 이어 쓰기 전에 이 작업을 종료하세요/ : /앱 작업과 새 CLI 기본 계정은 바뀌지 않습니다/);
+    await expect(copy).toHaveAccessibleDescription(running ? /외부 터미널에서 이어 쓰기 전에 이 작업을 종료하세요/ : /앱 작업과 터미널 기본 계정은 바뀌지 않습니다/);
     await hold('terminal.copyCommand');
     await copy.click();
     assert.equal((await reply(null)).nativeId, work.nativeId);
     await expect(toast).toContainText(running ? '이 작업을 종료한 뒤 외부 터미널에 붙여넣으세요.' : '복사했습니다. 외부 터미널에 붙여넣으세요.');
+    // The notice leaves the buttons under the terminal free once it has arrived.
+    await toast.evaluate(node => Promise.all(node.getAnimations().map(motion => motion.finished)).then(() => {}));
+    assert.ok(await toast.evaluate(node => [...document.querySelectorAll('.terminal-panel > div:not([hidden]) :is(.terminal-canvas ~ div, .terminal-footer)')]
+      .every(row => row.getBoundingClientRect().top >= node.getBoundingClientRect().bottom)));
     await button(toast, '알림 닫기').click();
   }
+}
+
+// The terminal takes the window height that is left, and the list beside it is as tall.
+async function workLayout(page, state) {
+  const work = (name, folder, patch) => ({ ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), name, cwd: join(state.home, folder), ...patch });
+  const running = work('A name of running work that is longer than its place in the toolbar', 'project', { state: 'idle' });
+  state.sessions = [running, work('QA', 'project', { state: 'stopped' }), work('UI', 'Projects/shop-frontend', { state: 'stopped' }), work('Old login', 'project', { kind: 'login', loginState: 'cancelled', state: 'stopped' })];
+  state.sessionCache = { id: randomUUID(), size: state.sessions.length, omitted: false };
+  state.terminalGenerations = { [running.id]: 1 };
+  const { publish, terminal } = failLater(page, state), viewport = page.viewportSize();
+  await terminal(running.id, '', 1);
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await button(page.locator('.page[data-page=sessions]'), '작업').click();
+  await page.locator(`.session-item[data-session-id="${running.id}"]`).click();
+  await page.evaluate(() => {
+    const host = window.invokeController;
+    window.reportedRows = [];
+    window.invokeController = (channel, command, ...rest) => {
+      if (command?.type === 'session.resize') window.reportedRows.push(command.rows);
+      return host(channel, command, ...rest);
+    };
+  });
+  const measure = () => page.evaluate(() => {
+    const visible = selector => [...document.querySelectorAll(selector)].find(node => node.getClientRects().length), bottom = selector => visible(selector).getBoundingClientRect().bottom;
+    window.scrollTo(0, 0);
+    const canvas = visible('.terminal-canvas'), screen = visible('.xterm-screen').getBoundingClientRect(), rows = visible('.xterm-rows').children.length;
+    const spare = canvas.getBoundingClientRect().bottom - parseFloat(getComputedStyle(canvas).paddingBottom) - screen.bottom;
+    return { fitted: spare >= -1 && spare < screen.height / rows, window: innerHeight, canvas: bottom('.terminal-canvas'), area: bottom('.session-workspace'), list: bottom('.session-list'), panel: bottom('.terminal-panel'), rows,
+      cut: [...document.querySelectorAll('.session-item small:last-of-type')].filter(node => node.innerText.replace(/\s/g, '') === '~/project' && [node, ...node.querySelectorAll('span')].some(part => part.scrollWidth > part.clientWidth + 1 && part.clientWidth)).length };
+  });
+  const rows = [];
+  for (const size of [{ width: 980, height: 700 }, { width: 1380, height: 940 }, { width: 1920, height: 1200 }]) {
+    await page.setViewportSize(size);
+    await expect.poll(async () => { const now = await measure(); return now.fitted && now.rows > (rows.at(-1) ?? 0) && now.canvas <= now.window; }).toBe(true);
+    const placed = await measure();
+    rows.push(placed.rows);
+    assert.ok(placed.area <= placed.window && placed.window - placed.area < 32, JSON.stringify(placed));
+    assert.ok(Math.abs(placed.list - placed.panel) <= 1, JSON.stringify(placed));
+    assert.equal(placed.cut, 0);
+    // The CLI draws again after every new size, so a new state must not change it.
+    await page.evaluate(() => { window.reportedRows = []; });
+    for (const status of ['busy', 'waiting', 'idle']) {
+      running.state = status === 'waiting' ? 'busy' : status;
+      await publish({ ...state, waitingSessions: status === 'waiting' ? [running.id] : [] });
+      await expect(page.locator('.terminal-toolbar:visible .tag')).toHaveText({ busy: '응답 중', waiting: '응답 필요', idle: '입력 대기' }[status]);
+      assert.equal((await measure()).rows, placed.rows);
+    }
+    // Neither does a limit that is used up while the work runs.
+    const [account] = state.accounts, { usage } = account;
+    account.usage = { ...usage, source: 'codex', updatedAt: Date.now(), error: undefined, windows: [{ key: 'codex:primary:300', label: '5시간', usedPercent: 100, resetsAt: Date.now() + 3600000 },
+      { key: 'codex:secondary:10080', label: '주간', usedPercent: 40, resetsAt: Date.now() + 86400000 }] };
+    await publish();
+    const warning = page.locator('.terminal-place:visible .usage-state.warning');
+    await expect(warning).toContainText('5시간 0% 남음');
+    assert.ok(await warning.evaluate(node => node.getBoundingClientRect().right <= node.parentElement.getBoundingClientRect().right + 1));
+    assert.equal((await measure()).rows, placed.rows);
+    account.usage = usage;
+    // The buttons beside the title are equally high, and so are the menus beside a count of waiting work.
+    const heights = nodes => nodes.evaluateAll(all => [...new Set(all.map(node => Math.round(node.getBoundingClientRect().height)))]);
+    assert.equal((await heights(page.locator('.heading-actions .button:visible'))).length, 1);
+    running.state = 'busy';
+    await publish({ ...state, waitingSessions: [running.id], settings: { ...state.settings, language: 'en' } });
+    await expect(page.locator('.nav-count.waiting')).toBeVisible();
+    assert.equal((await heights(page.locator('.nav-item'))).length, 1);
+    running.state = 'idle';
+    // Nor does the name of the work, which the heading above the terminal repeats.
+    const { name } = running, heading = page.locator('.page-heading'), { height } = await heading.boundingBox();
+    for (const other of ['QA', name.repeat(3), name]) {
+      running.name = other;
+      await publish();
+      await expect(page.locator('.terminal-return small')).toHaveText(other);
+      assert.equal((await heading.boundingBox()).height, height);
+      assert.equal((await measure()).rows, placed.rows);
+    }
+    assert.deepEqual(await page.evaluate(() => window.reportedRows), []);
+  }
+  await page.setViewportSize(viewport);
+}
+
+// The terminal can take the place of the menus and the list. Its CLI gets one new size each way.
+async function largeTerminal(page, state) {
+  const base = state.sessions.find(session => session.kind === 'work');
+  const running = { ...base, id: randomUUID(), name: 'Running work', state: 'idle' }, other = { ...base, id: randomUUID(), name: 'Other work', state: 'stopped' };
+  state.sessions = [running, other];
+  state.sessionCache = { id: randomUUID(), size: 2, omitted: false };
+  state.terminalGenerations = { [running.id]: 1 };
+  const { publish, terminal } = failLater(page, state), viewport = page.viewportSize();
+  await terminal(running.id, '', 1);
+  await terminal(other.id);
+  await publish();
+  await page.keyboard.press('Meta+3');
+  const sessions = page.locator('.page[data-page=sessions]'), panel = sessions.locator('.terminal-panel > div:not([hidden])');
+  const row = work => sessions.locator(`.session-item[data-session-id="${work.id}"]`), menu = page.locator('.sidebar'), input = panel.locator('.xterm-helper-textarea');
+  await row(running).click();
+  await page.evaluate(() => {
+    const host = window.invokeController;
+    window.terminalSizes = [];
+    window.terminalInput = [];
+    window.invokeController = (channel, command, ...rest) => {
+      if (command?.type === 'session.resize') window.terminalSizes.push([command.cols, command.rows]);
+      if (command?.type === 'session.input') { window.terminalInput.push(command.data); return Promise.resolve({ ok: true, value: null }); }
+      return host(channel, command, ...rest);
+    };
+  });
+  const sizes = async () => {
+    await page.evaluate(() => new Promise(done => setTimeout(done, 400)));
+    return page.evaluate(() => window.terminalSizes.splice(0));
+  };
+  const large = button(panel, '크게 보기'), normal = button(panel, '원래 크기로');
+  for (const size of [{ width: 980, height: 700 }, { width: 1380, height: 940 }, { width: 1920, height: 1200 }]) {
+    await page.setViewportSize(size);
+    await expect(large).toBeVisible();
+    await sizes();
+    await input.focus();
+    await page.keyboard.press('Meta+Shift+Enter');
+    await expect(menu).toBeHidden();
+    await expect(row(running)).toBeHidden();
+    await expect(input).toBeFocused();
+    const [wide, ...again] = await sizes();
+    assert.deepEqual(again, []);
+    const bounds = await page.evaluate(() => {
+      const work = document.querySelector('.session-workspace').getBoundingClientRect();
+      return { left: work.left, right: innerWidth - work.right, bottom: innerHeight - work.bottom, scroll: document.documentElement.scrollHeight - innerHeight };
+    });
+    assert.ok(bounds.left < 32 && bounds.right < 32 && bounds.bottom >= 0 && bounds.bottom < 32 && bounds.scroll <= 0, JSON.stringify(bounds));
+    await page.keyboard.press('Meta+Shift+Enter');
+    await expect(menu).toBeVisible();
+    await expect(input).toBeFocused();
+    const [usual, ...rest] = await sizes();
+    assert.deepEqual(rest, []);
+    assert.ok(wide[0] > usual[0] * 1.3 && wide[1] > usual[1], JSON.stringify({ wide, usual }));
+  }
+  await page.keyboard.type('x');
+  await expect.poll(() => page.evaluate(() => window.terminalInput)).toEqual(['x']);
+  await page.keyboard.press('Meta+1');
+  await expect(page.getByRole('heading', { level: 1, name: '대시보드.', exact: true })).toBeVisible();
+  await page.keyboard.press('Meta+3');
+  await expect(row(running)).toBeVisible();
+  assert.deepEqual(await page.evaluate(() => window.terminalInput), ['x']);
+  await page.setViewportSize(viewport);
+  // The button does the same. Leaving the terminal leads to it while the heading is hidden.
+  await large.click();
+  await expect(menu).toBeHidden();
+  await input.focus();
+  await page.keyboard.press('Meta+Shift+K');
+  await expect(normal).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(menu).toBeVisible();
+  // From the list the keyboard moves on to the terminal, because the list is hidden.
+  await row(running).focus();
+  await page.keyboard.press('Meta+Shift+Enter');
+  await expect(panel.locator(':scope > [role=group]')).toBeFocused();
+  // Another page shows its menus, and the work comes back in its usual size.
+  await page.keyboard.press('Meta+1');
+  await expect(menu).toBeVisible();
+  await page.keyboard.press('Meta+3');
+  await expect(row(running)).toBeVisible();
+  // Other work opened from quick jump stays large, and a dialog keeps the shortcut to itself.
+  await large.click();
+  await page.keyboard.press('Meta+K');
+  const dialog = page.getByRole('dialog');
+  await page.keyboard.press('Meta+Shift+Enter');
+  await expect(menu).toBeHidden();
+  await dialog.getByRole('combobox').fill(other.name);
+  await page.keyboard.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(panel.locator('.terminal-title strong')).toContainText(other.name);
+  await expect(menu).toBeHidden();
+  await expect(panel.locator(':scope > [role=group]')).toBeFocused();
+  // Work that ends or leaves the list gives the menus back.
+  state.sessions = [running];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  await publish();
+  await expect(menu).toBeVisible();
+}
+
+// A long state is cut off with an ellipsis before the name of its account is.
+async function loginRow(page, state) {
+  const { publish } = rendererActions(page, state), viewport = page.viewportSize();
+  const [account] = state.accounts, login = { ...state.sessions[0], id: randomUUID(), kind: 'login', name: 'personal-work 로그인', state: 'idle', loginState: 'waiting' };
+  account.name = 'personal-work';
+  state.sessions = [login];
+  state.sessionCache = { id: randomUUID(), size: 1, omitted: false };
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.setViewportSize({ width: 980, height: 700 });
+  const parts = page.locator('.session-item .session-state > span:first-child > span');
+  for (const [language, status] of [['en', 'Browser sign-in in progress'], ['zh-CN', '正在通过浏览器登录'], ['ko', '브라우저 로그인 중']]) {
+    state.settings.language = language;
+    await publish();
+    await expect(parts).toHaveText([account.name, ` · ${status}`]);
+    const [name, shown] = await parts.evaluateAll(nodes => nodes.map(node => ({ whole: node.scrollWidth <= node.clientWidth, ellipsis: getComputedStyle(node).textOverflow === 'ellipsis',
+      inside: node.getBoundingClientRect().right <= node.parentElement.getBoundingClientRect().right + 1 })));
+    assert.ok(name.whole && shown.inside && (shown.whole || shown.ellipsis), `${language}: ${JSON.stringify([name, shown])}`);
+  }
+  // A short state leaves the rest of the line to a long name.
+  account.name = 'Company shared account for the frontend checkout renewal';
+  // The state that waits for the user is never cut off, so the name gives way.
+  Object.assign(login, { kind: 'work', name: 'Work', state: 'busy', loginState: undefined });
+  for (const language of ['en', 'zh-CN', 'ko']) {
+    state.settings.language = language; state.waitingSessions = [login.id];
+    await publish();
+    await expect(page.locator('.session-dot.waiting')).toHaveCount(1);
+    assert.ok(await parts.last().evaluate(node => node.scrollWidth <= node.clientWidth && node.getBoundingClientRect().right <= node.closest('.session-state').getBoundingClientRect().right + 1), `${language}: the waiting state is whole`);
+  }
+  delete state.waitingSessions;
+  Object.assign(login, { kind: 'work', name: 'Work', state: 'stopped', loginState: undefined });
+  await publish();
+  const [name, shown] = await parts.evaluateAll(nodes => nodes.map(node => [node.getBoundingClientRect().width, node.scrollWidth <= node.clientWidth, node.parentElement.clientWidth]));
+  assert.ok(shown[1] && name[0] + shown[0] >= name[2] - 1, JSON.stringify([name, shown]));
+  await page.setViewportSize(viewport);
 }
 
 async function limitedWorkSwitch(page, state) {
@@ -3325,26 +4855,102 @@ async function limitedWorkSwitch(page, state) {
   const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), accountId: source.id, provider: 'claude', name: 'Waiting work', state: 'idle' };
   Object.assign(state, { accounts: [...state.accounts, source, target], sessions: [work], sessionCache: { id: randomUUID(), size: 1, omitted: false },
     terminalGenerations: { [work.id]: 1 }, cli: { ...state.cli, claude: { ...state.cli.codex } } });
-  const { publish, hold, reply, terminal } = failLater(page, state);
+  const { publish, hold, reply, park, fail, terminal } = failLater(page, state);
   await terminal(work.id);
   await publish();
   await page.keyboard.press('Meta+3');
   await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
-  await button(page.locator('.terminal-panel > div:not([hidden])'), '다른 계정으로 전환').click();
+  const open = () => button(page.locator('.terminal-panel > div:not([hidden])'), '다른 계정으로 전환').click();
   const dialog = page.getByRole('dialog'), preview = dialog.getByRole('region', { name: '전환 미리보기' });
+  // Without its CLI no account can take the work, so the window leads to the search and the paths.
+  const found = state.cli.claude, missing = { available: false, path: '', reason: 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.' };
+  state.cli.claude = missing;
+  await publish();
+  await open();
+  await expect(dialog).toContainText('CLI를 찾지 못했습니다.');
+  await button(dialog, '설정 열기').press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.page [data-focus=cli-paths]')).toBeFocused();
+  await page.keyboard.press('Meta+3');
+  await open();
+  await hold('cli.refresh');
+  await button(dialog, 'CLI 다시 찾기').press('Enter');
+  await park('search');
+  assert.deepEqual(await fail('search', 'Search failed'), { type: 'cli.refresh' });
+  await expect(dialog.getByRole('alert')).toContainText('Search failed');
+  await expect(button(dialog, 'CLI 다시 찾기')).toBeFocused();
+  await hold('cli.refresh');
+  await button(dialog, 'CLI 다시 찾기').press('Enter');
+  state.cli.claude = found;
+  await publish();
+  await reply();
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await expect(label(dialog, '전환할 계정')).toHaveValue(target.id);
+  // The search is gone, so the keyboard goes on with what it opened.
+  await expect(label(dialog, '전환할 계정')).toBeFocused();
+  state.cli.claude = missing;
+  await publish();
+  await hold('cli.refresh');
+  await button(dialog, 'CLI 다시 찾기').press('Enter');
+  state.cli.claude = found;
+  await reply();
+  await publish();
+  await expect(label(dialog, '전환할 계정')).toBeFocused();
+  // The window of an account can lose the CLI while it is open, for example when its check finds that the file is gone.
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Meta+2');
+  const card = page.getByRole('article', { name: target.name, exact: true });
+  await button(card, '작업 가져오기').click();
+  await expect(button(dialog, '터미널 기본 계정으로 선택')).toBeEnabled();
+  await expect(button(dialog, 'CLI 다시 찾기')).toHaveCount(0);
+  state.cli.claude = missing;
+  await publish();
+  await expect(dialog).toContainText('CLI를 찾지 못했습니다.');
+  await hold('cli.refresh');
+  await button(dialog, 'CLI 다시 찾기').press('Enter');
+  state.cli.claude = found;
+  await publish();
+  assert.deepEqual(await reply(), { type: 'cli.refresh' });
+  await expect(button(dialog, 'CLI 다시 찾기')).toHaveCount(0);
+  await expect(button(dialog, '터미널 기본 계정으로 선택')).toBeEnabled();
+  assert.ok(await dialog.evaluate(node => node.contains(document.activeElement)));
+  state.cli.claude = missing;
+  await publish();
+  await button(dialog, '설정 열기').press('Enter');
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('.page [data-focus=cli-paths]')).toBeFocused();
+  state.cli.claude = found;
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await open();
   const refusal = '같은 서비스의 다른 계정에 있고 보관하지 않은 작업만 전환할 수 있습니다.';
+  const act = button(dialog, 'Available 계정으로 전환');
+  let checked;
   const check = async (eligible = true) => {
     await hold('session.switch.preview');
-    await button(dialog, '선택한 작업 전환 확인').press('Enter');
-    await reply({ id: randomUUID(), revision: 'r1', targetId: target.id, expiresAt: Date.now() + 60000, sessions: [
-      { id: work.id, name: work.name, cwd: work.cwd, accountId: source.id, state: work.state, eligible, ...(eligible ? {} : { reason: refusal }) }] });
+    await button(dialog, '전환 내용 보기').press('Enter');
+    checked = { id: randomUUID(), revision: 'r1', targetId: target.id, expiresAt: Date.now() + 60000, sessions: [
+      { id: work.id, name: work.name, cwd: work.cwd, accountId: source.id, state: work.state, eligible, ...(eligible ? {} : { reason: refusal }) }] };
+    await reply(checked);
     await expect(preview).toContainText(eligible ? '전환 가능' : refusal);
     // The result takes focus, so the next stop is the action it allows.
     await expect(preview).toBeFocused();
     await expect(preview).toHaveAccessibleDescription(new RegExp(eligible ? '전환 가능' : refusal));
     await expect(preview).toBeInViewport({ ratio: 0.99 });
     await page.keyboard.press('Tab');
-    await expect(button(dialog, eligible ? '확인한 작업 전환 실행' : '닫기').last()).toBeFocused();
+    if (!eligible) {
+      // The reason comes first and stops the switch, so the next stop is another account.
+      await expect(label(dialog, '전환할 계정')).toBeFocused();
+      await expect(dialog).not.toContainText('조직에 전달됩니다');
+      await expect(act).toBeDisabled();
+      await expect(act).toHaveAccessibleDescription(refusal);
+      await expect(button(dialog, '다시 확인')).toBeEnabled();
+      return;
+    }
+    await expect(dialog).toContainText('조직에 전달됩니다');
+    await expect(button(dialog, '닫기').last()).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(act).toBeFocused();
   };
   const notice = preview.getByText(/리셋 뒤 자동으로 이어가지 않으니 전환한 뒤 다시 요청하세요/);
   await check();
@@ -3359,17 +4965,39 @@ async function limitedWorkSwitch(page, state) {
   source.usage = reading(100);
   await publish();
   await expect(notice).toBeVisible();
+  // The second press of a double click can arrive after the preview changed what the button does.
+  await hold('session.switch.execute');
+  await act.hover();
+  await page.mouse.down({ clickCount: 2 });
+  await page.mouse.up({ clickCount: 2 });
+  assert.equal(await page.evaluate(() => !!window.replyToAction), false);
+  await act.click();
+  assert.deepEqual(await reply({ id: randomUUID(), previewId: checked.id, revision: 2, provider: work.provider, targetId: target.id, createdAt: Date.now(), updatedAt: Date.now(), status: 'complete', entries: [
+    { sessionId: work.id, name: work.name, source: { accountId: source.id, nativeId: null, transcript: null }, phase: 'completed' }] }), { type: 'session.switch.execute', previewId: checked.id, revision: 'r1' });
+  await expect(dialog).toHaveCount(0);
+  await publish();
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  await open();
   await check(false);
   await expect(notice).toHaveCount(0);
+  // The same window goes on once the reason is gone.
+  await hold('session.switch.preview');
+  await button(dialog, '다시 확인').press('Enter');
+  await reply({ ...checked, sessions: checked.sessions.map(({ reason, ...session }) => ({ ...session, eligible: true })) });
+  await expect(preview).toBeFocused();
+  await expect(act).toBeEnabled();
   await page.keyboard.press('Escape');
   // Ended work says the same before it reconnects, without holding the button.
   work.state = 'stopped';
   state.terminalGenerations = {};
   source.usage = reading(100);
   await publish();
-  const panel = page.locator('.terminal-panel > div:not([hidden])'), reconnect = button(panel, '재접속');
+  const panel = page.locator('.terminal-panel > div:not([hidden])'), reconnect = button(panel, '이어가기');
+  // One filled button on the whole page, and the reason right below it.
+  await expect(page.locator('main .button.primary:visible')).toHaveText(['다른 계정으로 전환']);
+  assert.ok(await panel.locator('.terminal-limit').evaluate(node => node.previousElementSibling.matches('.terminal-toolbar')));
   await reconnect.focus();
-  await expect(reconnect).toHaveAccessibleDescription(/^5시간 한도가 소진된 계정입니다\. 재접속해도 리셋 전에는 응답을 받지 못합니다\. 5시간 리셋: \S/);
+  await expect(reconnect).toHaveAccessibleDescription(/^5시간 한도가 소진된 계정입니다\. 이어가도 리셋 전에는 응답을 받지 못합니다\. 5시간 리셋: \S/);
   source.usage = reading(100, Date.now() - 3600000);
   await publish();
   await expect(panel).not.toContainText('한도가 소진된');
@@ -3383,7 +5011,148 @@ async function limitedWorkSwitch(page, state) {
   await publish();
   await hold('session.restart');
   await reconnect.press('Enter');
-  assert.deepEqual(await reply(), { type: 'session.restart', id: work.id });
+  assert.deepEqual(await reply({ ...work, state: 'starting' }), { type: 'session.restart', id: work.id });
+}
+
+async function switchProgress(page, state) {
+  const add = name => ({ ...state.accounts[0], id: randomUUID(), provider: 'claude', name, email: null,
+    directory: join(state.home, '.claude-' + name), auth: 'connected', authError: undefined, subscription: true });
+  const source = add('Source'), target = add('Target');
+  const work = { ...state.sessions.find(session => session.kind === 'work'), id: randomUUID(), accountId: source.id, provider: 'claude', name: 'Moving work', state: 'idle' };
+  Object.assign(state, { accounts: [...state.accounts, source, target], sessions: [work], sessionCache: { id: randomUUID(), size: 1, omitted: false },
+    terminalGenerations: { [work.id]: 1 }, cli: { ...state.cli, claude: { ...state.cli.codex } } });
+  const { publish, hold, reply, park, fail, terminal } = failLater(page, state);
+  await terminal(work.id);
+  await publish();
+  await page.keyboard.press('Meta+3');
+  await page.locator(`.session-item[data-session-id="${work.id}"]`).click();
+  const dialog = page.getByRole('dialog'), toast = page.locator('.toast'), step = dialog.locator('[aria-current=step]');
+  const panel = page.locator('.terminal-panel > div:not([hidden])');
+  const at = stage => {
+    state.switches = stage && [{ id: randomUUID(), kind: 'move', targetId: target.id, sessionIds: [work.id], stage }];
+    return publish();
+  };
+  const result = (status, phase) => ({ id: randomUUID(), previewId: randomUUID(), revision: 2, provider: 'claude', targetId: target.id, createdAt: Date.now(), updatedAt: Date.now(), status,
+    entries: [{ sessionId: work.id, name: work.name, source: { accountId: source.id, nativeId: null, transcript: null }, phase }] });
+  const answer = value => page.evaluate(value => window.runSwitch(value), value);
+  const start = async (open = true) => {
+    if (open) await button(panel, '다른 계정으로 전환').click();
+    await dialog.getByRole('combobox', { name: '전환할 계정' }).selectOption(target.id);
+    await hold('session.switch.preview');
+    await button(dialog, '전환 내용 보기').click();
+    await expect(dialog).toContainText('전환할 수 있는지 확인하고 있습니다. 아직 바뀐 것은 없습니다.');
+    await expect(button(dialog, '닫기').last()).toBeEnabled();
+    await reply({ id: randomUUID(), revision: 'r1', targetId: target.id, expiresAt: Date.now() + 60000,
+      sessions: [{ id: work.id, name: work.name, cwd: work.cwd, accountId: source.id, state: work.state, eligible: true }] });
+    await hold('session.switch.execute');
+    await button(dialog, 'Target 계정으로 전환').click();
+    await park('runSwitch');
+    await expect(step).toHaveText('1계정 확인');
+  };
+  // The steps follow the switch, and the user can cancel until work moves.
+  await start();
+  await at({ kind: 'waiting', for: 'schedule', accountId: target.id });
+  await expect(dialog).toContainText('Target 계정의 자동 개시가 끝나면 자동으로 이어갑니다.');
+  await expect(dialog.getByRole('status').filter({ hasText: '창을 닫아도 전환은 계속됩니다.' })).toBeFocused();
+  await hold('session.switch.cancel');
+  await button(dialog, '전환 취소').click();
+  assert.deepEqual(await reply(true), { type: 'session.switch.cancel', id: state.switches[0].id });
+  await at();
+  await answer(null);
+  await expect(dialog.getByRole('status').filter({ hasText: '전환을 취소했습니다.' })).toBeFocused();
+  await expect(toast).toHaveCount(0);
+  // A cancel that arrives too late says so, and the switch goes on.
+  await start(false);
+  await at({ kind: 'checking' });
+  await hold('session.switch.cancel');
+  await button(dialog, '전환 취소').click();
+  await at({ kind: 'moving' });
+  await reply(false);
+  await expect(dialog).toContainText('이미 작업을 옮기기 시작해 취소하지 못했습니다.');
+  await expect(step).toHaveText('2대화 연결');
+  await expect(button(dialog, '전환 취소')).toHaveCount(0);
+  // The switch goes on without its window. The same work opens it again.
+  await button(dialog, '창만 닫기').click();
+  await expect(dialog).toHaveCount(0);
+  work.state = 'switching';
+  state.switchOperations = [{ ...result('running', 'target-starting'), id: randomUUID() }];
+  await publish();
+  await button(panel, '전환 상태 보기').click();
+  await expect(step).toHaveText('3터미널 시작');
+  await expect(dialog.getByRole('combobox')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  await page.keyboard.press('Meta+1');
+  await expect(page.locator('.page-heading h1')).toHaveText('대시보드.');
+  Object.assign(work, { state: 'idle', accountId: target.id });
+  state.switchOperations = [];
+  await at();
+  await answer(result('complete', 'completed'));
+  await expect(toast).toContainText('Moving work · 전환 완료 · Target');
+  await expect(page.locator('.page-heading h1')).toHaveText('대시보드.');
+  // An unfinished or failed switch stays on screen until the user has read it.
+  work.accountId = source.id;
+  await publish();
+  await page.keyboard.press('Meta+3');
+  for (const [end, message] of [[() => answer(result('partial', 'failed')), '계정 전환이 끝나지 않았습니다. 작업 전환 기록에서 이어갈 계정을 고르세요.'], [() => fail('runSwitch', 'Login ended'), 'Login ended']]) {
+    await start();
+    await button(dialog, '창만 닫기').click();
+    await end();
+    await expect(page.getByRole('alert').filter({ hasText: message })).toContainText('다른 계정으로 전환 · Moving work');
+    await button(page.getByRole('alert').filter({ hasText: message }), '알림 닫기').click();
+  }
+}
+
+// The switch records are on the page, so nothing closes when unfinished work goes on. It opens as after the first switch.
+async function resumedSwitch(page, state) {
+  const [source] = state.accounts, target = { ...source, id: randomUUID(), name: 'Target', directory: source.directory + '-target' };
+  const [first, second, left, other] = ['Interrupted', 'Waiting too', 'Left alone', 'Something else'].map(name => ({ ...state.sessions.find(session => session.kind === 'work'),
+    id: randomUUID(), accountId: source.id, provider: source.provider, name, state: 'stopped', error: undefined }));
+  const entry = (session, phase) => ({ sessionId: session.id, name: session.name, source: { accountId: source.id, nativeId: null, transcript: null }, phase });
+  const operation = { id: randomUUID(), previewId: randomUUID(), targetId: target.id, provider: source.provider, revision: 1, createdAt: 1, updatedAt: 1,
+    status: 'recovery-required', entries: [first, second, left].map(session => entry(session, 'recovery-required')) };
+  Object.assign(state, { accounts: [source, target], sessions: [first, second, left, other], sessionCache: { id: randomUUID(), size: 4, omitted: false },
+    terminalGenerations: { [other.id]: 1 }, switchOperations: [operation] });
+  other.state = 'idle';
+  const { publish, hold, reply, terminal } = failLater(page, state);
+  for (const { id } of state.sessions) await terminal(id, '', 1);
+  await publish();
+  await page.keyboard.press('Meta+3');
+  const row = ({ id }) => page.locator(`.session-item[data-session-id="${id}"]`), records = page.getByRole('region', { name: '작업 전환 기록' });
+  const input = page.locator('.terminal-panel > div:not([hidden]) .xterm-helper-textarea');
+  const resume = async session => {
+    await hold('session.switch.recover');
+    await records.getByRole('button', { name: new RegExp(`^새 계정으로 전환 재시도 · Target · ${session.name} · `) }).click();
+  };
+  const finish = async session => {
+    operation.entries.find(item => item.sessionId === session.id).phase = 'completed';
+    if (operation.entries.every(item => item.phase === 'completed')) operation.status = 'complete';
+    Object.assign(session, { accountId: target.id, state: 'idle' });
+    state.terminalGenerations[session.id] = 1;
+    await publish();
+    assert.deepEqual(await reply(operation), { type: 'session.switch.recover', operationId: operation.id, revision: 1, sessionId: session.id, action: 'target' });
+  };
+  await row(other).click();
+  await resume(first);
+  await finish(first);
+  await expect(row(first)).toHaveAttribute('aria-pressed', 'true');
+  await expect(input).toBeFocused();
+  await expect(page.locator('.toast')).toContainText('‘Interrupted’ 작업을 Target에서 이어갑니다.');
+  // From another screen the notice is about this work, not about the work that still waits.
+  await resume(left);
+  await page.keyboard.press('Meta+1');
+  await finish(left);
+  await expect(page.locator('.toast')).toContainText('Left alone · 전환 완료 · Target');
+  await expect(page.locator('.page-heading h1')).toHaveText('대시보드.');
+  await page.keyboard.press('Meta+3');
+  // Typing somewhere else in the meantime goes on there.
+  await row(other).click();
+  await resume(second);
+  await input.focus();
+  await finish(second);
+  await expect(page.getByRole('status').filter({ hasText: '‘Waiting too’ 작업을 Target에서 이어갑니다.' })).toBeVisible();
+  await expect(row(other)).toHaveAttribute('aria-pressed', 'true');
+  await expect(input).toBeFocused();
 }
 
 async function spokenNames(page, state) {
@@ -3395,6 +5164,8 @@ async function spokenNames(page, state) {
   const { publish, terminal } = failLater(page, state);
   await terminal(work.id);
   await publish();
+  // The keyboard was in the terminal of work that is gone now. Until it has left, the terminal keeps the shortcut.
+  await expect(page.locator('.xterm-helper-textarea:focus')).toHaveCount(0);
   await page.keyboard.press('Meta+2');
   for (const [account, names] of [[first, ['새 작업', '작업 가져오기']], [second, ['새 작업', '작업 가져오기']], [signedOut, ['로그인 연결']]]) {
     const card = page.getByRole('article', { name: account.name, exact: true });
@@ -3487,7 +5258,7 @@ async function reconnectFocus(page, state, commands) {
   const account = state.accounts.find(a => a.id === selected.accountId);
   const panel = page.locator('.terminal-panel:visible > div:not([hidden])');
   const group = panel.locator(':scope > [role=group]');
-  const retry = button(panel, '재접속'), search = label(page, '작업 세션 검색');
+  const retry = button(panel, '이어가기'), search = label(page, '작업 세션 검색');
   const size = page.viewportSize(), from = commands.length;
   await page.setViewportSize({ width: 490, height: 350 });
   for (const leave of [false, true]) {
@@ -3506,13 +5277,30 @@ async function reconnectFocus(page, state, commands) {
     await expect(leave ? search : group).toBeFocused();
     if (!leave) {
       await expect(group).toHaveAccessibleDescription(`${selected.name} ${account.name} · ~`);
-      await expect(panel.locator('.terminal-identity')).toBeInViewport({ ratio: 1 });
+      for (const line of ['.terminal-title', '.terminal-place']) await expect(panel.locator(line)).toBeInViewport({ ratio: 1 });
       await expect(group).toBeInViewport();
       await page.keyboard.press('Tab');
       await expect(group.locator('.xterm:focus-within')).toBeVisible();
     }
   }
   assert.ok(!commands.slice(from).includes('session.input'));
+  // Ended work has one main action, and reconnecting does not resize the terminal.
+  await page.setViewportSize({ width: 980, height: 700 });
+  state.accounts.push({ ...account, id: randomUUID(), name: 'Other', directory: account.directory + '-other' });
+  await publish();
+  await expect(button(panel, '다른 계정으로 전환')).toBeVisible();
+  await expect(panel.locator('.button.primary')).toHaveText(['이어가기']);
+  const bars = () => panel.locator('.terminal-toolbar, .terminal-footer').evaluateAll(parts => parts.map(part => part.getBoundingClientRect().height));
+  const ended = await bars();
+  await publish({ ...state, sessions: state.sessions.map(s => s === selected ? { ...restarting, state: 'idle' } : s) });
+  await expect(button(panel, '종료')).toBeEnabled();
+  assert.deepEqual(await bars(), ended);
+  // The name of the work keeps its room beside the longest actions.
+  const name = 'Fix checkout errors';
+  await publish({ ...state, settings: { ...state.settings, language: 'en' }, sessions: state.sessions.map(s => s === selected ? { ...restarting, name, state: 'busy' } : s) });
+  const title = panel.getByText(name, { exact: true });
+  await expect(title).toBeVisible();
+  assert.ok(await title.evaluate(node => node.offsetWidth && node.scrollWidth <= node.offsetWidth));
   await page.setViewportSize(size);
   await publish();
 }
@@ -3639,9 +5427,34 @@ async function firstSetup(page, state) {
   await button(page.locator('header'), '계정 추가').click();
   const dialog = page.getByRole('dialog');
   await button(dialog, 'Codex').click();
-  await label(dialog, '계정 이름').fill(profile.name);
+  // Without the CLI the form is taller than the smallest window, and its button stays in view.
+  const size = page.viewportSize(), installed = state.cli.codex;
+  state.cli.codex = { available: false, path: '', reason: 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.' };
+  await publish();
+  await page.setViewportSize({ width: 980, height: 700 });
+  await expect(dialog).toContainText('계정을 먼저 추가해도 됩니다.');
+  const original = dialog.getByRole('checkbox');
+  await original.check();
+  await expect.poll(() => dialog.evaluate(node => node.scrollHeight > node.clientHeight)).toBe(true);
+  await expect(button(dialog, '계정 추가')).toBeInViewport({ ratio: 1 });
+  await original.uncheck();
+  state.cli.codex = installed;
+  await publish();
+  await page.setViewportSize(size);
+  // A name that is already in the list can stay, but another one is a press away.
+  const newName = label(dialog, '계정 이름'), taken = dialog.locator('#account-name-taken');
+  await newName.fill(` ${state.accounts[0].name.toUpperCase()} `);
+  await expect(taken).toBeVisible();
+  await expect(newName).toHaveAccessibleDescription(await taken.innerText());
+  await expect(button(dialog, '계정 추가')).toBeEnabled();
+  await dialog.locator('.field-note button').press('Enter');
+  await expect(newName).toHaveValue(`${state.accounts[0].name.toUpperCase()} 2`);
+  await expect(newName).toBeFocused();
+  await expect(taken).toHaveCount(0);
+  await newName.fill(profile.name);
+  await expect(taken).toHaveCount(0);
   await hold('account.add');
-  await button(dialog, '계정 등록').click();
+  await button(dialog, '계정 추가').click();
   await reply(profile);
   await expect(page.locator('.page-heading h1')).toBeFocused();
   state.accounts.push(profile); await publish();
@@ -3649,11 +5462,17 @@ async function firstSetup(page, state) {
   const step = guide.locator('[data-focus=onboarding]');
   await expect(step).toBeFocused();
   await page.keyboard.press('Tab');
-  const login = button(guide, '로그인 시작');
+  const login = button(guide, '로그인 연결');
   await expect(login).toBeFocused();
-  const size = page.viewportSize();
+  // There is work already, so the guide starts with the next step only, and that step is the one filled button of the page.
+  await expect(page.locator('main .button.primary:visible')).toHaveText(['로그인 연결']);
+  await expect(guide).not.toContainText('전용 폴더');
+  const brief = (await guide.boundingBox()).height, more = button(guide, '안내 펼치기');
+  await more.press('Enter');
+  await expect(button(guide, '안내 접기')).toBeFocused();
+  await expect(guide).toContainText('전용 폴더');
+  assert.ok(brief < (await guide.boundingBox()).height / 2);
   await page.setViewportSize({ width: 490, height: 350 });
-  const installed = state.cli.codex;
   for (const eventFirst of [true, false]) {
     state.cli.codex = { available: false, path: '' };
     await publish();
@@ -3682,7 +5501,11 @@ async function firstSetup(page, state) {
     await page.keyboard.press('Enter');
     await expect(find).toBeDisabled();
     state.cli.codex = installed;
-    if (eventFirst) await publish();
+    if (eventFirst) {
+      await publish();
+      // The shorter content scrolls the window before the reply. Nobody scrolled away.
+      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    }
     await reply();
     if (!eventFirst) {
       await expect(find).toBeEnabled();
@@ -3696,6 +5519,26 @@ async function firstSetup(page, state) {
     await page.keyboard.press('Tab');
     await expect(login).toBeFocused();
   }
+  // Someone who scrolled while the CLI was being looked for stays where they are.
+  state.cli.codex = { available: false, path: '' };
+  await publish();
+  const again = button(guide, 'CLI 다시 찾기');
+  await again.focus();
+  await hold('cli.refresh');
+  await page.keyboard.press('Enter');
+  await expect(again).toBeDisabled();
+  await page.mouse.move(245, 175);
+  const settled = page.evaluate(() => new Promise(resolve => window.addEventListener('scrollend', () => resolve(), { once: true })));
+  await page.mouse.wheel(0, 5000);
+  await settled;
+  await expect(step).not.toBeInViewport();
+  state.cli.codex = installed;
+  await reply();
+  await publish();
+  await expect(login).toBeEnabled();
+  await expect(step).toBeFocused();
+  await expect(step).not.toBeInViewport();
+  await login.focus();
   await page.setViewportSize(size);
   await hold('account.login');
   await page.keyboard.press('Enter');
@@ -3703,7 +5546,7 @@ async function firstSetup(page, state) {
     kind: 'login', cwd: profile.directory, nativeId: null, transcript: null, state: 'stopped', loginState: 'checking', startedAt: Date.now() };
   state.sessions.push(session); await publish(); await reply(session);
   await expect(page.locator('.session-item.selected')).toBeFocused();
-  await expect(button(guide, '로그인 시작')).toHaveCount(0);
+  await expect(button(guide, '로그인 연결')).toHaveCount(0);
   await expect(button(page.locator('header'), '터미널로 이동')).toHaveCount(0);
   const card = page.getByRole('article', { name: profile.name, exact: true });
   await expect(button(guide, '로그인 화면으로 이동')).toHaveCount(0);
@@ -3723,7 +5566,7 @@ async function firstSetup(page, state) {
   await expect(step).toBeFocused();
   await page.keyboard.press('Enter');
   await expect(step).toBeFocused();
-  await expect(guide.getByRole('progressbar', { name: '주간 남은 사용량' })).toHaveAttribute('aria-valuenow', '16');
+  await expect(guide.getByRole('progressbar', { name: '주간 · 남은 한도' })).toHaveAttribute('aria-valuenow', '16');
   await page.keyboard.press('Tab');
   await expect(button(guide, '사용량 확인')).toBeFocused();
   await page.keyboard.press('Tab');
@@ -3737,7 +5580,7 @@ async function firstSetup(page, state) {
   const retryLogin = async () => {
     profile.auth = 'signed-out'; await publish();
     await hold('account.login');
-    await button(guide, '로그인 시작').press('Enter');
+    await button(guide, '로그인 연결').press('Enter');
     const retry = { ...session, id: randomUUID(), loginState: 'checking' };
     state.sessions.push(retry); await publish(); await reply(retry);
     await expect(row).toBeFocused();
@@ -3756,12 +5599,29 @@ async function firstSetup(page, state) {
   await expect(start).toBeFocused();
   await expect(start).toBeInViewport({ ratio: 1 });
 
-  const afterScroll = await retryLogin();
-  const position = await page.evaluate(() => window.scrollY);
-  await page.evaluate(() => window.scrollBy(0, -60));
-  await expect.poll(() => page.evaluate(() => window.scrollY)).toBeLessThan(position);
-  await afterScroll();
-  await expect(row).toBeFocused();
+  // A notice that leaves scrolls the page too. The user did not scroll away.
+  const passingNotice = async () => {
+    state.recordProblems = [{ record: 'usage.sqlite', problem: 'damaged' }];
+    const finish = await retryLogin(), before = await page.evaluate(() => window.scrollY);
+    delete state.recordProblems;
+    await publish();
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeLessThan(before);
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    return finish;
+  };
+  await (await passingNotice())();
+  await expect(step).toBeFocused();
+  await expect(step).toBeInViewport({ ratio: 1 });
+
+  for (const login of [retryLogin, passingNotice]) {
+    const afterScroll = await login();
+    const position = await page.evaluate(() => window.scrollY);
+    await page.mouse.move(245, 175);
+    await page.mouse.wheel(0, -60);
+    await expect.poll(() => page.evaluate(() => window.scrollY)).toBeLessThan(position);
+    await afterScroll();
+    await expect(row).toBeFocused();
+  }
   await page.setViewportSize(size);
 
   const afterSearch = await retryLogin();
@@ -3791,7 +5651,7 @@ async function lostResetReply(page, state) {
   target.usage = { ...target.usage, source: 'codex', updatedAt: Date.now(), resetCount: 1, resetCreditDetailsProvided: true, credits: [credit],
     windows: [{ key: 'codex:secondary:10080', label: '주간', usedPercent: 88, resetsAt: Date.now() + 2.5 * 3_600_000 }] };
   await publish();
-  await button(page, '서버 리셋권').press('Enter');
+  await button(page, '쓸 수 있는 리셋권').press('Enter');
   const search = label(page, '계정, 이메일, 리셋권 이름 검색');
   await search.fill(credit.title);
   const card = page.locator(`article.pending[data-account="${target.id}"]`);
@@ -3801,8 +5661,9 @@ async function lostResetReply(page, state) {
     await expect(dialog.getByRole('listitem')).toHaveText([
       '리셋 대상: Codex 사용 한도. 어느 구간이 리셋되는지는 서비스가 알려 주지 않습니다.',
       /^주간 12% 남음 · 2시간 \d+분 후 리셋$/, /^만료: .*\d/, ...(retry ? [] : ['이 계정의 리셋권: 1개'])]);
+    await expect(dialog.locator('.info-strip.danger')).toBeVisible();
     await hold('reset.use');
-    await button(dialog, retry ? '같은 요청 다시 보내기' : '확인').press('Enter');
+    await button(dialog, retry ? '같은 요청 다시 보내기' : '리셋권 1개 사용').press('Enter');
     await expect(dialog.getByRole('status')).toBeVisible();
     await hold('snapshot');
     const request = await page.evaluate(message => window.replyToAction(null, {
@@ -3875,7 +5736,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   }, state.accounts.map(account => account.id));
   await retainedTerminal(page, structuredClone(state));
   await reconnectFocus(page, structuredClone(state), commands);
-  for (const flow of [failureAfterLeaving, failureOfAnotherSession, failureAfterClosingTerminal, overlappingFailures, failureAfterFiltering, terminalCopyFailure, externalResume, limitedWorkSwitch, spokenNames, limitForecast, failedRecoveryCheck])
+  for (const flow of [failureAfterLeaving, failureOfAnotherSession, archiveAllFocus, failureAfterClosingTerminal, overlappingFailures, failureAfterFiltering, terminalCopyFailure, terminalLinks, terminalFind, terminalKeyboardEntry, externalResume, workLayout, largeTerminal, loginRow, limitedWorkSwitch, switchProgress, resumedSwitch, spokenNames, limitForecast, failedRecoveryCheck])
     await flow(page, structuredClone(state));
   await jumpWorkReadback(page, structuredClone(state));
   await jumpFocusReadback(page, structuredClone(state));
@@ -3885,17 +5746,25 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await hiddenEmails(page, structuredClone(state));
   await similarAccounts(page, structuredClone(state));
   await usageReadback(page, structuredClone(state));
+  await requestFocus(page, structuredClone(state));
+  await usageWorkState(page, structuredClone(state));
   await savedSettingsFocus(page, structuredClone(state));
   await settingsReadback(page, structuredClone(state));
   await unavailableWorkspace(page, structuredClone(state));
+  await interruptedWork(page, structuredClone(state));
   await noticeActions(page, structuredClone(state));
   await savedTerminalChoice(page, structuredClone(state));
   await firstScheduleEnable(page, structuredClone(state));
+  await startResults(page, structuredClone(state));
+  await resultsInView(page, structuredClone(state));
   await unreportedShortReset(page, structuredClone(state));
   await signedOutAccount(page, structuredClone(state));
   await reopenSetupGuide(page, structuredClone(state));
   await wholeTableHeadings(page, structuredClone(state));
   await schedulePresses(page, structuredClone(state));
+  await accountListPlace(page, structuredClone(state));
+  await cardGauges(page, structuredClone(state));
+  await dashboardListPlace(page, structuredClone(state));
   await dashboardChoices(page, structuredClone(state), commands);
   await firstSetup(page, structuredClone(state));
   const [real] = state.accounts;
@@ -3958,7 +5827,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await expect(pages).toHaveValue('0');
   await expect(button(filters, 'Codex')).toBeFocused();
   assert.ok(await grid.evaluate(node => node.isConnected));
-  await button(filters, '전체 계정').click();
+  await button(filters, '전체').click();
   const dialog = page.getByRole('dialog');
   await page.keyboard.press('Meta+1');
   const table = page.locator('.dashboard-accounts'), scroll = table.locator('.quota-scroll');
@@ -3966,7 +5835,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   const scrollDown = () => page.evaluate(() => { scrollTo(0, document.documentElement.scrollHeight); return scrollY > 0; });
   const tableTop = () => scroll.evaluate(node => Math.round(node.getBoundingClientRect().top));
   await dashboardSearch.fill('no-match-here');
-  await button(table, '전체 계정 보기').press('Enter');
+  await button(table, '전체 보기').press('Enter');
   await expect(dashboardSearch).toHaveValue('');
   await expect(dashboardSearch).toBeFocused();
   // The page is the only vertical scroller: the table never scrolls inside it and its headings stay at the top of the window.
@@ -4034,9 +5903,14 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await expect(badge).toHaveText('조회 결과');
   await expect(badge).toBeFocused();
   assert.deepEqual(commands.slice(mark), ['analytics.forecast']);
+  const accountRows = table.locator('tbody tr[data-account]');
+  await accountRows.last().scrollIntoViewIfNeeded();
   await hold('accounts.refresh');
-  await refresh.click();
-  await reply({ results: state.accounts.map(({ id }) => ({ accountId: id, status: 'success' })) });
+  await refresh.evaluate(control => control.click());
+  const { first: shown } = await reply({ results: state.accounts.map(({ id }) => ({ accountId: id, status: 'success' })) });
+  const ids = await accountRows.evaluateAll(rows => rows.map(row => row.dataset.account));
+  assert.deepEqual(shown, ids.slice(ids.indexOf(shown[0])), 'The accounts on screen are read first');
+  assert.notEqual(shown[0], ids[0]);
   await expect(badge).toHaveCount(0);
   await expect(refresh).toBeEnabled();
   const initialCalls = commands.length;
@@ -4047,10 +5921,18 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   const compare = label(dialog, '계정 검색');
   await expect(compare).toBeFocused();
   await expect(dialog.locator('.launch-option')).toHaveCount(24);
+  // The rows are low enough to compare several accounts in the smallest window.
+  const wide = page.viewportSize();
+  await page.setViewportSize({ width: 980, height: 700 });
+  await expect.poll(() => dialog.locator('.launch-results').evaluate(list => {
+    const { top, bottom } = list.getBoundingClientRect();
+    return [...list.children].filter(row => row.getBoundingClientRect().top >= top && row.getBoundingClientRect().bottom <= bottom).length;
+  })).toBeGreaterThanOrEqual(4);
+  await page.setViewportSize(wide);
   await button(dialog, '다음 계정 페이지').click();
   await expect(dialog.locator('.launch-option')).toHaveCount(3);
   await expect(dialog.locator('.launch-current')).toContainText('Separate 1');
-  const rank = button(dialog, '잔여율 높은 순');
+  const rank = button(dialog, '남은 한도 많은 순');
   await rank.press('Enter');
   await expect(rank).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => dialog.evaluate(element => element.scrollHeight - element.clientHeight)).toBeLessThanOrEqual(1);
@@ -4108,9 +5990,9 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   const missingOwner = structuredClone(state);
   Object.assign(missingOwner.accounts[25], { identity: null, email: null });
   for (const [language, message, action] of [
-    ['en', 'The sign-in folder can’t be reconnected', 'Reconnect sign-in folder'],
-    ['zh-CN', '无法重新连接登录目录', '重新连接登录目录'],
-    ['ko', '로그인 폴더를 다시 연결할 수 없습니다', '로그인 폴더 다시 연결'],
+    ['en', 'The account folder can’t be reconnected', 'Reconnect account folder'],
+    ['zh-CN', '无法重新连接账号目录', '重新连接账号目录'],
+    ['ko', '계정 폴더를 다시 연결할 수 없습니다', '계정 폴더 다시 연결'],
   ]) {
     missingOwner.settings.language = language;
     await publish(missingOwner);
@@ -4130,7 +6012,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   const emailOnly = structuredClone(missingOwner);
   emailOnly.accounts[25].email = 'owner@example.test';
   await publish(emailOnly);
-  await dialog.getByText('로그인 폴더 다시 연결', { exact: true }).click();
+  await dialog.getByText('계정 폴더 다시 연결', { exact: true }).click();
   await expect(inspectFolder).toBeEnabled();
   await publish();
   const initialViewport = page.viewportSize();
@@ -4206,7 +6088,7 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await page.evaluate(() => window.dispatchRelayEvent({ type: 'show-expiring-credits' }));
   await expect(page.locator('.notification-panel')).toBeHidden();
   await expect(page.locator('.page-heading h1')).toBeFocused();
-  await expect(button(page, '곧 만료')).toHaveAttribute('aria-pressed', 'true');
+  await expect(button(page, '24시간 내 만료')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.locator('.credit-card')).toHaveCount(1);
   await expect(page.locator('.credit-card')).toContainText('Expiring reminder');
   // An alert about the limits of several accounts opens their list, also when an earlier search hid them.
@@ -4217,7 +6099,18 @@ async function pendingResetDestination({ page, snapshot, commands, detachControl
   await label(page, '계정 검색').fill('unknown-identity'); await expect.poll(listed).toBe(0);
   await page.evaluate(() => window.dispatchRelayEvent({ type: 'show-accounts' }));
   await expect(page.locator('.page-heading h1')).toBeFocused(); await expect.poll(listed).toBe(all);
-  await page.evaluate(() => window.dispatchRelayEvent({ type: 'show-expiring-credits' }));
+  // A click on either notification leaves a dialog without input, like the ones about one account or work.
+  for (const [type, heading] of [['show-accounts', '계정.'], ['show-expiring-credits', '리셋권.']]) {
+    for (const open of [() => button(page, '도움말').click(), () => page.keyboard.press('Meta+k'), () => page.locator('.table-account').first().click()]) {
+      await page.keyboard.press('Meta+1');
+      await open();
+      await expect(dialog).toBeVisible();
+      await page.evaluate(type => window.dispatchRelayEvent({ type }), type);
+      await expect(dialog).toHaveCount(0);
+      await expect(page.locator('.page-heading h1')).toHaveText(heading);
+      await expect(page.locator('.page-heading h1')).toBeFocused();
+    }
+  }
   const reviewLastReset = async () => {
     await button(page, '빠른 이동').click();
     await dialog.getByRole('combobox').fill(names.at(-1));
@@ -4350,7 +6243,7 @@ async function cliApplicationStatus(page, state) {
   await expect(panel.getByRole('list', { name: '저장 전 계정별 적용 상태' })).toBeVisible();
   view.revision++;
   view.defaults.codex = { model: 'shared' };
-  Object.assign(accounts.at(-1), { applied: false, error: '프로필에 적용되지 않은 값이 있습니다. 다시 적용하거나 계정별 예외를 확인하세요.' });
+  Object.assign(accounts.at(-1), { applied: false, error: '이 계정에 적용되지 않은 값이 있습니다. 다시 적용하거나 계정별 예외를 확인하세요.' });
   await reply(view);
   await expect(panel.getByRole('status').filter({ hasText: '적용되지 않은 계정' })).toBeFocused();
   const rows = panel.getByRole('list', { name: '계정별 적용 상태' }).getByRole('listitem');
@@ -4358,6 +6251,9 @@ async function cliApplicationStatus(page, state) {
   await expect(rows.first()).toContainText(last.directory.split('/').at(-1));
   await expect(rows.first()).toContainText('미적용');
   await expect(rows.first()).toBeInViewport();
+  const fold = panel.locator('.cli-status details');
+  await page.keyboard.press('Tab');
+  await expect(fold.locator('summary')).toBeFocused();
   await page.keyboard.press('Tab');
   const all = button(panel, `전체 ${accounts.length}`);
   await expect(all).toBeFocused();
@@ -4411,11 +6307,22 @@ async function cliApplicationStatus(page, state) {
     await hold('cliSettings.get');
     await page.getByRole('button', { name: /^설정 v/ }).click();
     await expect(panel.getByText('설정을 확인하고 있습니다.', { exact: true })).toBeVisible();
-    accounts.at(-1).applied = recovered;
+    for (const account of [accounts.at(-1), accounts[1]]) account.applied = recovered;
+    accounts[1].owned = recovered;
     await reply(view);
     await expect(panel.getByRole('status')).toContainText(recovered ? '저장 당시 적용되지 않은 계정' : '설정은 저장됐습니다.');
     await expect(label(panel, '모델')).toHaveValue('override');
+    // Only an account that has overrides is marked in the scope list.
+    await expect(label(panel, 'CLI 설정 적용 범위').locator('option').filter({ hasText: '예외 있음' })).toHaveAttribute('value', last.id);
     await expect(page.locator('.page-heading h1')).toBeFocused();
+    // A long list with nothing to check is folded.
+    await expect(fold).toHaveJSProperty('open', !recovered);
+    await expect(rows).toHaveCount(recovered ? 0 : 24);
+    if (recovered) {
+      await fold.locator('summary').click();
+      await expect(rows).toHaveCount(24);
+      Object.assign(accounts[1], { owned: false, applied: false });
+    }
     await page.keyboard.press('Meta+1');
   }
   await expect(panel).toBeHidden();
@@ -4513,7 +6420,7 @@ async function cliInspectionQueue(page, panel, state, view) {
   await page.evaluate(() => { window.invokeController = window.cliReads.host; delete window.cliReads; });
 }
 
-const rowDate = row => row.locator('.session-state').evaluate(node => node.lastChild.textContent);
+const rowDate = row => row.locator('.session-state > span:last-child').evaluate(node => node.lastChild.textContent);
 
 async function reviewedArchive(page, state) {
   const { publish, hold, reply } = rendererActions(page, state);
@@ -4629,7 +6536,7 @@ async function reviewedArchive(page, state) {
   await publish();
   await expect(page.getByText('검색 결과에서 3개 정리', { exact: true })).toBeAttached();
   await hold('session.removeMany');
-  const approve = button(dialog, '확인');
+  const approve = button(dialog, '목록에서 제거');
   await approve.hover();
   await page.mouse.down({ clickCount: 2 });
   await page.mouse.up({ clickCount: 2 });
@@ -4666,7 +6573,7 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   await publish();
   await review(profile.directory);
   await expect(dialog).toHaveAccessibleDescription(/함께 지워지는 앱 기록은 되살릴 수 없습니다\.$/);
-  await expect(dialog.locator('.removal-impact')).toContainText('폴더 기본 계정 지정 1개');
+  await expect(dialog.locator('.removal-impact').filter({ has: page.getByRole('heading', { name: '앱에서 함께 지워지는 기록' }) })).toContainText('폴더 기본 계정 지정 1개');
   const changed = structuredClone(state);
   changed.sessions.find(s => s.accountId === profile.id && s.kind === 'work').id = randomUUID();
   await publish(changed);
@@ -4680,6 +6587,14 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   await publish(running);
   await review(profile.directory, webProfile);
   await expect(button(dialog, '목록에서 제거')).toBeDisabled();
+  // A button that cannot be pressed looks the same whatever its color is.
+  const looks = await button(dialog, '목록에서 제거').evaluate(element => {
+    element.style.transition = 'none';
+    const look = () => { const { color, backgroundColor, borderColor } = getComputedStyle(element); return [color, backgroundColor, borderColor]; };
+    const { className } = element;
+    return ['button', 'button primary', 'button card-primary-action', className].map(value => { element.className = value; return look(); });
+  });
+  for (const look of looks) assert.deepEqual(look, looks[0]);
   await button(dialog, `${work.name} 작업 열기`).click();
   await expect(dialog).toHaveCount(0);
   await expect(page.locator('main')).toContainText('작업 세션');
@@ -4691,7 +6606,7 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   await review(profile.directory, webProfile);
   const next = dialog.getByRole('combobox', { name: '제거한 뒤 사용할 계정' });
   await expect(next).toHaveValue('');
-  await expect(dialog).toContainText('기본 CLI와 그 로그인으로 실행됩니다');
+  await expect(dialog).toContainText('원래 CLI 계정으로 실행됩니다');
   await next.selectOption(spare.id);
   await expect(dialog).toContainText('선택한 계정을 적용합니다');
   await button(dialog, '취소').click();
@@ -4701,15 +6616,24 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   await expect(dialog).toHaveCount(0);
   assert.equal(commands.filter(type => type === 'account.remove').length, 1);
   const after = await snapshot();
+  // The work that had the focus leaves the page with its account.
+  await publish(after);
+  await expect(page.locator('.page-heading h1')).toBeFocused();
   assert.deepEqual(after.accounts, []);
   assert.deepEqual(after.sessions, []);
   assert.deepEqual(after.folderAccounts, []);
   assert.ok(existsSync(profile.directory) && existsSync(webProfile));
+  // Activity saved by 0.3.38 names the removed account as well.
+  const removedRow = page.locator('.activity-row').filter({ hasText: '계정을 목록에서 제거했습니다.' });
+  await publish({ ...after, activities: after.activities.map(event => ({ ...event, title: event.title.replace('계정 폴더는', '로그인 폴더는') })) });
+  await page.keyboard.press('Meta+7');
+  await expect(removedRow).toContainText('로그인 폴더는 보존했습니다.');
+  await expect(removedRow).toContainText(`${profile.name} · 제거된 계정 (`);
   // Leave the published fixture for the saved state.
   await page.reload();
   await expect(page.locator('nav')).toBeVisible();
   await page.keyboard.press('Meta+7');
-  await expect(page.locator('.activity-row').filter({ hasText: '계정을 목록에서 제거했습니다.' })).toContainText(`${profile.name} · 제거된 계정 (`);
+  await expect(removedRow).toContainText(`${profile.name} · 제거된 계정 (`);
 
   // The same name asks which folder is meant, and nothing is registered before the answer.
   const added = () => commands.filter(type => type === 'account.add').length, before = added();
@@ -4718,9 +6642,9 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   await button(page.locator('header'), '계정 추가').click();
   await button(dialog, profile.provider === 'codex' ? 'Codex' : 'Claude Code').click();
   await label(dialog, '계정 이름').fill(profile.slug);
-  const folder = label(dialog, '로그인 폴더');
+  const folder = label(dialog, '계정 폴더');
   await expect(folder).toHaveValue('');
-  await button(dialog, '계정 등록').click();
+  await button(dialog, '계정 추가').click();
   await expect(dialog.getByRole('alert')).toHaveText('남아 있는 폴더를 다시 연결할지, 새 폴더를 만들지 선택하세요.');
   await expect(folder).toBeFocused();
   assert.equal(added(), before);
@@ -4730,12 +6654,12 @@ async function reviewedRemoval({ page, root, invoke, snapshot, commands }) {
   await hold('account.folders.inspect');
   await folder.selectOption(profile.id);
   await reply({ revision: '0'.repeat(64), connected: true, email: profile.email, organization: { id: 'org', name: 'Company' } });
-  await expect(dialog.getByRole('status')).toHaveText(`로그인된 계정: Company · ${profile.email}. 이 계정이 맞으면 등록하세요.`);
+  await expect(dialog.getByRole('status')).toHaveText(`로그인된 계정: Company · ${profile.email}. 이 계정이 맞으면 추가하세요.`);
   await folder.selectOption('new');
   await folder.selectOption(profile.id);
-  await expect(shown).toHaveText(`연결할 폴더${left}`);
-  await expect(dialog.getByRole('status')).toHaveText(`로그인된 계정: ${profile.email}. 이 계정이 맞으면 등록하세요.`);
-  await button(dialog, '계정 등록').click();
+  await expect(shown).toHaveText(`사용할 폴더${left}`);
+  await expect(dialog.getByRole('status')).toHaveText(`로그인된 계정: ${profile.email}. 이 계정이 맞으면 추가하세요.`);
+  await button(dialog, '계정 추가').click();
   await expect(dialog).toHaveCount(0);
   const { accounts } = await snapshot();
   assert.deepEqual(accounts.map(account => [account.id, account.directory, account.email, account.auth]), [[profile.id, profile.directory, profile.email, 'connected']]);
@@ -4798,6 +6722,16 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
   await sessions.click();
   for (const task of tasks.slice(0, 4)) await pick(task);
   await expect(page.locator('.terminal-panel .xterm')).toHaveCount(4);
+  // One text size for every terminal, also for those that stay open behind the shown one.
+  const fontSize = button(panel, 'Reset text size');
+  await button(panel, 'Larger text').click();
+  await expect(fontSize).toHaveText('14px');
+  await pick(tasks[0]);
+  await expect(fontSize).toHaveText('14px');
+  await fontSize.click();
+  await expect(fontSize).toHaveText('13px');
+  await pick(tasks[3]);
+  await expect(fontSize).toHaveText('13px');
   const retainedListeners = await resizeListeners();
   await page.locator('nav [aria-keyshortcuts="Meta+1"]').click();
   await page.setViewportSize({ width: 980, height: 760 });
@@ -5127,6 +7061,30 @@ async function concurrentTerminals({ page, root, invoke, commands, detachControl
     sent += 'a' + syllable + 'b';
     await expect.poll(echo).toBe(sent);
   }
+  // An emoji or dictated text comes without a key. It must arrive once: after a shortcut whose keys were
+  // released outside the terminal, and also when typed text stays in the input for a screen reader.
+  const typed = await invoke({ type: 'snapshot' }), { publish: show } = rendererActions(page, typed);
+  for (const mode of ['off', 'on']) {
+    await show({ ...typed, settings: { ...typed.settings, terminalScreenReaderMode: mode } });
+    await expect(panel.locator('.xterm-accessibility')).toHaveCount(mode === 'on' ? 1 : 0);
+    await input.focus();
+    await page.keyboard.press('Meta+Shift+K');
+    await expect(input).not.toBeFocused();
+    await input.focus();
+    await ime.send('Input.insertText', { text: '😀' });
+    await page.keyboard.type('cD');
+    await ime.send('Input.insertText', { text: '받아 쓴 글' });
+    await compose('마');
+    await ime.send('Input.insertText', { text: '말' });
+    await input.evaluate(element => {
+      const clipboardData = new DataTransfer(); clipboardData.setData('text/plain', 'pasted');
+      element.dispatchEvent(new ClipboardEvent('paste', { clipboardData, bubbles: true, cancelable: true }));
+    });
+    await page.keyboard.type('e');
+    sent += '😀cD받아 쓴 글말pastede';
+    await expect.poll(echo).toBe(sent);
+  }
+  await show();
   await ime.detach();
   assert.equal((await other.buffer()).data, untouched);
 
@@ -5214,6 +7172,7 @@ await withHeadlessUI(async ui => {
   await pendingResetDestination(ui);
   await ui.page.reload();
   await failedAssets(ui.page, await ui.snapshot());
+  await pausedStarts(ui.page, await ui.snapshot());
   await ui.page.reload();
   await expect(ui.page.locator('html[lang=ko] .dashboard-accounts:lang(ko)')).toBeVisible();
   await expect(ui.page.locator('.notification-trigger')).toHaveAccessibleName(/^알림/);

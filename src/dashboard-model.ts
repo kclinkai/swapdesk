@@ -5,6 +5,7 @@ import { CREDIT_REMINDER_WINDOW, creditAvailable } from '../shared/reset-credits
 import { quotaWindow, quotaWindows } from '../shared/usage-windows';
 import { shortResetRefusal, startBlock } from '../shared/schedule-change';
 import { cachedCollator } from './i18n';
+import { awaitsResponse } from './session-label';
 
 export type DashboardFilters = { query: string; provider: string; auth: string; automation: string; usage: string; sort: string };
 export const defaultFilters: DashboardFilters = { query: '', provider: 'all', auth: 'all', automation: 'all', usage: 'all', sort: 'name' };
@@ -82,15 +83,22 @@ export function reservedStarts(accounts: readonly Account[]) {
   return accounts.filter(({ schedule }) => schedule.enabled && schedule.state === 'scheduled' && schedule.nextRunAt !== null)
     .sort((a, b) => a.schedule.nextRunAt! - b.schedule.nextRunAt!);
 }
-export function recentAccountWork(sessions: readonly ManagedSession[], emptySessions?: readonly string[]) {
+function latestWorkBy(key: (session: ManagedSession) => string, sessions: readonly ManagedSession[], emptySessions?: readonly string[], waiting?: readonly string[]) {
   const latest = new Map<string, ManagedSession>(), empty = new Set(emptySessions);
   for (const session of sessions) {
     if (session.kind !== 'work' || session.archivedAt != null || empty.has(session.id)) continue;
-    const previous = latest.get(session.accountId);
-    if (!previous || session.startedAt >= previous.startedAt) latest.set(session.accountId, session);
+    const previous = latest.get(key(session)), asks = awaitsResponse(session, waiting);
+    // Work that waits for an answer cannot go on without the user, so it comes before newer work.
+    if (!previous || (asks === awaitsResponse(previous, waiting) ? session.startedAt >= previous.startedAt : asks)) latest.set(key(session), session);
   }
   return latest;
 }
+/** The work to continue for each account. */
+export const recentAccountWork = (sessions: readonly ManagedSession[], emptySessions?: readonly string[], waiting?: readonly string[]) =>
+  latestWorkBy(session => session.accountId, sessions, emptySessions, waiting);
+/** The work to continue among all accounts. */
+export const latestWork = (sessions: readonly ManagedSession[], emptySessions?: readonly string[], waiting?: readonly string[]) =>
+  latestWorkBy(() => '', sessions, emptySessions, waiting).get('');
 const exhaustedResetOffset = 1e15;
 export function dashboardGroups(accounts: Account[], filters: DashboardFilters, context: { now: number; cli?: Snapshot['cli']; managedUnavailable?: boolean }) {
   const nameOrder = cachedCollator({ numeric: true });

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID, createHash } from 'node:crypto';
 import { basename, join, relative, resolve } from 'node:path';
-import { cpSync, mkdirSync, writeFileSync, appendFileSync, openSync, closeSync, readFileSync, readdirSync, realpathSync, statSync, createReadStream, fstatSync, fsync, renameSync, symlinkSync, unlinkSync, existsSync } from 'node:fs';
+import { cpSync, mkdirSync, writeFileSync, appendFileSync, openSync, closeSync, readFileSync, readdirSync, realpathSync, statSync, createReadStream, fstatSync, fsync, renameSync, rmdirSync, symlinkSync, unlinkSync, existsSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { DatabaseSync } from 'node:sqlite';
@@ -499,7 +499,7 @@ test('a retired worker holds only its own job while a replacement reports failur
     await within(first, 5000);
     assert.equal(jobs.has(session.id), true);
     const second = jobs.run({ ...next.request, action: 'transfer', dryRun: true }, () => {});
-    await within(assert.rejects(second, /같은 제공자/), 5000);
+    await within(assert.rejects(second, /같은 서비스/), 5000);
     assert.equal(jobs.has(next.session.id), false);
     assert.equal(jobs.has(session.id), true);
     assert.equal(JSON.parse(readFileSync(ledger, 'utf8')).owner.pid, process.pid);
@@ -577,7 +577,7 @@ test('an approved recovery keeps only the interrupted conversation blocked after
   invalidatePublication(a.directory, receipt, request.entry);
   writeConversationRecord({ version: 1, id: randomUUID(), provider: 'codex', nativeId: id, root: request.account.root, phase: 'conflict', transactions: [{ id: basename(receipt, '.json'), destination: relative(a.directory, path) }] });
   const saved = `${a.directory}-saved`; renameSync(a.directory, saved); cpSync(saved, a.directory, { recursive: true, verbatimSymlinks: true });
-  assert.throws(() => conversationRecords(a.directory, request.entry), /보존 기록을 읽을 수 없습니다/);
+  assert.throws(() => conversationRecords(a.directory, request.entry), /보존 기록을 읽을 수 없습니다.*기록 파일: .*\.swapdesk-conversation-jobs\/[a-f0-9-]{36}\.json$/);
   rebindConversationRecords(a.directory, request.entry);
   assert.equal(conversationRecords(a.directory, request.entry).length, 1);
   assertConversationJobs(a.directory, randomUUID());
@@ -639,7 +639,10 @@ test('resume stops while an account that may hold the newer Codex history cannot
   await assert.rejects(c.sessions.restart(session.id), /Newer account 계정의 대화 폴더/);
   assert.equal(c.sessions.terminals.size, 0); assert.match(session.error!, /Newer account/);
   assert.deepEqual(readFileSync(join(away, 'sessions', basename(source))), newer);
-  renameSync(away, b.directory);
+  // An empty folder in its place does not show that the account had no conversations.
+  mkdirSync(b.directory);
+  await assert.rejects(c.sessions.restart(session.id), /Newer account 계정의 대화 폴더/); assert.equal(c.sessions.terminals.size, 0);
+  rmdirSync(b.directory); renameSync(away, b.directory);
   await c.sessions.restart(session.id);
   assert.ok(c.sessions.terminals.has(session.id));
   assert.deepEqual(readFileSync(session.transcript!).subarray(0, newer.length), newer);
@@ -1147,7 +1150,7 @@ test('Codex resume rechecks every source profile after worker dispatch without a
     return pending;
   });
   await assert.rejects(dry());
-  assert.match(String(rejected), /같은 프로필 폴더/);
+  assert.match(String(rejected), /같은 계정 폴더/);
   assert.equal(c.profileRoots.hasBinding(extra), false);
   assert.deepEqual(readFileSync(path), before);
 });
@@ -1167,7 +1170,7 @@ test('idle discovery verifies the profile once per phase and rejects a new alias
     symlinkSync(a.directory, b.directory, 'dir');
     return reading;
   });
-  await assert.rejects(c.sessions.discover(session, a), /같은 프로필 폴더/);
+  await assert.rejects(c.sessions.discover(session, a), /같은 계정 폴더/);
   assert.deepEqual(session, before);
 });
 
@@ -1201,7 +1204,7 @@ test('only inline automatic discovery shares the initial profile check and every
     symlinkSync(a.directory, b.directory, 'dir');
     return result;
   });
-  try { await assert.rejects(sessions.poll('automatic'), /같은 프로필 폴더/); }
+  try { await assert.rejects(sessions.poll('automatic'), /같은 계정 폴더/); }
   finally { change.mock.restore(); unlinkSync(b.directory); renameSync(b.directory + '-preserved', b.directory); }
   await tick(3);
 });

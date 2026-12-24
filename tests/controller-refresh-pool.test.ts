@@ -1,14 +1,14 @@
 import { test, type TestContext } from 'node:test';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { existsSync, lstatSync, renameSync, symlinkSync } from 'node:fs';
 import { Controller } from '../electron/controller';
 import { account, readStoredState, temporary, removeAccount } from './helpers';
 import { blankUsage, normalizeCodexUsage } from '../electron/domain';
 import { workStartReason } from '../shared/work-availability';
 import { validateSnapshot } from '../shared/response-schema';
-import type { ManagedSession, Provider, RefreshReport, SwitchOperation } from '../shared/types';
+import type { Account, ManagedSession, RefreshReport, SwitchOperation, SwitchPreview } from '../shared/types';
 import { setTimeout as delay } from 'node:timers/promises';
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin() {}, copyText: async () => {}, readText: async () => '' };
 const turn = () => new Promise<void>(resolve => setImmediate(resolve));
@@ -62,7 +62,7 @@ test('refresh pool bounds total and provider concurrency, shares one account rea
   t.mock.method(controller.providers, 'readAccount', async (a: typeof accounts[number]) => ({ identity: await readIdentity(a), usage: blankUsage() }));
   t.mock.method(controller.providers, 'usage', async () => blankUsage());
   const all = controller.invoke({ type: 'accounts.refresh' }) as Promise<RefreshReport>;
-  await turn(); assert.equal(active.total, 3);
+  await turn(); assert.equal(active.total, 6);
   const initial = controller.snapshot();
   assert.deepEqual(initial.refreshProgress, { processed: 0, total: 8 });
   validateSnapshot(initial);
@@ -71,19 +71,57 @@ test('refresh pool bounds total and provider concurrency, shares one account rea
   const concurrent = controller.refreshAll();
   const same = controller.refresh(accounts[0], true); await turn(); assert.equal(reads.get(accounts[0].id), 1);
   releases.shift()!();
-  for (let wait = 0; wait < 200 && reads.size === 3; wait++) await delay(5);
-  assert.equal(reads.size, 4);
+  for (let wait = 0; wait < 200 && reads.size === 6; wait++) await delay(5);
+  assert.equal(reads.size, 7);
   assert.deepEqual(controller.snapshot().refreshProgress, { processed: 1, total: 8 });
   assert.deepEqual(initial.refreshProgress, { processed: 0, total: 8 });
   for (let wave = 0; wave < 8; wave++) { releases.splice(0).forEach(release => release()); await turn(); }
   const report = await all; await same;
   assert.deepEqual(await concurrent, report);
   assert.equal(controller.snapshot().refreshProgress, undefined);
-  assert.equal(max.total, 3); for (const provider of ['claude', 'codex'] as Provider[]) assert.ok(max[provider] <= 2);
+  assert.deepEqual(max, { total: 6, claude: 3, codex: 3 });
   assert.equal(report.results.filter(item => item.status === 'success').length, 7);
   assert.equal(report.results.filter(item => item.status === 'error').length, 1);
   assert.deepEqual(controller.snapshot().refreshingAccountIds, []);
   assert.ok([...reads.values()].every(count => count === 1));
+});
+
+test('a round in the background keeps its small pool, and one that the user asks for reads the accounts on screen and the oldest values first', async t => {
+  t.after(async () => { releases.splice(0).forEach(release => release()); await controller.shutdown(); });
+  const home = temporary(t), controller = new Controller(home, join(home, '.swapdesk'), host, () => {});
+  const accounts = Array.from({ length: 10 }, (_, index) => account(home, { provider: index % 2 ? 'claude' : 'codex', name: String(index) }));
+  accounts.forEach((item, index) => { item.usage = { ...blankUsage(), source: item.provider, updatedAt: Date.now() - (index === 7 ? 900_000 : 300_000) }; });
+  accounts[4].usage = blankUsage();
+  controller.store.commit({ accounts });
+  const releases: Array<() => void> = [], reads: string[] = [];
+  const read = async (item: Account) => {
+    reads.push(item.name); await new Promise<void>(resolve => releases.push(resolve));
+    return { connected: true, subscription: true, email: null, identity: 'verified-id', plan: 'max' };
+  };
+  t.mock.method(controller.providers, 'identity', read);
+  t.mock.method(controller.providers, 'readAccount', async (item: Account) => ({ identity: await read(item), usage: { ...blankUsage(), source: 'codex', updatedAt: Date.now() } }));
+  t.mock.method(controller.providers, 'usage', async () => ({ ...blankUsage(), source: 'claude', updatedAt: Date.now() }));
+  const finish = async (round: Promise<RefreshReport>) => {
+    let done = false; void round.finally(() => { done = true; });
+    while (!done) { releases.splice(0).forEach(release => release()); await turn(); }
+    return (await round).results.map(row => [row.accountId, row.status]);
+  };
+  const report = accounts.map(item => [item.id, 'success']);
+
+  const background = controller.refreshAll(); await turn();
+  assert.deepEqual(reads, ['4', '7', '0'], 'the oldest values come first');
+  const joined = controller.invoke({ type: 'accounts.refresh' }) as Promise<RefreshReport>; await turn();
+  assert.equal(reads.length, 6, 'a round that the user joins goes on faster');
+  assert.deepEqual(await finish(background), report); await joined;
+
+  reads.length = 0;
+  const requested = controller.invoke({ type: 'accounts.refresh', first: [accounts[9].id, accounts[8].id] }) as Promise<RefreshReport>; await turn();
+  assert.deepEqual([reads.slice(0, 2), reads.length], [['9', '8'], 6]);
+  assert.deepEqual(await finish(requested), report);
+  reads.length = 0;
+  const next = controller.refreshAll(); await turn();
+  assert.equal(reads.length, 3, 'the next round in the background is small again');
+  await finish(next);
 });
 
 function interruptedSwitch(t: TestContext) {
@@ -107,28 +145,34 @@ function interruptedSwitch(t: TestContext) {
   c.providers.readAccount = async a => {
     reads.push(a.id);
     await gates[accounts.indexOf(a)]?.promise;
-    return { identity, usage: blankUsage() };
+    return { identity, usage: { ...blankUsage(), source: 'codex', updatedAt: Date.now() } };
   };
   c.providers.identity = async () => { await gates[2].promise; return identity; };
   c.providers.usage = async () => blankUsage();
+  c.providers.assertExecutionIdentity = async () => identity;
+  c.store.state.settings.codexPath = resolve('tests/fixtures/fake-cli.mjs');
   const recover = (action: 'source' | 'target') => c.invoke({ type: 'session.switch.recover', operationId: operation.id, sessionId: session.id, action, revision: 3 });
   return { c, accounts, operation, gates, recover, reads };
 }
 
-for (const direction of ['source', 'target'] as const) test(`switch recovery to ${direction} takes priority after only the active same-service bulk reads`, { timeout: 5000 }, async t => {
+for (const direction of ['source', 'target'] as const) test(`switch recovery to ${direction} waits for no read of another account and joins the one of its new account`, { timeout: 20_000 }, async t => {
   const { c, accounts, operation, gates, recover, reads } = interruptedSwitch(t);
   const recovered = { ...structuredClone(operation), revision: 4 };
-  const run = t.mock.method(c.sessions, 'recoverSwitch', async () => recovered);
+  const run = t.mock.method(c.sessions, 'recoverSwitch', async (...[, , , , prepare]: Parameters<typeof c.sessions.recoverSwitch>) => { await prepare?.(); return recovered; });
   const all = c.refreshAll('startup'); await turn();
   assert.deepEqual(reads, accounts.slice(0, 2).map(a => a.id));
-  const pending = recover(direction).catch(error => error);
-  await assert.rejects(recover(direction), /진행 중/);
-  await assert.rejects(c.invoke({ type: 'session.switch.preview', targetId: accounts[1].id, sessionIds: [] }), /진행 중/);
-  gates[0].release(); await turn();
-  assert.equal(run.mock.callCount(), 0);
-  gates[1].release();
+  const pending = recover(direction);
+  if (direction === 'target') {
+    await assert.rejects(recover(direction), /전환 중/);
+    const next = c.invoke({ type: 'session.switch.preview', targetId: accounts[1].id, sessionIds: [] }) as Promise<SwitchPreview>;
+    while (c.snapshot().switches?.length !== 2) await delay(5);
+    assert.deepEqual(c.snapshot().switches?.map(item => item.stage), [{ kind: 'checking' }, { kind: 'waiting', for: 'switch' }]);
+    gates[1].release();
+    assert.deepEqual((await next).sessions, []);
+  }
   assert.deepEqual(await pending, recovered);
   assert.equal(run.mock.callCount(), 1);
+  assert.ok(c.snapshot().refreshingAccountIds.includes(accounts[0].id), 'the other read is still running');
   const recorded = c.store.state.activities.filter(event => event.title === '중단된 계정 전환을 복구했습니다.');
   assert.equal(recorded.length, 1);
   assert.equal(recorded[0].detail, `${basename(c.home)}: ${c.home}`);
@@ -136,32 +180,27 @@ for (const direction of ['source', 'target'] as const) test(`switch recovery to 
   const [id, sessionId, action, revision, prepare] = run.mock.calls[0].arguments;
   assert.deepEqual([id, sessionId, action, revision], [operation.id, operation.entries[0].sessionId, direction, 3]);
   assert.equal(typeof prepare, direction === 'target' ? 'function' : 'undefined');
-  gates[2].release();
+  gates.forEach(gate => gate.release());
   assert.deepEqual((await all).results.map(row => row.status), Array(5).fill('success'));
   assert.deepEqual(reads, accounts.map(a => a.id));
 });
 
-test('switch recovery still rejects a manual read and rechecks revision after startup reads', async t => {
-  const { c, accounts, operation, gates, recover } = interruptedSwitch(t);
-  const manual = c.refresh(accounts[0], true); await turn();
-  await assert.rejects(recover('source'), /진행 중/);
-  gates[0].release(); await manual;
-  const all = c.refreshAll('startup'); await turn();
-  const stale = assert.rejects(recover('target'), /전환 결과가 변경/);
+test('switch recovery rechecks its revision and its account after a wait, and cannot start during shutdown', async t => {
+  const { c, accounts, operation, recover } = interruptedSwitch(t);
+  let sending = true;
+  t.mock.method(c.scheduler, 'isRunning', () => sending);
+  const waiting = async () => { while (c.snapshot().switches?.[0]?.stage.kind !== 'waiting') await delay(5); };
+  const stale = assert.rejects(recover('target'), /전환 결과가 변경/); await waiting();
   c.store.commit({ switchOperations: [{ ...operation, revision: 4 }] });
-  gates.forEach(gate => gate.release());
-  await stale; await all;
-  assert.equal(c.sessions.terminals.size, 0);
-});
-
-test('switch recovery cannot start during shutdown after waiting for background reads', async t => {
-  const { c, gates, recover } = interruptedSwitch(t);
+  sending = false; await stale;
+  c.store.commit({ switchOperations: [operation] });
   const run = t.mock.method(c.sessions, 'recoverSwitch');
-  const all = c.refreshAll('startup'); await turn();
-  const closed = assert.rejects(recover('source'), /종료 중/);
-  const shutdown = c.shutdown();
-  gates.forEach(gate => gate.release());
-  await Promise.all([closed, shutdown, all]);
+  sending = true;
+  const replaced = assert.rejects(recover('source'), /계정 등록 정보가 변경/); await waiting();
+  c.store.commit({ accounts: c.store.state.accounts.map(a => a === accounts[0] ? { ...a } : a) });
+  await replaced;
+  const closed = assert.rejects(recover('source'), /종료 중/); await waiting();
+  await Promise.all([c.shutdown(), closed]);
   assert.equal(run.mock.callCount(), 0);
 });
 
@@ -174,25 +213,15 @@ test('switch recovery preserves a failed state publication and lets queued accou
     if (args[0] === accounts[1]) throw failure;
     return save(...args);
   });
-  const run = t.mock.method(c.sessions, 'recoverSwitch');
+  let moved = false;
+  t.mock.method(c.sessions, 'recoverSwitch', async (...[, , , , prepare]: Parameters<typeof c.sessions.recoverSwitch>) => { await prepare!(); moved = true; });
   const all = c.refreshAll('startup'); await turn();
   const refused = assert.rejects(recover('target'), error => error === failure);
   gates.forEach(gate => gate.release());
   await refused;
-  assert.equal(run.mock.callCount(), 0);
+  assert.equal(moved, false);
   assert.deepEqual((await all).results.map(row => row.status), ['success', 'error', 'success', 'success', 'success']);
-  assert.deepEqual(reads, accounts.map(a => a.id));
-});
-
-test('a pending recovery refuses a replacement account even with the same id', async t => {
-  const { c, accounts, gates, recover } = interruptedSwitch(t);
-  const run = t.mock.method(c.sessions, 'recoverSwitch');
-  const all = c.refreshAll('startup'); await turn();
-  const refused = assert.rejects(recover('source'), /계정 등록 정보가 변경/);
-  c.store.commit({ accounts: c.store.state.accounts.map(a => a === accounts[1] ? { ...a } : a) });
-  gates.forEach(gate => gate.release());
-  await refused; await all;
-  assert.equal(run.mock.callCount(), 0);
+  assert.deepEqual([...new Set(reads)], accounts.map(a => a.id));
 });
 
 test('settings patches refuse stale expected values without overwriting concurrent fields', async t => {
@@ -205,7 +234,7 @@ test('settings patches refuse stale expected values without overwriting concurre
   assert.equal(controller.store.state.settings.closeToTray, !current);
 });
 
-test('login confirmation owns its account through usage readback and blocks same-provider switching', async t => {
+test('login confirmation owns its account through usage readback and blocks only switches of that account', async t => {
   t.after(() => controller.shutdown());
   const home = temporary(t), controller = new Controller(home, join(home, '.swapdesk'), host, () => {});
   const a = account(home, { provider: 'codex' }), target = account(home, { provider: 'codex' });
@@ -217,7 +246,8 @@ test('login confirmation owns its account through usage readback and blocks same
   t.mock.method(controller.providers, 'readAccount', async (candidate: typeof a) => { if (candidate.id === a.id) await gate; return { identity: { connected: true, subscription: true, email: null, identity: 'verified-id', plan: 'plus' }, usage: blankUsage() }; });
   const confirming = controller.finishLogin(session); await turn();
   await assert.rejects(controller.invoke({ type: 'account.update', id: a.id, name: 'Concurrent edit' }), /진행 중/);
-  await assert.rejects(controller.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [] }), /진행 중/);
+  await assert.rejects(controller.invoke({ type: 'session.switch.preview', targetId: a.id, sessionIds: [] }), /진행 중인 로그인/);
+  assert.deepEqual((await controller.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [] }) as SwitchPreview).sessions, []);
   const report = await controller.invoke({ type: 'accounts.refresh' }) as RefreshReport;
   assert.deepEqual(report.results.find(item => item.accountId === a.id), { accountId: a.id, status: 'skipped', reason: 'login' });
   release(); await confirming; assert.equal(session.loginState, 'complete');
@@ -225,16 +255,17 @@ test('login confirmation owns its account through usage readback and blocks same
   assert.equal(a.name, 'After confirmation');
 });
 
-test('an idle login waiting for browser authorization blocks same-provider switch previews', async t => {
+test('an idle login waiting for browser authorization blocks only switch previews of its account', async t => {
   const home = temporary(t), controller = new Controller(home, join(home, '.swapdesk'), host, () => {});
   t.after(() => controller.devices.close());
   const a = account(home, { provider: 'codex' }), target = account(home, { provider: 'codex' });
   const { randomUUID } = await import('node:crypto');
   const session: import('../shared/types').ManagedSession = { id: randomUUID(), kind: 'login', accountId: a.id, provider: a.provider, name: 'Browser login', cwd: a.directory, nativeId: null, transcript: null, state: 'idle', startedAt: Date.now(), loginState: 'waiting' };
   controller.store.commit({ accounts: [a, target], sessions: [session] });
-  await assert.rejects(controller.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [] }), /진행 중/);
+  await controller.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [] });
+  await assert.rejects(controller.invoke({ type: 'session.switch.preview', targetId: a.id, sessionIds: [] }), /진행 중인 로그인/);
   controller.store.commitSession(session, { ...session, state: 'stopped', loginState: 'cancelled' });
-  const preview = await controller.invoke({ type: 'session.switch.preview', targetId: target.id, sessionIds: [] }) as import('../shared/types').SwitchPreview;
+  const preview = await controller.invoke({ type: 'session.switch.preview', targetId: a.id, sessionIds: [] }) as SwitchPreview;
   assert.deepEqual(preview.sessions, []);
 });
 

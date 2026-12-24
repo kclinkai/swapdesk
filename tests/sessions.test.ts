@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
-import { chmodSync, fsyncSync, fstatSync, renameSync, mkdirSync, writeFileSync, realpathSync, readFileSync, symlinkSync, rmSync, appendFileSync, existsSync, readdirSync } from 'node:fs';
+import fs, { chmodSync, copyFileSync, fsyncSync, fstatSync, statSync, renameSync, mkdirSync, writeFileSync, realpathSync, readFileSync, symlinkSync, rmSync, appendFileSync, existsSync, readdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -13,7 +13,7 @@ import { Sessions, sessionProjectDirectory } from '../electron/sessions';
 import { volumeAddon } from '../electron/native-volume';
 import { SessionActivity } from '../electron/session-activity';
 import { SessionSnapshots } from '../electron/session-snapshots';
-import { StatePublicationError } from '../electron/state-file';
+import { StateFileWriter, StatePublicationError } from '../electron/state-file';
 import { SharedWorkspace } from '../electron/shared-workspace';
 import { divergedHistory } from '../electron/shared-workspace-files';
 import { Providers } from '../electron/providers';
@@ -30,7 +30,7 @@ import { terminalBufferLimit } from '../shared/terminal-control';
 import { parseAppEvent } from '../shared/response-schema';
 import { localizeMessage } from '../shared/localization';
 import { boundedTerminalSize } from '../shared/terminal-size';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 function readState(store: Store) { return parseStoredState(JSON.parse(readFileSync(store.file, 'utf8'))); }
 
@@ -128,6 +128,26 @@ test('Codex binds filesystem aliases and reopens a saved project with the previo
   await until(() => !!sessions.buffers.get(session.id)?.includes('Conversation resumed.'));
   assert.equal(session.nativeId, nativeId);
   assert.equal(session.transcript, transcript);
+});
+
+for (const [provider, change, before, after] of [
+  ['claude', 'case', 'MyProject', 'myproject'],
+  ['codex', 'Unicode form', '한글프로젝트'.normalize('NFD'), '한글프로젝트'.normalize('NFC')],
+] as const) test(`${provider} work reconnects and switches after only the ${change} of its folder name changes`, async t => {
+  const { root, a, store, sessions } = fixture(t, '', provider), target = account(root, { provider }); store.state.accounts.push(target);
+  const project = join(root, before), renamed = join(root, after); mkdirSync(project);
+  if (!existsSync(renamed)) return t.skip('Volume keeps both spellings apart');
+  const session = await sessions.start(a, project, 'spelling'), output = () => sessions.buffers.get(session.id) ?? '';
+  await until(() => output().includes('TEST TERMINAL'));
+  await sessions.input(session.id, 'saved project turn\r');
+  await until(async () => { await sessions.poll(); return session.state === 'idle' && !!session.transcript && readFileSync(session.transcript, 'utf8').includes('saved project turn'); });
+  const { nativeId } = session;
+  renameSync(project, `${project}-between`); renameSync(`${project}-between`, renamed); assert.ok(readdirSync(root).includes(after));
+  assert.deepEqual((await sessions.switchPreview(target, [session.id])).sessions.map(row => row.reason), [undefined]);
+  await sessions.stop(session.id); await sessions.restart(session.id); await until(() => output().includes('Conversation resumed.'));
+  await until(async () => { await sessions.poll(); return session.state === 'idle'; });
+  await switchSelected(sessions, target);
+  assert.deepEqual([session.accountId, session.nativeId, session.error], [target.id, nativeId, undefined]);
 });
 
 for (const provider of ['claude', 'codex'] as const) test(`${provider} restart refuses a moved project even after the old path becomes a link`, async t => {
@@ -334,6 +354,26 @@ test('Claude work whose background process stays in the folder before the move s
   await cd(s, moved); await until(async () => { await sessions.poll(); return !s.error; }); assert.equal(s.cwd, moved); assert.equal(s.nativeId, nativeId); assert.match(readFileSync(s.transcript!, 'utf8'), /second topic/);
   await say(s, 'third topic'); await sessions.stop(s.id); await sessions.restart(s.id); await until(() => /Conversation attached/.test(output(s)));
   for (let n = 0; n < 3; n++) await sessions.poll(); assert.equal(s.error, undefined); assert.equal(s.cwd, moved);
+});
+
+test('a state that could not be saved while work opened is mentioned until it is saved, and never once the work has ended', async t => {
+  const { sessions, store, root, opened, say, output } = claudeFolders(t), s = await opened('full disk'), { writer } = store as unknown as { writer: StateFileWriter }; let full = false;
+  await say(s, 'first topic');
+  const error = new StatePublicationError('not-published', Object.assign(new Error('ENOSPC: fixture full disk'), { code: 'ENOSPC' }));
+  const { writeAfterFileSync } = StateFileWriter.prototype;
+  t.mock.method(writer, 'writeAfterFileSync', (...args: Parameters<typeof writeAfterFileSync>) => full ? Promise.resolve(args[3]({ error })) : writeAfterFileSync.apply(writer, args));
+  const reopen = async () => { await sessions.stop(s.id); full = true; await sessions.restart(s.id); await until(() => /Conversation resumed/.test(output(s))); assert.match(s.error!, /상태 저장에 문제가 있습니다/); };
+  await reopen();
+  const blocked = t.mock.method(writer, 'write', () => { throw error; });
+  await assert.rejects(sessions.poll()); assert.match(s.error!, /상태 저장에 문제가 있습니다/);
+  blocked.mock.restore(); full = false;
+  await sessions.poll(); assert.equal(s.error, undefined); assert.equal(readState(store).sessions[0].error, undefined);
+  await reopen(); full = false; const { error: sentence } = s;
+  await sessions.stop(s.id); assert.equal(s.state, 'stopped'); assert.equal(s.error, undefined); assert.equal(readState(store).sessions[0].error, undefined);
+  // Versions through 0.3.38 saved it with the work.
+  const earlier = join(root, 'earlier'), saved = readState(store); mkdirSync(earlier); saved.sessions[0].error = sentence;
+  writeFileSync(join(earlier, 'state.json'), JSON.stringify(saved), { mode: 0o600 });
+  assert.equal(new Store(earlier).state.sessions[0].error, undefined);
 });
 
 for (const choice of ['saved folder', 'chosen folder'] as const) test(`Claude work moved by /cd while the app was closed reconnects in the ${choice === 'saved folder' ? 'folder of its conversation' : 'folder that the user chose'}`, async t => {
@@ -1072,7 +1112,7 @@ test('managed Claude restart refuses divergent, foreign, linked and malformed or
   const path = join(directory, `${id}.jsonl`), second = join(duplicate, `${id}.jsonl`), bytes = JSON.stringify({ type: 'user', sessionId: id, message: { role: 'user', content: 'first' } }) + '\n';
   writeFileSync(path, bytes); writeFileSync(second, bytes.replace('first', 'divergent'));
   await assert.rejects(sessions.restart(s.id), /갈라/); assert.equal(sessions.terminals.size, 0); assert.equal(readFileSync(path, 'utf8'), bytes);
-  rmSync(second); writeFileSync(path, bytes.trim()); await assert.rejects(sessions.restart(s.id), /완전/); assert.equal(sessions.terminals.size, 0);
+  rmSync(second); writeFileSync(path, bytes + '{broken}\n'); await assert.rejects(sessions.restart(s.id), /형식/); assert.equal(sessions.terminals.size, 0);
   const foreign = account(root), outside = join(foreign.directory, `${id}.jsonl`); writeFileSync(outside, bytes);
   rmSync(path); s.transcript = outside; await assert.rejects(sessions.restart(s.id), /밖/);
   s.transcript = path; symlinkSync(outside, path); await assert.rejects(sessions.restart(s.id), /기록|파일/);
@@ -1169,6 +1209,22 @@ test('unreadable or truncated activity blocks every stop and recovers through ow
   await switchSelected(sessions, target); assert.equal(s.accountId, target.id);
 });
 
+for (const provider of ['codex', 'claude'] as const) test(`${provider} work continues and changes accounts after a CLI stopped while it saved a row`, async t => {
+  const { sessions, store, a, root } = fixture(t, '', provider), target = account(root, { provider }); store.state.accounts.push(target);
+  const settled = async (s: ManagedSession) => { for (let n = 0; n < 2; n++) await sessions.poll(); await until(async () => { await sessions.poll(); return s.state === 'idle' && !!sessions['activities'].get(s.id)?.safe; }); };
+  const say = async (s: ManagedSession, request: string) => { sessions.input(s.id, request + '\r'); await until(() => readFileSync(s.transcript!, 'utf8').includes(request)); await settled(s); };
+  const s = await sessions.start(a, root, 'unfinished row'); await until(async () => { await sessions.poll(); return s.state === 'idle' && !!s.transcript; });
+  await say(s, 'first request'); await sessions.stop(s.id);
+  const row = Buffer.from(JSON.stringify({ type: provider === 'claude' ? 'assistant' : 'event_msg', sessionId: s.nativeId, payload: {}, text: '쓰다 만 답' }));
+  appendFileSync(s.transcript!, row.subarray(0, row.length - 4));
+  const cut = readFileSync(s.transcript!);
+  await sessions.restart(s.id); await settled(s);
+  assert.deepEqual(readFileSync(s.transcript!), cut, 'the app never edits the conversation');
+  await say(s, 'second request'); await sessions.stop(s.id); await sessions.restart(s.id); await settled(s); await say(s, 'third request');
+  await switchSelected(sessions, target); assert.equal(s.accountId, target.id); await settled(s); await say(s, 'fourth request');
+  const bytes = readFileSync(s.transcript!); assert.deepEqual(bytes.subarray(0, cut.length), cut); assert.equal(bytes[cut.length], 10);
+});
+
 test('a session whose conversation file became unreadable reports it instead of staying busy without a reason', async t => {
   const { sessions, store, a, root } = fixture(t), target = account(root, { provider: 'codex' }); store.state.accounts.push(target);
   const s = await sessions.start(a, root, 'lost activity'); await until(async () => { await sessions.poll(); return s.state === 'idle'; });
@@ -1251,6 +1307,22 @@ test('cache invalidates replaced, deleted and linked files without adopting repl
   assert.equal(session.nativeId, owned.id); assert.equal(session.codexBinding?.status, 'blocked');
   rmSync(next.path); const outside = join(root, 'outside.jsonl'); writeFileSync(outside, '{}\n'); symlinkSync(outside, owned.path);
   await assert.rejects(sessions.restart(session.id)); assert.equal(readFileSync(outside, 'utf8'), '{}\n');
+});
+
+test('a conversation archived in Codex says so and continues after it is unarchived', async t => {
+  const { session, sessions, a, rollout, store } = setup(t), owned = rollout(); await sessions.discover(session, a);
+  const kept = join(a.directory, 'archived_sessions', basename(owned.path)); mkdirSync(dirname(kept), { recursive: true }); renameSync(owned.path, kept);
+  await assert.rejects(sessions.restart(session.id), (error: Error) => error.message.startsWith('Codex에서 보관한 대화입니다.') && error.message.endsWith(kept));
+  const blocked = readState(store).sessions[0]; assert.deepEqual([blocked.nativeId, blocked.transcript], [owned.id, owned.path]);
+  renameSync(kept, owned.path); await sessions.restart(session.id); assert.equal(session.nativeId, owned.id); assert.equal(session.error, undefined);
+});
+
+test('a Codex file that may not be read says so and reconnects once it may', async t => {
+  const { session, sessions, a, rollout } = setup(t), owned = rollout(); await sessions.discover(session, a);
+  chmodSync(owned.path, 0);
+  try { await assert.rejects(sessions.restart(session.id), (error: Error) => error.message.includes('열 권한이 없습니다') && error.message.endsWith(owned.path)); }
+  finally { chmodSync(owned.path, 0o600); }
+  await sessions.restart(session.id); assert.equal(session.nativeId, owned.id); assert.equal(session.error, undefined);
 });
 
 test('a missing bound Codex file keeps its listing and reconnects when restored', async t => {
@@ -1344,34 +1416,39 @@ test('more than six thousand directory entries still find the owned conversation
   await sessions.discover(session, a); assert.equal(session.codexBinding?.status, 'verified');
 });
 
-test('Codex folders are read again only after a change, and the next check finds every change', async t => {
+test('an account with more than six thousand Codex conversations is read again only after a change, and the next check finds every change', async t => {
   const root = realpathSync(temporary(t)), profile = join(root, '.codex-a'), december = join(profile, 'sessions', '2026', '12'), { originator } = newCodexBinding();
   const line = (id: string, marker: string) => `${JSON.stringify({ type: 'session_meta', payload: { id, cwd: root, source: 'cli', originator: marker } })}\n`;
   const write = (day: string, marker = 'codex_cli_rs') => {
     const id = randomUUID(), path = join(december, day, `rollout-${id}.jsonl`);
     mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, line(id, marker)); return path;
   };
-  const created = Date.now(), clock = Date.now, others = ['01', '02'].flatMap(day => Array.from({ length: 20 }, () => write(day)));
+  const created = Date.now(), clock = Date.now, others = ['01', '02'].flatMap(day => Array.from({ length: 3050 }, () => write(day)));
   let now = () => created; t.mock.method(Date, 'now', () => now());
-  const calls = (['open', 'readdir', 'lstat', 'realpath'] as const).map(name => t.mock.method(fsp, name).mock); syncBuiltinESMExports();
+  const calls = [...(['open', 'readdir', 'lstat', 'realpath'] as const).map(name => t.mock.method(fsp, name).mock), t.mock.method(fs, 'lstatSync').mock]; syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
   const transcripts = new CodexTranscripts();
-  const check = async () => {
+  const check = async (marker = originator) => {
     for (const call of calls) call.resetCalls();
-    const { candidates, incomplete } = await transcripts.scan(profile, originator), [open, readdir, lstat, realpath] = calls.map(call => call.callCount());
-    const own = candidates.filter(({ header }) => header.kind === 'complete' && header.meta.originator === originator).map(({ path }) => path).sort();
-    return { own, incomplete, count: candidates.length, open, readdir, all: open + readdir + lstat + realpath };
+    const { candidates, others, incomplete } = await transcripts.scan(profile, marker), counts = calls.map(call => call.callCount()), [open, readdir] = counts;
+    const own = candidates.filter(({ header }) => header.kind === 'complete' && header.meta.originator === marker && header.meta.cwd === root).map(({ path }) => path).sort();
+    return { own, others: others.map(({ id }) => id), incomplete, open, readdir, all: counts.reduce((sum, count) => sum + count) };
   };
   await check();
   assert.equal((await check()).readdir, 5, 'a change in the same step of a coarse clock would not show in the times of a folder that changed just now');
   now = () => clock() + 10_000; await check();
   const quiet = await check();
-  assert.equal(quiet.count, others.length); assert.equal(quiet.incomplete, false);
+  assert.equal(new Set(quiet.others).size, others.length); assert.equal(quiet.incomplete, false);
   assert.deepEqual([quiet.open, quiet.readdir], [0, 0]);
-  assert.ok(quiet.all <= 5, `${quiet.all} file calls for ${others.length} unchanged conversations in 5 folders`);
+  assert.ok(quiet.all <= 10, `${quiet.all} file calls for ${others.length} unchanged conversations in 5 folders`);
 
-  const first = write('01', originator); assert.deepEqual((await check()).own, [first]);
+  const first = write('01', originator), found = await check(); assert.deepEqual(found.own, [first]);
+  assert.equal(found.open, 1, 'the other conversations in the changed folder are not read again');
   assert.deepEqual((await check()).own, [first]);
+  const other = newCodexBinding().originator, theirs = write('02', other); assert.deepEqual((await check()).own, [first]);
+  assert.deepEqual((await check(other)).own, [theirs], 'a conversation seen while looking for another work belongs to its own work');
+  const broken = join(december, '02', 'rollout-broken.jsonl'); writeFileSync(broken, '{broken\n'); await check(); assert.equal((await check()).open, 1);
+  writeFileSync(broken, line(randomUUID(), originator)); assert.deepEqual((await check()).own, [first, broken].sort()); rmSync(broken);
   const nextDay = write('03', originator); assert.deepEqual((await check()).own, [first, nextDay].sort());
   const moved = `${others[0]}.new`; writeFileSync(moved, line(randomUUID(), originator)); renameSync(moved, others[0]);
   assert.deepEqual((await check()).own, [first, nextDay, others[0]].sort());
@@ -1580,6 +1657,34 @@ test('preview rechecks earlier selected work after a later preflight observes ne
   assert.equal(preview.sessions[0].eligible, false); assert.match(preview.sessions[0].reason!, /입력/);
   await assert.rejects(sessions.switchExecute(preview.id, preview.revision), /입력/);
   assert.equal(store.state.switchOperations?.length ?? 0, 0); assert.ok([first, second].every(record => record.accountId === a.id));
+});
+
+test('work that ends with the app is listed until it starts again or is archived', async t => {
+  const { root, store, a, sessions, owners } = fixture(t, '', 'claude'), works: ManagedSession[] = [];
+  for (const name of ['kept', 'again', 'stopped']) {
+    const session = await sessions.start(a, root, name); works.push(session);
+    await until(() => session.state === 'idle'); sessions.input(session.id, 'hello\r');
+    await until(async () => { await sessions.poll(); return !!session.transcript && session.state === 'idle'; });
+  }
+  const [kept, again, stopped] = works.map(({ id }) => id), listed = () => parseStoredState(JSON.parse(readFileSync(store.file, 'utf8'))).interruptedWork?.sort();
+  await sessions.stop(stopped); assert.equal(listed(), undefined);
+  await sessions.shutdown();
+  assert.deepEqual(listed(), [kept, again].sort());
+
+  const reopened = new Store(store.directory);
+  const owner = new Sessions(reopened, new Providers(root, () => reopened.state.settings, profileGuard(root, reopened.directory, () => reopened.state.accounts)), () => {}, () => {}, () => {}); owners.push(owner);
+  assert.deepEqual([...reopened.state.interruptedWork!].sort(), [kept, again].sort());
+  await owner.restart(again); assert.deepEqual(listed(), [kept]);
+  // Opening it sends nothing: the conversation has only the message from before.
+  await until(() => owner.get(again).state === 'idle');
+  assert.equal(readFileSync(owner.get(again).transcript!, 'utf8').split('"type":"user"').length, 2);
+
+  // The app disappears without a save. The next start finds what was still running.
+  const crashed = join(root, 'crashed'); mkdirSync(crashed); copyFileSync(store.file, join(crashed, 'state.json'));
+  const next = new Store(crashed); assert.deepEqual([...next.state.interruptedWork!].sort(), [kept, again].sort());
+  next.state.sessions.find(({ id }) => id === kept)!.archivedAt = Date.now(); next.save();
+  assert.deepEqual(new Store(crashed).state.interruptedWork, [again]);
+  await owner.stop(again); assert.deepEqual(listed(), [kept]);
 });
 
 test('durable switch preview rejects stale state, preserves default and deduplicates execute across restart', async t => {
@@ -1802,8 +1907,8 @@ test('archived work requires explicit restore before restart and metadata remova
   sessions.remove(session.id); assert.equal(store.state.sessions.some(item => item.id === session.id), false); assert.deepEqual(readFileSync(path), bytes);
 });
 
-test('a stopped session remembers its project through a rename and same-path replacement', async t => {
-  const { root, a, sessions } = fixture(t, '', 'claude');
+test('a stopped session remembers its project through a rename and same-path replacement until the app restarts', async t => {
+  const { root, a, store, sessions, owners } = fixture(t, '', 'claude');
   const cwd = join(root, 'project'); mkdirSync(cwd);
   const session = await sessions.start(a, cwd, 'same path'), { id } = session;
   await until(() => !!sessions.buffers.get(id)?.includes('TEST TERMINAL'));
@@ -1818,6 +1923,33 @@ test('a stopped session remembers its project through a rename and same-path rep
   renameSync(cwd, cwd + '-replacement'); renameSync(cwd + '-original', cwd);
   await sessions.restart(id);
   assert(sessions.terminals.has(id));
+  await sessions.shutdown();
+  renameSync(cwd, cwd + '-original'); mkdirSync(cwd);
+  const reopened = new Sessions(new Store(store.directory), sessions.providers, () => {}, () => {}, () => {}); owners.push(reopened);
+  await reopened.restart(id); await until(() => !!reopened.buffers.get(id)?.includes('Conversation resumed.'));
+  assert.equal(reopened.get(id).cwd, cwd);
+});
+
+test('work follows its own disk when macOS renumbers it, and not another disk in its place', async t => {
+  const { root, a, sessions } = fixture(t, '', 'claude'), mount = join(root, 'Disk'), elsewhere = join(root, 'Elsewhere'), cwd = join(mount, 'project');
+  const disk = (...args: string[]) => execFileSync('/usr/bin/hdiutil', args, { stdio: ['ignore', 'ignore', 'pipe'] });
+  const attach = (name: string, at: string) => disk('attach', join(root, `${name}.dmg`), '-nobrowse', '-mountpoint', at), detach = (at: string) => disk('detach', at, '-force');
+  const mounted = (at: string) => statSync(at).dev !== statSync(root).dev;
+  for (const path of [mount, elsewhere]) mkdirSync(path);
+  try {
+    for (const name of ['other', 'own']) {
+      disk('create', '-size', '10m', '-fs', 'APFS', '-volname', name, join(root, `${name}.dmg`)); attach(name, mount); mkdirSync(cwd);
+      if (name === 'other') detach(mount);
+    }
+    const before = statSync(cwd), session = await sessions.start(a, cwd, 'disk'), output = () => sessions.buffers.get(session.id) ?? '';
+    await until(() => output().includes('TEST TERMINAL')); await sessions.input(session.id, 'saved project turn\r'); await until(() => output().includes('test reply'));
+    await sessions.stop(session.id); detach(mount);
+    attach('other', mount); assert.equal(statSync(cwd).ino, before.ino);
+    await assert.rejects(sessions.restart(session.id), /기존 프로젝트 폴더/);
+    detach(mount); attach('other', elsewhere); attach('own', mount);
+    if (statSync(cwd).dev === before.dev) return t.skip('macOS gave the disk its earlier number');
+    await sessions.restart(session.id); await until(() => output().includes('Conversation resumed.')); await sessions.stop(session.id);
+  } finally { for (const at of [mount, elsewhere]) if (mounted(at)) detach(at); }
 });
 
 test('a project replacement before stop or during switch retry leaves the original PTY usable', async t => {
@@ -2227,17 +2359,17 @@ test('repeat discovery binds the same work execution only once and an old exit e
   await sessions.poll(); await sessions.poll();
   assert.equal(bind.mock.callCount(), 1);
   const failure = t.mock.method(sessions, 'discover', async () => { throw new Error('fixture exit read failure'); });
-  await assert.rejects(sessions.stop(session.id), /fixture exit read failure/);
+  await sessions.stop(session.id);
   failure.mock.restore();
-  assert.equal(session.error, 'fixture exit read failure');
+  assert.match(session.error!, /^작업은 종료됐지만 .* \(fixture exit read failure\)$/);
   assert.equal(sessions.terminals.has(session.id), false);
   await sessions.stop(session.id);
-  assert.equal(session.state, 'error');
-  assert.equal(readState(sessions.store).sessions.find(item => item.id === session.id)?.state, 'error');
+  assert.equal(session.state, 'stopped');
+  assert.equal(readState(sessions.store).sessions.find(item => item.id === session.id)?.state, 'stopped');
   await sessions.shutdown();
 });
 
-test('a lost execution record stays reported after another session starts, while a retried link recovers', async t => {
+test('a lost execution record stays reported after another session starts, until it and a failed link are saved', async t => {
   const { sessions, store, a, root } = fixture(t), ledger = join(store.directory, 'usage.sqlite');
   writeFileSync(ledger, 'damaged ledger'); const lost = await sessions.start(a, root, 'lost record'); rmSync(ledger);
   const kept = await sessions.start(a, root, 'kept record');
@@ -2252,7 +2384,26 @@ test('a lost execution record stays reported after another session starts, while
   assert.deepEqual(reports(), [[a.id, 'kept record'], [a.id, 'lost record']]);
   rmSync(ledger, { recursive: true }); renameSync(ledger + '.kept', ledger);
   await sessions.poll();
-  assert.match(sessions.workHistoryError!, /실행 이력을 저장하지 못했습니다/);
+  assert.equal(sessions.workHistoryError, undefined, 'both records are saved once the ledger can be written');
+});
+
+for (const provider of ['claude', 'codex'] as const) test(`${provider} work that stopped and reconnected while its history could not be saved gives only later requests to its account`, async t => {
+  const { sessions, store, a, root } = fixture(t, '', provider), files = ['usage.sqlite', 'usage-endings.json'].map(name => join(store.directory, name));
+  const work = await sessions.start(a, root, 'full disk'), { id } = work;
+  await until(async () => { await sessions.poll(); return (sessions as any).activities.get(id).safe; }); sessions.input(id, 'before\r');
+  await until(async () => { await sessions.poll(); return !!work.transcript && readFileSync(work.transcript, 'utf8').includes('before') && (sessions as any).activities.get(id).safe; });
+  const used = Date.now(); await delay(5);
+  for (const file of files) { if (existsSync(file)) renameSync(file, file + '.kept'); mkdirSync(file); }
+  await sessions.stop(id); const stopped = Date.now(); await delay(5);
+  await sessions.restart(id); await sessions.poll(); const unsaved = Date.now();
+  assert.match(sessions.workHistoryError!, /이력을 저장하지 못했습니다/);
+  for (const file of files) { rmSync(file, { recursive: true }); if (existsSync(file + '.kept')) renameSync(file + '.kept', file); }
+  await delay(5); await sessions.poll(); const saved = Date.now();
+  assert.equal(sessions.workHistoryError, undefined);
+  const ledger = new UsageLedger(store.directory); t.after(() => ledger.close());
+  const owner = (at: number) => ledger.resolve({ provider, nativeId: work.nativeId, parentNativeId: null, at, attribution: 'unknown', project: '' } as unknown as Parameters<UsageLedger['resolve']>[0]).accountId ?? null;
+  assert.deepEqual([used, stopped + 1, unsaved, saved].map(owner), [a.id, null, null, a.id]);
+  await sessions.stop(id); assert.deepEqual(ledger.executions(id).map(run => run.endedAt !== null), [true, true]);
 });
 
 for (const provider of ['claude', 'codex'] as const) test(`imported default ${provider} login cannot start or resume an owned PTY`, async t => {
@@ -2469,13 +2620,14 @@ for (const directorySync of [false, true]) test(`switch commits the last row and
   assert.equal(reopened.state.sessions[0].accountId, target.id);
 });
 
-test('an immediate resume error allows target recovery without an unused original folder in a verified common workspace', async t => {
+// Claude Code can take more than a second after its first output to refuse a conversation.
+for (const late of [0, 900]) test(`a resume error ${late ? 'long after the first output' : 'at once'} allows target recovery without an unused original folder in a verified common workspace`, async t => {
   const { sessions, store, a, root } = fixture(t, '', 'claude');
   const target = account(root, { provider: 'claude' }); store.state.accounts.push(target);
   const workspace = new SharedWorkspace(root, store.directory, sessions.launcherEntry, profile => sessions.providers.verify(profile));
   Object.defineProperty(sessions, 'workspace', { value: workspace });
   const fixturePath = resolve('tests/fixtures/fake-cli.mjs'), failing = join(root, 'refuse-resume.mjs');
-  writeFileSync(failing, `#!${process.execPath}\nif (process.argv[2] === "--resume") { console.error("resume refused"); process.exit(7); }\nawait import(${JSON.stringify(pathToFileURL(fixturePath).href)});\n`, { mode: 0o700 });
+  writeFileSync(failing, `#!${process.execPath}\nif (process.argv[2] === "--resume") { console.error("resume refused"); await new Promise(resolve => setTimeout(resolve, ${late})); process.exit(7); }\nawait import(${JSON.stringify(pathToFileURL(fixturePath).href)});\n`, { mode: 0o700 });
   store.state.settings.claudePath = failing;
   const session = await sessions.start(a, root, 'common history');
   await until(() => !!sessions.buffer(session.id).data.includes('TEST TERMINAL'));
@@ -3716,10 +3868,10 @@ test('saved work is reported as having no conversation only after its files were
   };
   const opened = '{"type":"system","sessionId":"ID"}\n', asked = '{"type":"user","sessionId":"ID","message":{"role":"user","content":"hello"}}\n';
   const empty = [
-    row('opened only', opened), row('renamed', opened, { autoName: false }), row('never saved', null, { transcript: null }),
+    row('opened only', opened), row('renamed', opened, { autoName: false }), row('without its last newline', opened.trimEnd()), row('never saved', null, { transcript: null }),
   ], other = [
     row('asked', opened + asked), row('found without a saved path', opened + asked, { transcript: null }), row('/clear only', '{"type":"user","sessionId":"ID","message":{"role":"user","content":"/clear"}}\n'),
-    row('deleted', null), row('cut off', opened.trimEnd()), row('damaged', '{"type":\n'),
+    row('deleted', null), row('cut off', opened + asked.slice(0, 40)), row('damaged', '{broken}\n'),
     row('archived, so not offered and not read', opened, { archivedAt: 2 }),
   ];
   store.state.sessions = [...empty, ...other]; store.save();

@@ -2,11 +2,11 @@
   "quota-low": {
     "hue": "ember",
     "role": "accent-text",
-    "resolutionDigest": "sha256:0c86ec24c0939caa6d55552a0e9b8c2d3ec5b7e72f0586b4fa7849aab7b28917"
+    "resolutionDigest": "sha256:8e5b4da90154b8555a8d221cd0e318b9aba5d760564fc4637477ce14ba4189d6"
   },
   "quota-full": {
     "hue": "cobalt",
     "role": "accent-text",
-    "resolutionDigest": "sha256:41135f666832098eb480fd4c95e16e28c7dcf06cc89850401340c9667e3c46bf"
+    "resolutionDigest": "sha256:06792f96191cb3b2d07081005155298a1c34318a54ac2e5f01894690194ad77c"
   }
 }

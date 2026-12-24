@@ -43,7 +43,7 @@ try {
       const root = registered(profile);
       if (checkHistory && profile.owned) {
         rebindLegacyProfilePublications(root.requested, () => {
-          throw new Error('기존 프로필의 보존 기록을 확인해야 합니다.');
+          throw new Error('기존 계정 폴더의 보존 기록을 확인해야 합니다.');
         }, entry, undefined, histories);
         const binding = checkedBindings.get(profile.id);
         if (!binding || binding !== profile.confirmedBinding) {

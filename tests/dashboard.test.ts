@@ -1,12 +1,12 @@
 import type { ManagedSession } from '../shared/types';
-import { accountSearch, recentAccountWork, dashboardAvailability, nextAccountUpdate, scheduleNeedsReview, upcomingStarts } from '../src/dashboard-model';
+import { accountSearch, latestWork, recentAccountWork, dashboardAvailability, nextAccountUpdate, scheduleNeedsReview, upcomingStarts } from '../src/dashboard-model';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { CREDIT_REMINDER_WINDOW, resetCredits } from '../shared/reset-credits';
 import { USAGE_MAX_AGE } from '../shared/usage-status';
 import { claudeUnreadable, claudeUnreported, serverUnreachable } from '../shared/operation-error';
 import { groupNotifications } from '../src/notification-groups';
-import { refreshReview, settleReview } from '../src/RefreshResults';
+import { RefreshBadge, refreshReview, settleReview } from '../src/RefreshResults';
 
 test('the account clock stops without deadlines and wakes at expiry, stale and reminder boundaries', t => {
   const a = account(temporary(t), { provider: 'codex' }), now = Date.now();
@@ -58,8 +58,8 @@ test('a scheduled start that needs a sign-in says so instead of promising its ti
   assert.deepEqual(upcomingStarts(all), [ready]);
   assert.deepEqual(all.filter(a => scheduleNeedsReview(a)), [left, unsubscribed]);
   const label = (a: typeof ready) => startSummary(a, Date.now())!;
-  assert.equal(label(ready).label, '4일 후'); assert.equal(label(ready).warning, false);
-  assert.equal(label(left).label, '로그인 필요'); assert.equal(label(left).warning, true);
+  assert.equal(label(ready).label, '4일 후'); assert.equal(label(ready).tone, undefined);
+  assert.equal(label(left).label, '로그인 필요'); assert.equal(label(left).tone, 'warning');
   assert.match(label(left).hint!, /전에 로그인하면 예약대로 실행합니다\. 로그인하지 않으면 자동 개시가 꺼집니다\.$/);
   assert.equal(label(unsubscribed).label, '구독 확인');
   const state = { ...new Store(root).state, accounts: all, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
@@ -100,7 +100,7 @@ test('a scheduled start whose CLI is missing says so instead of promising its ti
   claude.usage = { ...claude.usage, source: 'claude', error: undefined, updatedAt: now, windows: [{ key: 'weekly_all', label: '주간', usedPercent: 10, resetsAt: at }] };
   claude.schedule.nextRunAt = null;
   const both = { claude: missing, codex: found };
-  assert.deepEqual(startSummary(claude, now, both), { label: '필요 없음', hint: '이 계정에는 5시간 한도가 없어 자동 개시가 필요 없습니다.', warning: false });
+  assert.deepEqual(startSummary(claude, now, both), { label: '필요 없음', hint: '이 계정에는 5시간 한도가 없어 자동 개시가 필요 없습니다.' });
   assert.equal(scheduleNeedsReview(claude, both), false);
 });
 
@@ -147,16 +147,21 @@ test('work overview preserves the pending profile and separates sign-in, CLI and
 import { dashboardGroups, defaultFilters, terminalAccountSelection } from '../src/dashboard-model';
 import type { Snapshot, TerminalIntegrationStatus } from '../shared/types';
 import { visibleUsageWindows, usageStatus } from '../shared/usage-status';
-import { groupDeviceAccounts } from '../shared/device-usage';
+import { deviceUsageStatus, groupDeviceAccounts } from '../shared/device-usage';
 import type { DeviceView } from '../shared/devices';
 import { Store } from '../electron/store';
 import { randomUUID } from 'node:crypto';
 import { deviceCreditSummary, deviceDashboardGroups, deviceProfileGroups, localDeviceAccount } from '../src/device-dashboard-model';
 import { normalizeCodexUsage, nextSchedule } from '../electron/domain';
 import { quotaWindow, quotaWindows } from '../shared/usage-windows';
-import { accountQuotas, Meter, quotaLevel, startSummary } from '../src/AccountUsage';
+import { accountQuotas, Meter, quotaLevel, resumeBlock, startSummary, usageTone } from '../src/AccountUsage';
 import { DashboardAccounts, Quota, sortGroupsByShort } from '../src/DashboardAccounts';
-import { DashboardUpdates, WorkOverview } from '../src/DashboardOverview';
+import { DashboardUpdates, FirstConnection, WorkOverview } from '../src/DashboardOverview';
+import { CliState } from '../src/CliState';
+import { GeneralSettings } from '../src/GeneralSettings';
+import { AccountCards } from '../src/AccountCards';
+import { ResetCredits } from '../src/ResetCredits';
+import { Icon } from '../src/icons';
 import { AutomationAccounts } from '../src/AutomationAccounts';
 import { cachedCollator, cachedDateFormat, setLocale, t } from '../src/i18n';
 import { createElement } from 'react';
@@ -438,7 +443,7 @@ test('local device filters and active profile placement use saved selection whil
 
 test('device coupons retain unknown counts, local manual counts and stale/offline readback without summing duplicate logins', () => {
   const now = Date.now(), id = randomUUID();
-  const device: DeviceView = { id, name: 'Mac', local: true, online: true, fetchedAt: now };
+  const device: DeviceView = { id, name: 'Mac', local: true, online: true, fetchedAt: now, data: { version: 1, id, name: 'Mac', at: now, accounts: [], work: [] } };
   const member = { device, work: [], account: { id: 'profile', provider: 'codex' as 'codex' | 'claude', name: 'profile', email: null, identity: null, auth: 'connected' as const, selected: true, usageAt: now, usageStatus: 'ready' as 'ready' | 'rate-limited', windows: [], resetCredits: { serverCount: 3 as number | null, manualCount: 2 } } };
   assert.deepEqual(deviceCreditSummary(member, now), { serverCount: 3, manualCount: 2 });
   member.account.resetCredits.serverCount = null;
@@ -483,7 +488,7 @@ test('an account without a login asks for one instead of reporting a failed read
   const quotas = () => accountQuotas(a, now);
   Object.assign(a, { auth: 'signed-out', authError: '로그인이 필요합니다.' }); a.usage.error = '로그인이 필요합니다.';
   assert.equal(usageStatus(a, now), 'signed-out');
-  assert.deepEqual([quotas().absent.weekly, quotas().status, quotas().weekly], [t('로그인 필요'), 'unknown', undefined]);
+  assert.deepEqual([quotas().absent.weekly, quotas().status, quotas().weekly], [t('로그인 필요'), 'signed-out', undefined]);
   delete a.usage.error; delete a.authError; a.auth = 'unknown';
   assert.equal(usageStatus(a, now), 'signed-out');
   a.authError = 'Codex를 시작하지 못했습니다.'; assert.equal(usageStatus(a, now), 'failed');
@@ -533,6 +538,52 @@ test('resume follows latest start per account across restarts, ignores archived 
   assert.equal(recentAccountWork([first, { ...second, startedAt: first.startedAt }]).get('a')?.id, 'two');
 });
 
+test('work that waits for an answer comes before newer work on the card and in its row', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), a = account(root, { provider: 'claude', auth: 'connected', identity: 'me@example.test' });
+  const asks: ManagedSession = { id: randomUUID(), kind: 'work', name: '승인 대기', accountId: a.id, provider: 'claude', state: 'busy', startedAt: 1, cwd: root, nativeId: null, transcript: null };
+  const newer = { ...asks, id: randomUUID(), name: '나중에 시작', state: 'idle' as const, startedAt: 2 }, sessions = [asks, newer], waiting = [asks.id];
+  assert.equal(latestWork(sessions)?.id, newer.id);
+  assert.equal(latestWork(sessions, [], waiting)?.id, asks.id); assert.equal(recentAccountWork(sessions, [], waiting).get(a.id)?.id, asks.id);
+  assert.equal(latestWork([{ ...asks, state: 'stopped' }, newer], [], waiting)?.id, newer.id, 'ended work waits for nothing');
+  const state = { home: root, active: {}, accounts: [a], sessions, waitingSessions: waiting, cli: { claude: { available: true } }, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
+  const card = (waitingSessions: string[] | undefined, selected: string | null) => /<strong>([^<]*)<\/strong>/.exec(renderToStaticMarkup(createElement(WorkOverview, { state: { ...state, waitingSessions }, active: sessions, selected, readyOnly: false,
+    toggleReady() {}, resume() {}, launch() {}, login() {}, details() {}, resets() {}, usage() {}, cliSettings() {} })))?.[1];
+  assert.equal(card(undefined, newer.id), newer.name);
+  assert.equal(card(waiting, newer.id), asks.name, 'even while other work is selected');
+  assert.equal(card([asks.id, newer.id], asks.id), asks.name);
+  const row = (waitingSessions?: string[]) => renderToStaticMarkup(createElement(DashboardAccounts, { accounts: [a], active: {}, now: Date.now(), busy: false, sessions, waitingSessions,
+    select() {}, details() {}, toggle() {}, login() {}, launch() {}, resume() {} }));
+  assert.match(row(waiting), new RegExp(`class="table-waiting"[^]*응답 필요`)); assert.doesNotMatch(row(), /table-waiting/);
+});
+
+test('ended work does not reconnect in an account that could not answer', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), now = Date.now(), a = account(root, { provider: 'codex', auth: 'connected', identity: 'me@example.test' });
+  const work: ManagedSession = { id: randomUUID(), kind: 'work', name: '결제 화면', accountId: a.id, provider: 'codex', state: 'stopped', startedAt: 1, cwd: root, nativeId: null, transcript: null };
+  const reason = (change: Partial<typeof a> = {}, switchOperations?: Snapshot['switchOperations']) => resumeBlock(work, { accounts: [{ ...a, ...change }], switchOperations }, now);
+  const usage = (usedPercent: number, updatedAt = now) => ({ usage: { ...a.usage, source: 'codex' as const, updatedAt, windows: [{ key: 'codex:secondary:10080', label: '주간', usedPercent, resetsAt: now + 60_000 }] } });
+  assert.equal(reason(), undefined, 'an unread limit is no reason to hold work'); assert.equal(reason(usage(99)), undefined);
+  assert.equal(reason(usage(100)), '주간 0% 남음'); assert.equal(reason(usage(100, now - 2 * USAGE_MAX_AGE)), undefined, 'an old reading may have reset');
+  assert.equal(reason({ usage: { ...usage(100).usage, extraUsage: true } }), undefined, 'extra usage goes on after the limit');
+  assert.equal(reason({ auth: 'signed-out' }), '로그인 연결이 필요합니다.');
+  assert.equal(resumeBlock(work, { accounts: [], switchOperations: undefined }, now), '계정을 먼저 추가하세요.');
+  const operation = { status: 'recovery-required', entries: [{ sessionId: work.id, phase: 'recovery-required' }] } as unknown as NonNullable<Snapshot['switchOperations']>[number];
+  assert.match(reason({}, [operation])!, /계정 전환이 끝나지 않았습니다/);
+});
+
+test('an open setup guide hides only the cards that repeat its own step', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), own = account(root, { provider: 'codex', auth: 'signed-out' });
+  const other = account(root, { provider: 'codex', auth: 'connected', identity: 'other', pendingRedemption: { idempotencyKey: 'sent' } });
+  const state = { home: root, active: {}, sessions: [], cli: { codex: { available: true } }, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
+  const cards = (accounts: Snapshot['accounts'], guide?: string) => renderToStaticMarkup(createElement(WorkOverview, { guide, state: { ...state, accounts }, active: [], selected: null, readyOnly: false,
+    toggleReady() {}, resume() {}, launch() {}, login() {}, details() {}, resets() {}, usage() {}, cliSettings() {} }));
+  assert.match(cards([own]), /work-launch/);
+  assert.doesNotMatch(cards([own], own.id), /work-launch|class="attention"/); assert.match(cards([own], own.id), /CLI 시작 가능/);
+  assert.match(cards([own, other], own.id), /class="attention"[^]*리셋 결과 1건 확인/, 'a sent redemption without a result stays in view');
+});
+
 test('resume skips work that is known to have no conversation', t => {
   setLocale('ko'); t.after(() => setLocale('en'));
   const root = temporary(t), a = account(root, { provider: 'claude', auth: 'connected', identity: 'me@example.test' });
@@ -540,12 +591,27 @@ test('resume skips work that is known to have no conversation', t => {
   const unused = { ...used, id: randomUUID(), name: '빈 작업', startedAt: 3 };
   const state = { home: root, active: {}, accounts: [a], sessions: [used, unused], cli: { claude: { available: true } }, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
   const card = (emptySessions?: string[]) => renderToStaticMarkup(createElement(WorkOverview, { state: { ...state, emptySessions }, active: [], selected: null, readyOnly: false,
-    toggleReady() {}, openSession() {}, launch() {}, login() {}, details() {}, resets() {}, usage() {}, cliSettings() {} }));
+    toggleReady() {}, resume() {}, launch() {}, login() {}, details() {}, resets() {}, usage() {}, cliSettings() {} }));
   assert.match(card(), /<strong>빈 작업<\/strong>/, 'work that was not checked is not taken for empty');
   assert.match(card([unused.id]), /<strong>결제 화면<\/strong>/); assert.equal(recentAccountWork(state.sessions, [unused.id]).get(a.id)?.id, used.id);
   assert.doesNotMatch(card([used.id, unused.id]), /이어가기|결제 화면|빈 작업/); assert.equal(recentAccountWork(state.sessions, [used.id, unused.id]).size, 0);
   used.name = '새 작업';
   assert.ok(card([unused.id]).includes(`<strong>${root.split('/').at(-1)}</strong>`), 'unnamed work is told apart from the action that starts new work');
+});
+
+test('the cards name the limit that stops the last work and keep the number of accounts beside a long name', t => {
+  setLocale('ko'); t.after(() => setLocale('en'));
+  const root = temporary(t), now = Date.now(), a = account(root, { provider: 'codex', auth: 'connected', identity: 'me@example.test' });
+  const work: ManagedSession = { id: randomUUID(), kind: 'work', name: '결제 화면', accountId: a.id, provider: 'codex', state: 'idle', startedAt: 1, cwd: root, nativeId: null, transcript: null };
+  const state = { home: root, active: {}, accounts: [a], sessions: [work], refreshingAccountIds: [], cli: { codex: { available: true } }, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
+  const cards = (accounts: Snapshot['accounts'], sessions = [work]) => renderToStaticMarkup(createElement(WorkOverview, { state: { ...state, accounts, sessions }, now, active: sessions, selected: null, readyOnly: false,
+    toggleReady() {}, resume() {}, launch() {}, login() {}, details() {}, resets() {}, usage() {}, cliSettings() {} }));
+  const reading = (usedPercent: number) => ({ ...a, usage: { ...a.usage, source: 'codex' as const, updatedAt: now, windows: [{ key: 'codex:secondary:10080', label: '주간', usedPercent, resetsAt: now + 60_000 }] } });
+  assert.match(cards([reading(100)]), /<small>입력 대기 · <span class="work-spent">주간 0% 남음<\/span> · /);
+  assert.doesNotMatch(cards([reading(99)]), /work-spent/);
+  const signedOut = ['회사 백엔드 플랫폼 팀 공용 계정', 'Second', 'Third'].map(name => account(root, { name, provider: 'codex', auth: 'signed-out' }));
+  assert.match(cards([a, ...signedOut], []), /<span class="attention-name">회사 백엔드 플랫폼 팀 공용 계정<\/span>외 2개/);
+  assert.match(cards([a, signedOut[0]], []), /<\/b>회사 백엔드 플랫폼 팀 공용 계정<\/span>/, 'one account keeps the room for its whole name');
 });
 
 test('5-hour sorting orders remaining short quota while leaving missing readings last', t => {
@@ -575,7 +641,7 @@ test('5-hour sorting orders remaining short quota while leaving missing readings
   );
 });
 
-test('dashboard quota cells surface failure reasons and reset urgency icons while Meter matches 5-level quota classes', t => {
+test('dashboard quota cells surface failure reasons and reset urgency icons while Meter matches the quota levels', t => {
   const root = temporary(t), now = Date.now();
   setLocale('ko');
   t.after(() => setLocale('en'));
@@ -590,18 +656,59 @@ test('dashboard quota cells surface failure reasons and reset urgency icons whil
   }));
   assert.match(table, /5시간 열 정렬/);
   assert.match(table, /title="HTTP 429 Too Many Requests"/);
-  assert.match(table, /class="reset-soon"[^>]*><svg/);
-  assert.match(renderToStaticMarkup(createElement(Quota, {
-    window: { key: 'five_hour', label: '5시간', usedPercent: 50, resetsAt: now + 5 * 60_000 }, now,
-  })), /class="reset-imminent"[^>]*><svg/);
-  for (const [used, level] of [[95, 'empty'], [70, 'low'], [50, 'half'], [30, 'good'], [5, 'full']] as const) {
+  assert.match(table, /class="reset-near"[^>]*><svg/);
+  // A limit that resets soon is good news on the table and on the card, so nothing there may look like a warning.
+  for (const minutes of [5, 40]) {
+    const window = { key: 'five_hour', label: '5시간', usedPercent: 5, resetsAt: now + minutes * 60_000 };
+    for (const html of [renderToStaticMarkup(createElement(Quota, { window, now })), renderToStaticMarkup(createElement(Meter, { window, label: '5시간', now }))]) {
+      assert.match(html, /reset-near"/); assert.doesNotMatch(html, /danger|warning/);
+      assert.equal(html.includes(renderToStaticMarkup(createElement(Icon, { name: 'alert' })).match(/<path[^>]*>/)![0]), false);
+    }
+  }
+  for (const [used, level] of [[95, 'empty'], [70, 'low'], [50, 'good'], [30, 'good'], [5, 'full']] as const) {
     assert.equal(quotaLevel(100 - used), level);
     const html = renderToStaticMarkup(createElement(Meter, {
       window: { key: 'five_hour', label: '5시간', usedPercent: used, resetsAt: now + 3600_000 },
       label: '5시간', now,
     }));
     assert.ok(html.includes(`class="quota-${level}"`), `expected quota-${level} in ${html}`);
-    if (level === 'half') assert.ok(html.includes('quota-mid quota-half'));
+  }
+});
+
+test('a CLI that cannot be used is a warning in the first setup and the settings, and an unfinished check is not', t => {
+  setLocale('ko');
+  t.after(() => setLocale('en'));
+  const notice = (reason?: string) => renderToStaticMarkup(createElement(CliState, { cli: { available: false, path: '', reason } }));
+  const missing = 'CLI를 찾지 못했습니다. 설치한 뒤 다시 찾거나 실행 파일을 선택하세요.', plus = renderToStaticMarkup(createElement(Icon, { name: 'plus' }));
+  const setup = (reason?: string) => renderToStaticMarkup(createElement(FirstConnection, { add() {}, act: async () => {}, settings: { claudePath: '', codexPath: '' },
+    cli: { claude: { available: false, path: '', reason }, codex: { available: true, path: '/codex', version: '1.0' } } })).split('provider-setup').slice(1);
+  assert.match(notice(missing), new RegExp(`class="inline-warning"><svg.*${missing}`));
+  const [claude, codex] = setup(missing);
+  assert.ok(claude.includes(notice(missing))); assert.equal(claude.includes(plus), false);
+  assert.ok(codex.includes(plus)); assert.doesNotMatch(codex, /inline-warning/);
+  const ways = (html: string) => (html.match(/aria-label="Claude Code · /g) ?? []).length;
+  assert.equal(ways(claude), 2); assert.equal(ways(setup()[0]), 0);
+  // The first check has no result yet, so nothing is wrong.
+  assert.doesNotMatch(notice(), /inline-warning/); assert.ok(setup()[0].includes(plus));
+  assert.ok(renderToStaticMarkup(createElement(GeneralSettings, { busy: false, act: async () => {}, state: {
+    settings: {}, cli: { claude: { available: false, path: '', reason: missing }, codex: { available: true, path: '/codex', version: '1.0' } },
+    accounts: [], skillLinks: [], cliSeparation: { status: 'connected' }, terminalIntegration: {}, home: '/home', dataDirectory: '/home/data'
+  } } as never)).includes(notice(missing)));
+});
+
+test('a usage state has one color on the dashboard, the account cards and the reset credits', t => {
+  const root = temporary(t), now = Date.now(), base = account(root, { provider: 'codex', auth: 'connected', identity: 'me@example.test' });
+  const noop = () => {}, state = { home: root, appearance: { density: 'comfortable' }, active: {}, accounts: [], sessions: [], cli: { codex: { available: true } }, cliSeparation: { status: 'connected' } } as unknown as Snapshot;
+  const tones = (html: string) => [...new Set([...html.matchAll(/class="[^"]*\b(warning|danger|inline-error|inline-warning)\b/g)].map(match => match[1].replace('inline-error', 'danger').replace('inline-warning', 'warning')))];
+  for (const [change, tone] of [
+    [{ usage: { ...base.usage, error: 'HTTP 429 Too Many Requests' } }, 'warning'], [{ auth: 'signed-out', authError: 'expired' }, 'warning'], [{ usage: { ...base.usage, error: 'offline' } }, 'danger'],
+  ] as const) {
+    const a = { ...base, ...change } as typeof base, accounts = [a];
+    for (const [name, html] of Object.entries({
+      dashboard: renderToStaticMarkup(createElement(DashboardAccounts, { accounts, active: {}, now, busy: false, sessions: [], select: noop, details: noop, toggle: noop, login: noop, launch: noop, resume: noop })),
+      cards: renderToStaticMarkup(createElement(AccountCards, { accounts, state: { ...state, accounts }, now, filters: '', onboardingId: null, busyAccount: () => false, rememberSettings: noop, details: noop, launch: noop, switchTo: noop, fire: noop, refresh: async () => undefined })),
+      credits: renderToStaticMarkup(createElement(ResetCredits, { accounts, now, busy: false, busyAccount: () => false, fire: noop, act: async () => undefined, confirm: noop, register: noop, details: noop } as never)),
+    })) assert.deepEqual(tones(html), [tone], `${name}: ${JSON.stringify(change).slice(0, 80)}`);
   }
 });
 
@@ -626,7 +733,7 @@ test('cachedDateFormat and cachedCollator cache instances by locale and options'
   }
 });
 
-test('dashboard puts timezone outside summary, explains Fable, uses urgency icon class, and puts running resume first', t => {
+test('dashboard puts timezone outside summary, explains Fable, uses urgency icon class, and keeps the order of the work actions', t => {
   const root = temporary(t), now = Date.now();
   setLocale('ko');
   t.after(() => setLocale('en'));
@@ -647,8 +754,8 @@ test('dashboard puts timezone outside summary, explains Fable, uses urgency icon
   assert.match(html, /class="icon quota-urgency-icon"/);
   const rows = html.split('<tr role="row"').slice(1);
   assert.equal(rows.length, 2);
-  assert.ok(rows[0].indexOf('이어가기') < rows[0].indexOf('새 작업'), 'running session should place 이어가기 before 새 작업');
-  assert.ok(rows[1].indexOf('새 작업') < rows[1].indexOf('이어가기'), 'stopped session should keep 새 작업 before 이어가기');
+  for (const row of rows) assert.ok(row.indexOf('이어가기') < row.indexOf('새 작업'));
+  assert.deepEqual(rows.map(row => row.includes('card-primary-action')), [true, false], 'only running work is emphasized');
 });
 
 test('one lost connection or missing CLI is one alert, and each login keeps its own', t => {
@@ -667,6 +774,23 @@ test('one lost connection or missing CLI is one alert, and each login keeps its 
   assert.deepEqual(summary([claudeUnreported, claudeUnreadable, signedOut, signedOut]), [['usage', ['alert-0', 'alert-1']], [undefined, ['alert-2']], [undefined, ['alert-3']]]);
   assert.deepEqual(summary([claudeUnreported, claudeUnreadable, serverUnreachable, serverUnreachable]), [['usage', ['alert-0', 'alert-1', 'alert-2', 'alert-3']]]);
   assert.deepEqual(summary([claudeUnreported, signedOut, signedOut, signedOut])[0], [undefined, ['alert-0']]);
+});
+
+test('a state that the user can fix has one tone in the table, another device and the refresh result', t => {
+  const root = temporary(t), now = Date.now(), device = { id: 'mac', name: 'Mac', local: true, online: true, fetchedAt: now } as DeviceView;
+  const fresh = account(root, { auth: 'unknown' }), limited = account(root), broken = account(root);
+  limited.usage = { ...limited.usage, updatedAt: now, error: 'HTTP 429 Too many requests' }; broken.usage = { ...broken.usage, updatedAt: now, error: serverUnreachable };
+  const wire = localDeviceData({ ...new Store(root).state, accounts: [fresh, limited, broken] }, [], randomUUID(), 'Mac').accounts;
+  const onDevice = wire.map(item => deviceUsageStatus({ ...device, data: { at: now } } as DeviceView, item, now));
+  assert.deepEqual(onDevice, [fresh, limited, broken].map(a => usageStatus(a, now)));
+  assert.deepEqual(onDevice.map(status => usageTone[status]), ['warning', 'warning', 'danger']);
+  // A CLI that runs with a removed account did not lose a login that this app knows.
+  assert.equal(deviceUsageStatus(device, { ...wire[0], id: 'launch:1' }, now), 'unknown');
+  const badge = (...failed: (typeof fresh)[]) => /data-severity="(\w+)"/.exec(renderToStaticMarkup(createElement(RefreshBadge, { open() {}, accounts: failed,
+    review: refreshReview({ results: failed.map(a => ({ accountId: a.id, status: 'error' as const, error: a.usage.error })) }, failed)! })))?.[1];
+  assert.equal(badge(limited), 'warning'); assert.equal(badge(limited, broken), 'error');
+  const start = account(root, { provider: 'codex' }); start.schedule.state = 'error';
+  assert.equal(startSummary(start, now)?.tone, 'danger'); start.schedule.state = 'uncertain'; assert.equal(startSummary(start, now)?.tone, 'warning');
 });
 
 test('the refresh result drops a failure when a later check clears it', t => {

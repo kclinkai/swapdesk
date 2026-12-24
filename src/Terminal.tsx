@@ -3,12 +3,19 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefO
 import { Terminal as XTerm, type IBufferCell } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
-import { loginLinks, recentLoginUrls } from './login-links';
+import { lineCells, loginLinks, recentLoginUrls } from './login-links';
+import { addressInText, terminalLink } from './terminal-links';
+import { TerminalFind } from './TerminalFind';
+import { Button } from './Button';
+import { Modal } from './Modal';
+import { ResultNote } from './ResultNote';
 import { Icon } from './icons';
 import { focusPageHeading } from './Navigation';
 import { terminalBufferLimit, terminalReply } from '../shared/terminal-control';
 import type { AppEvent } from '../shared/types';
+import { keyboardTaken } from './action-focus';
 import { pendingTerminalInput, writeTerminalInput } from './terminal-input';
+import { maxFontSize, minFontSize, setFontOffset, terminalFontSize, useFontOffset } from './terminal-font';
 import { boundedTerminalSize } from '../shared/terminal-size';
 import terminalPalette from '../shared/terminal-palette.json';
 type TerminalTheme = {
@@ -30,15 +37,6 @@ function activeColorScheme(styles: CSSStyleDeclaration): 'dark' | 'light' {
   if (scheme === 'dark' || scheme === 'only dark') return 'dark';
   if (scheme === 'light' || scheme === 'only light') return 'light';
   return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-}
-
-function isSafeHttpUrl(text: string): boolean {
-  try {
-    const url = new URL(text);
-    return url.protocol === 'http:' || url.protocol === 'https:';
-  } catch {
-    return false;
-  }
 }
 
 function appearance(themeKey: string): TerminalAppearance {
@@ -87,6 +85,8 @@ function appearance(themeKey: string): TerminalAppearance {
   }
   finally { probe.remove(); }
 }
+// The found text is one selection in a full screen of output, so it stands out as much as the cursor.
+const foundTheme = (theme: TerminalTheme): TerminalTheme => ({ ...theme, selectionBackground: theme.cursor, selectionForeground: theme.cursorAccent });
 // Wide glyphs may leave a gap at a wrap. Widening can also pad rows of the
 // prompt that xterm skipped when reflowing. Neither gap is part of the text.
 function wrappedCells(terminal: XTerm, row: number, cell: IBufferCell) {
@@ -134,7 +134,7 @@ function restoreReading(terminal: XTerm, position: ReadingPosition) {
   }
   terminal.scrollToLine(row);
 }
-export function Terminal({ id, generation, login = false, writable, themeKey, screenReaderMode, reportInputError, resumeFocus, takeInput, blank }: { blank?: ReactNode; resumeFocus?: () => boolean; takeInput?: RefObject<(() => boolean) | null>; reportInputError?: (message: string) => void; id: string; generation?: number; login?: boolean; writable: boolean; themeKey: string; screenReaderMode: boolean }) {
+export function Terminal({ id, generation, login = false, writable, themeKey, screenReaderMode, reportInputError, resumeFocus, takeInput, blank, beforeOutput }: { blank?: ReactNode; beforeOutput?: ReactNode; resumeFocus?: () => boolean; takeInput?: RefObject<(() => boolean) | null>; reportInputError?: (message: string) => void; id: string; generation?: number; login?: boolean; writable: boolean; themeKey: string; screenReaderMode: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
   const themeKeyRef = useRef(themeKey);
   themeKeyRef.current = themeKey;
@@ -156,23 +156,31 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
   const [recorded, setRecorded] = useState(true);
   const [urls, setUrls] = useState<string[]>([]);
   const [notice, setNotice] = useState<{ text: string; error?: boolean } | null>(null);
-  const [fontOffset, setFontOffset] = useState(0);
-  const fontOffsetRef = useRef(0);
-  fontOffsetRef.current = fontOffset;
+  const fontOffset = useFontOffset();
   const [baseFontSize, setBaseFontSize] = useState(13);
-  const [copyNotice, setCopyNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [finding, setFinding] = useState(0);
+  const findingRef = useRef(false); findingRef.current = finding > 0;
+  const [link, setLink] = useState<{ url: string; text: string } | null>(null);
+  // An opened address can still be copied while its notice shows.
+  const [copyNotice, setCopyNotice] = useState<{ text: string; error?: boolean; url?: string } | null>(null);
   useEffect(() => {
     if (!copyNotice || copyNotice.error) return;
-    const timer = setTimeout(() => setCopyNotice(null), 3000);
+    const timer = setTimeout(() => setCopyNotice(null), copyNotice.url ? 8000 : 3000);
     return () => clearTimeout(timer);
   }, [copyNotice]);
   async function copy(url: string) {
-    try { await window.relay.invoke({ type: 'clipboard.copy', text: url }); setNotice({ text: t("로그인 주소를 복사했습니다.") }); }
+    try { await window.relay.invoke({ type: 'clipboard.copy', text: url }); setNotice({ text: t("로그인 주소를 복사했습니다. 이 계정의 브라우저에 붙여넣으세요.") }); }
     catch { setNotice({ text: t("주소를 복사하지 못했습니다. 다시 시도해 주세요."), error: true }); }
   }
-  async function copyOutput(text: string, copied: string, failed: string) {
+  async function copyOutput(text: string, copied: string, failed: string, url?: string) {
     try { await window.relay.invoke({ type: 'clipboard.copy', text }); setCopyNotice({ text: copied }); }
-    catch { setCopyNotice({ text: failed, error: true }); }
+    catch { setCopyNotice({ text: failed, error: true, url }); }
+  }
+  const copyAddress = (url: string) => copyOutput(url, t("주소를 복사했습니다."), t("주소를 복사하지 못했습니다. 다시 시도해 주세요."), url);
+  async function openAddress(url: string) {
+    setLink(null);
+    try { await window.relay.invoke({ type: 'link.open', url }); setCopyNotice({ text: t("브라우저에서 주소를 열었습니다."), url }); }
+    catch { setCopyNotice({ text: t("브라우저를 열지 못했습니다."), error: true, url }); }
   }
   async function copyVisibleBuffer() {
     const terminal = opened.current;
@@ -199,7 +207,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
   useEffect(() => {
     if (!ref.current) return;
     let disposed = false;
-    setUrls([]); setNotice(null); setCopyNotice(null); setConnectionError(''); setInputError(''); setConnecting(true);
+    setUrls([]); setNotice(null); setCopyNotice(null); setLink(null); setConnectionError(''); setInputError(''); setConnecting(true);
     const contrastMedia = matchMedia('(prefers-contrast: more)');
     const minimumContrastRatio = () => (contrastMedia.matches ? 7 : 4.5);
     const initialAppearance = appearance(themeKeyRef.current);
@@ -207,16 +215,18 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     const terminal = new XTerm({
       disableStdin: true, minimumContrastRatio: minimumContrastRatio(), cursorBlink: false, convertEol: true, lineHeight: 1.25,
       ...initialAppearance,
-      fontSize: Math.max(10, Math.min(24, initialAppearance.fontSize + fontOffsetRef.current)),
+      fontSize: terminalFontSize(initialAppearance.fontSize),
       scrollback: 3000, screenReaderMode,
     });
     opened.current = terminal;
     const fit = new FitAddon(); terminal.loadAddon(fit); terminal.open(ref.current);
     const core = (terminal as unknown as { _core?: {
       viewport?: { syncScrollArea?: (immediate?: boolean) => void; _innerRefresh?: () => void; _currentRowHeight?: number; getLinesScrolled?: (event: WheelEvent) => number };
-      coreService?: { onUserInput?: (listener: () => void) => { dispose(): void } };
+      coreService?: { onUserInput?: (listener: () => void) => { dispose(): void }; triggerDataEvent?(data: string, user: boolean): void };
+      _keyDownSeen?: boolean; _keyPressHandled?: boolean;
       _compositionHelper?: { isComposing: boolean; _isSendingComposition: boolean; _compositionPosition: { end: number }; _finalizeComposition(wait: boolean): void };
       _coreBrowserService?: { _screenDprMonitor?: { dispose?(): void } };
+      _renderService?: { dimensions: { css: { cell: { width: number; height: number } } } };
     } })._core;
     // xterm 5.5 does not cancel the viewport constructor timer or reset animation frame on dispose.
     const viewport = core?.viewport;
@@ -281,18 +291,36 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       terminal.scrollLines(viewport.getLinesScrolled(event));
       return false;
     });
-    const update = () => { if (disposed) return; const next = appearance(themeKeyRef.current); setBaseFontSize(next.fontSize); terminal.options.theme = next.theme; terminal.options.fontFamily = next.fontFamily; terminal.options.fontSize = Math.max(10, Math.min(24, next.fontSize + fontOffsetRef.current)); terminal.options.minimumContrastRatio = minimumContrastRatio(); resize(); };
+    const update = () => { if (disposed) return; const next = appearance(themeKeyRef.current); setBaseFontSize(next.fontSize); terminal.options.theme = findingRef.current ? foundTheme(next.theme) : next.theme; terminal.options.fontFamily = next.fontFamily; terminal.options.fontSize = terminalFontSize(next.fontSize); terminal.options.minimumContrastRatio = minimumContrastRatio(); resize(); };
     const updateContrast = () => { if (disposed) return; terminal.options.minimumContrastRatio = minimumContrastRatio(); };
     updateAppearance.current = update;
     const media = matchMedia('(prefers-color-scheme: dark)'); media.addEventListener('change', update);
     contrastMedia.addEventListener('change', updateContrast);
-    const activateLink = (text: string) => {
-      if (!isSafeHttpUrl(text)) return;
-      if (login) void copy(text);
-      else void copyOutput(text, t("주소를 복사했습니다."), t("주소를 복사하지 못했습니다. 다시 시도해 주세요."));
+    // A find result can stay selected while a CLI that reads the mouse gets the click.
+    let selected: string | undefined;
+    const selection = () => JSON.stringify(terminal.getSelectionPosition());
+    const pressing = () => { selected = selection(); };
+    const activateLink = (event: MouseEvent, address: string, text: string) => {
+      const target = terminalLink(address, text);
+      // Releasing the mouse after selecting a part of the address is no click on it.
+      if (!target || !event.isTrusted || event.button || terminal.hasSelection() && selection() !== selected) return;
+      setFinding(0);
+      if (login) void copy(address);
+      // The browser may be signed in to another account. The person picks the web window of this one.
+      else if (target.signIn) void copyOutput(address, t("로그인 주소를 복사했습니다. 이 계정의 브라우저에 붙여넣으세요."), t("주소를 복사하지 못했습니다. 다시 시도해 주세요."));
+      else if (target.shown) void openAddress(target.url);
+      else setLink({ url: target.url, text: text.trim() });
     };
-    terminal.options.linkHandler = { allowNonHttpProtocols: false, activate: (_event, text) => activateLink(text) };
-    terminal.registerLinkProvider({ provideLinks: (row, callback) => callback(loginLinks(terminal.buffer.active, row).map(link => ({ ...link, activate: (_event, text) => activateLink(text) }))) });
+    // A program can put any address behind the text it shows.
+    terminal.options.linkHandler = { allowNonHttpProtocols: false, activate: (event, address, { start, end }) => {
+      const { text, positions } = lineCells(terminal.buffer.active, start.y - 1, end.y - 1);
+      activateLink(event, address, text.split('').filter((_, index) => {
+        const { x, y } = positions[index];
+        return (y > start.y || x >= start.x) && (y < end.y || x <= end.x);
+      }).join(''));
+    } };
+    terminal.registerLinkProvider({ provideLinks: (row, callback) => callback(loginLinks(terminal.buffer.active, row, login ? undefined : addressInText)
+      .map(({ text, range }) => ({ text, range, activate: event => activateLink(event, text, text) }))) });
     if (login) {
       let parsedLines = new Map<string, string[]>();
       terminal.onWriteParsed(() => {
@@ -335,18 +363,30 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
     };
     textarea?.addEventListener('compositionend', endComposition, true);
     textarea?.addEventListener('blur', leaveComposition, true);
+    // xterm 5.5 drops text that comes without a key, such as an emoji or dictation, while it waits for
+    // the release of a key. A shortcut that leaves the terminal releases its keys somewhere else.
+    const forgetKeys = () => { if (core) core._keyDownSeen = core._keyPressHandled = false; };
+    textarea?.addEventListener('blur', forgetKeys);
+    // For a screen reader xterm leaves typed text in its input to be read out, and drops all of this text.
+    const insertText = (event: Event) => {
+      const { data, inputType, isComposing } = event as InputEvent;
+      if (terminal.options.screenReaderMode && data && inputType === 'insertText' && !isComposing && core && !core._keyDownSeen && !helper?._isSendingComposition)
+        core.coreService?.triggerDataEvent?.(data, true);
+    };
+    textarea?.addEventListener('input', insertText);
     // A key held since before the terminal took focus must not reach the prompt.
     let carried = false;
     terminal.attachCustomKeyEventHandler(event => {
       if (carried && event.repeat) { event.preventDefault(); return false; }
       if (event.type !== 'keypress') carried = false;
-      if (event.type !== 'keydown' || !event.metaKey || !event.shiftKey || event.ctrlKey || event.altKey ||
-          (event.code !== 'KeyK' && event.key.toLowerCase() !== 'k')) return true;
+      const pressed = (letter: string) => event.code === `Key${letter}` || event.key.toUpperCase() === letter;
+      const find = !event.shiftKey && pressed('F');
+      if (event.type !== 'keydown' || !event.metaKey || event.ctrlKey || event.altKey || !find && !(event.shiftKey && pressed('K'))) return true;
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || composing || committing ||
           textarea !== document.activeElement || document.hidden || !document.hasFocus() ||
-          document.querySelector('dialog[open], :popover-open')) return true;
+          keyboardTaken()) return true;
       event.preventDefault();
-      if (!event.repeat) focusPageHeading();
+      if (!event.repeat) { if (find) setFinding(asked => asked + 1); else focusPageHeading(); }
       return false;
     });
     let replying: typeof inputState.current | undefined, reflowing: typeof inputState.current | undefined;
@@ -521,6 +561,14 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       void window.relay.invoke({ type: 'session.resize', id, ...size })
         .catch(() => { /* Only a removed session or a closing app rejects a size. */ });
     };
+    // xterm 5.5 moves its input only when the cursor moves in sight. Left below a terminal that got
+    // smaller, the input scrolls the output out of the frame as soon as the Tab key reaches it.
+    const placeInput = () => {
+      const cell = core?._renderService?.dimensions.css.cell, { cursorX, cursorY } = terminal.buffer.active;
+      if (!textarea || !cell) return;
+      textarea.style.top = `${cursorY * cell.height}px`;
+      textarea.style.left = `${Math.min(cursorX, terminal.cols - 1) * cell.width}px`;
+    };
     const fitVisible = (settled = false) => {
       if (disposed || !ref.current?.clientWidth || !ref.current.clientHeight) return;
       const fitted = fit.proposeDimensions(); if (!fitted) return;
@@ -539,6 +587,7 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       if (replay && !settled) { settle = setTimeout(() => fitVisible(true), 100); return; }
       const position = size.cols === terminal.cols ? undefined : readingPosition(terminal);
       terminal.resize(size.cols, size.rows);
+      placeInput();
       // During a replay xterm has temporarily clipped the prompt's rows.
       // Its own cell offset is only meaningful once the text is parsed.
       if (position && (!replay || position.lines > 0)) {
@@ -603,8 +652,8 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       setNotice(null); pasting = true;
       setTimeout(() => { pasting = false; }, 0);
     };
-    const element = ref.current; element.addEventListener('paste', pasted, true);
-    return () => { disposed = true; clearTimeout(recoveryTimer); cancelAnimationFrame(frame); reconnect.current = null; updateStdin.current = null; buffered = []; opened.current = null; updateAppearance.current = null; media.removeEventListener('change', update); contrastMedia.removeEventListener('change', updateContrast); element.removeEventListener('paste', pasted, true); observer.disconnect(); input.dispose(); unsubscribe(); terminal.options.disableStdin = true;
+    const element = ref.current; element.addEventListener('paste', pasted, true); element.addEventListener('mousedown', pressing, true);
+    return () => { disposed = true; clearTimeout(recoveryTimer); cancelAnimationFrame(frame); reconnect.current = null; updateStdin.current = null; buffered = []; opened.current = null; updateAppearance.current = null; media.removeEventListener('change', update); contrastMedia.removeEventListener('change', updateContrast); element.removeEventListener('paste', pasted, true); element.removeEventListener('mousedown', pressing, true); observer.disconnect(); input.dispose(); unsubscribe(); terminal.options.disableStdin = true;
       waiting.clear(); drained?.();
       scrollArea?.removeEventListener('scroll', followThumb);
       scrollArea?.removeEventListener('scroll', syncClampedTail, true);
@@ -613,25 +662,41 @@ export function Terminal({ id, generation, login = false, writable, themeKey, sc
       textarea?.removeEventListener('compositionend', finishComposition);
       textarea?.removeEventListener('compositionend', endComposition, true);
       textarea?.removeEventListener('blur', leaveComposition, true);
+      textarea?.removeEventListener('blur', forgetKeys);
+      textarea?.removeEventListener('input', insertText);
       // xterm 5.5 omits its pixel ratio monitor from CoreBrowserService disposal.
       core?._coreBrowserService?._screenDprMonitor?.dispose?.();
       terminal.dispose();
     };
   }, [id, login]);
-  useEffect(() => { updateAppearance.current?.(); }, [themeKey, fontOffset]);
+  useEffect(() => { updateAppearance.current?.(); }, [themeKey, fontOffset, finding > 0]);
   useEffect(() => { if (opened.current) opened.current.options.screenReaderMode = screenReaderMode; }, [screenReaderMode]);
   const inputLabel = t("터미널 입력"), outputNotice = t("출력이 많아 모두 읽지 않습니다. 줄 단위로 이동해 읽으세요.");
   useEffect(() => {
     XTerm.strings.tooMuchOutput = outputNotice;
     opened.current?.textarea?.setAttribute('aria-label', inputLabel);
   }, [id, login, inputLabel, outputNotice]);
-  const activeFontSize = Math.max(10, Math.min(24, baseFontSize + fontOffset));
+  const activeFontSize = terminalFontSize(baseFontSize);
   const replaced = !recorded && !writable && blank;
-  return <>{inputError && <p className="inline-error terminal-error" role="alert">{displayMessage(inputError)}</p>}{(connecting || connectionError) && <div className="terminal-error" role={connectionError ? 'alert' : 'status'}><p>{connectionError ? displayMessage(connectionError) : t("터미널을 다시 연결하고 있습니다.")}</p>{connectionError && <button type="button" className="button small" disabled={connecting} onClick={() => reconnect.current?.()}>{t("다시 연결")}</button>}</div>}{login && urls.length > 0 && <div className="login-links">{urls.map(url => <button key={url} className="login-url" title={t("클릭하여 로그인 주소 복사")} aria-label={t("로그인 주소 복사")} onClick={() => void copy(url)}><Icon name="link"/><span>{url}</span><small>{t("복사")}</small></button>)}</div>}{login && notice && <p className={`login-feedback ${notice.error ? 'inline-error' : ''}`} role={notice.error ? 'alert' : 'status'}>{notice.text}</p>}{replaced && <div className="quiet-empty">{blank}</div>}<div ref={ref} hidden={!!replaced} className="terminal-canvas" role="region" aria-label={t("CLI 터미널")} aria-description={[!writable && t("읽기 전용 터미널 기록"), t("터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다.")].filter(Boolean).join(" ")}/>{!replaced && <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 'var(--dos-space-2)', padding: 'var(--dos-space-2) var(--dos-space-5)', borderTop: '1px solid var(--dos-border-hairline)', fontSize: 'var(--dos-text-xs)', color: 'var(--dos-text-secondary)' }}>
-    {copyNotice && <span className={copyNotice.error ? 'inline-error' : undefined} role={copyNotice.error ? 'alert' : 'status'} style={{ marginRight: 'auto' }}>{copyNotice.text}</span>}
-    <button type="button" className="text-button" aria-label={t("글자 작게")} title={t("글자 작게")} disabled={activeFontSize <= 10} onClick={() => setFontOffset(n => Math.max(10 - baseFontSize, n - 1))}>A-</button>
+  return <>{inputError && <p className="inline-error terminal-error" role="alert">{displayMessage(inputError)}</p>}{(connecting || connectionError) && <div className="terminal-error" role={connectionError ? 'alert' : 'status'}><p>{connectionError ? displayMessage(connectionError) : t("터미널을 다시 연결하고 있습니다.")}</p>{connectionError && <button type="button" className="button small" disabled={connecting} onClick={() => reconnect.current?.()}>{t("다시 연결")}</button>}</div>}{login && urls.length > 0 && <div className="login-links"><p>{t("브라우저가 열리지 않거나 다른 브라우저로 로그인하려면 주소를 복사해 이 계정의 브라우저에 붙여넣으세요.")}</p>{urls.map(url => <button key={url} className="login-url" aria-label={t("로그인 주소 복사")} title={t("로그인 주소 복사")} onClick={() => void copy(url)}><Icon name="copy"/><span>{url}</span><small>{t("복사")}</small></button>)}</div>}{login && notice && <ResultNote error={notice.error}>{displayMessage(notice.text)}</ResultNote>}{beforeOutput}{replaced && <div className="quiet-empty">{blank}</div>}<div ref={ref} hidden={!!replaced} className="terminal-canvas" role="region" aria-label={t("CLI 터미널")} aria-description={[!writable && t("읽기 전용 터미널 기록"), t("터미널에서 ⇧⌘K를 누르면 작업 세션 제목으로 돌아갑니다.")].filter(Boolean).join(" ")}/>{!replaced && <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'flex-end', flexWrap: 'wrap', gap: 'var(--dos-space-2)', padding: 'var(--dos-space-2) var(--dos-space-5)', borderTop: '1px solid var(--dos-border-hairline)', fontSize: 'var(--dos-text-xs)', color: 'var(--dos-text-secondary)' }}>
+    {finding > 0 ? <TerminalFind asked={finding} terminal={() => opened.current} close={() => { setFinding(0); opened.current?.focus(); }}/> : <>
+    {copyNotice && <span className="terminal-notice">
+      <span className={copyNotice.error ? 'inline-error' : undefined} role={copyNotice.error ? 'alert' : 'status'}>{displayMessage(copyNotice.text)}</span>
+      {copyNotice.url && <button type="button" className="text-button" onClick={() => void copyAddress(copyNotice.url!)}><Icon name="copy"/>{t("주소 복사")}</button>}
+    </span>}
+    <button type="button" className="text-button" aria-label={t("글자 작게")} title={t("글자 작게")} disabled={activeFontSize <= minFontSize} onClick={() => setFontOffset(activeFontSize - 1 - baseFontSize)}>A-</button>
     <button type="button" className="text-button" aria-label={t("글자 크기 초기화")} title={t("글자 크기 초기화")} disabled={fontOffset === 0} onClick={() => setFontOffset(0)}>{activeFontSize}px</button>
-    <button type="button" className="text-button" aria-label={t("글자 크게")} title={t("글자 크게")} disabled={activeFontSize >= 24} onClick={() => setFontOffset(n => Math.min(24 - baseFontSize, n + 1))}>A+</button>
+    <button type="button" className="text-button" aria-label={t("글자 크게")} title={t("글자 크게")} disabled={activeFontSize >= maxFontSize} onClick={() => setFontOffset(activeFontSize + 1 - baseFontSize)}>A+</button>
     <button type="button" className="text-button" aria-label={t("화면 출력 복사")} title={t("화면 출력 복사")} onClick={() => void copyVisibleBuffer()}><Icon name="copy"/>{t("화면 출력 복사")}</button>
-  </div>}</>;
+    <button type="button" className="text-button" aria-label={t("터미널 출력에서 찾기")} title={`${t("터미널 출력에서 찾기")} (⌘F)`} aria-keyshortcuts="Meta+F" onClick={() => setFinding(asked => asked + 1)}><Icon name="search"/>{t("찾기")}</button>
+    </>}
+  </div>}
+  {link && <Modal title={t("링크 열기")} description={t("화면에 보이는 글자와 실제로 여는 주소가 다를 수 있습니다. 사이트를 확인하세요.")} close={() => setLink(null)}>
+    <dl className="terminal-link"><dt>{t("보이는 글자")}</dt><dd>{link.text}</dd><dt>{t("사이트")}</dt><dd><strong>{new URL(link.url).host}</strong></dd><dt>{t("실제 주소")}</dt><dd><code>{link.url}</code></dd></dl>
+    <div className="modal-actions">
+      <Button type="button" data-initial-focus onClick={() => setLink(null)}>{t("취소")}</Button>
+      <Button type="button" icon="copy" onClick={() => { setLink(null); void copyAddress(link.url); }}>{t("주소 복사")}</Button>
+      <Button type="button" primary icon="external" onClick={() => void openAddress(link.url)}>{t("브라우저에서 열기")}</Button>
+    </div>
+  </Modal>}</>;
 }

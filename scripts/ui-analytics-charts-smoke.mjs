@@ -23,10 +23,15 @@ try {
   await invoke({ type: 'settings.update', settings: { claudePath: fixture, codexPath: fixture } });
   await page.getByRole('navigation', { name: '주 메뉴' }).getByRole('button', { name: '사용량·비용', exact: true }).click();
   await expect(page.getByRole('heading', { name: '이 조건에 해당하는 기록이 없습니다.', exact: true })).toBeVisible();
+  await page.locator('.analytics .empty').getByRole('button', { name: '계정 추가', exact: true }).click();
+  await expect(page.getByRole('dialog', { name: '계정 추가', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(1379, 945));
   await page.screenshot({ path: join(output, 'empty.png') });
   const account = await invoke({ type: 'account.add', provider: 'claude', name: 'Chart fixture' });
-  const anchor = Date.now() - 3600000;
+  // The newest record is from today, also in the first hour of a day.
+  const anchor = Math.max(new Date().setHours(0, 0, 0, 0), Date.now() - 3600000);
   let expectedTokens = 0;
   for (const [index, project] of ['SwapDesk UI', 'Analytics API', 'Reports', 'Documentation'].entries()) {
     const cwd = join(root, project), directory = join(account.directory, 'projects', cwd.replace(/[^a-zA-Z0-9-]/g, '-'));
@@ -53,8 +58,8 @@ try {
   const trend = page.getByRole('region', { name: '일별 사용 추이', exact: true });
   await expect(trend.getByRole('img')).toBeVisible();
   const dayCost = report.days[6].costUsd;
-  const expectedCost = dayCost > 0 && dayCost < 1e-6 ? '<$0.000001'
-    : `$${dayCost.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: dayCost >= 0.01 ? 2 : 6 })}`;
+  const expectedCost = dayCost > 0 && dayCost < 0.01 ? '<$0.01'
+    : `$${dayCost.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   await expect(trend.locator('.analytics-trend-readout strong')).toHaveText(expectedCost);
   const range = trend.getByRole('slider', { name: '추이 날짜' });
   await range.focus(); await range.press('Home');

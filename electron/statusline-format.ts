@@ -1,11 +1,12 @@
 import { stripVTControlCharacters } from 'node:util';
+import { quotaReading } from '../shared/usage-windows';
 import { terminalColor, type TerminalTheme } from './terminal-colors';
 
 export const terminalText = (value: unknown, limit = 160) => typeof value === 'string'
   ? stripVTControlCharacters(value).replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/g, ' ').trim().slice(0, limit) : '';
 
 const percent = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? Math.max(0, Math.min(100, value)) : null;
-const left = (value: number | null) => value === null ? '—' : `${Math.floor(value)}% left`;
+const left = (used: number | null) => used === null ? '—' : `${quotaReading(used).percent} left`;
 function resetTimestamp(value: unknown) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return null;
   const timestamp = value * 1000;
@@ -20,14 +21,14 @@ export function formatStatusline(input: unknown, label: string, now = Date.now()
   const data = input && typeof input === 'object' ? input as Record<string, any> : {};
   const model = terminalText(data.model?.display_name) || terminalText(data.model?.id) || 'Claude';
   const effort = terminalText(data.effort?.level, 12);
-  const usedContext = percent(data.context_window?.used_percentage);
-  const context = percent(data.context_window?.remaining_percentage) ?? (usedContext === null ? null : 100 - usedContext);
+  const contextLeft = percent(data.context_window?.remaining_percentage);
+  const context = contextLeft === null ? percent(data.context_window?.used_percentage) : 100 - contextLeft;
   const quota = (key: string, title: string) => {
     const window = data.rate_limits?.[key], used = percent(window?.used_percentage), reset = resetTimestamp(window?.resets_at);
     const expired = reset !== null && reset <= now;
-    const remaining = expired || used === null ? null : 100 - used;
+    const known = expired ? null : used;
     const date = expired || reset === null ? '—' : resetDate(reset);
-    return terminalColor(`${title} ${left(remaining)} (${date})`, remaining === null ? 'muted' : 'limit', theme);
+    return terminalColor(`${title} ${left(known)} (${date})`, known === null ? 'muted' : 'limit', theme);
   };
   const cwd = terminalText(data.workspace?.current_dir ?? data.cwd);
   const header = [

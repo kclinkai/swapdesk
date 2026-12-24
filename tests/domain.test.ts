@@ -76,6 +76,11 @@ test('Codex backend denial survives unavailable permission and reset times until
   assert.equal(codexAccessBlockReason(a), undefined);
   assert.throws(() => mergeCodexAccess(normalizeCodexUsage({ rateLimits: bucket, accountId: 'owned' }), normalizeCodexUsage({ rateLimits: bucket, accountId: 'foreign' })), /계정과 일치/);
 });
+test('Codex credits count as usage after the limits, also when only the legacy copy names them', () => {
+  const read = (credits: object | null) => normalizeCodexUsage({ rateLimits: { limitId: 'codex', primary: { usedPercent: 100, windowDurationMins: 300 }, credits }, rateLimitsByLimitId: { codex: { primary: { usedPercent: 100, windowDurationMins: 300 } } } }).extraUsage;
+  assert.equal(read({ hasCredits: true, unlimited: false, balance: '5' }), true); assert.equal(read({ hasCredits: false, unlimited: true }), true);
+  assert.equal(read({ hasCredits: false, unlimited: false, balance: '0' }), undefined); assert.equal(read(null), undefined);
+});
 test('names are readable, normalized and cannot escape the home directory', () => {
   assert.equal(slugify(' My Work / 개인 '), 'my-work-개인'); assert.equal(slugify('../../work'), 'work'); assert.throws(() => slugify('.../'));
 });

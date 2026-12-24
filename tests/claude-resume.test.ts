@@ -3,10 +3,10 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs, { mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, symlinkSync, realpathSync, renameSync, appendFileSync, chmodSync, createReadStream, statSync, openSync, writeSync, closeSync, truncateSync, fstatSync, lstatSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { claudeResumeArgument, prepareClaudeResume, readClaudeSession, claudeSessionFiles, managedClaudeResume } from '../electron/claude-resume';
+import { claudeResumeArgument, prepareClaudeResume, readClaudeSession, claudeSessionFiles, managedClaudeResume, validateClaudeTransfer } from '../electron/claude-resume';
 import { account as fixtureAccount, temporary, profileGuard } from './helpers';
 import { cliMetadataFixture, identityCliFixture } from './fixtures/identity-cli';
 import type { Account } from '../shared/types';
@@ -165,7 +165,7 @@ test('installed Claude launcher refuses an unsafe registered source before spawn
   const invoke = (args: string[]) => spawnSync(join(integration.bin, 'claude'), args, { cwd: home, encoding: 'utf8' });
   const baseline = invoke(['--version']); assert.equal(baseline.status, 0, baseline.stderr);
   renameSync(b.directory, b.directory + '-retained'); mkdirSync(b.directory); const replacement = transcript(b.directory, id, '{"type":"different"}\n'), replacementBytes = readFileSync(replacement);
-  const blocked = invoke(['--resume', id]); assert.equal(blocked.status, 1); assert.match(blocked.stderr, /프로필 폴더가 변경/);
+  const blocked = invoke(['--resume', id]); assert.equal(blocked.status, 1); assert.match(blocked.stderr, /계정 폴더가 변경/);
   assert.equal(readFileSync(spawns, 'utf8').trim().split('\n').length, 1);
   assert.deepEqual(readFileSync(target), targetBytes); assert.deepEqual(readFileSync(source.replace(b.directory, b.directory + '-retained')), sourceBytes); assert.deepEqual(readFileSync(replacement), replacementBytes);
 });
@@ -237,7 +237,6 @@ console.log(JSON.stringify({id:${JSON.stringify(id)},file,profile:process.env.CL
 
   const completedSize = statSync(source).size, executions = readFileSync(marker, 'utf8');
   const invalidTails = [
-    { bytes: Buffer.from('{"type":'), expected: /작성 중|완전하지/ },
     { bytes: Buffer.from('{broken-json}\n'), expected: /형식|읽을 수 없/ },
     { bytes: Buffer.concat([Buffer.from('{"type":"system","text":"'), Buffer.from([0xff]), Buffer.from('"}\n')]), expected: /형식|UTF-8/ },
   ];
@@ -284,7 +283,8 @@ if(step<2){
 `), { mode: 0o700 });
   store.state.settings.claudePath = fixture; store.save();
   const integration = new TerminalIntegration(home, store.directory, process.execPath, resolve('dist-electron/launcher.cjs')); await integration.install('zsh', { claude: fixture });
-  const result = spawnSync(join(integration.bin, 'claude'), ['--resume', id, '--permission-mode', 'plan', '--settings', settingsFile], { cwd: home, encoding: 'utf8', timeout: 10000 });
+  // Claude Code that runs this test after its own relaunch has a wrapper, and the launcher leaves the relaunch to it.
+  const result = spawnSync(join(integration.bin, 'claude'), ['--resume', id, '--permission-mode', 'plan', '--settings', settingsFile], { cwd: home, env: { HOME: home, PATH: process.env.PATH }, encoding: 'utf8', timeout: 10000 });
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(JSON.parse(result.stdout), { file: source, profile: a.directory, pidPreserved: true, transition: 'default', permission: 'plan', hooksOff: true, electronEnv: null });
   assert.ok(readFileSync(source).subarray(0, bytes.length).equals(bytes)); assert.equal(readFileSync(source, 'utf8').split('\n').filter(line => line.includes('fixtureStep')).length, 2); assert.equal(readFileSync(settingsFile, 'utf8'), originalSettings);
@@ -310,7 +310,7 @@ test('Claude relaunch refuses changed accounts or damaged source and leaves unre
   assert.equal(claudeRelaunch(encoded, command, env).args[2], path);
   assert.throws(() => claudeRelaunch(encoded, command, { ...env, CLAUDE_CONFIG_DIR: home }), /계정 폴더/);
   writeFileSync(path, '{incomplete');
-  assert.throws(() => claudeRelaunch(encoded, command, env), /완전하지/);
+  assert.throws(() => claudeRelaunch(encoded, command, env), /형식/);
   for (const command of [['/usr/bin/claude', 'agents'], ['/usr/bin/claude', '--resume', randomUUID()]]) assert.deepEqual(claudeRelaunch(encoded, command, env), { binary: command[0], args: command, env });
 });
 
@@ -335,7 +335,9 @@ test('Claude relaunch overlay preserves explicit settings and defers to existing
 test('Claude relaunch pins the source profile and immutable prefix while allowing complete same-inode appends', t => {
   const home = temporary(t), a = account(home), b = account(home), id = randomUUID(), path = transcript(b.directory, id), encoded = context(a, id, path), env = { CLAUDE_CONFIG_DIR: a.directory };
   const command = ['/usr/bin/claude', '--resume', id];
-  appendFileSync(path, '{"type":"system"}\n'); assert.equal(claudeRelaunch(encoded, command, env).args[2], path);
+  for (const rows of ['{"type":"system"}\n', '{"type":"assistant","message":{"content":"끊', '\n{"type":"system"}\n']) {
+    appendFileSync(path, rows); assert.equal(claudeRelaunch(encoded, command, env).args[2], path);
+  }
   const bytes = readFileSync(path); renameSync(path, path + '-retained'); writeFileSync(path, bytes);
   assert.throws(() => claudeRelaunch(encoded, command, env), /교체|변경/);
   renameSync(b.directory, b.directory + '-retained'); mkdirSync(b.directory); transcript(b.directory, id);
@@ -425,9 +427,22 @@ test('known Claude UUID discovery finds both ends of a 6001-file project and ref
   chmodSync(project, 0o000);
   try { assert.throws(() => claudeSessionFiles(a.directory, first), /EACCES|탐색/); }
   finally { chmodSync(project, 0o700); }
-  const linked = join(a.directory, 'projects', 'linked'); symlinkSync(project, linked);
-  assert.throws(() => claudeSessionFiles(a.directory, first), /탐색을 완료하지 못/);
   assert.equal(readFileSync(firstPath, 'utf8').includes(first), true); assert.equal(readFileSync(lastPath, 'utf8').includes(last), true);
+});
+
+test('a linked project folder only refuses the conversations that are behind it', t => {
+  const home = temporary(t), a = account(home), own = randomUUID(), moved = randomUUID(), ownPath = transcript(a.directory, own);
+  const outside = join(home, 'disk'), projects = join(a.directory, 'projects'); mkdirSync(outside);
+  const away = join(outside, `${moved}.jsonl`); writeFileSync(away, readFileSync(ownPath, 'utf8').replaceAll(own, moved));
+  symlinkSync(dirname(ownPath), join(projects, '-same-project')); symlinkSync(join(home, 'unplugged'), join(projects, '-gone')); symlinkSync('-loop', join(projects, '-loop'));
+  symlinkSync(outside, join(projects, '-moved'));
+  assert.deepEqual(claudeSessionFiles(a.directory, own), [ownPath]); assert.equal(managedClaudeResume(a, own, ownPath), ownPath);
+  assert.equal(prepareClaudeResume(home, a, [a], ['--resume', own])?.path, ownPath);
+  assert.deepEqual(claudeSessionFiles(a.directory, randomUUID()), []);
+  const reason = { message: `링크로 연결된 대화 폴더는 이어서 쓸 수 없습니다: ${join(projects, '-moved', `${moved}.jsonl`)}. 링크를 지우고 원본 폴더를 그 자리로 옮긴 뒤 다시 시도하세요.` };
+  assert.throws(() => claudeSessionFiles(a.directory, moved), reason);
+  // The copy behind the link can have continued on its own.
+  transcript(a.directory, moved); assert.throws(() => managedClaudeResume(a, moved, null), reason);
 });
 
 test('looking for a Claude conversation adds two file checks for each project folder without it', t => {
@@ -466,6 +481,19 @@ test('Claude resume rejects malformed, partial, mismatched or linked transcripts
   writeFileSync(source, good);
   mkdirSync(join(a.directory, 'projects/project'), { recursive: true }); symlinkSync(source, join(a.directory, 'projects/project', `${id}.jsonl`));
   assert.throws(() => prepareClaudeResume(home, a, [a], ['--resume', id]), /일반 파일/); assert.deepEqual(readFileSync(source), good);
+});
+
+test('Claude resume and transfer keep a last row that its writer left unfinished', t => {
+  const home = temporary(t), a = account(home), b = account(home), id = randomUUID(), source = transcript(a.directory, id), good = readFileSync(source);
+  const row = Buffer.from(JSON.stringify({ type: 'assistant', sessionId: id, message: { role: 'assistant', content: '쓰다 만 답' } }));
+  const continued = Buffer.from('\n' + JSON.stringify({ type: 'user', sessionId: id, message: { role: 'user', content: 'after it' } }) + '\n');
+  for (const tail of [row.subarray(0, 20), row.subarray(0, row.length - 5), row, Buffer.concat([row.subarray(0, row.length - 5), continued])]) {
+    const bytes = Buffer.concat([good, tail]); writeFileSync(source, bytes);
+    assert.equal(prepareClaudeResume(home, a, [a, b], ['--resume', id])?.path, source); assert.equal(managedClaudeResume(a, id, source), source);
+    const snapshot = readClaudeSession(source, id).snapshot;
+    assert.deepEqual(validateClaudeTransfer(snapshot, b, id, join(b.directory, relative(a.directory, source))), []);
+    assert.deepEqual(readFileSync(source), bytes);
+  }
 });
 
 test('Claude streaming history accepts fragmented Unicode, escaped metadata and nested unknown values', t => {

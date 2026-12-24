@@ -36,6 +36,7 @@ function relativePath(root: string, file: string, canonicalRoot?: string) {
   if (!rel || isAbsolute(rel) || rel.split('/').some(part => part === '..' || part === '.')) throw changed();
   return rel;
 }
+export const linkedConversation = (path: string) => new Error(`링크로 연결된 대화 폴더는 이어서 쓸 수 없습니다: ${path}. 링크를 지우고 원본 폴더를 그 자리로 옮긴 뒤 다시 시도하세요.`);
 export function directoryIdentity(path: string): DirectoryIdentity {
   const before = lstatSync(path, { bigint: true });
   if (!before.isDirectory()) throw new Error('계정 폴더가 일반 디렉터리가 아닙니다. 폴더 연결을 확인하세요.');
@@ -74,6 +75,8 @@ function openFile(rootPath: string, path: string, allowMissing = false, maxBytes
   let before;
   try { before = lstatSync(path, { bigint: true }); }
   catch (error) { if (allowMissing && (error as NodeJS.ErrnoException).code === 'ENOENT') { verifyDirectory(root); return null; } throw error; }
+  // Saving replaces the entry at this path. Through a link it would cut the link off, or change a file outside the account that others may use.
+  if (before.isSymbolicLink()) throw new Error(`${path} 파일이 링크여서 사용할 수 없습니다. 링크를 지우고 원본 파일을 같은 이름으로 그 자리에 복사한 뒤 다시 시도하세요. 링크와 원본은 바꾸지 않았습니다.`);
   if (!before.isFile() || realpathSync(path) !== canonical) throw changed();
   if (before.size > BigInt(maxBytes)) throw new Error(`파일이 읽기 한도(${maxBytes}바이트)를 넘습니다. 원본은 변경하지 않았습니다.`);
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -202,7 +205,7 @@ function publicationResult(result: NativeResult) {
       const report: { error?: unknown; errno?: number } = JSON.parse(result.stderr);
       error = report.error; cause = new Error(`${report.error} ${report.errno ? getSystemErrorName(-report.errno) : ''}`.trim());
     } catch { throw new Error(`파일 저장 도구가 비정상 종료했습니다. 보존된 원본을 확인한 뒤 다시 시도하세요. (${result.signal ?? result.status})`); }
-    if (error === 'unsupported') throw new Error('이 계정 폴더의 파일시스템은 안전한 파일 교체를 지원하지 않습니다. 로컬 디스크의 프로필을 선택하세요.', { cause });
+    if (error === 'unsupported') throw new Error('이 계정 폴더의 파일시스템은 안전한 파일 교체를 지원하지 않습니다. 로컬 디스크에 있는 계정을 선택하세요.', { cause });
     if (error === 'storage') throw notStored(cause);
     throw changed(cause);
   }
@@ -269,6 +272,8 @@ function sameDurableDirectory(current: DirectoryIdentity, saved: z.infer<typeof 
 }
 /** Finder writes its window settings into any folder it opens. They are never account data. */
 export const isFinderMetadata = (name: string, entry: { isFile(): boolean }) => name === '.DS_Store' && entry.isFile();
+/** A folder of records with a file of unknown origin is not used. Only the user can tell what the file is. */
+export const unknownRecord = (path: string) => new Error(`SwapDesk 기록 폴더에 모르는 파일이 있어 멈췄습니다. 이 파일을 다른 폴더로 옮긴 뒤 다시 시도하세요. 파일: ${path}`);
 function historyRecords(root: DirectoryIdentity) {
   const records = join(root.path, '.swapdesk-publications');
   if (!existsSync(records)) return null;
@@ -277,7 +282,8 @@ function historyRecords(root: DirectoryIdentity) {
   const names = readdirSync(records, { withFileTypes: true })
     .filter(entry => !isFinderMetadata(entry.name, entry))
     .map(entry => entry.name);
-  if (names.some(name => !/^[a-f0-9-]{36}(?:\.rebind)?\.json$/.test(name))) throw new Error('파일 보존 기록을 읽을 수 없습니다. 계정 폴더의 원본을 확인하세요.');
+  const unknown = names.find(name => !/^[a-f0-9-]{36}(?:\.rebind)?\.json$/.test(name));
+  if (unknown) throw unknownRecord(join(records, unknown));
   const present = new Set(names);
   if (names.some(name => name.endsWith('.rebind.json') && !present.has(name.replace('.rebind.json', '.json')))) throw changed();
   return { identity, names: names.filter(name => !name.endsWith('.rebind.json')) };
@@ -285,7 +291,7 @@ function historyRecords(root: DirectoryIdentity) {
 function readReceipt(root: DirectoryIdentity, records: DirectoryIdentity, name: string) {
   const snapshot = readFileSnapshot(root.path, join(records.path, name), false, 512 * 1024)!;
   try { return { snapshot, receipt: receiptSchema.parse(JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(snapshot.bytes))) }; }
-  catch { fileReferenceGuard?.(); throw new Error('파일 보존 기록을 읽을 수 없습니다. 계정 폴더의 원본을 확인하세요.'); }
+  catch { fileReferenceGuard?.(); throw new Error(`파일 보존 기록을 읽을 수 없습니다. 계정 폴더의 원본을 확인하세요. 기록 파일: ${join(records.path, name)}`); }
 }
 function validateRebind(root: DirectoryIdentity, records: DirectoryIdentity, name: string, snapshot: FileReference, receipt: z.infer<typeof receiptSchema>, binary: string) {
   // Only a legacy receipt needs a pin. A current receipt already records the volume.
@@ -309,32 +315,31 @@ export function assertNoPendingPublications(rootPath: string, folder: string) {
   const root = directoryIdentity(rootPath), history = historyRecords(root); if (!history) return;
   for (const name of history.names) {
     const { receipt } = readReceipt(root, history.identity, name);
-    if (receipt.destination.split('/')[0] === folder && receipt.phase !== 'verified' && receipt.phase !== 'aborted') throw new Error('이 대화 또는 설정의 이전 저장이 중단됐거나 충돌했습니다. 계정 폴더의 보존 원본을 확인하고 원래 계정 또는 새 프로필에서 다시 시작하세요.');
+    if (receipt.destination.split('/')[0] === folder && receipt.phase !== 'verified' && receipt.phase !== 'aborted') throw new Error('이 대화 또는 설정의 이전 저장이 중단됐거나 충돌했습니다. 계정 폴더의 보존 원본을 확인하고 원래 계정이나 새 계정에서 다시 시작하세요.');
   }
 }
 export function verifiedConfigPublication(file: FileSnapshot, entry?: string) {
   if (file.relative !== 'settings.json' && file.relative !== 'config.toml') return;
-  const history = historyRecords(file.root);
+  const binary = publicationBinary(entry), history = settledRecords(file.root, new Set([file.relative]), entry, binary);
   if (!history) return;
-  const binary = publicationBinary(entry);
   for (const name of history.names) {
     const { receipt } = readReceipt(file.root, history.identity, name);
     if (receipt.phase !== 'verified' || receipt.destination !== file.relative || receipt.version !== 2 ||
       !sameDurableFile(file, receipt.incoming, binary)) continue;
-    const expectedBackup = file.relative + '.swapdesk-backup-' + basename(name, '.json');
+    const expectedBackup = settingsBackup(file.relative, name);
     if (receipt.retained !== expectedBackup) throw changed();
+    const deleted = originalDeleted(file.root, receipt, name);
     const previous = readFileSnapshot(file.root.path, join(file.root.path, expectedBackup), true, file.maxBytes);
-    if (receipt.previous ? !previous || !sameDurableFile(previous, receipt.previous, binary) : previous !== null) throw changed();
+    if (!deleted && (receipt.previous ? !previous || !sameDurableFile(previous, receipt.previous, binary) : previous !== null)) throw changed();
     assertPublicationHistory(file.root.path, join(file.root.path, file.relative), entry, binary);
     if (!unchangedSnapshot(file)) throw changed();
-    return { previous };
+    return { previous: deleted ? undefined : previous, before: receipt.previous?.digest ?? null };
   }
 }
 // The settings file as something other than this app last wrote it, or null when the app created it.
 export function beforeOwnPublications(file: FileSnapshot, entry?: string): FileSnapshot | null {
-  const history = historyRecords(file.root);
+  const binary = publicationBinary(entry), history = settledRecords(file.root, new Set([file.relative]), entry, binary);
   if (!history) return file;
-  const binary = publicationBinary(entry);
   const receipts = history.names.flatMap(name => {
     const { receipt } = readReceipt(file.root, history.identity, name);
     return receipt.version === 2 && receipt.phase === 'verified' && receipt.destination === file.relative ? [receipt] : [];
@@ -436,16 +441,31 @@ function checkedBackup(root: DirectoryIdentity, item: IndexedReceipt) {
   return reference;
 }
 
+const settingsBackup = (destination: string, name: string) => `${destination}.swapdesk-backup-${basename(name, '.json')}`;
+// People delete the settings originals this app leaves next to the file. Nothing is left to compare
+// then, and the settings themselves are complete. A transcript original must still exist.
+const originalDeleted = (root: DirectoryIdentity, receipt: z.infer<typeof receiptSchema>, name: string) => !!receipt.previous &&
+  receipt.retained === settingsBackup(receipt.destination, name) && !lstatSync(join(root.path, receipt.retained), { throwIfNoEntry: false });
+// A crash or a full disk can stop a settings save halfway. Unlike a transcript, no conversation
+// job owns it, so the next use of the file settles it.
+function settledRecords(root: DirectoryIdentity, destinations: Set<string>, entry: string | undefined, binary: string) {
+  const history = historyRecords(root); if (!history) return null;
+  const stopped = [...publicationReceipts(root, history, destinations)].filter(([name, { receipt }]) =>
+    receipt.phase !== 'verified' && receipt.phase !== 'aborted' && receipt.retained === settingsBackup(receipt.destination, name));
+  for (const [name, { receipt }] of stopped) reconcilePublication(root.path, basename(name, '.json'), receipt.destination, undefined, entry, binary);
+  return stopped.length ? historyRecords(root) : history;
+}
 export function assertPublicationHistory(rootPath: string, destination: string | string[], entry?: string, binary = publicationBinary(entry)) {
   const root = directoryIdentity(rootPath);
   const paths = new Set((Array.isArray(destination) ? destination : [destination]).map(path => relativePath(rootPath, path, root.path)));
-  const history = historyRecords(root); if (!history) return;
+  const history = settledRecords(root, paths, entry, binary); if (!history) return;
   const indexed = publicationReceipts(root, history, paths), retained: FileReference[] = [];
   const parents = new Map<string, string>();
   for (const [name, item] of indexed) {
     const { snapshot, receipt } = item, rel = receipt.destination;
     if (!paths.has(rel) || receipt.phase === 'aborted') continue;
-    if (receipt.phase !== 'verified') throw new Error('이 대화 또는 설정의 이전 저장이 중단됐거나 충돌했습니다. 계정 폴더의 보존 원본을 확인하고 원래 계정 또는 새 프로필에서 다시 시작하세요.');
+    if (receipt.phase !== 'verified') throw new Error('이 대화 또는 설정의 이전 저장이 중단됐거나 충돌했습니다. 계정 폴더의 보존 원본을 확인하고 원래 계정이나 새 계정에서 다시 시작하세요.');
+    if (originalDeleted(root, receipt, name)) continue;
     const pin = validateRebind(root, history.identity, name, snapshot, receipt, binary);
     if (receipt.previous) {
       // Always verify the retained transcript bytes, even when its receipt is unchanged.
@@ -462,8 +482,8 @@ export function assertPublicationHistory(rootPath: string, destination: string |
         } else if (pin?.retained) valid = sameDurableFile(previous, pin.retained.identity, binary);
         else valid = previous.dev === receipt.previous.dev;
       }
-      if (!valid && previous?.digest === receipt.previous.digest) throw new Error('보존된 원본의 내용은 같지만 파일이 바뀌었습니다. 직접 복원한 폴더라면 계정 상세에서 ‘로그인 폴더 다시 연결’을 열어 확인하세요.');
-      if (!valid) throw new Error('보존된 원본에 다른 CLI가 내용을 추가했습니다. 두 기록을 확인하고 원래 계정 또는 새 프로필을 선택하세요.');
+      if (!valid && previous?.digest === receipt.previous.digest) throw new Error('보존된 원본의 내용은 같지만 파일이 바뀌었습니다. 직접 복원한 폴더라면 계정 상세에서 ‘계정 폴더 다시 연결’을 열어 확인하세요.');
+      if (!valid) throw new Error('보존된 원본에 다른 CLI가 내용을 추가했습니다. 두 기록을 확인하고 원래 계정이나 새 계정을 선택하세요.');
     }
   }
   if (paths.size > 1) {
@@ -599,13 +619,14 @@ export function authenticateProfileRegistryPublicationHistory(snapshot: FileSnap
 export function rebindProfileRegistryPublicationHistory(snapshot: FileSnapshot, entry?: string, binary = publicationBinary(entry), check?: () => void) {
   check?.();
   if (snapshot.relative !== 'profile-roots.json' || !unchangedSnapshot(snapshot)) throw changed();
-  const root = directoryIdentity(snapshot.root.requested), history = historyRecords(root);
+  const root = directoryIdentity(snapshot.root.requested), history = settledRecords(root, new Set([snapshot.relative]), entry, binary);
   if (!history) return;
   const observations = history.names.map(name => ({ name, ...readReceipt(root, history.identity, name) }));
   const pending: { name: string; bytes: Buffer; guards: FileReference[] }[] = [];
   for (const { name, snapshot: record, receipt } of observations) {
     if (receipt.destination !== 'profile-roots.json' || receipt.phase === 'aborted') continue;
     if (receipt.phase !== 'verified') throw changed();
+    if (originalDeleted(root, receipt, name)) continue;
     if (receipt.version === 2) {
       if (receipt.previous) {
         const previous = readFileReference(root.path, join(root.path, receipt.retained));
@@ -699,8 +720,15 @@ export function reconcilePublication(rootPath: string, id: string, destination: 
   const matchesIdentity = (file: FileReference | null, identity: z.infer<typeof identitySchema>) => !!file && file.ino === identity.ino && (receipt.version === 2 && 'volume' in identity ? durableFile(file, binary).volume === identity.volume : file.dev === identity.dev);
   const exact = (file: FileReference | null, identity: z.infer<typeof identitySchema>) => matchesIdentity(file, identity) && file!.digest === identity.digest;
   const incoming = matchesIdentity(current, receipt.incoming) && (current!.digest === receipt.incoming.digest || incomingSize !== undefined && fileReferenceExtends(current!, { ...current!, size: incomingSize, digest: receipt.incoming.digest }));
-  const published = incoming && (receipt.previous ? exact(retained, receipt.previous) : retained === null);
-  const untouched = (receipt.previous ? exact(current, receipt.previous) : current === null) && (retained === null || exact(retained, receipt.incoming));
+  const before = receipt.previous ? exact(current, receipt.previous) : current === null;
+  // The CLI can replace its settings right after a stopped save. Their preserved file still tells
+  // the result: it holds the new contents before the swap and the previous contents after it.
+  const settings = receipt.retained === settingsBackup(receipt.destination, name);
+  const published = settings ? retained ? !!receipt.previous && exact(retained, receipt.previous) : !before
+    : incoming && (receipt.previous ? exact(retained, receipt.previous) : retained === null);
+  const untouched = settings ? retained ? exact(retained, receipt.incoming) : before
+    : before && (retained === null || exact(retained, receipt.incoming));
+  if (!published && !untouched && settings) throw new Error(`끊긴 설정 저장의 보존 파일이 바뀌어 자동으로 정리할 수 없습니다. 필요한 내용을 옮긴 뒤 보존 파일을 지우면 현재 설정으로 계속합니다. 현재 설정: ${join(root.path, receipt.destination)} · 보존 파일: ${join(root.path, receipt.retained)}`);
   if (!published && !untouched) throw new Error(`대화의 현재 기록과 보존 원본이 서로 달라 자동으로 복구할 수 없습니다. 현재 기록: ${join(root.path, receipt.destination)} · 보존 원본: ${join(root.path, receipt.retained)}`);
   const guards = [snapshot, ...(current ? [current] : []), ...(retained ? [retained] : [])];
   if (guards.some(guard => !unchangedSnapshot(guard))) throw changed();

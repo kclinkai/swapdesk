@@ -72,12 +72,27 @@ test('pairing states disclose historical analytics before sharing and guide chan
     for(const locale of ['ko','en','zh-CN'] as const){
       setLocale(locale);
       const html=renderToStaticMarkup(createElement(DeviceSettings,{data,busy:false,visible:true,terminalInstalled:false,terminalSetup(){},act:async()=>{}}));
-      assert.equal((html.match(/과거 사용량|past usage|历史用量/g)??[]).length,2);
+      assert.equal((html.match(/과거 사용량|past usage|历史用量/g)??[]).length,1);
+      assert.equal((html.match(/<button[^>]*aria-describedby="pairing-scope"/g)??[]).length,2);
       assert.match(html,/연결 대기 취소|Cancel pending pairing|取消等待配对/);
       assert.doesNotMatch(html,/기기 연결 다시 확인|Resume device pairing|继续检查设备配对/);
       if(locale!=='ko')assert.doesNotMatch(html,/[가-힣]/);
     }
   }finally{setLocale('en');}
+});
+
+test('a pairing code that failed attempts used up gives way to its reason and the next step', () => {
+  const render = (extra: Partial<DevicesSnapshot>) => renderToStaticMarkup(createElement(DeviceSettings, { data: { ...base, listening: true, ...extra }, busy: false, visible: true, terminalInstalled: false, terminalSetup() {}, act: async () => {} }));
+  try {
+    for (const [locale, reason, code] of [['ko', /10번 실패해 연결 코드를 없앴습니다\. 새 코드를 만들어/, /이 기기 연결 코드/], ['en', /removed after 10 failed attempts\. Create a new code/, /This device’s pairing code/], ['zh-CN', /失败 10 次，连接码已作废。请生成新连接码/, /此设备连接码/]] as const) {
+      setLocale(locale);
+      const blocked = render({ pairingBlocked: true }), ready = render({ pairing: { code: 'rd3.fixture', expiresAt: now + 60_000 } });
+      assert.match(blocked, reason); assert.doesNotMatch(blocked, code);
+      assert.match(ready, code); assert.doesNotMatch(ready, reason);
+      // The other Mac needs all three values.
+      assert.deepEqual([...ready.matchAll(/<dd[^>]*><code[^>]*>([^<]*)/g)].map(match => match[1]), [base.address, String(base.port), 'rd3.fixture']);
+    }
+  } finally { setLocale('en'); }
 });
 
 test('unverified Codex workspaces share one login heading but never share profile readings', () => {
@@ -145,7 +160,7 @@ test('DeviceSettings uses heading summary with noValidate forms and DeviceDashbo
     const settingsHtml = renderToStaticMarkup(createElement(DeviceSettings, {
       data: { ...base, listening: true }, busy: false, visible: true, terminalInstalled: false, terminalSetup() {}, act: async () => {},
     }));
-    assert.match(settingsHtml, /<summary>[\s\S]*<h2>고급 설정 · 여러 기기 연결<\/h2>/);
+    assert.match(settingsHtml, /<summary>[\s\S]*<h2>여러 기기 연결<\/h2>/);
     assert.equal((settingsHtml.match(/<form[^>]*noValidate/gi) ?? []).length, 2);
 
     const unsubscribedId = randomUUID();
@@ -184,6 +199,6 @@ test('DeviceSettings uses heading summary with noValidate forms and DeviceDashbo
     assert.match(dashboardHtml, /title="구독 확인이 필요합니다\."/);
     assert.match(dashboardHtml, /title="로그인 연결이 필요합니다\."/);
     assert.match(dashboardHtml, /title="로그인 연결을 확인하지 못했습니다\."/);
-    assert.match(dashboardHtml, /<th scope="col">새 CLI 기본 계정<\/th>/);
+    assert.match(dashboardHtml, /<th scope="col">터미널 기본 계정<\/th>/);
   } finally { setLocale('en'); }
 });

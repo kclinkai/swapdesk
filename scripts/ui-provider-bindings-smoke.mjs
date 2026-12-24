@@ -68,7 +68,7 @@ async function switchReady(a) {
   while (true) {
     const error = await rejectedOwnedSwitch(invoke, a.id);
     if (!error) return;
-    if (!/작업 완료를 확인하지 못했습니다|작업이 진행 중|재접속 또는 계정 전환 중/.test(error) || Date.now() > deadline) throw new Error(error);
+    if (!/작업 완료를 확인하지 못했습니다|작업이 진행 중|계정을 전환하는 중/.test(error) || Date.now() > deadline) throw new Error(error);
     await delay(100);
   }
 }

@@ -1,8 +1,9 @@
 import type { Provider } from '../shared/types';
+import { responseTokenLimit } from '../shared/analytics';
 
 type TokenValues = { input: number; output: number; cacheRead: number; cacheWrite:number;cacheWrite5m: number; cacheWrite1h: number; cacheWriteUnknown: number; contextTokens: number | null };
-export type RecordedUsage = TokenValues & { nativeId: string; parentNativeId:string|null;requestId: string; at: number; model: string | null; cwd: string | null; header?:string; enrichOnly?:boolean; checkpoint?: {previous:number[];totals:number[];at:number} };
-export type ParserState = { nativeId?: string;parentNativeId?:string;inheritedBefore?:number; model?: string; cwd?: string; totals?: number[]; checkpointAt?: number; partial?: boolean; loss?:boolean; gap?:number[]; gapAt?:number; inheritedTotals?:number[]; inheritedAt?:number; inheritedRequest?:string; inheritedFrom?:string; header?:string; copied?:boolean; recorded?:number[]; base?:number[]; request?:{id:string;at:number} };
+export type RecordedUsage = TokenValues & { nativeId: string; parentNativeId:string|null;requestId: string; at: number; model: string | null; cwd: string | null; header?:string; turnAt?:number; enrichOnly?:boolean; checkpoint?: {previous:number[];totals:number[];at:number} };
+export type ParserState = { nativeId?: string;parentNativeId?:string;inheritedBefore?:number; model?: string; cwd?: string; totals?: number[]; checkpointAt?: number; partial?: boolean; loss?:boolean; gap?:number[]; gapAt?:number; inheritedTotals?:number[]; inheritedAt?:number; inheritedRequest?:string; inheritedFrom?:string; header?:string; turnAt?:number; copied?:boolean; recorded?:number[]; base?:number[]; request?:{id:string;at:number} };
 const object = (v: unknown): Record<string, any> | null => v && typeof v === 'object' && !Array.isArray(v) ? v as Record<string, any> : null;
 const text = (v: unknown, max=200): string | null => typeof v === 'string' && v.length > 0 && v.length <= max ? v : null;
 const number = (v: unknown): number | null => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0 ? v : null;
@@ -23,8 +24,8 @@ export function skipUsage(provider: Provider, state: ParserState) {
 }
 export const isNativeUuid = (value: string) => /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(value);
 export const nativeKey = (value: string) => isNativeUuid(value)?value.toLowerCase():value;
-// UUIDv7 starts with its creation time. A turn older than its conversation was copied from the source.
-const predates = (turn: string, native: string) => [turn,native].every(id=>isNativeUuid(id)&&id[14]==='7')&&nativeKey(turn).slice(0,13)<native.slice(0,13);
+// UUIDv7 starts with its creation time.
+const createdAt = (id: string) => isNativeUuid(id)&&id[14]==='7'?parseInt(id.slice(0,8)+id.slice(9,13),16):undefined;
 const time = (value: unknown) => {
   const at=typeof value==='string'?Date.parse(value):NaN;
   return Number.isFinite(at)&&at>=0?at:null;
@@ -50,14 +51,20 @@ export function parseUsage(provider: Provider, raw: unknown, state: ParserState,
     if(cacheRead===null||totalWrite===null||cacheWrite5m===null||cacheWrite1h===null){lost(state);return null;}
     if(cacheWrite5m+cacheWrite1h>totalWrite){lost(state);return null;}
     const cacheWriteUnknown=totalWrite-cacheWrite5m-cacheWrite1h;
-    const contextTokens=input+cacheRead+totalWrite;if(!Number.isSafeInteger(contextTokens)){lost(state);return null;}
+    if(Math.max(input,output,cacheRead,totalWrite)>responseTokenLimit){lost(state);return null;}
+    const contextTokens=input+cacheRead+totalWrite;
     const model=text(message.model);
     return {nativeId,parentNativeId:null,requestId,at,model:model&&usage.speed==='fast'?text(`${model}:fast`):model,cwd:state.cwd??null,input,output,cacheRead,cacheWrite:0,cacheWrite5m,cacheWrite1h,cacheWriteUnknown,contextTokens};
   }
   const payload=object(row.payload);
   if(!payload){if(row.type==='turn_context')skipUsage(provider,state);return null;}
   const turn=text(payload.turn_id);
-  if(turn&&state.nativeId){if(predates(turn,rollout??state.nativeId))state.copied=true;else delete state.copied;}
+  if(turn&&state.nativeId){
+    const started=createdAt(turn),conversation=createdAt(rollout??state.nativeId);
+    // A turn older than its conversation was copied from the source.
+    if(started!==undefined&&conversation!==undefined&&started<conversation)state.copied=true;else delete state.copied;
+    if(started===undefined)delete state.turnAt;else state.turnAt=started;
+  }
   if(row.type==='session_meta') {
     const id=text(payload.id),native=id&&nativeKey(id),cwd=text(payload.cwd,4096);
     // Forks and subagents can copy their source's rows, including its header.
@@ -100,14 +107,15 @@ export function parseUsage(provider: Provider, raw: unknown, state: ParserState,
   const at=time(row.timestamp),nativeId=state.nativeId;
   if(at===null||!nativeId){lost(state);return null;}
   const requestId=`${row.timestamp}:${current.join(':')}`;
+  // Only the last response has the limit of one response. The total covers the whole conversation.
   const sizes=counters(last);
-  if(sizes&&(sizes.some((v,i)=>v===null||v>current[i])||sizes[1]!+sizes[3]!>sizes[0]!)){lost(state);return null;}
+  if(sizes&&(sizes.some((v,i)=>v===null||v>current[i]||v>responseTokenLimit)||sizes[1]!+sizes[3]!>sizes[0]!)){lost(state);return null;}
   // Codex restarts its counters at zero when a conversation overflows the context window.
   if(current.every(v=>v===0)){if(state.totals)state.base=state.totals;return null;}
   if(state.base)current=current.map((v,i)=>v+state.base![i]);
   const usage=(delta:number[]):RecordedUsage=>({
     nativeId,parentNativeId:state.parentNativeId??null,requestId,at,model:state.model??null,cwd:state.cwd??null,
-    ...(state.header?{header:state.header}:{}),
+    ...(state.header?{header:state.header}:{}),...(state.turnAt===undefined?{}:{turnAt:state.turnAt}),
     input:delta[0]-delta[1]-delta[3],output:delta[2],cacheRead:delta[1],cacheWrite:delta[3],
     cacheWrite5m:0,cacheWrite1h:0,cacheWriteUnknown:0,contextTokens:delta[0],
   });

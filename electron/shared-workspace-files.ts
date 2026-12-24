@@ -9,6 +9,7 @@ import { assertConversationJobs, beforeConversationMutation } from './conversati
 import { codexGoalView, prepareCodexGoals, retainedCodexGoalIds, type CodexGoalConflict } from './codex-goals';
 import { workspaceFolders } from './workspace-folders';
 import { describeCopy } from './workspace-copy';
+import { duplicateConversation } from './jsonl-string';
 
 export { workspaceFolders };
 
@@ -23,11 +24,17 @@ function transcriptId(relative: string) {
 }
 const entryAt = (path: string) => { try { return lstatSync(path); } catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null; throw error; } };
 
-function walk(root: string, folder: string, visit: (relative: string, stat: Stats) => void) {
+const separateLink = (relative: string) => new Error(`공유할 폴더에 별도 연결이 있습니다: ${relative}. 기존 연결을 보존했습니다. 링크를 지우고 원본을 그 자리로 옮긴 뒤 다시 시도하세요.`);
+function unlinkedEntry(root: string, relative: string) {
+  const entry = entryAt(join(root, relative)); if (entry?.isSymbolicLink()) throw separateLink(relative);
+  return entry;
+}
+function walk(root: string, folder: string, visit: (relative: string, stat: Stats) => void, linked?: (relative: string) => void) {
   const pending = [folder];
   while (pending.length) {
     const relative = pending.pop()!, stat = entryAt(join(root, relative)); if (!stat) continue;
-    if (stat.isSymbolicLink() || !stat.isDirectory() && !stat.isFile()) throw new Error(`공유할 폴더에 별도 연결이 있습니다: ${relative}. 기존 연결을 보존했습니다.`);
+    if (linked && stat.isSymbolicLink()) { linked(relative); continue; }
+    if (stat.isSymbolicLink() || !stat.isDirectory() && !stat.isFile()) throw separateLink(relative);
     visit(relative, stat);
     if (stat.isDirectory()) for (const name of readdirSync(join(root, relative))) pending.push(join(relative, name));
   }
@@ -54,9 +61,9 @@ function revision(from: FileReference, to: FileReference | null) {
 // What a decision was about. It holds while the account's own copy is the reviewed one, however the shared copy continues.
 const settled = (...reviewed: unknown[]) => createHash('sha256').update(JSON.stringify(['settled', ...reviewed])).digest('hex');
 function pair(source: string, destination: string, relative: string, sharedRelative = relative) {
-  const original = join(source, relative), shared = join(destination, sharedRelative), target = entryAt(shared);
+  const original = join(source, relative), shared = join(destination, sharedRelative), target = unlinkedEntry(destination, sharedRelative);
   if (!target) return;
-  if (!target.isFile() || target.isSymbolicLink()) throw new Error(`공통 작업 파일의 종류가 다릅니다: ${relative}. 원본을 보존했습니다.`);
+  if (!target.isFile()) throw new Error(`공통 작업 파일의 종류가 다릅니다: ${relative}. 원본을 보존했습니다.`);
   return { incoming: readFileReference(source, original)!, previous: readFileReference(destination, shared)! };
 }
 function asConflict(from: FileReference, to: FileReference, kind: 'file' | 'transcript'): WorkspaceConflict {
@@ -66,19 +73,26 @@ function asConflict(from: FileReference, to: FileReference, kind: 'file' | 'tran
     copies: { original: describeCopy(from, kind === 'transcript'), shared: describeCopy(to, kind === 'transcript') } };
 }
 function sharedTranscripts(destination: string, folder: string) {
-  const shared = new Map<string, string[]>();
-  if (histories.has(folder)) for (const history of folder === 'projects' ? ['projects'] : ['sessions', 'archived_sessions']) {
-    walk(destination, history, (relative, stat) => {
-      const id = stat.isFile() ? transcriptId(relative) : undefined;
-      if (id) shared.set(id, [...(shared.get(id) ?? []), relative]);
-    });
-  }
+  const shared = new Map<string, string[]>(), add = (relative: string) => {
+    const id = transcriptId(relative);
+    if (id) shared.set(id, [...(shared.get(id) ?? []), relative]);
+  };
+  // Other tools move old conversations to another disk and leave links. Only an account with the same conversation meets them.
+  if (histories.has(folder)) for (const history of folder === 'projects' ? ['projects'] : ['sessions', 'archived_sessions'])
+    walk(destination, history, (relative, stat) => { if (stat.isFile()) add(relative); }, add);
   return shared;
+}
+/** The shared folder that receives an account folder. Nothing below a link in its place is looked at. */
+function sharedDirectory(destination: string, relative: string) {
+  const target = unlinkedEntry(destination, relative);
+  if (target && !target.isDirectory()) throw new Error('공통 작업 폴더가 변경되었습니다. 원본을 보존했습니다.');
+  return target;
 }
 export function inspectWorkspaceFolder(source: string, destination: string, folder: string, retained = false): WorkspaceConflict[] {
   const from = directoryIdentity(source), to = directoryIdentity(destination), conflicts: WorkspaceConflict[] = [];
   const targets = sharedTranscripts(to.path, folder);
   walk(from.path, folder, (relative, stat) => {
+    if (stat.isDirectory()) sharedDirectory(to.path, relative);
     if (!stat.isFile() || reserved(relative) || isFinderMetadata(basename(relative), stat)) return;
     const id = transcriptId(relative);
     const matches = id && targets.get(id);
@@ -220,18 +234,16 @@ export function mergeWorkspaceFolder(source: string, destination: string, provid
     const observed = lstatSync(join(sourceRoot.path, relative), { bigint: true });
     if (String(stat.dev) !== String(observed.dev) || String(stat.ino) !== String(observed.ino)) throw new Error('공유할 원본 파일이 변경되었습니다. 원본을 보존했습니다.');
     identities.set(relative, observed);
-    const target = entryAt(join(targetRoot.path, relative)), id = stat.isFile() ? transcriptId(relative) : undefined;
+    if (stat.isDirectory()) { if (sharedDirectory(targetRoot.path, relative)) descend.add(relative); return; }
+    const target = unlinkedEntry(targetRoot.path, relative), id = transcriptId(relative);
     if (id) {
-      if (transcripts.has(id)) throw new Error('같은 ID의 대화 기록이 여러 곳에 있습니다. 두 원본을 보존했습니다.');
+      const other = transcripts.get(id);
+      if (other) throw duplicateConversation([other, relative].map(path => join(sourceRoot.path, path)));
       transcripts.set(id, relative);
     }
     const existing = id ? shared.get(id) ?? [] : [];
-    if (existing.length > 1) throw new Error('공통 저장소에 같은 ID의 대화가 여러 개 있습니다. 원본을 보존했습니다.');
-    if (stat.isDirectory()) {
-      if (target && !target.isDirectory()) throw new Error('공통 작업 폴더가 변경되었습니다. 원본을 보존했습니다.');
-      if (target) descend.add(relative);
-      return;
-    }
+    if (existing.length > 1) throw duplicateConversation(existing.map(path => join(targetRoot.path, path)));
+    if (existing.length) unlinkedEntry(targetRoot.path, existing[0]);
     // Publication backups belong to this account's history records and stay with its originals.
     const retained = basename(relative).startsWith('.swapdesk-preserved-');
     if (!target && !existing.length && !retained) return;

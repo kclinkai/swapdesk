@@ -598,7 +598,7 @@ for (const mode of ['manual', 'automatic']) test(`an unexpected deletion during 
   assert.deepEqual(files.map(file => existsSync(file.path)), files.map(file => file.id !== first));
   await c.shutdown();
   writeFileSync(join(home, 'mode'), '');
-  const later = Date.now() + 2 * day;
+  const later = Date.now() + day;
   t.mock.method(Date, 'now', () => later);
   await launch().storageTick();
   assert.equal(readFileSync(requested, 'utf8').trim(), first);
@@ -1504,7 +1504,7 @@ test('a listing write failure preserves the remaining files and stops automatic 
   const first = readFileSync(requested, 'utf8').trim();
   assert.deepEqual(files.map(file => existsSync(file.path)), files.map(file => file.id !== first));
   await c.shutdown();
-  const later = Date.now() + 2 * day;
+  const later = Date.now() + day;
   t.mock.method(Date, 'now', () => later);
   await launch().storageTick();
   assert.deepEqual((await locations())[0].rule, after.rule);

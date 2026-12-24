@@ -1,5 +1,5 @@
 import { shellQuote as quote } from '../shared/shell-quote';
-import { mkdirSync, lstatSync, realpathSync, opendirSync, unlinkSync, accessSync, constants, openSync, fstatSync, fchmodSync, fsync, fsyncSync, closeSync, writeSync, renameSync, type Stats } from 'node:fs';
+import { mkdirSync, lstatSync, realpathSync, opendirSync, unlinkSync, accessSync, constants, openSync, fstatSync, fchmodSync, fsync, fsyncSync, closeSync, writeSync, renameSync, rmSync, writeFileSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { isUtf8 } from 'node:buffer';
@@ -20,7 +20,7 @@ type Admission = z.infer<typeof runSchema>;
 const executorDigest = z.string().regex(/^[a-f0-9]{64}$/);
 const executorSchema = z.object({ version: z.literal(1), digest: executorDigest, previousDigest: executorDigest.optional() }).strict();
 const digest = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
-const helperChanged = () => new Error('기본 CLI 실행 파일이 변경되었습니다. 원본을 보존하고 터미널 연동을 복구하세요.');
+const helperChanged = () => new Error('원래 CLI 실행 파일이 변경되었습니다. 원본을 보존하고 터미널 연동을 복구하세요.');
 export type TerminalRun = { id?: string; pid?: number; provider?: Provider; startedAt?: number; status: 'active' | 'unknown' };
 const sameRunFile = (a: Stats, b: Stats) => a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mode === b.mode && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 export const terminalRoutingFile = (directory: string, provider: Provider) => join(directory, `terminal-routing-${provider}`);
@@ -57,8 +57,8 @@ class InvalidRouteError extends Error {}
 export class RoutePublicationError extends Error {}
 // Why a service runs the default CLI when the user did not choose it.
 const nativeReasons = ['managed-on-restart', 'managed-on-first-account'];
-// 'unassigned' runs the default CLI until the service gets its first default account.
-type RouteChange = TerminalRoutingMode | 'unassigned';
+// 'unassigned' runs the default CLI until the service gets its first default account, 'managed-on-restart' until the app starts again.
+type RouteChange = TerminalRoutingMode | 'unassigned' | 'managed-on-restart';
 function parseRoute(bytes: Buffer | null): { mode: TerminalRoutingMode | 'automatic'; binary: string; automatic: boolean; suspended: boolean; unassigned: boolean } {
   if (!bytes) return { mode: 'automatic', binary: '', automatic: false, suspended: false, unassigned: false };
   const content = bytes.toString('utf8');
@@ -84,6 +84,13 @@ function processStatus(pid: number, birth?: string, recordedAt?: number): 'activ
 }
 export function terminalRoutingSelection(directory: string, provider: Provider) {
   try { return readRoute(directory, provider).mode; } catch { return 'unreadable' as const; }
+}
+
+/** While the app is closed, swapdesk-native continues conversations only with this file, so a missing one can never send them to another login. Earlier versions refuse a route with an unknown line, so it has its own file. */
+export function noteOriginalAccount(directory: string, provider: Provider, original: boolean) {
+  const file = join(directory, `terminal-original-account-${provider}`);
+  if (original) writeFileSync(file, '', { mode: 0o600 });
+  else rmSync(file, { force: true });
 }
 
 export function nativeLauncher(directory: string, executorDigest?: string, version: 1 | 2 = 2) {
@@ -250,16 +257,25 @@ export class TerminalRouting {
     const record = z.object({ pid: z.number().int().positive(), birth: z.string().min(1), id: z.string().uuid() }).strict().parse(JSON.parse(bytes.toString()));
     return processStatus(record.pid, record.birth) !== 'gone';
   }
+  // A full disk can leave this app's own fence in place. The next poll or separation releases it.
+  private fence?: Buffer;
   holdManagedLaunches() {
+    this.releaseManagedLaunches();
     const writer = new StateFileWriter(join(this.directory, 'terminal-separation')), previous = writer.read(1024);
     if (this.fenceActive(previous)) throw new Error('CLI 연결 분리가 진행 중입니다.');
-    const current = Buffer.from(JSON.stringify({ ...this.ownerIdentity(), id: randomUUID() }));
-    writer.write(current, previous);
-    return () => writer.write('', current);
+    this.fence = Buffer.from(JSON.stringify({ ...this.ownerIdentity(), id: randomUUID() }));
+    writer.write(this.fence, previous);
+    return () => this.releaseManagedLaunches();
+  }
+  releaseManagedLaunches() {
+    if (!this.fence) return;
+    const writer = new StateFileWriter(join(this.directory, 'terminal-separation')), saved = writer.read(1024);
+    if (saved?.equals(this.fence)) writer.write('', saved);
+    this.fence = undefined;
   }
   assertAdmission(provider: Provider, explicitAccount = false) {
     if (this.fenceActive(new StateFileWriter(join(this.directory, 'terminal-separation')).read(1024))) throw new Error('CLI 연결 분리가 진행 중입니다. 완료된 뒤 다시 시도하세요.');
-    if (!explicitAccount && readRoute(this.directory, provider).mode !== 'managed') throw new Error('기본 CLI 실행 모드가 켜져 있습니다. 새 기본 CLI 명령을 실행하거나 SwapDesk 터미널 연동을 다시 켜세요.');
+    if (!explicitAccount && readRoute(this.directory, provider).mode !== 'managed') throw new Error('원래 CLI 실행 모드가 켜져 있습니다. 원래 CLI 명령을 새로 실행하거나 SwapDesk 터미널 연동을 다시 켜세요.');
   }
   private writeEphemeralRun(file: string, writer: StateFileWriter, bytes: Buffer): Stats {
     writer.assertRoot();
@@ -448,16 +464,16 @@ export class TerminalRouting {
         let selection = route.mode, { suspended, unassigned } = route;
         if (mode === 'suspend' && selection === 'managed') { selection = 'native'; suspended = true; }
         else if (mode === 'restore' && suspended) { selection = 'managed'; suspended = false; }
-        else if (mode === 'native' || mode === 'managed' || mode === 'unassigned') {
-          unassigned = mode === 'unassigned'; selection = mode === 'unassigned' ? 'native' : mode; suspended = false;
+        else if (mode && mode !== 'suspend' && mode !== 'restore') {
+          selection = mode === 'managed' ? 'managed' : 'native'; suspended = mode === 'managed-on-restart'; unassigned = mode === 'unassigned';
         }
         const content = Buffer.from(`${selection}\n${binary}\n${discover ? 'automatic\n' : ''}${suspended ? 'managed-on-restart\n' : ''}${unassigned ? 'managed-on-first-account\n' : ''}`);
         if (!previous?.equals(content)) {
           yield save(routeWriter, content, previous, guard && {
             beforeReplace: guard,
-            // Capture our path refresh before releasing the replacement lock.
+            // Capture our own change before releasing the replacement lock.
             // A standalone --disable after that point owns a newer revision.
-            verified: () => { if (!mode && revisions && observed === expected) revisions[provider] = this.revision(provider); },
+            verified: () => { if (revisions && observed === expected) revisions[provider] = this.revision(provider); },
           });
         } else guard?.();
       } catch (error) {
@@ -492,11 +508,11 @@ export class TerminalRouting {
     if (!source || !['cffaedfe', 'feedfacf', 'cefaedfe', 'feedface', 'cafebabe', 'bebafeca'].includes(source.subarray(0, 4).toString('hex'))) throw new Error('CLI 실행기를 확인할 수 없습니다. SwapDesk 앱을 다시 설치해 주세요.');
     const sourceDigest = digest(source), receiptWriter = new StateFileWriter(this.receipt), previousReceipt = receiptWriter.read();
     const receipt = previousReceipt ? executorSchema.parse(JSON.parse(previousReceipt.toString('utf8'))) : undefined;
-    const writer = new StateFileWriter(this.command), expected = writer.read();
+    const writer = new StateFileWriter(this.command, {}, 0o700), expected = writer.read();
     if (expected && !expected.equals(source)) {
       const knownBinary = !!receipt && [receipt.digest, receipt.previousDigest].includes(digest(expected));
       const knownScript = [undefined, sourceDigest, receipt?.digest, receipt?.previousDigest].some(previous => ([1, 2] as const).some(version => expected.equals(Buffer.from(nativeLauncher(this.directory, previous, version)))));
-      if ((!knownBinary && !knownScript) || lstatSync(this.command).nlink !== 1) throw new Error('기본 CLI 실행 파일이 변경되었습니다. 원본을 보존하고 터미널 연동을 확인하세요.');
+      if ((!knownBinary && !knownScript) || lstatSync(this.command).nlink !== 1) throw new Error('원래 CLI 실행 파일이 변경되었습니다. 원본을 보존하고 터미널 연동을 확인하세요.');
     }
     const previousDigest = receipt?.digest !== sourceDigest ? receipt?.digest : receipt?.previousDigest;
     const nextReceipt = Buffer.from(JSON.stringify({ version: 1, digest: sourceDigest, ...(previousDigest ? { previousDigest } : {}) }));

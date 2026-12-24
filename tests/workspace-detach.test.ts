@@ -439,11 +439,15 @@ for (const provider of ['claude', 'codex'] as const) test(`reconnecting returns 
   assert.equal(again.portableRoots[0].directory, kept); assert.equal(readFileSync(join(a.directory, added), 'utf8').includes(later), true);
 });
 
-test('an interrupted reconnection stays separated and finishes on the next attempt', async t => {
+for (const provider of ['claude', 'codex'] as const) test(`an interrupted ${provider} reconnection stays separated and finishes on the next attempt`, async t => {
   for (const at of ['workspace-move', 'workspace-relink'] as const) for (const applied of [false, true]) {
-    const { home, a, b, accounts, workspace } = setup(t), id = randomUUID(), rel = transcript(a.directory, 'claude', id, home).slice(a.directory.length + 1);
+    const { home, a, b, accounts, workspace } = setup(t, provider), id = randomUUID(), rel = transcript(a.directory, provider, id, home).slice(a.directory.length + 1);
     const work = await workspace.prepare(a); await workspace.prepare(b);
-    await workspace.detach(accounts, (await workspace.inspectDetach(accounts)).revision);
+    const kept = (await workspace.detach(accounts, (await workspace.inspectDetach(accounts)).revision)).portableRoots[0].directory;
+    if (provider === 'codex') for (const { directory } of accounts) writeFileSync(join(directory, 'config.toml'), `sqlite_home = "${kept}"\n`);
+    // The first attempt leaves this account out, and the next one finds it as separation left it.
+    const link = join(b.directory, workspaceFolders[provider][0]), target = readlinkSync(link);
+    rmSync(link); mkdirSync(link);
     let armed = true;
     setPublicationTransport(argv => {
       if (argv[0] !== at || !armed) return invoke(entry, argv);
@@ -453,9 +457,13 @@ test('an interrupted reconnection stays separated and finishes on the next attem
     try { await assert.rejects(workspace.reconnect(accounts, (await workspace.inspectReconnect(accounts)).revision)); }
     finally { setPublicationTransport(); }
     assert.equal(armed, false); assert.equal(workspace.status().status, 'detached', `${at} ${applied}`);
+    rmSync(link, { recursive: true }); symlinkSync(target, link);
     await workspace.reconnect(accounts, (await workspace.inspectReconnect(accounts)).revision);
     assert.equal(workspace.status().status, 'connected');
-    for (const profile of accounts) assert.equal(realpathSync(join(profile.directory, rel)), join(work.directory, rel));
+    for (const profile of accounts) {
+      assert.equal(realpathSync(join(profile.directory, rel)), join(work.directory, rel));
+      if (provider === 'codex') assert.equal(readFileSync(join(profile.directory, 'config.toml'), 'utf8').trim(), '');
+    }
   }
 });
 

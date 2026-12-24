@@ -147,6 +147,13 @@ static Owner terminal_owner(int root) {
     }
     return strcmp(end + 1, actual) ? OWNER_GONE : OWNER_ALIVE;
 }
+/* The app keeps this file only while the selected account is the one the original CLI uses. Without it, that is not known
+ * to be true, and nothing may be resumed. */
+static bool other_account_selected(int root, const char *provider) {
+    char name[64];
+    snprintf(name, sizeof(name), "terminal-original-account-%s", provider);
+    return faccessat(root, name, F_OK, AT_SYMLINK_NOFOLLOW) != 0;
+}
 /* Why an automatic launch cannot use the selected account, or NULL when the default CLI is the expected result. */
 static const char *unconfirmed_selection(int root, bool valid, const Route *route) {
     if (!valid) {
@@ -232,8 +239,33 @@ static bool contains(const char *const *table, const char *arg) {
     }
     return false;
 }
-static int check_args(const char *provider, char **args, bool automatic) {
+/* Finds one of the wanted letters in "-abc". The letters after an option that takes a value are that value. */
+static bool short_option(bool codex, const char *arg, const char *wanted) {
+    const char *without_value = codex ? "hV" : "chpv";
+    if (*arg != '-') {
+        return false;
+    }
+    while (*++arg && *arg != '-') {
+        if (strchr(wanted, *arg)) {
+            return true;
+        }
+        if (!strchr(without_value, *arg)) {
+            return false;
+        }
+    }
+    return false;
+}
+/* Prints and exits, or is meant for a script. */
+static bool prints_only(bool codex, const char *arg) {
+    return !strcmp(arg, "--help") || !strcmp(arg, "--version") || (!codex && !strcmp(arg, "--print")) ||
+           short_option(codex, arg, codex ? "hV" : "hpv");
+}
+/* conversation stays set when a person starts one. A single plain word counts as one of the CLI's own commands.
+ * other_account means that the original CLI account is not the selected one, so it must not continue a conversation
+ * that nobody asked it to. */
+static int check_args(const char *provider, char **args, bool automatic, bool other_account, bool *conversation) {
     bool codex = !strcmp(provider, "codex"), first = true, exec_subcommand = false;
+    *conversation = true;
     for (size_t i = 0; args[i]; i++) {
         const char *arg = args[i];
         if (!strcmp(arg, "--")) {
@@ -248,14 +280,21 @@ static int check_args(const char *provider, char **args, bool automatic) {
         if (!automatic) {
             continue;
         }
-        if ((codex && ((first && (!strcmp(arg, "resume") || !strcmp(arg, "fork"))) ||
-                       (exec_subcommand && !strcmp(arg, "resume")))) ||
-            (!codex && (!strncmp(arg, "-r", 2) || !strcmp(arg, "--resume") || !strncmp(arg, "--resume=", 9) ||
-                        !strcmp(arg, "-c") || !strcmp(arg, "--continue") || !strcmp(arg, "--session-id") ||
-                        !strncmp(arg, "--session-id=", 13) || !strcmp(arg, "--fork-session")))) {
-            fputs("SwapDesk: resume requires an explicit account choice. Use swapdesk-native with this provider "
-                  "to resume in your native profile, or re-enable SwapDesk.\n",
-                  stderr);
+        if (prints_only(codex, arg) || (first && !arg[strspn(arg, "abcdefghijklmnopqrstuvwxyz-")] && *arg != '-')) {
+            *conversation = false;
+        }
+        if (other_account &&
+            ((codex && ((first && (!strcmp(arg, "resume") || !strcmp(arg, "fork"))) ||
+                        (exec_subcommand && !strcmp(arg, "resume")))) ||
+             (!codex && (short_option(false, arg, "cr") || !strcmp(arg, "--resume") ||
+                         !strncmp(arg, "--resume=", 9) || !strcmp(arg, "--continue") ||
+                         !strcmp(arg, "--session-id") || !strncmp(arg, "--session-id=", 13) ||
+                         !strcmp(arg, "--fork-session"))))) {
+            fprintf(stderr,
+                    "SwapDesk: nothing was resumed, because the original CLI account is not the one selected in "
+                    "SwapDesk. Open SwapDesk to use the selected account, or run \"swapdesk-native %s\" with the same "
+                    "arguments to use the original CLI account.\n",
+                    provider);
             return 2;
         }
         if (contains(codex ? codexOptions : claudeOptions, arg) ||
@@ -866,7 +905,8 @@ static int exec_native_provider(int root, const char *bin, const char *provider,
         fputs("SwapDesk: recursive CLI shim refused.\n", stderr);
         return 126;
     }
-    int check = check_args(provider, &provider_argv[1], automatic);
+    bool conversation, other_account = other_account_selected(root, provider);
+    int check = check_args(provider, &provider_argv[1], automatic, other_account, &conversation);
     if (check) {
         return check;
     }
@@ -909,6 +949,13 @@ static int exec_native_provider(int root, const char *bin, const char *provider,
                 "SwapDesk: could not use the selected %s account because %s. Running with the default %s CLI "
                 "account. Check terminal integration in SwapDesk.\n",
                 provider, reason, provider);
+    } else if (automatic && conversation && (route.suspended || !strcmp(route.mode, "managed")) &&
+               isatty(STDIN_FILENO) && isatty(STDOUT_FILENO) && isatty(STDERR_FILENO) &&
+               other_account) {
+        fprintf(stderr,
+                "SwapDesk: the app is closed, so %s is using the original CLI account, not the one selected in "
+                "SwapDesk.\n",
+                provider);
     }
     setenv("SWAPDESK_NATIVE_PID", pid, 1);
     provider_argv[0] = (char *)target;

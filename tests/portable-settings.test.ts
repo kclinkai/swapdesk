@@ -1,6 +1,6 @@
 import { after, before, test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -93,6 +93,22 @@ test('skill detach ignores Finder window settings in the source and portable tar
   const plan = manager.prepareDetach([a], { claude: target }, entry); write(join(source, '.DS_Store'), 'reopened in Finder'); plan.apply();
   assert.equal(realpathSync(join(a.directory, 'skills')), join(target, 'skills'));
   assert.equal(readFileSync(join(target, 'skills/.DS_Store'), 'utf8'), 'window B');
+});
+
+test('skill detach keeps a link that leads nowhere or back into its own folder as the same link', async t => {
+  const home = realpathSync(temporary(t)), directory = join(home, '.swapdesk'), a = account(home), source = join(home, '.claude/skills'), target = join(home, '.claude/portable');
+  const repo = join(home, 'repo'), links = { gone: join(home, 'deleted-repo'), self: 'self', 'good/ref.md': 'missing.md', 'linked/node_modules/linked': '..' };
+  write(join(source, 'good/SKILL.md'), 'good'); write(join(repo, 'SKILL.md'), 'linked'); mkdirSync(join(repo, 'node_modules')); symlinkSync(repo, join(source, 'linked'));
+  for (const [path, to] of Object.entries(links)) symlinkSync(to, join(source, path));
+  const manager = new SharedSkills(home, directory, p => directoryIdentity(p.directory)); t.after(() => manager.shutdown()); manager.sync([a], true);
+  assert.deepEqual((await manager.refreshStatus([a])).map(({ status, error }) => [status, error]), [['shared', undefined]]);
+  const plan = manager.prepareDetach([a], { claude: target }, entry); plan.verify(); mkdirSync(target); plan.apply(); plan.apply();
+  assert.equal(realpathSync(join(a.directory, 'skills')), join(target, 'skills'));
+  for (const [path, to] of Object.entries(links)) assert.equal(readlinkSync(join(target, 'skills', path)), to, path);
+  assert.equal(readFileSync(join(a.directory, 'skills/linked/SKILL.md'), 'utf8'), 'linked'); assert.equal(readFileSync(join(a.directory, 'skills/good/SKILL.md'), 'utf8'), 'good');
+  // Another link with the same name in the target is not replaced.
+  const other = join(home, '.claude/other'); mkdirSync(join(other, 'skills'), { recursive: true }); symlinkSync('elsewhere', join(other, 'skills/gone'));
+  assert.throws(() => manager.prepareDetach([a], { claude: other }, entry), /다릅니다|변경/); assert.equal(readlinkSync(join(other, 'skills/gone')), 'elsewhere');
 });
 
 test('skill source relocation during workspace detach is verified by inode and content', async t => {

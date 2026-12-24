@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, rmSync, statSync } from 'node:fs';
+import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, statSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { Account, Organization, Settings, Usage } from '../shared/types';
@@ -14,7 +15,8 @@ import type { ProfileGuard } from './profile-roots';
 import type { CliCapability } from './cli-capabilities';
 
 const CREDENTIAL_STAMP_MAX_BYTES = 256 * 1024;
-const EXECUTION_IDENTITY_CACHE_TTL_MS = 30_000;
+/** How long a check of an account answers for the next one, while its saved login and CLI stay the same. */
+export const RECENT_CHECK_MS = 30_000;
 const EXECUTION_IDENTITY_CACHE_MAX_ENTRIES = 64;
 
 export type ProviderCallOptions = {
@@ -149,7 +151,7 @@ const claudeIsolation = ['--output-format', 'stream-json', '--verbose', '--no-se
 // The `/usage` command also reads local conversations, through links to other disks too. macOS can hold such a read until somebody answers its permission question.
 const claudeUsageRequest = JSON.stringify({ type: 'control_request', request_id: 'usage', request: { subtype: 'get_usage', skip_behaviors: true } }) + '\n';
 const claudeMessage = z.discriminatedUnion('type', [
-  z.object({ type: z.literal('control_response'), response: z.object({ subtype: z.literal('success'), response: z.object({ rate_limits: z.object({ limits: z.array(z.unknown()).nullable() }).nullable() }) }) }),
+  z.object({ type: z.literal('control_response'), response: z.object({ subtype: z.literal('success'), response: z.object({ rate_limits: z.object({ limits: z.array(z.unknown()).nullable(), extra_usage: z.unknown().optional() }).nullable() }) }) }),
   z.object({ type: z.literal('result'), subtype: z.string(), is_error: z.boolean() }).passthrough(),
 ]);
 function claudeMessages(stdout: string) {
@@ -157,10 +159,14 @@ function claudeMessages(stdout: string) {
     try { const message = claudeMessage.safeParse(JSON.parse(line)); return message.success ? [message.data] : []; } catch { return []; }
   });
 }
+/** Extra usage that is turned on and has some of its monthly limit left. */
+const claudeExtraUsage = z.object({ is_enabled: z.literal(true), utilization: z.number().lt(100).nullish() });
 /** Without an answer from the server, Claude Code can give an older copy. That copy has no `limits` and does not count. */
 function claudeReportedUsage(stdout: string) {
-  const limits = claudeMessages(stdout).flatMap(message => message.type === 'control_response' ? [message.response.response.rate_limits?.limits] : []).at(-1);
-  return limits ? normalizeClaudeUsage(limits) : undefined;
+  const report = claudeMessages(stdout).flatMap(message => message.type === 'control_response' ? [message.response.response.rate_limits] : []).at(-1);
+  if (!report?.limits) return;
+  const usage = normalizeClaudeUsage(report.limits);
+  return claudeExtraUsage.safeParse(report.extra_usage).success ? { ...usage, extraUsage: true as const } : usage;
 }
 const claudeIdentity = z.object({ loggedIn: z.boolean(), authMethod: identityText, email: identityText, accountUuid: identityText, orgId: identityText, orgName: identityText, subscriptionType: identityText, configDirectory: identityText }).passthrough();
 const codexIdentity = z.object({
@@ -190,17 +196,17 @@ export function loginMismatch(account: Account, current?: ProviderIdentity) {
     return new OperationError('auth', '로그인 응답에 기존 계정 ID가 없습니다. 이메일만으로는 확인할 수 없습니다. 기존 ID를 제공하는 CLI에서 원래 계정과 작업 공간으로 로그인한 뒤 ‘계정만 조회’를 누르세요.');
   if (current && organizationChanged(account, current) && account.email?.trim().toLowerCase() === current.email?.trim().toLowerCase()) {
     const [saved, other] = [account, current].map(({ organization }) => organization!.name ?? organization!.id);
-    return new OperationError('auth', `이메일은 같지만 등록한 조직(${saved})이 아니라 다른 조직(${other})으로 로그인했습니다. 등록한 조직으로 다시 로그인하세요. 다른 조직을 쓰려면 새 계정으로 등록하세요.`);
+    return new OperationError('auth', `이메일은 같지만 원래 조직(${saved})이 아니라 다른 조직(${other})으로 로그인했습니다. 원래 조직으로 다시 로그인하세요. 다른 조직을 쓰려면 새 계정으로 추가하세요.`);
   }
   if (account.pendingRedemption) return new OperationError('auth', '로그인 계정이나 작업 공간이 이전 리셋 요청과 일치하지 않아 기존 연결을 유지했습니다. 원래 계정과 작업 공간으로 다시 로그인한 뒤 같은 요청 번호로 확인하세요.');
   const saved = account.email?.trim(), other = current?.email?.trim();
   if (saved && saved.toLowerCase() === other?.toLowerCase())
-    return new OperationError('auth', `이메일(${saved})은 같지만 계정 ID나 작업 공간이 등록한 계정과 다릅니다. 원래 작업 공간으로 다시 로그인하거나 새 계정으로 등록하세요.`);
-  if (saved && other) return new OperationError('auth', `등록한 계정(${saved})과 현재 로그인 계정(${other})이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.`);
-  if (saved) return new OperationError('auth', `등록한 계정(${saved})과 현재 로그인 계정이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.`);
+    return new OperationError('auth', `이메일(${saved})은 같지만 계정 ID나 작업 공간이 추가한 계정과 다릅니다. 원래 작업 공간으로 다시 로그인하거나 새 계정으로 추가하세요.`);
+  if (saved && other) return new OperationError('auth', `추가한 계정(${saved})과 현재 로그인 계정(${other})이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 추가하세요.`);
+  if (saved) return new OperationError('auth', `추가한 계정(${saved})과 현재 로그인 계정이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 추가하세요.`);
   return new OperationError('auth', other
-    ? `등록한 계정과 현재 로그인 계정(${other})이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.`
-    : '등록한 계정과 현재 로그인 계정이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 등록하세요.');
+    ? `추가한 계정과 현재 로그인 계정(${other})이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 추가하세요.`
+    : '추가한 계정과 현재 로그인 계정이 다릅니다. 원래 계정으로 다시 로그인하거나 새 계정으로 추가하세요.');
 }
 export class CodexUsageConflict extends OperationError {}
 /** The provider confirmed that nobody is signed in. A failed check never raises this. */
@@ -213,7 +219,7 @@ function assertResetBinding(account: Account, current: ProviderIdentity, workspa
   // A legacy stable ID can itself be the workspace. Email alone cannot prove a newly supplied ID.
   if (workspace === account.identity && workspace.toLowerCase() !== account.email?.trim().toLowerCase()) return;
   if (!account.pendingRedemption) throw loginMismatch(account);
-  throw new OperationError('auth', '이전 요청에 작업 공간 ID가 없어 새 ID와 대조할 수 없습니다. 요청 당시의 로그인 폴더와 CLI 설정을 확인한 뒤 ‘계정만 조회’를 누르세요.');
+  throw new OperationError('auth', '이전 요청에 작업 공간 ID가 없어 새 ID와 대조할 수 없습니다. 요청 당시의 계정 폴더와 CLI 설정을 확인한 뒤 ‘계정만 조회’를 누르세요.');
 }
 function assertExpectedIdentity(account: Account, current: ProviderIdentity, accountId?: string | null) {
   const missing = missingResetOwner(account);
@@ -247,7 +253,7 @@ function providerReadError(error: unknown, context?: 'pending-reconnect') {
   if (error instanceof CodexTransportError || (error instanceof CodexRequestError && error.code >= 500 && error.code < 600))
     return new ProviderReadUnavailableError(context === 'pending-reconnect'
       ? 'Codex 로그인이나 사용량을 확인하지 못해 폴더 연결을 보류했습니다. 리셋 요청 번호는 유지됩니다. 잠시 후 ‘연결 폴더 검사’를 다시 누르세요.'
-      : '제공자 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.', true, error);
+      : '서비스 로그인 상태나 사용량 조회를 완료하지 못했습니다. 잠시 후 다시 조회하세요.', true, error);
   return error;
 }
 
@@ -257,6 +263,7 @@ export class Providers {
   private confirmedLogins = new WeakMap<Account, string | null>();
   private usageRequests = new Map<string, Promise<Usage>>();
   private executionIdentityCache = new Map<string, CachedExecutionIdentity>();
+  private identityChecks = new Map<string, { stamp: string; done: Promise<ProviderIdentity> }>();
   readonly scope: ChildScope;
   private readonly capabilityGuard?: ProviderOptions['capabilityGuard'];
   private readonly binaryResolver?: ProviderOptions['binaryResolver'];
@@ -490,7 +497,7 @@ export class Providers {
         cached.stamp === liveStamp &&
         cached.binaryStamp === binaryStamp &&
         now >= cached.verifiedAt &&
-        now - cached.verifiedAt <= EXECUTION_IDENTITY_CACHE_TTL_MS
+        now - cached.verifiedAt <= RECENT_CHECK_MS
       ) {
         if (opts?.binary) {
           if (!isAbsolute(opts.binary) || isManagedLauncher(opts.binary, this.home)) {
@@ -506,6 +513,21 @@ export class Providers {
       }
     }
 
+    // Callers with their own environment or CLI ask about something else.
+    const stamp = canCache && !opts && liveStamp !== null ? `${liveStamp}|${binaryStamp}` : undefined;
+    const running = stamp && this.identityChecks.get(account.id);
+    if (running && running.stamp === stamp) {
+      await running.done;
+      return this.assertExecutionIdentity(account, expectedOrOptions);
+    }
+    const done = this.readExecutionIdentity(account, expected, expectedLogin, canCache ? liveStamp : null, binaryStamp, opts, rpc);
+    if (!stamp) return done;
+    const check = { stamp, done };
+    this.identityChecks.set(account.id, check);
+    try { return await done; }
+    finally { if (this.identityChecks.get(account.id) === check) this.identityChecks.delete(account.id); }
+  }
+  private async readExecutionIdentity(account: Account, expected: Account, expectedLogin: Account, liveStamp: string | null, binaryStamp: string, opts?: ExecutionIdentityOptions, rpc?: CodexRpc) {
     let verifiedIdentity: ProviderIdentity;
     let verifiedAccountId: string | null | undefined;
     let resolvedBinary: string | undefined;
@@ -540,7 +562,7 @@ export class Providers {
       throw error;
     }
 
-    if (canCache && liveStamp !== null) {
+    if (liveStamp !== null) {
       const finalBinaryStamp = resolvedBinary ? this.binaryPathStamp(resolvedBinary) : binaryStamp;
       this.recordExecutionIdentity(account, liveStamp, finalBinaryStamp, verifiedIdentity, verifiedAccountId);
     } else {
@@ -548,6 +570,8 @@ export class Providers {
     }
     return verifiedIdentity;
   }
+  /** An answer that arrives before the work starts saves the wait. It can only be used again while changes to the login can be seen. */
+  canCheckAhead(account: Account) { return !account.pendingRedemption && this.credentialStamp(account) !== null; }
   async readAccount(account: Account): Promise<ProviderAccountRead> {
     if (account.provider !== 'codex') throw new Error('통합 계정 조회는 Codex에서만 지원합니다.');
     const expected = expectedAccount(account);
@@ -620,14 +644,14 @@ export class Providers {
       const checked = await this.capabilityGuard?.(account, 'claude-usage');
       const binary = this.binary(account, 'claude-usage', checked || undefined);
       const env = { ...accountEnv(account, binary, this.home), DISABLE_TELEMETRY: '1', DISABLE_AUTOUPDATER: '1' };
-      const cwd = mkdtempSync(join(tmpdir(), 'swapdesk-claude-usage-'));
+      const cwd = await mkdtemp(join(tmpdir(), 'swapdesk-claude-usage-'));
       try {
         usage = claudeReportedUsage((await run(binary, ['-p', '--input-format', 'stream-json', ...claudeIsolation, '--setting-sources', ''], env, { cwd, scope: this.scope, completeStdoutBytes: CLAUDE_OUTPUT_BYTES, input: claudeUsageRequest })).stdout);
       } catch (error) {
         if (!(error instanceof CliRunError)) throw error;
         await error.cleanup; this.scope.assertOpen();
         throw new ProviderReadUnavailableError(error.timedOut ? claudeUnanswered : claudeUnreadable, true, error);
-      } finally { rmSync(cwd, { recursive: true, force: true }); }
+      } finally { await rm(cwd, { recursive: true, force: true }); }
     }
     this.scope.assertOpen(); this.verify(account);
     if (!usage || !this.loginConfirmed(account)) assertExpectedIdentity(expected, await this.identity(account));

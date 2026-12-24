@@ -151,7 +151,7 @@ test('an unbound queued launch without a physical folder protects only its profi
   symlinkSync(root, alias);
   ledger.db.exec('BEGIN IMMEDIATE');
   try {
-    assert.throws(() => UsageLedger.startTerminal(root, profile, null, alias, 0, owner));
+    UsageLedger.startTerminal(root, profile, null, alias, 0, owner);
     assert(!readFileSync(join(root, 'usage-starts.json'), 'utf8').includes(root));
     await check();
   } finally { ledger.db.exec('ROLLBACK'); }
@@ -171,7 +171,7 @@ test('a queued start stays protected across recovery without reopening an ended 
   assert(!guard.current());
   ledger.db.exec('BEGIN IMMEDIATE');
   try {
-    assert.throws(() => UsageLedger.startTerminal(root, profile, id, '/project', 0, owner));
+    UsageLedger.startTerminal(root, profile, id, '/project', 0, owner);
     assert(!guard.current());
     await guard.refresh();
     assert(guard.current());

@@ -46,6 +46,8 @@ function fixture() {
           if (info.mode !== 'auto-full-before') current.last = { status: 'uncertain', at: now, deleted: 0, skipped: 0, bytes: 0, allocatedBytes: 0 };
           return { locations: [{ ...target, rule: current, receiptSpaceError }], view: command.open ? uuid() : undefined };
         }
+        if (info.mode.startsWith('clock-'))
+          return { locations: [{ ...target, rule: rule(target.id, 30), clockIssue: info.mode.slice(6) }], view: command.open ? uuid() : undefined };
         if (info.mode === 'readback-lost') throw new Error('Location readback failed');
         if (info.mode === 'offline-rule') return { locations: [{ ...structuredClone(target), kind: 'unavailable', accounts: [] }] };
         if (info.mode === 'restore' && command.open) target.rule = rule(target.id, 30);
@@ -907,7 +909,7 @@ try {
           [{ type: 'codexStorage.locations', open: true }, { type: 'codexStorage.locations' }]);
         await folder.getByRole('button', { name: enabled }).click();
         const history = dialog.locator('.cs-sheet .cs-note').filter({ hasText: '33.57 MB' });
-        await expect(history).toContainText({ en: 'Size on disk', ko: '디스크 할당량', 'zh-CN': '占用磁盘空间' }[language]);
+        await expect(history).toContainText({ en: 'Size on disk', ko: '디스크 사용 크기', 'zh-CN': '占用磁盘空间' }[language]);
         await expect(history).toContainText('APFS');
         await fits();
         await page.keyboard.press('Escape');
@@ -1025,6 +1027,18 @@ try {
       const retry = { en: 'may retry', ko: '다시 시도할 수 있습니다', 'zh-CN': '可能会自动重试' }[language];
       if (stage === 'before') await expect(folder).toContainText(retry);
       else await expect(folder).not.toContainText(retry);
+      await fits();
+      await page.keyboard.press('Escape');
+    }
+    const skipped = {
+      ahead: { en: 'more than a day ahead', ko: '하루 넘게 빠릅니다', 'zh-CN': '快一天以上' },
+      unconfirmed: { en: 'once account usage is read', ko: '계정 사용량을 조회하면', 'zh-CN': '读取账号用量后' },
+    };
+    for (const issue of ['ahead', 'unconfirmed']) {
+      await mode('clock-' + issue);
+      await opener.click();
+      await expect(folder).toContainText(enabled);
+      await expect(folder).toContainText(skipped[issue][language]);
       await fits();
       await page.keyboard.press('Escape');
     }

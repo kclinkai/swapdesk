@@ -114,6 +114,26 @@ export function fastPrice(value: PriceOverride): PriceOverride | undefined {
   };
 }
 
+export type Prices = { rates: Record<string, Rate>; overrides: PriceOverride[]; byModel?: ReadonlyMap<string, PriceOverride> };
+type Priced = { provider: Provider; model: string | null };
+function customPrice({ provider, model }: Priced, book?: Prices): PriceOverride | undefined {
+  if (!model || !book) return;
+  const exact = (name: string) => book.byModel ? book.byModel.get(`${provider}:${name}`) : book.overrides.find(value => value.provider === provider && value.model === name);
+  const find = (name: string) => exact(name) ?? exact(undatedModel(name));
+  const saved = find(model);
+  if (saved || !model.endsWith(':fast')) return saved;
+  const standard = find(model.slice(0, -':fast'.length));
+  return standard && fastPrice(standard);
+}
+/** The provider and model choose the rate. The counters of each request decide the rest. */
+export function requestRate(event: Priced, book?: Prices): { rate: Rate; custom: boolean } | null {
+  if (!event.model) return null;
+  const custom = customPrice(event, book), model = undatedModel(event.model), rates = book?.rates ?? OFFICIAL_RATES;
+  if (custom) return { custom: true, rate: { input: custom.input, output: custom.output, read: custom.cacheRead, write5m: custom.cacheWrite5m, write1h: custom.cacheWrite1h } };
+  if (!Object.hasOwn(rates, model) || (event.provider === 'claude') !== model.startsWith('claude-')) return null;
+  return { custom: false, rate: rates[model] };
+}
+
 export const rateRows = (rates: Record<string, Rate>): OfficialRateRow[] => Object.entries(rates).map(([model, rate]) => {
   const provider: Provider = model.startsWith('claude-') ? 'claude' : 'codex';
   return {

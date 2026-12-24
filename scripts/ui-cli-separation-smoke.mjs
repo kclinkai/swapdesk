@@ -19,7 +19,7 @@ const invoke = command => page.evaluate(command => window.relay.invoke(command),
 const snapshot = () => invoke({ type: 'snapshot' });
 const write = (path, value) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, value, { mode: 0o600 }); };
 const bytes = path => readFileSync(path);
-const nativeSection = () => page.getByRole('region', { name: '기본 CLI로 돌아가기', exact: true });
+const nativeSection = () => page.getByRole('region', { name: '터미널 연동 끄기', exact: true });
 const separation = () => page.getByRole('region', { name: '완전 분리·삭제 준비', exact: true });
 async function launch() {
   app = await electron.launch({ executablePath: process.env.SWAPDESK_APP, args: process.env.SWAPDESK_APP ? [] : [resolve('.')], env, timeout: 30000 });
@@ -34,7 +34,7 @@ async function panel() { await page.locator('header').getByRole('button', { name
 async function selectTerminalAccounts() {
   for (const provider of ['claude', 'codex']) {
     const account = accounts.find(row => row.provider === provider);
-    const select = page.getByLabel(`${provider === 'claude' ? 'Claude' : 'Codex'} 터미널 계정`, { exact: true });
+    const select = page.getByLabel(`${provider === 'claude' ? 'Claude' : 'Codex'} 터미널 기본 계정`, { exact: true });
     await select.selectOption(account.id);
     await expect.poll(async () => {
       const state = await snapshot();
@@ -114,7 +114,7 @@ try {
   rmSync(join(disconnected.directory, '.fixture-auth.json')); await invoke({ type: 'account.refresh', id: disconnected.id });
   await expect.poll(async () => (await snapshot()).accounts.find(a => a.id === disconnected.id).auth).toBe('signed-out');
   await panel();
-  await expect(page.getByLabel('Codex 터미널 계정', { exact: true }).locator(`option[value="${disconnected.id}"]`)).toHaveAttribute('disabled', '');
+  await expect(page.getByLabel('Codex 터미널 기본 계정', { exact: true }).locator(`option[value="${disconnected.id}"]`)).toHaveAttribute('disabled', '');
   write(join(disconnected.directory, '.fixture-auth.json'), '{}'); await invoke({ type: 'account.refresh', id: disconnected.id });
   await expect.poll(async () => (await snapshot()).accounts.find(a => a.id === disconnected.id).auth).toBe('connected');
   await page.getByLabel('연동할 셸', { exact: true }).selectOption('zsh');
@@ -130,9 +130,9 @@ try {
   }
   const config = join(data, 'terminal.json'), goodConfig = bytes(config);
   await close(); write(config, '{owned broken config'); await launch(); await panel();
-  await expect.poll(async () => (await snapshot()).terminalIntegration.error).toContain('터미널 연동 설정을 읽을 수 없습니다');
-  await expect(nativeSection().getByRole('button', { name: '기본 CLI로 돌아가기', exact: true })).toBeEnabled();
-  await separationCommand(nativeSection().getByRole('button', { name: '기본 CLI로 돌아가기', exact: true }), 'terminal.native', 'fulfilled');
+  await expect.poll(async () => (await snapshot()).terminalIntegration.error).toContain('터미널 연동 기록이 손상되었습니다');
+  await expect(nativeSection().getByRole('button', { name: '터미널 연동 끄기', exact: true })).toBeEnabled();
+  await separationCommand(nativeSection().getByRole('button', { name: '터미널 연동 끄기', exact: true }), 'terminal.native', 'fulfilled');
   await expect.poll(async () => (await snapshot()).terminalIntegration.routing).toBe('native');
   for (const provider of ['claude', 'codex']) await nativeVersion(provider);
   assert.equal(readFileSync(config, 'utf8'), '{owned broken config');
@@ -176,7 +176,7 @@ try {
   assert.deepEqual((await snapshot()).cliSeparation.portableRoots, detached.cliSeparation.portableRoots);
   assert.equal((await snapshot()).terminalIntegration.routing, 'native');
   await expect(separation().getByRole('status')).toContainText('자동으로 연결하지 않습니다');
-  await expect(nativeSection()).toContainText('기본 Claude·Codex로 실행됩니다.');
+  await expect(nativeSection()).toContainText('원래 CLI 계정으로 실행됩니다.');
   await expect(page.getByRole('dialog')).not.toContainText(/연동이 돌아옵니다|연동이 계속됩니다|계정을 여기에서 선택하세요/);
   await expect(page.getByRole('button', { name: /^(터미널 연동 켜기|연동 다시 적용)$/ })).toHaveCount(0);
   assert.match(readFileSync(join(root, '.zshrc'), 'utf8'), /SwapDesk/);
@@ -188,11 +188,11 @@ try {
   assert.ok(topbar && topbar.x >= 0 && topbar.x + topbar.width <= 980);
   await page.screenshot({ animations: 'disabled', path: join(output, 'detached-restart-980x700.png') });
   await separation().getByRole('button', { name: '셸 연동만 제거', exact: true }).click();
-  await expect(separation().getByRole('status').filter({ hasText: '이제 앱을 삭제할 수 있습니다.' })).toBeInViewport();
+  await expect(page.getByRole('dialog').getByRole('status').filter({ hasText: '이제 앱을 삭제할 수 있습니다.' })).toBeInViewport({ ratio: 1 });
   // The integration created this file, and nothing else was added to it.
   assert.equal(existsSync(join(root, '.zshrc')), false);
   const child = app.process(), exit = new Promise(resolve => child.once('exit', (code, signal) => resolve({ code, signal })));
-  await nativeSection().getByRole('button', { name: '기본 CLI로 돌리고 종료', exact: true }).click();
+  await nativeSection().getByRole('button', { name: '터미널 연동 끄고 종료', exact: true }).click();
   let quitTimer;
   const quit = await Promise.race([exit, new Promise((_, reject) => { quitTimer = setTimeout(() => reject(new Error('Native quit did not close the owned Electron process')), 15000); })]).finally(() => clearTimeout(quitTimer));
   assert.equal(quit.code, 0); app = null;

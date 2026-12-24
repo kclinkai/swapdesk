@@ -1,6 +1,7 @@
 import { lstatSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { stringify, type TomlTable } from 'smol-toml';
 import { StateFileWriter } from './state-file';
 import { editCodex, parseCodex, portableCodex, settingsTable as object } from './codex-config';
@@ -11,7 +12,7 @@ const codexPermissionKeys = ['approval_policy', 'approvals_reviewer', 'sandbox_m
 const codexKeys = ['model', 'model_reasoning_effort', 'model_reasoning_summary', 'model_verbosity', 'personality', ...codexPermissionKeys, 'tui'];
 const codexAgentKeys = ['max_threads', 'max_concurrent_threads_per_session', 'max_depth', 'job_max_runtime_seconds', 'enabled', 'default_subagent_model', 'default_subagent_reasoning_effort', 'interrupt_message'];
 const codexMultiAgentV2Keys = ['enabled', 'max_concurrent_threads_per_session'];
-const claudeKeys = ['model', 'effortLevel', 'permissions', 'sandbox', 'statusLine', 'outputStyle', 'language', 'alwaysThinkingEnabled', 'spinnerTipsEnabled', 'respectGitignore', 'showTurnDuration', 'cleanupPeriodDays', 'promptCacheTtl', 'subagentPromptCacheTtl'];
+const claudeKeys = ['model', 'effortLevel', 'permissions', 'sandbox', 'statusLine', 'outputStyle', 'language', 'alwaysThinkingEnabled', 'spinnerTipsEnabled', 'respectGitignore', 'showTurnDuration', 'cleanupPeriodDays', 'theme', 'promptCacheTtl', 'subagentPromptCacheTtl'];
 export const permissionKeys = { codex: codexPermissionKeys, claude: ['permissions', 'sandbox'] };
 // Native settings, shared copies and detach readback must accept every published file.
 export const PROFILE_SETTINGS_BYTES = 4 * 1024 * 1024;
@@ -52,6 +53,17 @@ export function readProfileSettings<A extends { directory: string; provider: Pro
 export const differentSettings = (items: string[], files: string[]) =>
   new Error(`이 계정의 설정(${items.join(', ')})이 공통 설정과 다릅니다. 설정 → 공통 CLI 설정에서 사용할 값을 고르세요. 기존 설정은 ${files.join(', ')}에 그대로 있습니다.`);
 export const editedApart = (items: Iterable<string>) => new Error(`여러 계정에서 같은 공통 설정(${[...items].join(', ')})을 다르게 편집했습니다. 설정 → 공통 CLI 설정에서 사용할 값을 고르세요. 기존 설정은 그대로입니다.`);
+// The app never starts a record over by itself. The values that one account kept for itself would then reach the others.
+export const damagedSettingsRecord = (file: string) => `공통 설정 기록이 손상되었습니다. SwapDesk 창 위쪽 안내에서 원본을 보관하고 다시 만드세요: ${file}`;
+/** Reads a settings file without the repair that `readProfileSettings` can make. */
+export const profileSettingsSnapshot = ({ provider, directory }: Pick<Account, 'provider' | 'directory'>) =>
+  readFileSnapshot(directory, join(directory, provider === 'claude' ? 'settings.json' : 'config.toml'), true, PROFILE_SETTINGS_BYTES);
+/** What every account has in common, or nothing if one of them could not be read. `whole` names are only common together. */
+export function commonValues<T extends Record<string, unknown>>(accounts: (T | undefined)[], names: string[], whole: string[] = []): Record<string, unknown> {
+  const [first] = accounts;
+  const same = (name: string) => accounts.every(values => values && isDeepStrictEqual(values[name], first![name]));
+  return Object.fromEntries(names.filter(name => first && Object.hasOwn(first, name) && (whole.includes(name) ? whole.every(same) : same(name))).map(name => [name, first![name]]));
+}
 
 export function checkSettingsSize<T extends Buffer | string>(contents: T, maximum = PROFILE_SETTINGS_BYTES): T {
   if (Buffer.byteLength(contents) > maximum) throw new Error('설정 파일이 너무 큽니다. 기존 파일을 보존했습니다. 설정을 줄인 뒤 다시 시도하세요.');
@@ -63,6 +75,17 @@ export function decodeProfileSettings(bytes: Uint8Array) {
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes); }
   catch { throw new Error('설정 파일의 UTF-8 문자 형식이 올바르지 않습니다. 원본을 보존했습니다.'); }
 }
+
+/** A mistake in the file stops its account until the user corrects it, so the error names the file. A TOML error quotes the line, which can be a credential, so its text is left out. */
+export function parseSettingsFile(path: string, bytes: Uint8Array | undefined): Record<string, unknown> {
+  if (!bytes) return {};
+  let value: unknown;
+  try { value = path.endsWith('.toml') ? parseCodex(decodeProfileSettings(bytes)) : JSON.parse(decodeProfileSettings(bytes)); }
+  catch { throw unreadable(path); }
+  if (!object(value)) throw unreadable(path);
+  return value;
+}
+const unreadable = (path: string) => new Error(`${path} 파일의 형식이 잘못되어 사용할 수 없습니다. 파일을 고친 뒤 다시 시도하세요. 파일은 바꾸지 않았습니다.`);
 
 /** Null means the source folder has no settings to copy. */
 export function initialProfileSettings(provider: Provider, source: string, permissionsOnly = false) {
@@ -117,25 +140,18 @@ export function initialProfileSettings(provider: Provider, source: string, permi
   return { filename, contents: checkSettingsSize(provider === 'codex' ? stringify(portable as TomlTable) : JSON.stringify(portable, null, 2) + '\n'), selected: portable, snapshot };
 }
 export function profilePermissionChange(provider: Provider, source: string, destination: string, root: DirectoryIdentity = directoryIdentity(destination), entry?: string, common?: Record<string, unknown>) {
-  if (resolve(source) === resolve(destination)) throw new Error('다른 프로필을 선택하세요.');
+  if (resolve(source) === resolve(destination)) throw new Error('다른 계정을 선택하세요.');
   verifyDirectory(root);
   const shared = common && selectedKeys(common, permissionKeys[provider]);
   if (shared && provider === 'codex' && object(common?.features) && Object.hasOwn(common.features, 'network_proxy')) shared.features = { network_proxy: common.features.network_proxy };
   const imported = shared ? {
     filename: provider === 'codex' ? 'config.toml' : 'settings.json', contents: JSON.stringify(shared), selected: shared, snapshot: null,
   } : initialProfileSettings(provider, source, true);
-  if (!imported) throw new Error('이 프로필에는 가져올 실행 권한 설정이 없습니다.');
+  if (!imported) throw new Error('이 계정에는 가져올 실행 권한 설정이 없습니다.');
   const path = join(destination, imported.filename);
-  let previous;
-  try { previous = readFileSnapshot(destination, path, true); }
-  catch { throw new Error('설정 파일을 수정할 수 없습니다. 프로필 폴더와 파일을 확인하세요.'); }
-  if (imported.snapshot?.root.path === root.path) throw new Error('다른 프로필을 선택하세요.');
-  const original = previous ? decodeProfileSettings(previous.bytes) : null;
-  let config: Record<string, unknown>;
-  try {
-    config = original === null ? {} : provider === 'codex' ? parseCodex(original) : JSON.parse(original);
-    if (!object(config)) throw new Error();
-  } catch { throw new Error('현재 프로필의 설정 형식이 올바르지 않습니다. 기존 파일을 확인하세요.'); }
+  const previous = readFileSnapshot(destination, path, true);
+  if (imported.snapshot?.root.path === root.path) throw new Error('다른 계정을 선택하세요.');
+  const config = parseSettingsFile(path, previous?.bytes);
   if (provider === 'codex' && Object.hasOwn(config, 'profile')) throw new Error('현재 설정의 profile 선택자는 현재 Codex에서 지원하지 않습니다. 별도 *.config.toml과 --profile 방식으로 정리한 뒤 다시 가져오세요.');
   for (const key of permissionKeys[provider]) delete config[key];
   if (provider === 'codex') {
@@ -168,7 +184,7 @@ export function profilePermissionChange(provider: Provider, source: string, dest
     if (expected !== revision) throw new Error('설정이 변경되었습니다. 권한 미리보기를 다시 확인하세요.');
     verifyDirectory(root);
     if (imported.snapshot && !unchangedSnapshot(imported.snapshot)) throw new Error('설정이 변경되었습니다. 권한 미리보기를 다시 확인하세요.');
-    if (previous && contents === original) {
+    if (previous && contents === decodeProfileSettings(previous.bytes)) {
       if (!unchangedSnapshot(previous)) throw new Error('설정이 변경되었습니다. 권한 미리보기를 다시 확인하세요.');
       beforePublish?.();
       verifyDirectory(root);

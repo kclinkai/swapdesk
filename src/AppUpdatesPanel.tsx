@@ -1,10 +1,12 @@
 import { memo, useId, useState } from 'react';
 import type { Command, Snapshot } from '../shared/types';
 import { updateBlockerMessages, updateUnavailableMessages } from '../shared/app-updates-copy';
+import { useActionFocus } from './action-focus';
 import { Button } from './Button';
 import { formatFullDateTime, t, displayMessage } from './i18n';
 import { Icon } from './icons';
 import { RunningWork } from './RunningWork';
+import { SwitchField } from './SwitchField';
 import { isRunning } from '../shared/running-work';
 
 type Props = { state: Snapshot; busy: boolean; deferred?: boolean; act: (command: Command, success?: string, callerHandlesError?: boolean) => Promise<unknown>; defer: () => void; openWork: (id: string) => void };
@@ -14,9 +16,9 @@ export const AppUpdatesPanel = memo(function AppUpdatesPanel({ state, busy, defe
   const [pendingSettings, setPendingSettings] = useState<Partial<Pick<Snapshot['settings'], 'automaticUpdateChecks' | 'autoDownloadUpdates'>>>({});
   const update = state.updates;
   const canDownload = update.status === 'available' || (update.status === 'error' && !!update.version);
-  const locked = busy || pending || update.status === 'installing';
+  const locked = busy || pending || update.status === 'installing', holdFocus = useActionFocus(locked);
   async function run(command: Command) {
-    setPending(true); setError('');
+    holdFocus(); setPending(true); setError('');
     try { await act(command, undefined, true); } catch (failure) { setError(failure instanceof Error ? failure.message : t('처리하지 못했습니다. 다시 시도하세요.')); }
     finally { setPending(false); setPendingSettings({}); }
   }
@@ -34,11 +36,12 @@ export const AppUpdatesPanel = memo(function AppUpdatesPanel({ state, busy, defe
     : '새 버전을 확인할 수 있습니다.';
   const listed = update.blockers.includes('sessions') && state.sessions.some(isRunning);
   const blocked = update.blockers.filter(reason => reason !== 'sessions' || !listed).map(reason => t(updateBlockerMessages[reason])).join(' ');
-  const statusIcon = !update.enabled || update.status === 'error' ? 'alert'
+  const statusIcon = !update.enabled ? 'info'
+    : update.status === 'error' ? 'alert'
     : update.status === 'ready' || update.status === 'current' ? 'check'
     : update.status === 'available' || update.status === 'downloading' ? 'download'
     : 'refresh';
-  const statusTone = !update.enabled ? 'warning'
+  const statusTone = !update.enabled ? undefined
     : update.status === 'error' ? 'danger'
     : update.status === 'ready' || update.status === 'current' ? 'success' : 'accent';
   const spinning = update.status === 'checking' || update.status === 'installing';
@@ -66,8 +69,11 @@ export const AppUpdatesPanel = memo(function AppUpdatesPanel({ state, busy, defe
       {blocked && <p role="status" className="form-help">{blocked}</p>}
     </div>}
     <p className="form-help">{t('설치는 재시작을 선택할 때 진행합니다. 로그인, 설정, 대화 기록을 보존합니다.')}</p>
-    <label className="checkbox-field"><input type="checkbox" disabled={locked} checked={pendingSettings.automaticUpdateChecks ?? state.settings.automaticUpdateChecks} onChange={event => toggleSetting('automaticUpdateChecks', event.target.checked)}/><span>{t('새 버전 자동 확인')}<small>{t('앱 시작 시와 6시간마다 확인합니다.')}</small></span></label>
-    <label className="checkbox-field"><input type="checkbox" disabled={locked} checked={pendingSettings.autoDownloadUpdates ?? state.settings.autoDownloadUpdates} onChange={event => toggleSetting('autoDownloadUpdates', event.target.checked)}/><span>{t('새 버전 자동 다운로드')}<small>{t('다운로드가 완료되면 알려드립니다. 설치 시점은 직접 선택합니다.')}</small></span></label>
-    <p className="form-help">{t('변경 시 즉시 저장됩니다.')}</p>
+    <div className="detail-section"><p>{t('바꾸면 바로 저장됩니다.')}</p>
+      <SwitchField disabled={locked} label={t('새 버전 자동 확인')} help={t('앱 시작 시와 6시간마다 확인합니다.')}
+        checked={pendingSettings.automaticUpdateChecks ?? state.settings.automaticUpdateChecks} onChange={value => toggleSetting('automaticUpdateChecks', value)}/>
+      <SwitchField disabled={locked} label={t('새 버전 자동 다운로드')} help={t('다운로드가 완료되면 알려드립니다. 설치 시점은 직접 선택합니다.')}
+        checked={pendingSettings.autoDownloadUpdates ?? state.settings.autoDownloadUpdates} onChange={value => toggleSetting('autoDownloadUpdates', value)}/>
+    </div>
   </section>;
 });

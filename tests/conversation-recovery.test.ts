@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, statSync, symlinkSync, unlinkSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, statSync, symlinkSync, unlinkSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { account, temporary } from './helpers';
@@ -120,7 +120,7 @@ test('atomic writer drafts cannot block an unrelated conversation or mask a real
   assert.deepEqual(conversationRecords(a.directory), []);
   assert.equal(readFileSync(draft, 'utf8'), '{"partial":');
   unlinkSync(draft); symlinkSync(journal, draft);
-  assert.throws(() => assertConversationJobs(a.directory), /보존 기록/);
+  assert.throws(() => assertConversationJobs(a.directory), /모르는 파일/);
   unlinkSync(draft); writeFileSync(draft + '.other', 'unknown');
   assert.throws(() => conversationRecords(a.directory), /기록/);
 });
@@ -132,5 +132,6 @@ test('opening the preparation records in Finder does not block a conversation', 
   assert.throws(() => assertConversationJobs(a.directory, nativeId), /이전 준비/);
   assert.equal(conversationRecords(a.directory).length, 1);
   unlinkSync(finder); mkdirSync(finder);
-  assert.throws(() => assertConversationJobs(a.directory, randomUUID()), /보존 기록/);
+  for (const read of [() => assertConversationJobs(a.directory, randomUUID()), () => conversationRecords(a.directory)])
+    assert.throws(read, (error: Error) => error.message.includes('다른 폴더로 옮긴 뒤') && error.message.endsWith(realpathSync(finder)));
 });

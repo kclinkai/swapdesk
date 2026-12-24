@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { SessionSnapshots } from './session-snapshots';
 import { isDeepStrictEqual, types } from 'node:util';
@@ -6,11 +6,14 @@ import { randomUUID, createHash } from 'node:crypto';
 import type { AppState, Activity, Account, ManagedSession, SessionResumeDescriptor, SwitchOperation, StorageCapacity } from '../shared/types';
 import { switchEntryResolved, switchStatus } from '../shared/switch-operation';
 import { validBinding, recoveryHint } from './codex-binding';
-import { parseStoredState, StoredStateEncoder, defaultSettings } from './state-schema';
+import { parseStoredState, StateReadError, StoredStateEncoder, defaultSettings } from './state-schema';
 import type { Locale } from '../shared/locale-info';
-import { StateValidationError } from '../shared/operation-error';
-import { StateFileWriter, StatePublicationError, type StateFileOperations } from './state-file';
+import { runningUnsaved, StateValidationError } from '../shared/operation-error';
+import { StateFileWriter, StatePublicationError, stateCopyNames, type StateFileOperations } from './state-file';
+import { errorMessage } from './system-error';
+import { unknownBeforeQuit } from './domain';
 import { reconcileNotifications } from './notifications';
+import { pausedStarts } from '../shared/schedule-change';
 import { awaitsWorkName, publicWorkName } from '../shared/work-name';
 
 export const emptyState = (): AppState => ({ version: 2, accounts: [], sessions: [], active: {}, activities: [], settings: { ...defaultSettings }, notifications: [], switchOperations: [], recentProjects: [] });
@@ -80,6 +83,22 @@ function cloneSnapshotValue<T>(value: T, depth = 0): T {
     }
   }
   return out as T;
+}
+
+export const workLines = (sessions: readonly ManagedSession[]) =>
+  sessions.slice(0, 10).map(session => `${publicWorkName(session)}: ${session.cwd}`).join('\n');
+
+function settlePausedStarts(state: AppState) {
+  const paused = pausedStarts(state);
+  if (paused.length) state.pausedStarts = paused; else delete state.pausedStarts;
+}
+
+/** Work that ended with the app and has not started again. */
+function settleInterruptedWork(state: AppState) {
+  if (!state.interruptedWork) return;
+  const ids = new Set(state.interruptedWork);
+  const left = state.sessions.filter(({ id, kind, state, archivedAt }) => ids.has(id) && kind === 'work' && !archivedAt && ['stopped', 'error'].includes(state));
+  if (left.length) state.interruptedWork = left.map(({ id }) => id); else delete state.interruptedWork;
 }
 
 export class Store {
@@ -170,6 +189,7 @@ export class Store {
     return { revision: current.revision, total: current.rows.length, removed: current.next.removed, remaining: rows };
   });
   private published: Buffer | null;
+  private waiting?: Promise<unknown>;
   storageError?: string;
   get writable() { return !this.storageError; }
   // Replaced by every successful save.
@@ -182,11 +202,13 @@ export class Store {
     this.writer = new StateFileWriter(this.file, fileOperations);
     let bytes: Buffer | null;
     try { bytes = this.writer.read(Number.MAX_SAFE_INTEGER); }
-    catch { throw new Error('저장된 데이터를 안전하게 읽을 수 없습니다. state.json을 보존한 상태로 앱을 종료합니다.'); }
+    catch (error) { throw new StateReadError('unavailable', `저장된 데이터(state.json)를 열지 못했습니다. ${errorMessage(error)}`, error); }
     this.published = bytes;
     let value: unknown;
     if (bytes !== null) {
-      const loaded = this.encoder.decodePublished(bytes);
+      let loaded: ReturnType<StoredStateEncoder['decodePublished']>;
+      try { loaded = this.encoder.decodePublished(bytes); }
+      catch (error) { if (error instanceof StateReadError) error.contents = bytes; throw error; }
       value = loaded.value;
       this.state = loaded.data;
       if (this.state.version === 1) {
@@ -212,7 +234,7 @@ export class Store {
     } else {
       const entries = readdirSync(directory);
       const backups = entries.filter(name => /^state-v1-backup(?:-[a-f0-9]{64})?\.json$/.test(name)).sort();
-      if (backups.length || entries.some(name => ['profile-roots.json', 'shared-workspace.json', 'cli-settings.json'].includes(name))) {
+      if (backups.length || entries.some(name => ['profile-roots.json', 'shared-workspace.json', 'cli-settings.json', ...stateCopyNames].includes(name))) {
         const details = backups.map(name => {
           try {
             const contents = new StateFileWriter(join(directory, name)).read(Number.MAX_SAFE_INTEGER);
@@ -222,7 +244,7 @@ export class Store {
             return `${name} (${saved.accounts.length}/${saved.sessions.length})`;
           } catch { return `${name} (?)`; }
         });
-        throw new StateValidationError(`기존 상태 폴더에 state.json이 없습니다. 앱을 종료하고 ${directory}에서 보존한 최신 상태를 확인한 뒤 복원하세요.${details.length ? ` v1 백업에는 이후 작업이 없습니다. 백업별 계정/작업 수: ${details.join(', ')}` : ''}`);
+        throw new StateReadError('missing', `기존 상태 폴더에 state.json이 없습니다.${details.length ? ` v1 백업에는 이후 작업이 없습니다. 백업별 계정/작업 수: ${details.join(', ')}` : ''}`);
       }
       this.state = emptyState();
       this.state.settings.language = firstLanguage;
@@ -231,7 +253,7 @@ export class Store {
     for (const account of this.state.accounts) if (account.schedule.state === 'running') {
       account.schedule.state = 'uncertain'; account.schedule.enabled = false;
       account.schedule.nextRunAt = null;
-      account.schedule.error = '앱 종료 전에 보낸 메시지의 결과를 확인하지 못했습니다. 사용량 확인 후 다시 켜세요.';
+      account.schedule.error = unknownBeforeQuit;
     }
     const unfinished = this.state.switchOperations?.filter(operationUnresolved);
     if (unfinished?.length) {
@@ -240,9 +262,12 @@ export class Store {
     }
     // A normal quit stops every work before the last save.
     const interrupted = (value as AppState | undefined)?.sessions.filter(session => session.kind === 'work' && !['stopped', 'error'].includes(session.state));
-    if (interrupted?.length) this.state.activities = this.activity('앱이 예기치 않게 종료되어 실행 중이던 작업이 중단됐습니다.', 'error', undefined,
-      interrupted.slice(0, 10).map(session => `${publicWorkName(session)}: ${session.cwd}`).join('\n'));
+    if (interrupted?.length) {
+      this.state.activities = this.activity('앱이 예기치 않게 종료되어 실행 중이던 작업이 중단됐습니다.', 'error', undefined, workLines(interrupted));
+      this.state.interruptedWork = this.withInterrupted(interrupted).interruptedWork;
+    }
     this.state.notifications = reconcileNotifications(this.state);
+    settlePausedStarts(this.state); settleInterruptedWork(this.state);
     if (!isDeepStrictEqual(value, this.state) || (lstatSync(this.file).mode & 0o777) !== 0o600) this.save();
     else if (this.state.sessions.length >= 128 && this.state.sessions === (value as AppState).sessions && !unfinished?.length &&
              !this.state.sessions.some(pendingLogin)) {
@@ -264,8 +289,10 @@ export class Store {
       const current = saved[i], binding: unknown = current.codexBinding;
       const block = current.kind === 'work' && current.provider === 'codex' && !validBinding(binding);
       const switched = !current.switched && moved.has(current.id + current.accountId);
-      if (!block && !switched && current.state === 'stopped') continue;
+      const unsaved = current.error === runningUnsaved;
+      if (!block && !switched && !unsaved && current.state === 'stopped') continue;
       const session: ManagedSession = { ...current, ...(switched && { switched }), state: 'stopped' };
+      if (unsaved) delete session.error;
       if (block) {
         session.error = `이 대화의 원본을 확인할 수 없습니다. ${recoveryHint}`;
         if (binding && typeof binding === 'object') session.codexBinding = { ...binding, status: 'blocked', invalid: true } as ManagedSession['codexBinding'];
@@ -295,6 +322,14 @@ export class Store {
   save() {
     this.commit({});
   }
+  /** Adds work that ends with the app, so that the next start can offer to open it again. */
+  withInterrupted(sessions: readonly Pick<ManagedSession, 'id'>[]) {
+    return { interruptedWork: [...new Set([...this.state.interruptedWork ?? [], ...sessions.map(({ id }) => id)])] };
+  }
+  /** Keeps the last saved state for a start that cannot read state.json. Saves never do this themselves. */
+  keepCopy() {
+    if (this.writable && this.published) this.writer.keepCopy(this.published);
+  }
   private recordFault(error: unknown) {
     if (error instanceof StatePublicationError && error.publication === 'publication-unknown') this.storageError = error.message;
   }
@@ -312,11 +347,15 @@ export class Store {
     const current = this.#privateRows();
     const candidate = { ...this.#view(), ...patch };
     candidate.notifications = reconcileNotifications(candidate);
+    settlePausedStarts(candidate); settleInterruptedWork(candidate);
     if (current && (candidate.sessions === current.rows || candidate.sessions === current.next?.rows) &&
         (current !== this.#privateRows() || candidate.version !== 2 || 'toJSON' in Array.prototype ||
           !passive({ ...candidate, sessions: [] }))) current.read();
     const { bytes, published } = this.encoder.encode(candidate);
-    const publish = () => { this.published = bytes; published(); apply(); this.state.notifications = candidate.notifications; };
+    const publish = () => {
+      this.published = bytes; published(); apply(); this.state.notifications = candidate.notifications;
+      for (const key of ['pausedStarts', 'interruptedWork'] as const) if (candidate[key]) this.state[key] = candidate[key]; else delete this.state[key];
+    };
     return { bytes, publish };
   }
   private write(bytes: Buffer, publish: () => void) {
@@ -342,7 +381,17 @@ export class Store {
   }
   // The live PTY is already registered. Capture the same full snapshot as
   // save(), without applying old session fields over output received meanwhile.
-  async saveRunning(current: () => boolean, signal?: AbortSignal) {
+  saveRunning(current: () => boolean, signal?: AbortSignal) {
+    return this.alone(() => this.writeRunning(current, signal));
+  }
+  // Saves that wait outside their turn follow one another. Any other save replaces the file at once and supersedes them.
+  private async alone<T>(save: () => Promise<T>) {
+    while (this.waiting) await Promise.allSettled([this.waiting]);
+    const waiting = this.waiting = save();
+    try { return await waiting; }
+    finally { this.waiting = undefined; }
+  }
+  private async writeRunning(current: () => boolean, signal?: AbortSignal) {
     if (signal?.aborted || !current()) return;
     const expected = this.published, superseded = new Error('저장한 파일의 후속 정리를 완료하지 못했습니다.');
     const { bytes, publish } = this.prepareCommit({}, () => {});
@@ -374,6 +423,40 @@ export class Store {
     this.commitAccounts(new Map([[account, candidate]]), activities, patch);
   }
   commitAccounts(changes: ReadonlyMap<Account, Account>, activities = this.state.activities, patch: Partial<AppState> = {}) {
+    const edit = this.accountsEdit(changes, activities, patch);
+    this.commit(edit.patch, edit.apply);
+  }
+  /**
+   * Saves results that were read from a provider without holding the window for the disk. Memory changes when the file
+   * is replaced, and the promise ends when the folder is synced as well. A save or a change to these accounts in the
+   * meantime comes first. `prepare` then derives the results again from the accounts as they are.
+   */
+  async commitReadbacks(prepare: () => ReadonlyMap<Account, Account>) {
+    for (let attempt = 1; !await this.alone(() => this.writeReadbacks(prepare(), attempt > 3)); attempt++);
+  }
+  private async writeReadbacks(changes: ReadonlyMap<Account, Account>, now: boolean) {
+    if (!changes.size) return true;
+    if (now) { this.commitAccounts(changes); return true; }
+    const expected = this.published, superseded = new Error('저장한 파일의 후속 정리를 완료하지 못했습니다.');
+    const before = new Map([...changes.keys()].map(account => [account, structuredClone(account)]));
+    const edit = this.accountsEdit(changes), { bytes, publish } = this.prepareCommit(edit.patch, edit.apply);
+    let installed = false;
+    try {
+      await this.writer.writeBehind(bytes, expected, {
+        resume: () => {
+          if (this.published !== expected || [...before].some(([account, seen]) => !isDeepStrictEqual(account, seen))) throw superseded;
+          this.assertWritable();
+        },
+        installed: () => { installed = true; publish(); },
+        latest: () => this.published === bytes,
+      });
+      return true;
+    } catch (error) {
+      if (error instanceof StatePublicationError && error.publication === 'not-published' && error.cause === superseded) return false;
+      return this.publicationFailed(error, installed ? () => {} : publish);
+    }
+  }
+  private accountsEdit(changes: ReadonlyMap<Account, Account>, activities = this.state.activities, patch: Partial<AppState> = {}) {
     let found = 0;
     const accounts = this.state.accounts.map(account => {
       const candidate = changes.get(account);
@@ -383,7 +466,7 @@ export class Store {
       return candidate;
     });
     if (found !== changes.size) throw new Error('계정 등록 정보가 변경되었습니다.');
-    this.commit({ ...patch, accounts, activities }, () => {
+    return { patch: { ...patch, accounts, activities }, apply: () => {
       for (const [account, candidate] of changes) {
         const schedule = account.schedule;
         for (const key of Object.keys(account)) if (!(key in candidate)) Reflect.deleteProperty(account, key);
@@ -392,7 +475,7 @@ export class Store {
         Object.assign(account, candidate, { schedule });
       }
       Object.assign(this.state, patch, { activities });
-    });
+    } };
   }
   loginAttempted(accountId: string) {
     return (this.#privateRows()?.rows ?? this.state.sessions).some(row => row.kind === 'login' && row.accountId === accountId);
@@ -445,7 +528,18 @@ export class Store {
   commitSession(session: ManagedSession, candidate: ManagedSession, activities = this.state.activities) {
     this.commitSessionChange(session, candidate, { activities });
   }
-  private commitSessionChange(session: ManagedSession, candidate: ManagedSession, patch: Pick<AppState, 'activities'> | Pick<AppState, 'switchOperations'>) {
+  /** The recent project and the default account of the folder move with the work, so new work opens in the new location with the same account. */
+  commitMovedSession(session: ManagedSession, candidate: ManagedSession) {
+    const recentProjects = this.state.recentProjects?.map(item => item.cwd === session.cwd ? { ...item, cwd: candidate.cwd } : item)
+      .filter((item, index, all) => all.findIndex(other => other.cwd === item.cwd) === index);
+    const { folderAccounts = [] } = this.state, { cwd } = candidate;
+    const assigned = cwd === session.cwd ? undefined : folderAccounts.find(item => item.cwd === session.cwd);
+    this.commitSessionChange(session, candidate, { recentProjects, ...(assigned && { folderAccounts: [
+      ...folderAccounts.filter(item => item !== assigned || existsSync(item.cwd)),
+      ...(folderAccounts.some(item => item.cwd === cwd) ? [] : [{ ...assigned, cwd }]),
+    ] }) });
+  }
+  private commitSessionChange(session: ManagedSession, candidate: ManagedSession, patch: Pick<AppState, 'activities'> | Pick<AppState, 'switchOperations'> | Pick<AppState, 'recentProjects' | 'folderAccounts'>) {
     if (!this.state.sessions.includes(session) || candidate.id !== session.id) throw new Error('작업 등록 정보가 변경되었습니다.');
     this.commit({ ...patch, sessions: this.state.sessions.map(current => current === session ? candidate : current) }, () => {
       for (const key of Object.keys(session)) if (!(key in candidate)) Reflect.deleteProperty(session, key);

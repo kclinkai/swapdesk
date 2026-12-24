@@ -1,8 +1,8 @@
-import { constants, openSync, closeSync, readSync, fstatSync, lstatSync, readdirSync, realpathSync } from 'node:fs';
+import { constants, openSync, closeSync, readSync, fstatSync, lstatSync, readdirSync, realpathSync, type Stats } from 'node:fs';
 import { createHash, hash, type Hash } from 'node:crypto';
 import { join, basename, dirname, relative, sep } from 'node:path';
 import * as z from 'zod';
-import { UsageLedger, usageKey, type CodexRow } from './usage-ledger';
+import { UsageLedger, usageKey, ledgerDamaged, type CodexRow } from './usage-ledger';
 import { parseUsage, nativeKey, skipLargeRow, skipUsage, type RecordedUsage } from './usage-parser';
 import { verifyDirectory, type DirectoryIdentity } from './file-publication';
 import { rolloutCopyId } from './codex-rollout';
@@ -11,7 +11,7 @@ import type { UsageEvent, UsageProblem } from '../shared/analytics';
 import type { Provider } from '../shared/types';
 
 export type UsageSource = { id: string; name: string; provider: Provider; root: DirectoryIdentity };
-const parserSchema=z.object({nativeId:z.string().max(200).optional(),parentNativeId:z.string().max(200).optional(),inheritedBefore:z.number().int().nonnegative().safe().optional(),model:z.string().max(200).optional(),cwd:z.string().max(4096).optional(),totals:z.array(z.number().int().nonnegative().safe()).min(3).max(4).optional(),checkpointAt:z.number().int().nonnegative().safe().optional(),partial:z.boolean().optional(),loss:z.boolean().optional(),gap:z.array(z.number().int().nonnegative().safe()).length(4).optional(),gapAt:z.number().int().nonnegative().safe().optional(),inheritedTotals:z.array(z.number().int().nonnegative().safe()).length(4).optional(),inheritedAt:z.number().int().nonnegative().safe().optional(),inheritedRequest:z.string().max(200).optional(),inheritedFrom:z.string().max(200).optional(),header:z.string().max(200).optional(),copied:z.boolean().optional(),recorded:z.array(z.number().int().nonnegative().safe()).length(4).optional(),base:z.array(z.number().int().nonnegative().safe()).length(4).optional(),request:z.object({id:z.string().max(200),at:z.number().int().nonnegative().safe()}).strict().optional()}).strict();
+const parserSchema=z.object({nativeId:z.string().max(200).optional(),parentNativeId:z.string().max(200).optional(),inheritedBefore:z.number().int().nonnegative().safe().optional(),model:z.string().max(200).optional(),cwd:z.string().max(4096).optional(),totals:z.array(z.number().int().nonnegative().safe()).min(3).max(4).optional(),checkpointAt:z.number().int().nonnegative().safe().optional(),partial:z.boolean().optional(),loss:z.boolean().optional(),gap:z.array(z.number().int().nonnegative().safe()).length(4).optional(),gapAt:z.number().int().nonnegative().safe().optional(),inheritedTotals:z.array(z.number().int().nonnegative().safe()).length(4).optional(),inheritedAt:z.number().int().nonnegative().safe().optional(),inheritedRequest:z.string().max(200).optional(),inheritedFrom:z.string().max(200).optional(),header:z.string().max(200).optional(),turnAt:z.number().int().nonnegative().safe().optional(),copied:z.boolean().optional(),recorded:z.array(z.number().int().nonnegative().safe()).length(4).optional(),base:z.array(z.number().int().nonnegative().safe()).length(4).optional(),request:z.object({id:z.string().max(200),at:z.number().int().nonnegative().safe()}).strict().optional()}).strict();
 const counterSchema=z.object({totals:z.array(z.number().int().nonnegative().safe()).min(3).max(4),checkpointAt:z.number().int().nonnegative().safe(),partial:z.boolean()}).strict();
 const cursorSchema=z.object({dev:z.string(),ino:z.string(),offset:z.number().int().nonnegative().safe(),skip:z.boolean(),reader:z.number().int().optional(),waitingSize:z.number().int().nonnegative().optional(),modified:z.number().nonnegative().optional(),size:z.number().int().nonnegative().optional(),audit:z.object({start:z.number().int().nonnegative(),stop:z.number().int().positive(),next:z.number().int().nonnegative().optional()}).optional(),state:parserSchema}).strict();
 type Cursor=z.infer<typeof cursorSchema>;
@@ -54,6 +54,13 @@ function recoverGap(ledger:UsageLedger,cursor:Cursor,path:string){
   state.partial=!!(state.loss||state.gap||state.inheritedRequest);
 }
 type Inventory={id:string;source:string;path:string;pending:number;data?:string;checked:number;modified:number;loss:number;error:number};
+// The file is still as its cursor and inventory row describe it, so there is nothing to read or save.
+function isCurrent(item:Inventory,cursor:Partial<Cursor>|null,stat:Stats) {
+  const state=cursor?.state;
+  return !!state&&stat.isFile()&&stat.size>0&&cursor.offset===stat.size&&cursor.modified===stat.mtimeMs&&cursor.dev===String(stat.dev)&&cursor.ino===String(stat.ino)&&
+    !!cursor.reader&&!cursor.audit&&cursor.waitingSize===undefined&&!state.gap&&!state.inheritedRequest&&
+    !item.pending&&!item.error&&item.modified===stat.mtimeMs&&item.loss===(state.partial||state.loss?1:0);
+}
 function fileAttribution(ledger:UsageLedger,source:UsageSource,path:string) {
   const folder=dirname(path),parent=basename(dirname(folder));
   const subagent=source.provider==='claude'&&basename(folder)==='subagents'&&/^[a-f0-9-]{36}$/i.test(parent)?nativeKey(parent):undefined;
@@ -97,9 +104,13 @@ const moved=()=>new Error('확인하는 동안 위치가 바뀌었거나 일반 
 const digest=(bytes:Buffer)=>hash('sha256',bytes);
 const block=64*1024;
 type Proof={start:number;stop:number;digest:string};
-export function collectUsage(target:string|UsageLedger,sources:UsageSource[],budget=8*1024*1024,sourceIncomplete=false,workBackfillPending=false) {
+/** With `restart` the rounds until `unseen` is false look into every folder and at every known file, whatever earlier rounds have seen. */
+export function collectUsage(target:string|UsageLedger,sources:UsageSource[],budget=8*1024*1024,sourceIncomplete=false,workBackfillPending=false,restart=false) {
   const ledger=typeof target==='string'?new UsageLedger(target):target;let bytes=0,processed=0,failed=sourceIncomplete;
-  const unread=new Map<string,string>(),fail=(path:string,error:unknown)=>{failed=true;unread.set(path,safeError(error).slice(0,400));};
+  const unread=new Map<string,string>(),fail=(path:string,error:unknown)=>{
+    // A broken ledger is not the fault of the file being read, and no other file can be saved either.
+    if(ledgerDamaged(error))throw error;
+    failed=true;unread.set(path,safeError(error).slice(0,400));};
   const statements=new Map<string,ReturnType<typeof ledger.db.prepare>>(),sql=(query:string)=>{let value=statements.get(query);if(!value){value=ledger.db.prepare(query);statements.set(query,value);}return value;};
   try {
     // Retain a small working set between pages and let a dense write keep its
@@ -109,10 +120,15 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
     const dirtyPages=Math.ceil(Math.max(cacheKiB,2560)*1024/pageSize);
     const checkpointPages=Math.ceil(24*1024*1024/pageSize);
     ledger.db.exec(`PRAGMA cache_size=-${cacheKiB}; PRAGMA cache_spill=${dirtyPages}; PRAGMA wal_autocheckpoint=${checkpointPages}`);
+    // Any change to which files have loss drops the list saved by the previous collection.
+    ledger.db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS loss_changed AFTER UPDATE OF loss,error ON scan_files WHEN new.loss<>old.loss OR new.error<>old.error
+        BEGIN DELETE FROM metadata WHERE key='files-with-loss'; END;
+      CREATE TEMP TRIGGER IF NOT EXISTS loss_removed AFTER DELETE ON scan_files WHEN old.loss>0 OR old.error>0
+        BEGIN DELETE FROM metadata WHERE key='files-with-loss'; END;`);
     ledger.recoverEndings();
     ledger.correctLegacy();
     const migration=ledger.metadata('correction-v2');if(migration&&JSON.parse(migration).phase!=='done'){
-      ledger.transaction(()=>{ledger.setMetadata('partial','true');ledger.setMetadata('collection-pending','true');});return {collectedAt:Date.now(),partial:true,pending:true,loss:false,processed,bytes,problems:[]};
+      ledger.transaction(()=>{ledger.setMetadata('partial','true');ledger.setMetadata('collection-pending','true');});return {collectedAt:Date.now(),partial:true,pending:true,loss:false,processed,bytes,remaining:0,unseen:false,problems:[]};
     }
     const correcting=ledger.correctUnverified()||ledger.normalizeConversations()||ledger.correctClaude();
     const decoder=new TextDecoder('utf-8',{fatal:true});
@@ -150,26 +166,42 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
       for(const native of misread)readAgain(native);
     });
     let directoryBudget=256,entryBudget=4096;
+    // A folder is where its path says when no folder between it and the verified root is a link.
+    // Sibling folders share the answer for their parents within one discovery.
+    const folders=new Map<string,boolean>();
+    const inPlace=(root:string,directory:string):boolean=>{
+      if(directory===root)return true;
+      let value=folders.get(directory);
+      if(value===undefined)folders.set(directory,value=lstatSync(directory).isDirectory()&&inPlace(root,dirname(directory)));
+      return value;
+    };
     const ordered=[...valid.values()],sourceIndex=(Number(ledger.metadata('discovery-source-index'))||0)%Math.max(1,ordered.length);
     // Discovery and inventory progress take effect together with the collection
     // status. A crash can repeat bounded inspections but cannot skip unseen data.
     const progress=new Map<string,string>(),completed:Array<()=>void>=[];
     const generations=new Map(sql("SELECT key,value FROM metadata WHERE key IN (SELECT 'discovery:'||value FROM json_each(?))")
       .all(JSON.stringify(ordered.map(source=>source.id))).map(row=>[row.key,Number(row.value)]));
+    // What a request still has to see. It outlives its round, and a timed round goes on with it.
+    const savedRequest=ledger.metadata('collection-request');
+    const request:{files:boolean;folders:string[]}=restart?{files:true,folders:ordered.map(source=>source.id)}:savedRequest?JSON.parse(savedRequest):{files:false,folders:[]};
+    const wanted=new Set(request.folders.filter(id=>valid.has(id)));
+    // Folders that the unfinished pass has already seen are due again.
+    if(restart)ledger.transaction(()=>{for(const id of wanted){const generation=generations.get(`discovery:${id}`)||0;sql('UPDATE scan_directories SET generation=? WHERE source=? AND generation>?').run(generation,id,generation);}});
+    const rotated=[...ordered.slice(sourceIndex),...ordered.slice(0,sourceIndex)];
     let nextSource=sourceIndex;
-    for(const source of [...ordered.slice(sourceIndex),...ordered.slice(0,sourceIndex)]) {
+    for(const source of wanted.size?[...rotated.filter(({id})=>wanted.has(id)),...rotated.filter(({id})=>!wanted.has(id))]:rotated) {
       if(!directoryBudget||!entryBudget)break;
       nextSource=(nextSource+1)%ordered.length;
       const generationKey=`discovery:${source.id}`,generation=generations.get(generationKey)||0;
       const roots=source.provider==='claude'?['projects']:['sessions','archived_sessions'];
       let register=!generation&&!sql('SELECT 1 FROM scan_directories WHERE source=? LIMIT 1').get(source.id);
       while(directoryBudget>0&&entryBudget>0){
-        const updates:Array<()=>void>=[],limit=Math.min(32,directoryBudget);
+        const updates:Array<(next:number)=>void>=[],unchanged:string[]=[],limit=directoryBudget;
         const tasks=register?roots.slice(0,limit).map(path=>({path,position:0,signature:''})):
           sql('SELECT path,position,signature FROM scan_directories WHERE source=? AND generation<=? ORDER BY generation,path LIMIT ?')
             .all(source.id,generation,limit) as Array<{path:string;position:number;signature:string}>;
         let complete=register?roots.length<=limit:tasks.length<limit;
-        let unchanged=!register&&generation>0&&tasks.length>0;
+        const known=!register&&generation>0&&tasks.length>0;
         if(register){
           updates.push(()=>{for(const path of roots)sql('INSERT OR IGNORE INTO scan_directories(source,path,generation) VALUES(?,?,?)').run(source.id,path,generation);});
           register=false;
@@ -178,10 +210,9 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
           if(entryBudget===0){complete=false;break;}
           directoryBudget--;const directory=join(source.root.path,task.path);
           try {
-            const stat=lstatSync(directory);if(!stat.isDirectory()||stat.isSymbolicLink()||realpathSync(directory)!==directory)throw moved();
+            const stat=lstatSync(directory);if(!stat.isDirectory()||!inPlace(source.root.path,dirname(directory)))throw moved();
             const signature=`${stat.dev}:${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}`;
-            if(task.position===0&&task.signature===signature){updates.push(()=>{sql('UPDATE scan_directories SET generation=?,error=0 WHERE source=? AND path=?').run(generation+1,source.id,task.path);});continue;}
-            unchanged=false;
+            if(task.position===0&&task.signature===signature){unchanged.push(task.path);continue;}
             const entries=readdirSync(directory).sort();
             const prior=task.position>0&&task.signature.startsWith('[')?JSON.parse(task.signature) as [string,string,string,boolean]:null;
             let revisit=prior?.[3]??false;
@@ -209,7 +240,7 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
             if(!current.isDirectory()||current.dev!==stat.dev||current.ino!==stat.ino||realpathSync(directory)!==directory)throw moved();
             verifyDirectory(source.root);
             revisit ||= current.mtimeMs!==stat.mtimeMs||current.ctimeMs!==stat.ctimeMs;
-            updates.push(()=>{
+            updates.push(next=>{
               for(const path of directories)sql('INSERT OR IGNORE INTO scan_directories(source,path,generation) VALUES(?,?,?)').run(source.id,path,generation);
               for(const file of files){
                 const id=usageKey(`${source.id}:${file.path}`);
@@ -217,36 +248,40 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
                 if(inserted.changes&&file.cursor)ledger.saveSource(id,file.cursor);
               }
               const position=task.position+page.length,done=position>=entries.length;
-              sql('UPDATE scan_directories SET position=?,generation=?,signature=?,error=0 WHERE source=? AND path=?').run(done?0:position,done?generation+1:generation,done?(revisit?'revisit':signature):JSON.stringify([signature,page.at(-1),prefix(position),revisit]),source.id,task.path);
+              sql('UPDATE scan_directories SET position=?,generation=?,signature=?,error=0 WHERE source=? AND path=?').run(done?0:position,done?next:generation,done?(revisit?'revisit':signature):JSON.stringify([signature,page.at(-1),prefix(position),revisit]),source.id,task.path);
             });
           }catch(error){
             const missing=(error as NodeJS.ErrnoException).code==='ENOENT';
             if(!missing)fail(directory,error);
-            if(!missing||task.signature!=='absent'||task.path.includes(sep))unchanged=false;
-            updates.push(()=>{
+            if(missing&&task.signature==='absent'&&!task.path.includes(sep)){unchanged.push(task.path);continue;}
+            updates.push(next=>{
               if(missing){
                 sql('DELETE FROM scan_files WHERE source=? AND path>=? AND path<?').run(source.id,task.path+sep,task.path+'0');
                 if(task.path.includes(sep)){
                   sql('DELETE FROM scan_directories WHERE source=? AND path=?').run(source.id,task.path);return;
                 }
               }
-              sql("UPDATE scan_directories SET position=0,generation=?,signature=?,error=? WHERE source=? AND path=?").run(generation+1,missing?'absent':'',missing?0:1,source.id,task.path);
+              sql("UPDATE scan_directories SET position=0,generation=?,signature=?,error=? WHERE source=? AND path=?").run(next,missing?'absent':'',missing?0:1,source.id,task.path);
             });
           }
         }
-        verifyDirectory(source.root);
+        if(updates.length)verifyDirectory(source.root);
+        // If the whole profile fits in this page, its generation stays and only
+        // changed folders are saved. Earlier partial pages must still advance.
+        const keep=complete&&known&&!sql('SELECT 1 FROM scan_directories WHERE source=? AND generation>? LIMIT 1').get(source.id,generation);
+        const next=keep?generation:generation+1;
+        if(!keep&&unchanged.length)updates.push(()=>{for(const path of unchanged)sql('UPDATE scan_directories SET generation=? WHERE source=? AND path=?').run(next,source.id,path);});
+        const save=()=>{for(const update of updates)update(next);};
         // Only nested or paged discoveries need to be visible to the next
         // scan query. Completed profiles can share one durable write.
         if(complete){
-          // If the whole profile fits in this unchanged page, leave its
-          // generation in place. Earlier partial pages must still advance.
-          if(unchanged&&!sql('SELECT 1 FROM scan_directories WHERE source=? AND generation>? LIMIT 1').get(source.id,generation))break;
-          completed.push(...updates);
-          progress.set(generationKey,String(generation+1));
+          wanted.delete(source.id);
+          if(updates.length)completed.push(save);
+          if(!keep)progress.set(generationKey,String(next));
           if(!generation)progress.set(`discovered:${source.id}`,'true');
           break;
         }
-        ledger.transaction(()=>{for(const update of updates)update();});
+        ledger.transaction(save);
       }
     }
     if(completed.length)ledger.transaction(()=>{for(const update of completed)update();});
@@ -265,13 +300,16 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
     const forkCopies=new Map(JSON.parse(ledger.metadata('fork-copies')??'[]') as Array<[string,boolean]>);
     const saveForkCopies=()=>ledger.setMetadata('fork-copies',JSON.stringify([...forkCopies]));
     const ids=[...valid.keys()],placeholders=ids.map(()=>'?').join(',');
+    request.files&&=ids.length>0;
     if(ids.length){
       // Stat only a rotating bounded inventory page; persistent pending rows own unread work.
-      const previous=ledger.metadata('inventory-cursor')??'';
+      // The plus sign keeps the page in ID order. The source index would read and sort every file.
+      const saved=ledger.metadata('inventory-cursor')??'',previous=restart?'':saved;
       const rows=sql(`SELECT f.*,s.data FROM scan_files f LEFT JOIN sources s ON s.id=f.id
-        WHERE source IN (${placeholders}) AND f.id>? ORDER BY f.id LIMIT 257`).all(...ids,previous) as Inventory[];
+        WHERE +f.source IN (${placeholders}) AND f.id>? ORDER BY f.id LIMIT 257`).all(...ids,previous) as Inventory[];
       const more=rows.length>256;if(more)rows.pop();
-      if(previous||more)progress.set('inventory-cursor',more?rows.at(-1)!.id:'');
+      request.files&&=more;
+      if(saved||more)progress.set('inventory-cursor',more?rows.at(-1)!.id:'');
       // Include active conversations at EOF even when the inventory cursor is
       // visiting other files. The native ID expression is indexed regardless of case.
       const loadActive=()=>sql(`SELECT f.*,s.data FROM executions e CROSS JOIN scan_files f INDEXED BY scan_native_hint
@@ -284,7 +322,9 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
       const refresh:Array<()=>void>=[],misread=new Set<string>();
       let changed:Inventory|undefined,reviewBudget=64*1024*1024;
       for(const item of inspect.values()){const source=valid.get(item.source)!;try{
-        const path=join(source.root.path,item.path),stat=lstatSync(path),saved=item.data?cursorSchema.safeParse(JSON.parse(item.data)):null;
+        const path=join(source.root.path,item.path),stat=lstatSync(path),stored=item.data?JSON.parse(item.data):null;
+        if(isCurrent(item,stored,stat))continue;
+        const saved=stored?cursorSchema.safeParse(stored):null;
         let cursor=saved?.success?saved.data:null;
         if(cursor&&!cursor.reader&&stat.isFile()){
           if(realpathSync(dirname(path))!==dirname(path))throw moved();
@@ -491,9 +531,10 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
                     if(source.provider==='codex'){
                       own.push({event,header:record.header});
                       const saved=coverage.get(rollout!);
-                      // Covered requests can clarify an exact charge but must
-                      // never manufacture a new one from a retimestamped copy.
-                      if(record.enrichOnly||saved&&record.checkpoint?.totals.every((v,i)=>v<=(saved.totals[i]??0)))enrichOnly.add(event.id);
+                      // Covered requests can clarify an exact charge but must never manufacture a new one from a retimestamped copy.
+                      // A copy keeps its turns, so a turn started after the checkpoint is new: the file went back to an older version.
+                      const covered=saved&&!(record.turnAt!==undefined&&record.turnAt>saved.checkpointAt)&&record.checkpoint?.totals.every((v,i)=>v<=(saved.totals[i]??0));
+                      if(record.enrichOnly||covered)enrichOnly.add(event.id);
                       if(record.checkpoint)records.push(record);
                     }
                   }
@@ -543,27 +584,33 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
     if(ledger.startsFailure)fail(join(dirname(ledger.file),'usage-starts.json'),ledger.startsFailure);
     if(ledger.hasDeferredEndings())ledger.recoverEndings();
     ledger.reconcile();
-    let pending=0,waiting=0,loss=0,discovery=false;
+    let pending=false,waiting=false,discovery=false,lostFolder=false,remaining=0;
     if(ids.length){
-      const counts=sql(`SELECT SUM(pending=1) AS pending,SUM(pending=2) AS waiting,SUM(loss+error) AS loss FROM scan_files WHERE source IN (${placeholders})`).get(...ids)!;
-      pending=Number(counts.pending)||0;waiting=Number(counts.waiting)||0;
-      loss=(Number(counts.loss)||0)+Number(sql(`SELECT COALESCE(SUM(error),0) AS loss FROM scan_directories WHERE source IN (${placeholders})`).get(...ids)!.loss);
+      const hasFiles=(state:number)=>!!sql(`SELECT 1 FROM scan_files INDEXED BY scan_pending WHERE pending=? AND source IN (${placeholders}) LIMIT 1`).get(state,...ids);
+      pending=hasFiles(1);waiting=hasFiles(2);
+      // A file that failed to open waits for its cause, not for its turn.
+      if(pending)remaining=Number(sql(`SELECT count(*) AS n FROM scan_files INDEXED BY scan_pending WHERE pending=1 AND error=0 AND source IN (${placeholders})`).get(...ids)!.n);
+      lostFolder=!!sql(`SELECT 1 FROM scan_directories WHERE error>0 AND source IN (${placeholders}) LIMIT 1`).get(...ids);
       const prior=ids.filter(id=>!progress.has(`discovered:${id}`));
       discovery=prior.length>0&&sql("SELECT count(*) AS n FROM metadata WHERE value='true' AND key IN (SELECT 'discovered:'||value FROM json_each(?))")
         .get(JSON.stringify(prior))!.n!==prior.length||
         !!sql(`SELECT 1 FROM scan_directories WHERE (position>0 OR signature='revisit') AND source IN (${placeholders}) LIMIT 1`).get(...ids);
     }
-    const problems:UsageProblem[]=[...unread].slice(0,5).map(([path,reason])=>({path,reason}));
-    if(loss>0&&problems.length<5){
-      const rows=sql(`SELECT source,path,loss FROM scan_files WHERE (loss>0 OR error>0) AND source IN (${placeholders}) LIMIT 10`).all(...ids) as Array<{source:string;path:string;loss:number}>;
-      for(const row of rows){
+    const unseen=request.files||wanted.size>0;
+    if(unseen||savedRequest)progress.set('collection-request',unseen?JSON.stringify({files:request.files,folders:[...wanted]}):'');
+    return ledger.transaction(()=>{
+      for(const [key,value] of progress)ledger.setMetadata(key,value);
+      // No index finds these files. A version up to 0.3.38 leaves the list as it is, but its collection moves the time.
+      const known=JSON.parse(ledger.metadata('files-with-loss')??'null') as {at:string|null;sources:string[];files:Array<{source:string;path:string;loss:number}>}|null;
+      const lost=known&&known.at===ledger.metadata('collected-at')&&known.sources.join()===ids.join()?known.files:
+        sql(`SELECT source,path,loss FROM scan_files WHERE (loss>0 OR error>0) AND +source IN (${placeholders}) LIMIT 10`).all(...ids) as Array<{source:string;path:string;loss:number}>;
+      const loss=lostFolder||lost.length>0;
+      const problems:UsageProblem[]=[...unread].slice(0,5).map(([path,reason])=>({path,reason}));
+      for(const row of lost){
         const path=join(valid.get(row.source)!.root.path,row.path);
         if(problems.length<5&&!unread.has(path))problems.push({path,reason:row.loss?'읽지 못한 줄이나 빠진 구간이 있어 일부 사용량을 합계에서 뺐습니다.':'파일을 확인하지 못했습니다.'});
       }
-    }
-    return ledger.transaction(()=>{
-      for(const [key,value] of progress)ledger.setMetadata(key,value);
-      let outstanding=workBackfillPending||pending>0||discovery||correcting||lateStarts.length>0||ledger.hasPendingReconciliation();
+      let outstanding=workBackfillPending||pending||discovery||correcting||lateStarts.length>0||ledger.hasPendingReconciliation();
       const forks=[...forkCopies].filter(([,again])=>!again);
       if(!outstanding&&ids.length&&(forks.length||ledger.metadata('reader')!==String(reader))){
         outstanding=!!sql(`SELECT 1 FROM scan_files f JOIN sources s ON s.id=f.id WHERE f.source IN (${placeholders}) AND f.error=0 AND json_extract(s.data,'$.reader') IS NULL LIMIT 1`).get(...ids);
@@ -573,10 +620,11 @@ export function collectUsage(target:string|UsageLedger,sources:UsageSource[],bud
           ledger.setMetadata('reader',String(reader));outstanding=forks.length>0;
         }
       }
-      const collectedAt=Date.now(),partial=failed||outstanding||waiting>0||loss>0;
+      const collectedAt=Date.now(),partial=failed||outstanding||waiting||loss;
       ledger.setMetadata('collected-at',String(collectedAt));ledger.setMetadata('partial',String(partial));
-      ledger.setMetadata('collection-pending',String(outstanding));ledger.setMetadata('collection-loss',String(failed||loss>0));
-      return {collectedAt,partial,pending:outstanding,loss:failed||loss>0,processed,bytes,problems};
+      ledger.setMetadata('collection-pending',String(outstanding));ledger.setMetadata('collection-loss',String(failed||loss));
+      ledger.setMetadata('files-with-loss',JSON.stringify({at:String(collectedAt),sources:ids,files:lost}));
+      return {collectedAt,partial,pending:outstanding,loss:failed||loss,processed,bytes,remaining,unseen,problems};
     });
   }finally{if(typeof target==='string')ledger.close();}
 }

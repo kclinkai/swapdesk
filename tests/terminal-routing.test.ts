@@ -5,7 +5,7 @@ import { join, resolve } from 'node:path';
 import { finished } from 'node:stream/promises';
 import childProcess, { spawnSync, spawn } from 'node:child_process';
 import { TerminalIntegration, shellQuote } from '../electron/terminal-integration';
-import { TerminalRouting, terminalRoutingFile, terminalRoutingSelection, nativeCliExecutor, nativeLauncher } from '../electron/terminal-routing';
+import { TerminalRouting, terminalRoutingFile, terminalRoutingSelection, nativeCliExecutor, nativeLauncher, noteOriginalAccount } from '../electron/terminal-routing';
 import { exclusiveStagingLock } from '../electron/staging-files';
 import { temporary, account } from './helpers';
 import { TerminalFileNative, terminalFilesBinary } from '../electron/integration-files';
@@ -15,6 +15,7 @@ import { StateFileWriter } from '../electron/state-file';
 import { randomUUID } from 'node:crypto';
 import { syncBuiltinESMExports, createRequire } from 'node:module';
 import { createPackage } from '@electron/asar';
+import * as pty from 'node-pty';
 
 function fixture(home: string, provider = 'claude') {
   const bin = join(home, 'original CLI'); mkdirSync(bin, { recursive: true });
@@ -70,6 +71,33 @@ test('native escape upgrades the exact legacy helper while preserving independen
   assert.throws(() => routing.prepare(), /실행 파일이 변경/); assert.equal(readFileSync(routing.command, 'utf8'), edited);
 });
 
+test('a new version of the native helper can run from the moment it takes its name', async t => {
+  // The writer looks at the file right after it moves it into place.
+  const seen = new Set<number>(), writer = StateFileWriter.prototype as unknown as { entry(path: string): fs.Stats | undefined }, entry = writer.entry;
+  t.mock.method(writer, 'entry', function(this: StateFileWriter, path: string) {
+    const current = entry.call(this as never, path);
+    if (current && path.endsWith('/bin/swapdesk-native')) seen.add(current.mode & 0o7777);
+    return current;
+  });
+  const helper = (previous: boolean) => {
+    const directory = temporary(t), routing = new TerminalRouting(directory); mkdirSync(join(directory, 'bin'));
+    if (previous) writeFileSync(routing.command, nativeLauncher(directory), { mode: 0o700 });
+    return routing;
+  };
+  for (const [previous, prepare] of [
+    [true, (routing: TerminalRouting) => routing.prepare()],
+    [true, (routing: TerminalRouting) => routing.prepareAsync()],
+    [false, (routing: TerminalRouting) => routing.prepareFirstHelper(() => {}, new AbortController().signal)],
+  ] as const) {
+    const routing = helper(previous); seen.clear();
+    await prepare(routing);
+    assert.deepEqual([...seen], [0o700]);
+    assert.deepEqual(readFileSync(routing.command), readFileSync(nativeCliExecutor()));
+    chmodSync(routing.command, 0o600); routing.prepare();
+    assert.equal(statSync(routing.command).mode & 0o7777, 0o700);
+  }
+});
+
 test('managed wrappers choose native before damaged state and preserve explicit native resume after app removal', async t => {
   const home = temporary(t), app = join(home, 'app-entry.cjs'); writeFileSync(app, 'throw new Error("managed app must not load")');
   const integration = integrationFor(home, process.execPath, app), binary = fixture(home, 'codex'); t.after(() => integration.terminateOwned());
@@ -77,7 +105,9 @@ test('managed wrappers choose native before damaged state and preserve explicit 
   rmSync(app); writeFileSync(join(integration.directory, 'state.json'), '{broken');
   const run = (args: string[]) => spawnSync(join(integration.bin, 'codex'), args, { cwd: home, env: { ...process.env, PATH: integration.bin }, encoding: 'utf8' });
   const fallback = run(['--version']); assert.equal(fallback.status, 0); assert.match(fallback.stderr, /launcher is unavailable.*default codex CLI account/);
+  // Without the note of the app, the selected account can be another one.
   assert.equal(run(['resume', 'selected-account-session']).status, 2);
+  noteOriginalAccount(integration.directory, 'codex', true); assert.equal(run(['resume', 'own-session']).status, 0);
   assert.equal(run(['--swapdesk-account', 'private-id']).status, 2);
   await integration.nativeRouting();
   const native = run(['resume', 'native-session']); assert.equal(native.status, 0, native.stderr); assert.equal(native.stderr, ''); assert.deepEqual(JSON.parse(native.stdout).args, ['resume', 'native-session']);
@@ -295,6 +325,23 @@ test('ordinary shutdown restores managed routing on restart while explicit nativ
   await disabled.sync({ claude: binary }); assert.equal(disabled.status().routing, 'native');
 });
 
+for (const [setup, services] of [['the first setup', ['claude', 'codex']], ['a setup after removing it', ['claude', 'codex']], ['a setup with one account', ['claude']]] as const)
+  test(`quitting after ${setup} wrote the shell lines finishes the routing on restart`, async t => {
+    const home = temporary(t), binary = fixture(home);
+    if (setup.includes('removing')) { const earlier = integrationFor(home); await earlier.install('zsh', { claude: binary }); await earlier.uninstall(); await earlier.shutdown(); }
+    let written!: () => void; const reached = new Promise<void>(resolve => written = resolve);
+    const integration = new TerminalIntegration(home, join(home, '.swapdesk'), process.execPath, resolve('dist-electron/launcher.cjs'),
+      { native: new TerminalFileNative(terminalFilesBinary()), checkpoint: async point => { if (point === 'committed') { written(); await new Promise(resolve => setImmediate(resolve)); } } });
+    const interrupted = assert.rejects(integration.install('zsh', { claude: binary }, undefined, services), /종료/);
+    await reached; await Promise.all([interrupted, integration.shutdown()]);
+    assert.match(readFileSync(join(home, '.zshrc'), 'utf8'), /SwapDesk/);
+    assert.equal(terminalRoutingSelection(integration.directory, 'claude'), 'native');
+    const restarted = integrationFor(home); t.after(() => restarted.terminateOwned());
+    await restarted.sync({ claude: binary });
+    assert.deepEqual(restarted.status().routingByProvider, { claude: 'managed', codex: services.length === 2 ? 'managed' : 'native' });
+    assert.equal(new TerminalRouting(integration.directory).unassigned('codex'), services.length === 1);
+  });
+
 test('standalone disable during shutdown preserves native intent for only that provider after restart', async t => {
   const home = temporary(t), integration = integrationFor(home), binary = fixture(home);
   await integration.install('zsh', { claude: binary }, ['claude']);
@@ -492,7 +539,7 @@ test('managed CLI lease observes a held non-TTY native process with device track
 test('lease admission rereads native intent and releases refused or pre-state failed launches', async t => {
   const home = temporary(t), directory = join(home, '.swapdesk'), routing = new TerminalRouting(directory); routing.prepare({}, 'managed');
   const lease = routing.admit('claude'); assert.equal(routing.activeRuns()[0].pid, process.pid); lease.release();
-  routing.setMode('native'); assert.throws(() => routing.admit('claude'), /기본 CLI 실행 모드/); assert.deepEqual(routing.activeRuns(), []);
+  routing.setMode('native'); assert.throws(() => routing.admit('claude'), /원래 CLI 실행 모드/); assert.deepEqual(routing.activeRuns(), []);
   routing.setMode('managed'); routing.claimOwner();
   const launcher = join(home, 'launcher.cjs'); buildSync({ entryPoints: [resolve('electron/launcher.ts')], outfile: launcher, bundle: true, platform: 'node', format: 'cjs', logLevel: 'silent' });
   writeFileSync(join(directory, 'terminal.json'), '{broken');
@@ -647,6 +694,57 @@ test('turning off a provider never depends on the other routing record', t => {
   assert.equal(terminalRoutingSelection(directory, 'codex'), 'native'); assert.equal(readFileSync(broken, 'utf8'), sentinel);
 });
 
+test('a conversation started while the app is closed says that it uses the original CLI account', async t => {
+  const home = temporary(t), directory = join(home, '.swapdesk'), routing = new TerminalRouting(directory), binary = join(home, 'fixture');
+  writeFileSync(binary, '#!/bin/sh\nprintf "ran:%s;" "$@"\nexit 7\n', { mode: 0o700 });
+  const helper = routing.prepare({ claude: binary, codex: binary }, 'managed');
+  assert.ok(helper);
+  const env = { PATH: '/usr/bin:/bin' }, native = join(directory, 'bin/swapdesk-native');
+  const terminal = (args: string[], redirect = '') => new Promise<string>((done, reject) => {
+    const child = pty.spawn('/bin/sh', ['-c', `"$0" --swapdesk-automatic "$@" ${redirect}`, native, ...args], { cwd: home, cols: 220, rows: 30, env });
+    let output = ''; const timer = setTimeout(() => { child.kill(); reject(new Error('PTY timeout')); }, 10_000);
+    child.onData(data => { output += data; });
+    child.onExit(({ exitCode }) => { clearTimeout(timer); assert.equal(exitCode, 7, output); done(output); });
+  });
+  const says = async (args: string[], expected: boolean, redirect?: string) => {
+    const output = await terminal(args, redirect), notice = `SwapDesk: the app is closed, so ${args[0]} is using the original CLI account, not the one selected in SwapDesk.\r\n`;
+    assert.equal(output, (expected ? notice : '') + (args.slice(1).map(arg => `ran:${arg};`).join('') || 'ran:;'), args.join(' '));
+  };
+  for (const provider of ['claude', 'codex'] as const) noteOriginalAccount(directory, provider, false);
+  // Quitting suspends the route. A killed app leaves it managed without a running owner.
+  for (const closed of [() => routing.suspend(), () => routing.setMode('managed')]) {
+    closed();
+    for (const args of [['claude'], ['claude', 'Fix the bug'], ['claude', '-nhelp'], ['codex', '-p', 'work', 'Fix the bug'], ['codex', '-mhigh', 'Fix the bug']]) await says(args, true);
+    for (const args of [['claude', '-p', 'Fix the bug'], ['claude', '--print', 'Fix the bug'], ['claude', 'mcp', 'list'], ['claude', '--version'],
+      ['codex', 'exec', 'Fix the bug'], ['codex', '-m', 'model', 'exec', 'Fix the bug'], ['codex', '--help']]) await says(args, false);
+    await says(['claude'], false, '</dev/null'); await says(['claude'], false, '2>/dev/null');
+    const piped = spawnSync(native, ['--swapdesk-automatic', 'claude', 'Fix the bug'], { encoding: 'utf8', env });
+    assert.deepEqual([piped.status, piped.stdout, piped.stderr], [7, 'ran:Fix the bug;', '']);
+  }
+  noteOriginalAccount(directory, 'claude', true); await says(['claude'], false); await says(['codex'], true);
+  routing.setMode('native', ['codex']); await says(['codex'], false);
+});
+
+test('a closed app resumes conversations of the original CLI account and refuses those of another selected account', t => {
+  const home = temporary(t), directory = join(home, '.swapdesk'), routing = new TerminalRouting(directory), binary = join(home, 'fixture');
+  writeFileSync(binary, '#!/bin/sh\nprintf "ran:%s;" "$@"\n', { mode: 0o700 }); routing.prepare({ claude: binary, codex: binary }, 'managed');
+  const run = (args: string[]) => spawnSync(join(directory, 'bin/swapdesk-native'), ['--swapdesk-automatic', ...args], { encoding: 'utf8', env: { PATH: '/usr/bin:/bin' } });
+  const resumes = [['claude', '-c'], ['claude', '--resume', 'id'], ['claude', '--resume=id'], ['claude', '-r'], ['claude', '--session-id', 'id'], ['claude', '--fork-session'],
+    // The official CLI reads letters behind one dash as separate options.
+    ['claude', '-cp', 'q'], ['claude', '-pc', 'q'], ['claude', '-pr', 'id', 'q'], ['claude', '-rid'],
+    ['codex', 'resume', '--last'], ['codex', 'fork', 'id'], ['codex', 'exec', 'resume', 'id']];
+  for (const closed of [() => routing.suspend(), () => routing.setMode('managed')]) for (const other of [false, true]) {
+    closed(); for (const provider of ['claude', 'codex'] as const) noteOriginalAccount(directory, provider, !other);
+    for (const args of resumes) {
+      const { status, stdout, stderr } = run(args);
+      if (!other) assert.deepEqual([status, stdout, stderr], [0, args.slice(1).map(arg => `ran:${arg};`).join(''), ''], args.join(' '));
+      else assert.deepEqual([status, stdout, stderr], [2, '', `SwapDesk: nothing was resumed, because the original CLI account is not the one selected in SwapDesk. Open SwapDesk to use the selected account, or run "swapdesk-native ${args[0]}" with the same arguments to use the original CLI account.\n`], args.join(' '));
+    }
+    // The letters behind an option that takes a value are that value.
+    for (const args of [['claude', '-dc', '-p', 'q'], ['claude', '-nrace', '-p', 'q']]) assert.equal(run(args).stdout, args.slice(1).map(arg => `ran:${arg};`).join(''), args.join(' '));
+  }
+});
+
 test('stale GUI identity and damaged managed state route ordinary arguments offline and preserve resume intent', async t => {
   const home = temporary(t), integration = integrationFor(home), binary = fixture(home, 'codex');
   t.after(() => integration.terminateOwned());
@@ -659,6 +757,7 @@ test('stale GUI identity and damaged managed state route ordinary arguments offl
   for (const args of [['-C', 'resume', '--version'], ['-m', 'fork', '--version'], ['--', 'resume']]) {
     const result = invoke(...args); assert.equal(result.status, 0, result.stderr); assert.deepEqual(JSON.parse(result.stdout).args, args);
   }
+  noteOriginalAccount(integration.directory, 'codex', false);
   assert.equal(invoke('-C', 'project', 'resume', 'id').status, 2); assert.equal(invoke('fork').status, 2);
   assert.equal(invoke('exec', '-C', 'folder', 'resume', '--last').status, 2);
   assert.equal(invoke('exec', '--output-schema', 'schema.json', 'resume', '--last').status, 2);
@@ -757,6 +856,7 @@ test('an owned GUI process killed without shutdown releases ordinary calls and k
   const run = (args: string[]) => spawnSync(join(integration.bin,'codex'),args,{ encoding:'utf8' });
   const escaped=run(['--version']); assert.equal(escaped.status,0,escaped.stderr); assert.deepEqual(JSON.parse(escaped.stdout).args,['--version']);
   assert.equal(run(['resume','owned-session']).status,2);
+  noteOriginalAccount(integration.directory,'codex',true); assert.equal(run(['resume','original-session']).status,0);
 });
 
 test('wrong synthetic caller UID cannot create or replace any standalone recovery files', t => {
@@ -780,15 +880,23 @@ static uid_t fixture_uid(void) { return geteuid()+1; }
   assert.equal(statSync(route).ino,before.ino);assert.equal(readFileSync(route,'utf8'),'managed\n\n');
 });
 
-for (const version of ['export', 'two-step']) test(`startup upgrades only the exact previous ${version} PATH activation, retaining the original shell bytes`, async t => {
+for (const version of ['export', 'two-step', 'one-step']) test(`startup upgrades only the exact previous ${version} PATH activation, retaining the original shell bytes`, async t => {
   const home=temporary(t), integration=integrationFor(home), path=join(home,'.zshrc'), binary=fixture(home,'codex');
   t.after(()=>integration.terminateOwned());writeFileSync(path,Buffer.from([35,255,10]));
-  const prior = version === 'export' ? `export PATH=${shellQuote(integration.bin)}:"$PATH"\nhash -r` : integration.activation('zsh', true).replaceAll('\n', '\r\n');
+  const helper = shellQuote(join(integration.bin, 'swapdesk-native')), bin = shellQuote(integration.bin);
+  const prior = version === 'export' ? `export PATH=${bin}:"$PATH"\nhash -r`
+    : version === 'one-step' ? `if [ -x ${helper} ] && _swapdesk_path="$(${helper} --activation-path ${bin})"; then\n  export PATH="$_swapdesk_path"\n  unset _swapdesk_path\nfi\nhash -r`
+    : `if ${helper} --path-needed 2>/dev/null; then\n  export PATH=${bin}:"$PATH"\nelif [ -x ${helper} ] && _swapdesk_clean="$(${helper} --clean-path ${bin})"; then\n  export PATH="$_swapdesk_clean"\n  unset _swapdesk_clean\nfi\nhash -r`;
   const mock = t.mock.method(integration, 'activation', () => prior);
   await integration.install('zsh',{codex:binary});mock.mock.restore();
-  const original=readFileSync(path);assert.equal(original.includes('--activation-path'),false);
+  if (version === 'two-step') {
+    // That version followed the line endings of the shell file.
+    const written=readFileSync(path,'latin1'), config=JSON.parse(readFileSync(integration.configFile,'utf8')), [profile]=config.profiles, crlf=(text:string)=>text.replaceAll('\n','\r\n');
+    writeFileSync(path,written.slice(0,3)+crlf(written.slice(3)),'latin1');profile.block=crlf(profile.block);profile.eol='\r\n';writeFileSync(integration.configFile,JSON.stringify(config));
+  }
+  const original=readFileSync(path);assert.equal(original.toString().replaceAll('\r\n','\n').includes(prior),true);
   await integration.sync({codex:binary});const updated=readFileSync(path);
-  assert.equal(updated.includes('--activation-path'),true);assert.deepEqual(updated.subarray(0,3),original.subarray(0,3));
+  assert.equal(updated.toString().replaceAll('\r\n','\n').includes(prior),false);assert.equal(updated.includes(integration.activation('zsh')),true);assert.deepEqual(updated.subarray(0,3),original.subarray(0,3));
   await integration.uninstall();assert.deepEqual(readFileSync(path),Buffer.from([35,255,10]));
 });
 
@@ -883,7 +991,7 @@ test('an unreadable routing record is shown as needing recovery and its file, no
   for (const damage of [() => writeFileSync(route, 'managed\nrelative\n'), () => chmodSync(route, 0)]) {
     damage();
     assert.deepEqual(await view(), { installed: false, recoveryRequired: true, names: true, codex: 'native' });
-    assert.throws(() => new TerminalRouting(integration.directory).assertAdmission('codex'), error => !/기본 CLI 실행 모드/.test((error as Error).message));
+    assert.throws(() => new TerminalRouting(integration.directory).assertAdmission('codex'), error => !/원래 CLI 실행 모드/.test((error as Error).message));
     fs.renameSync(route, `${route}.moved`);
     assert.deepEqual(await view(), { ...healthy, codex: 'native' });
     await integration.select('codex', () => {});
@@ -891,5 +999,5 @@ test('an unreadable routing record is shown as needing recovery and its file, no
   }
   await integration.nativeRouting(['codex']);
   assert.deepEqual(await view(), { ...healthy, codex: 'native' });
-  assert.throws(() => new TerminalRouting(integration.directory).assertAdmission('codex'), /기본 CLI 실행 모드/);
+  assert.throws(() => new TerminalRouting(integration.directory).assertAdmission('codex'), /원래 CLI 실행 모드/);
 });

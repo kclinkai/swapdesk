@@ -97,7 +97,7 @@ test('stored events return every field, including request IDs and context sizes 
   assert.deepEqual(ledger.events({ from: at, to: at + 1 }), values);
   assert.deepEqual(ledger.page(at, at + 1, null), values);
   assert.deepEqual(ledger.page(at, at + 1, values[4].id), values.slice(5));
-  assert.deepEqual([...ledger.iterateEvents({ from: at, to: at + 1 }, -1)].length, values.length);
+  assert.deepEqual([...ledger.iterateEvents({ from: at, to: at + 1 })].length, values.length);
 });
 
 test('no event query of collection, reports, sharing or corrections scans every event', t => {
@@ -124,7 +124,7 @@ test('no event query of collection, reports, sharing or corrections scans every 
   ledger.recordPeerPage(device, peer, 0, 10_000, 1, null, [], null);
   for (const query of [range, { ...range, allDevices: true }, { ...range, workId: work.id }, { ...range, accountId: owner.id }, { ...range, projectId: usageKey('project') }]) {
     ledger.events(query);
-    for (const event of ledger.iterateEvents(query, -1)) assert.ok(event.at);
+    for (const event of ledger.iterateEvents(query)) assert.ok(event.at);
   }
   ledger.page(0, 10_000, null);
   collectUsage(root, []);
@@ -164,7 +164,7 @@ for (const [change, sql] of [
 ])test(`a conversion that changed one ${change} keeps the previous ledger`, t => {
   const { root, ledger, before, events } = legacyLedger(t);
   const tamper = during(t, 'CREATE INDEX events_id', db => db.exec(sql));
-  assert.throws(() => new UsageLedger(root), /기존 원장 파일을 보존/);
+  assert.throws(() => new UsageLedger(root), /기존 기록 파일을 보존/);
   assert.equal(version(ledger.db), 6);
   assert.deepEqual(eventRows(ledger.db), events);
   assert.deepEqual(sorted(ledger.db.prepare('SELECT * FROM correction_before').all() as Original[]), sorted(before));
@@ -235,7 +235,7 @@ test('a full launch queue does not convert a large ledger inside the terminal co
   const [record] = JSON.parse(fs.readFileSync(path, 'utf8'));
   fs.writeFileSync(path, JSON.stringify(Array.from({ length: 64 }, () => ({ ...record, id: randomUUID() }))));
   ledger.db.exec('CREATE TABLE filler(data BLOB); INSERT INTO filler VALUES(zeroblob(33554432)); PRAGMA wal_checkpoint(TRUNCATE)');
-  assert.throws(launch, /원장/);
+  assert.throws(launch, /사용량 기록/);
   assert.equal(version(ledger.db), 6);
 });
 

@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useRef } from 'react';
+import { keyboardTaken } from './action-focus';
 import { Icon, type IconName } from './icons';
 import { intlLocale, t, useLocale } from './i18n';
 
@@ -8,7 +9,7 @@ export const navigation: { id: Page; title: string; icon: IconName }[] = [
   { id: 'accounts', title: '계정', icon: 'users' },
   { id: 'sessions', title: '작업 세션', icon: 'terminal' },
   { id: 'usage', title: '사용량·비용', icon: 'chart' },
-  { id: 'automation', title: '자동 개시', icon: 'clock' },
+  { id: 'automation', title: '자동 개시', icon: 'bolt' },
   { id: 'resets', title: '리셋권', icon: 'ticket' },
   { id: 'activity', title: '활동 기록', icon: 'history' },
   { id: 'settings', title: '설정', icon: 'settings' },
@@ -20,11 +21,13 @@ export function navTitle(entry: typeof navigation[number]): string {
 
 export function focusPageHeading() {
   window.scrollTo({ top: 0, left: 0 });
-  document.querySelector<HTMLElement>('.page-heading h1')?.focus({ preventScroll: true });
+  // The large terminal hides the heading. Its button shows it again.
+  const heading = document.querySelector<HTMLElement>('[data-wide] .terminal-panel > :not([hidden]) .terminal-size') ?? document.querySelector<HTMLElement>('.page-heading h1');
+  heading?.focus({ preventScroll: true });
 }
 
-export const Navigation = memo(function Navigation({ page, navigate, jump, accounts, running, version, onNewSession, onRefreshAll }: {
-  page: Page; navigate: (next: Page) => void; jump: () => void; accounts: number; running: number; version: string;
+export const Navigation = memo(function Navigation({ page, navigate, jump, accounts, running, waiting, version, onNewSession, onRefreshAll }: {
+  page: Page; navigate: (next: Page) => void; jump: () => void; accounts: number; running: number; waiting: number; version: string;
   onNewSession?: () => void; onRefreshAll?: () => void;
 }) {
   useLocale();
@@ -46,8 +49,7 @@ export const Navigation = memo(function Navigation({ page, navigate, jump, accou
   useLayoutEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.defaultPrevented || event.isComposing || event.repeat || !event.metaKey || event.ctrlKey || event.altKey) return;
-      if (document.querySelector('dialog[open], :popover-open')) return;
-      if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable], .xterm')) return;
+      if (keyboardTaken()) return;
       const key = event.key.toLowerCase();
       if (event.shiftKey) {
         if (key === 'r' && onRefreshAll) {
@@ -89,6 +91,7 @@ export const Navigation = memo(function Navigation({ page, navigate, jump, accou
     return <button key={id} aria-current={page === id ? 'page' : undefined} className={`nav-item ${page === id ? 'selected' : ''}`}
       aria-keyshortcuts={ariaShortcuts} title={`${label}   ${shortcutLabel}`} onClick={() => navigate(id)}>
       <Icon name={icon}/><span>{label}</span>
+      {id === 'sessions' && waiting > 0 && <span className="nav-count waiting" role="img" aria-label={t("응답 필요 {0}개", [waiting])} title={t("응답 필요 {0}개", [waiting])}><Icon name="alert"/>{waiting}</span>}
       {count !== null && <span className="nav-count">{count}</span>}
       {id === 'settings' && <span className="version" title={`v${version}`}>{versionLabel}</span>}
     </button>;

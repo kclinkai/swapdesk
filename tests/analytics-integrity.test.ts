@@ -1,7 +1,8 @@
 import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { hash, randomUUID } from 'node:crypto';
-import { appendFileSync, chmodSync, copyFileSync, lstatSync, readFileSync, mkdirSync, rmSync, writeFileSync, renameSync } from 'node:fs';
+import fs, { appendFileSync, chmodSync, copyFileSync, lstatSync, readFileSync, mkdirSync, rmSync, writeFileSync, renameSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { Worker } from 'node:worker_threads';
@@ -15,8 +16,9 @@ import { processBirth } from '../electron/external-sessions';
 import { collectUsage } from '../electron/usage-collector';
 import { directoryIdentity } from '../electron/file-publication';
 import { WorkHistory } from '../electron/work-history';
-import { canFilterUsage, usageAmount } from '../src/UsageCharts';
+import { canFilterUsage, usageAmount, usageExactAmount } from '../src/UsageCharts';
 import type { ManagedSession, Provider } from '../shared/types';
+import { responseTokenLimit, type UsageEvent } from '../shared/analytics';
 
 const iso=(at:number)=>new Date(at).toISOString();
 const query={from:0,to:86400000};
@@ -487,9 +489,10 @@ test('a busy exit recovers the real PTY cutoff, and an external launch only conf
   assert.equal(p.ledger.resolve({...p.events()[0],at:1700}).accountId,null);
 });
 
-function blockedTerminal(ledger:UsageLedger,root:string,owner:ReturnType<typeof account>,native:string|null,identity={pid:123,birth:'fixture'}) {
+function blockedTerminal(ledger:UsageLedger,root:string,owner:ReturnType<typeof account>,native:string|null,identity={pid:123,birth:'fixture'},kept=true) {
+  const start=()=>UsageLedger.startTerminal(root,owner,native,'/private/work/location/project',7,identity);
   ledger.db.exec('BEGIN IMMEDIATE');
-  try{assert.throws(()=>UsageLedger.startTerminal(root,owner,native,'/private/work/location/project',7,identity),ledgerBusy);}
+  try{if(kept)start();else assert.throws(start,ledgerBusy);}
   finally{ledger.db.exec('ROLLBACK');}
   return join(root,'usage-starts.json');
 }
@@ -519,8 +522,8 @@ for(const scope of ['uuid','profile']){
     const p=setup(t,'codex'),protect=scope==='uuid'?p.native:'profile';
     p.ledger.db.exec('BEGIN IMMEDIATE');
     try {
-      assert.throws(()=>UsageLedger.startTerminal(p.root,p.owner,null,'/private/work/location/project',7,
-        {pid:123,birth:'fixture'},scope==='uuid'?p.native.toUpperCase():protect),ledgerBusy);
+      UsageLedger.startTerminal(p.root,p.owner,null,'/private/work/location/project',7,
+        {pid:123,birth:'fixture'},scope==='uuid'?p.native.toUpperCase():protect);
     } finally { p.ledger.db.exec('ROLLBACK'); }
     const file=join(p.root,'usage-starts.json'),bytes=readFileSync(file);
     assert.doesNotMatch(bytes.toString(),/private\/work/);
@@ -579,7 +582,7 @@ test('deferred starts are bounded and a failed recovery keeps the original evide
   const [record]=JSON.parse(prior.toString());
   const full=JSON.stringify(Array.from({length:64},()=>({...record,id:randomUUID()})));
   writeFileSync(path,full);
-  blockedTerminal(p.ledger,p.root,p.owner,p.native);
+  blockedTerminal(p.ledger,p.root,p.owner,p.native,undefined,false);
   assert.equal(readFileSync(path,'utf8'),full);
   for(const invalid of [full+' '.repeat(128*1024),JSON.stringify(Array(65).fill(record))]){
     writeFileSync(path,invalid);assert.throws(()=>p.ledger.recoverStarts());
@@ -592,6 +595,17 @@ test('deferred starts are bounded and a failed recovery keeps the original evide
   assert.deepEqual(readFileSync(path),prior);assert.equal(p.ledger.executions().length,0);
   p.ledger.db.exec('DROP TRIGGER stop');
   assert.equal(p.ledger.recoverStarts().length,1);assert.equal(p.ledger.recoverStarts().length,0);
+});
+
+test('launches that start together all keep their record while the app takes the earlier ones over',async t=>{
+  const p=setup(t),queue=(pid:number)=>UsageLedger.queueTerminal(p.root,p.owner,randomUUID(),'/project',7,{pid,birth:'fixture'});
+  const pids=(runs:readonly {process?:{pid:number}|null}[])=>runs.map(run=>run.process!.pid).sort((a,b)=>a-b);
+  await queue(1);
+  await Promise.all([...Array.from({length:20},(_,index)=>queue(index+2)),p.service.collect()]);
+  assert.equal(p.service.error,undefined);
+  p.ledger.recoverStarts();
+  assert.deepEqual(pids(p.ledger.executions()),Array.from({length:21},(_,index)=>index+1));
+  assert.equal(readFileSync(join(p.root,'usage-starts.json'),'utf8'),'[]');
 });
 
 test('an early terminal exit can exclude another account but cannot establish a positive window',t=>{
@@ -654,6 +668,46 @@ test('Codex keeps loss before coverage, rejects invalid last counters and counts
   assert.equal(p.collect().loss,true);assert.equal(p.events().length,3);
   appendFileSync(copy,jsonl([{type:'turn_context',payload:{model:'changed',body:'x'.repeat(1024*1024)}},count(1800,400)]));
   assert.equal(p.collect().loss,true);assert.equal(p.events().at(-1)?.model,null);assert.equal(p.events().length,4);
+});
+
+test('a token count that no response can have is left out as a loss while the other responses count',t=>{
+  const p=setup(t),huge=9e15;
+  p.write([claude(p.native,'usual'),claude(p.native,'largest',{input_tokens:responseTokenLimit}),
+    ...['input_tokens','output_tokens','cache_read_input_tokens','cache_creation_input_tokens'].flatMap(field=>[1,2].map(n=>claude(p.native,`${field}-${n}`,{[field]:huge})))]);
+  assert.equal(p.collect().loss,true);
+  const report=p.service.report(query);
+  assert.equal(report.total.events,2);assert.equal(report.total.input,responseTokenLimit+10);
+  assert.equal(report.loss,true);assert.equal(report.partial,true);
+
+  const codex=setup(t,'codex'),total=2*responseTokenLimit;
+  codex.write([meta(codex.native),context,count(1500,100),count(1600,huge,huge),count(1700,huge,huge),count(1800,200)]);
+  assert.equal(codex.collect().loss,true);
+  const counted=codex.service.report(query);
+  assert.equal(counted.total.events,2);assert.equal(counted.total.input,200);assert.equal(counted.loss,true);
+  // The total of a long conversation is no response's own count.
+  codex.write([meta(codex.native),context,count(1500,total),count(1600,total+100)],join(codex.folder,'long.jsonl'));
+  codex.collect();
+  assert.ok(codex.events().some(event=>event.requestId.includes(String(total+100))&&event.input===100));
+});
+
+test('counts above the limit that the ledger already holds keep neither reports nor CSV from opening',async t=>{
+  const p=setup(t),peer=randomUUID(),device=randomUUID(),all={...query,allDevices:true};
+  p.write([claude(p.native,'usual')]);assert.equal(p.collect().partial,false);
+  const [usual]=p.events(),huge=(n:number,origin:string):UsageEvent=>({...usual,id:usageKey(`huge-${n}`),origin,requestId:`huge-${n}`,input:9e15,contextTokens:9e15});
+  const clean=p.service.report(query);assert.equal(clean.loss,false);assert.equal(clean.partial,false);
+  for(const n of [1,2])p.ledger.event(huge(n,p.ledger.origin));
+  p.ledger.importRemote([huge(3,peer),huge(4,peer),{...usual,id:usageKey('remote'),origin:peer}],peer,1,3,device);
+  p.service.attachDevices({targets:()=>[{id:device,name:'Peer',online:true}],fetch:async()=>{throw Error('offline');}});
+  p.ledger.setMetadata('remote-devices',JSON.stringify([{id:device,name:'Peer',status:'ready',fetchedAt:2000,collectedAt:2000,origin:peer,...query,cursor:null,revision:1,version:3,tracked:true,scoped:true}]));
+  for(const [range,events] of [[query,1],[all,2]] as const){
+    for(const report of [p.service.report(range),await p.service.reportInWorker(range)]){
+      assert.equal(report.total.events,events);assert.equal(report.total.input,events*10);
+      assert.equal(report.loss,true);assert.equal(report.partial,true);
+    }
+    assert.equal(p.service.csv(range).split('\r\n').length,events+1);
+  }
+  const later={from:query.to,to:2*query.to};
+  assert.equal(p.service.report(later).loss,false,'a period without such a count is complete');
 });
 
 test('case-equivalent Codex copies enrich missing model evidence without another charge, including legacy local IDs',t=>{
@@ -828,7 +882,8 @@ test('quota truncation is filter-aware, historical prices retain custom zero and
   assert.equal(historical.customPricedEvents,1);assert.equal(historical.total.costUsd,0);assert.deepEqual(historical.selectedOverrides,[price]);
   const latest=p.service.report(query);
   assert.equal(usageAmount(historical.total),'$0.00');
-  assert.equal(usageAmount(latest.total),'<$0.000001');
+  assert.equal(usageAmount(latest.total),'<$0.01');
+  assert.equal(usageExactAmount(latest.total),'<$0.000001');
   assert.equal(canFilterUsage('accounts',latest.accounts[0]),false);assert.equal(canFilterUsage('models',latest.models[0]),true);
   assert.equal(canFilterUsage('models',{...latest.models[0],key:'unknown:claude'}),false);
 });
@@ -1041,6 +1096,7 @@ test('bulk statement failure rolls back the entire cursor page and retry preserv
   assert.equal(p.events().length,0);
   assert.equal(p.ledger.db.prepare('SELECT COUNT(*) AS n FROM scan_proofs').get()!.n,0);
   assert.equal(p.ledger.db.prepare('SELECT COUNT(*) AS n FROM sources').get()!.n,0);
+  assert.equal(p.ledger.metadata('content-revision'),null);
   p.ledger.db.exec('DROP TRIGGER stop_page');
   assert.equal(p.collect().partial,false);
   const events=p.events();
@@ -1048,7 +1104,7 @@ test('bulk statement failure rolls back the entire cursor page and retry preserv
   assert.equal(events.find(e=>e.requestId==='5')!.output,8);
   assert.equal(events.find(e=>e.requestId==='10')!.input,20);
   for(const row of events)if(row.requestId!=='5'&&row.requestId!=='10')assert.equal(row.project,Number(row.requestId)%2?'one':'two');
-  assert.equal(p.ledger.metadata('content-revision'),'251');
+  assert.deepEqual(p.ledger.db.prepare('SELECT DISTINCT revision FROM source_changes').all().map(row=>row.revision),[Number(p.ledger.metadata('content-revision'))]);
 });
 
 test('dense pages carry split UTF-8 lines through buffer reuse, a long sparse section and restart',t=>{
@@ -1077,6 +1133,63 @@ test('unchanged inventory keeps its generation and still detects a newly created
   const archive=join(p.owner.directory,'archived_sessions');mkdirSync(archive);
   p.write([meta(randomUUID()),context,count(1400,100)],join(archive,'new.jsonl'));
   assert.equal(p.collect().partial,false);assert.equal(p.events().length,2);
+});
+
+test('a collection looks up only what changed instead of every folder and stored file',t=>{
+  const p=setup(t),folders=70;
+  for(let i=0;i<folders;i++){
+    const folder=join(p.folder,'project-'+i);mkdirSync(folder);
+    for(let n=0;n<5;n++){const native=randomUUID();p.write([claude(native,native)],join(folder,native+'.jsonl'));}
+  }
+  for(let i=0;i<8;i++)p.collect();
+  assert.equal(p.collect().partial,false);
+  const calls={lstat:0,realpath:0,updates:0,commits:0},queries=new Set<string>(),{lstatSync:lstat,realpathSync:realpath}=fs;
+  const prepare=DatabaseSync.prototype.prepare,exec=DatabaseSync.prototype.exec;
+  t.mock.method(DatabaseSync.prototype,'prepare',function(this:DatabaseSync,sql:string){
+    const statement=prepare.call(this,sql);queries.add(sql);
+    if(/^UPDATE scan_/.test(sql)){const run=statement.run;t.mock.method(statement,'run',function(this:typeof statement,...args:Parameters<typeof run>){calls.updates++;return run.apply(this,args);});}
+    return statement;
+  });
+  t.mock.method(DatabaseSync.prototype,'exec',function(this:DatabaseSync,sql:string){if(sql==='COMMIT')calls.commits++;return exec.call(this,sql);});
+  t.mock.method(fs,'lstatSync',(...args:Parameters<typeof lstat>)=>{calls.lstat++;return lstat(...args);});
+  t.mock.method(fs,'realpathSync',Object.assign((...args:Parameters<typeof realpath>)=>{calls.realpath++;return realpath(...args);},{native:realpath.native}));
+  syncBuiltinESMExports();
+  try{
+    assert.equal(p.collect().bytes,0);
+    // One look at each folder and at one page of 256 files. The rest belongs to the ledger and the profile.
+    assert.ok(calls.lstat<folders+256+80,`lstat: ${calls.lstat}`);
+    assert.ok(calls.realpath<30,`realpath: ${calls.realpath}`);
+    assert.equal(calls.updates,0);assert.equal(calls.commits,1);
+    // A new file in one folder saves that folder, not the other folders of the profile.
+    const native=randomUUID();p.write([claude(native,'new')],join(p.folder,'project-3',native+'.jsonl'));
+    calls.updates=0;assert.equal(p.collect().processed,1);
+    assert.equal(p.events().length,folders*5+1);assert.ok(calls.updates<=3,`updates: ${calls.updates}`);
+  }finally{t.mock.restoreAll();syncBuiltinESMExports();}
+  const plans=[...queries].filter(sql=>/\bscan_files\b/.test(sql)&&!/^(INSERT|CREATE)/.test(sql)).flatMap(sql=>
+    p.ledger.db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all().map(row=>`${row.detail}: ${sql}`));
+  assert.ok(plans.length>5);
+  assert.deepEqual(plans.filter(plan=>/^(SCAN (f|scan_files)\b|SEARCH (f|scan_files) USING INDEX scan_source_path \(source=\?\):)/.test(plan)),[]);
+});
+
+test('the files with loss are listed again after any change to them, also by a version that keeps no list',t=>{
+  const p=setup(t),lists=t.mock.method(DatabaseSync.prototype,'prepare');
+  const searched=()=>{const count=lists.mock.calls.filter(call=>/loss>0 OR error>0/.test(String(call.arguments[0]))).length;lists.mock.resetCalls();return count;};
+  p.write([claude(p.native,'kept')]);assert.equal(p.collect().loss,false);searched();
+  assert.equal(p.collect().loss,false);assert.equal(searched(),0);
+  appendFileSync(p.path,'{broken\n');
+  let result=p.collect();
+  assert.equal(result.loss,true);assert.deepEqual(result.problems.map(problem=>problem.path),[p.path]);assert.equal(searched(),1);
+  result=p.collect();
+  assert.deepEqual(result.problems.map(problem=>problem.path),[p.path]);assert.equal(searched(),0);
+  const other=join(p.folder,randomUUID()+'.jsonl');p.write([claude(randomUUID(),'other')],other);assert.equal(p.collect().problems.length,1);
+  // A collection of an older version finds the second file and leaves the list as it was.
+  const list=p.ledger.metadata('files-with-loss')!;
+  appendFileSync(other,'{broken\n');assert.equal(p.collect().problems.length,2);
+  p.ledger.setMetadata('files-with-loss',list);searched();
+  assert.deepEqual(p.collect().problems.map(problem=>problem.path).sort(),[p.path,other].sort());assert.equal(searched(),1);
+  rmSync(p.path);rmSync(other);
+  for(let i=0;i<2;i++)result=p.collect();
+  assert.equal(result.loss,false);assert.deepEqual(result.problems,[]);
 });
 
 test('a previously initialized SQLite ledger retains its page size and full synchronization',t=>{

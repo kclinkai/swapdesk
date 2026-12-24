@@ -1,13 +1,14 @@
 import { useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent } from 'react';
 import type { Account, Snapshot } from '../shared/types';
 import { accountEmail, accountFolderHint, loginWorkspace } from '../shared/account-label';
-import { codexMainWindow } from '../shared/usage-windows';
+import { quotaReading, codexMainWindow } from '../shared/usage-windows';
 import { workStartReason } from '../shared/work-availability';
 import { useAccountPages } from './AccountPages';
-import { accountQuotas, basicLimits, LimitHint, Meter, quotaReading, shortLimitNote, type BasicLimits } from './AccountUsage';
+import { accountQuotas, basicLimits, LimitHint, Meter, shortLimitNote, type BasicLimits } from './AccountUsage';
 import { Button } from './Button';
 import { displayPath } from '../shared/display-path';
 import { DistinctText, distinctFrom } from './DistinctText';
+import { NoResults } from './Empty';
 import { displayMessage, formatShortDateTime, t } from './i18n';
 import { Icon, ProviderMark } from './icons';
 import { Modal } from './Modal';
@@ -67,7 +68,7 @@ export function LaunchTarget({ account, accounts, label, compact }: { account?: 
 export function LaunchQuota({ account, now, listed }: { account: Account; now: number; listed?: boolean }) {
   const { short, weekly, fable, absent, status } = accountQuotas(account, now);
   if (!short && !weekly && !fable) {
-    return <p className="launch-reading">{t("남은 사용량 · {0}", [absent.weekly])}</p>;
+    return <p className="launch-reading">{t("남은 한도 · {0}", [absent.weekly])}</p>;
   }
   return <div className="launch-quotas">
     {(short || account.provider === 'claude') && <Meter window={short} label={displayMessage(short?.label) || t("5시간")} labelNode={!short && !listed && <LimitHint label={t("5시간")} tip={shortLimitNote(account, now)}/>} now={now} absent={absent.short} status={status}/>}
@@ -194,7 +195,7 @@ export function LaunchAccounts({ accounts, labels, cli, now, current, alternativ
     if (next < 0) search.current?.focus();
     else options[next]?.focus();
   };
-  return <Modal wide visible={visible} title={alternatives ? t("다른 계정 잔여율 비교") : t("계정 비교")} description={t("이 작업에 사용할 계정을 고르세요. 터미널의 기본 계정은 바뀌지 않습니다.")} close={cancel}>
+  return <Modal wide visible={visible} title={alternatives ? t("다른 계정의 남은 한도 비교") : t("계정 비교")} description={t("이 작업에 사용할 계정을 고르세요. 터미널 기본 계정은 바뀌지 않습니다.")} close={cancel}>
     <div className="launch-compare" onFocus={rememberChoice} onKeyDown={move}>
       <div className="filter-bar">
         <label className="search-input"><Icon name="search"/>
@@ -202,7 +203,7 @@ export function LaunchAccounts({ accounts, labels, cli, now, current, alternativ
             value={query} onChange={event => setQuery(event.target.value)}/>
         </label>
         <Button type="button" className="launch-rank" icon={byBalance ? 'check' : 'sort'} aria-pressed={byBalance}
-          onClick={() => setByBalance(value => !value)}>{t("잔여율 높은 순")}</Button>
+          onClick={() => setByBalance(value => !value)}>{t("남은 한도 많은 순")}</Button>
         {pager}
       </div>
       {alternatives && matches.length > 0 ? <p role="status" className="launch-reading">
@@ -213,26 +214,26 @@ export function LaunchAccounts({ accounts, labels, cli, now, current, alternativ
           : t("기본 한도를 확인한 실행 가능 계정이 없어 기존 순서를 유지합니다.")}
       </p>}
       <div className="launch-results" ref={scroll} onFocus={trackChoice} onScroll={trackChoice}>
-        {!matches.length && <p className="form-help" role="status">{alternatives && !accounts.length
-          ? t("현재 잔여율을 비교할 수 있는 다른 계정이 없습니다. 취소하면 작업명과 폴더를 유지한 채 돌아갑니다.") : t("검색 결과가 없습니다.")}</p>}
+        {!matches.length && (alternatives && !accounts.length
+          ? <p className="form-help" role="status">{t("지금 남은 한도를 비교할 수 있는 다른 계정이 없습니다. 취소하면 작업명과 폴더를 유지한 채 돌아갑니다.")}</p>
+          : <NoResults showAll={() => { setQuery(''); search.current?.focus(); }}><span role="status">{t("검색 결과가 없습니다.")}</span></NoResults>)}
         {groups[0]?.accounts.map(account => {
           const selected = account.id === current;
           const label = labels.get(account.id) ?? account.name;
           const provider = account.provider === 'claude' ? 'Claude Code' : 'Codex';
           const reason = workStartReason(account, cli);
           const info = `${rowId}-${account.id}`;
+          const login = [accountEmail(account, profile ? [...accounts, profile] : accounts) ?? provider, alternatives && account.plan, checked(account)].filter(Boolean).join(' · ');
           return <div className="launch-option" key={account.id} data-selected={selected || undefined}>
-            <div>
-              <div className="launch-identity"><ProviderMark decorative provider={account.provider}/>
-                <span><strong>{account.name}</strong><span id={`${info}-provider`}>{[provider, accountEmail(account, profile ? [...accounts, profile] : accounts), alternatives && account.plan, checked(account)].filter(Boolean).join(' · ')}</span>
-                  <code id={`${info}-folder`}>{displayPath(account.directory, home)}</code>
-                </span>
-              </div>
-              <div id={info}>{reason ? <p className="launch-reading">{displayMessage(reason)}</p> : <LaunchQuota listed account={account} now={now}/>}</div>
+            <div className="launch-identity"><ProviderMark id={`${info}-service`} provider={account.provider}/>
+              <span><strong>{account.name}</strong><span id={`${info}-provider`} title={alternatives ? undefined : login}>{login}</span>
+                <code id={`${info}-folder`}>{displayPath(account.directory, home)}</code>
+              </span>
             </div>
-            <Button type="button" small icon={selected ? 'check' : 'arrow-right'} disabled={!!reason}
+            <div className="launch-limits" id={info}>{reason ? <p className="launch-reading">{displayMessage(reason)}</p> : <LaunchQuota listed account={account} now={now}/>}</div>
+            <Button type="button" small icon={selected ? 'check' : undefined} disabled={!!reason}
               aria-pressed={selected} aria-label={t("{0} 작업 계정 선택", [label])}
-              aria-describedby={`${alternatives || label === account.name ? `${info}-provider ` : ''}${info}-folder ${info}${alternatives?.limits ? ' ' + rowId : ''}`}
+              aria-describedby={`${alternatives || label === account.name ? `${info}-service ${info}-provider ` : ''}${info}-folder ${info}${alternatives?.limits ? ' ' + rowId : ''}`}
               onClick={() => choose(account.id)}>{selected ? t("선택됨") : t("선택")}</Button>
           </div>;
         })}

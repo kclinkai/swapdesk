@@ -18,9 +18,9 @@ const fixture = resolve('tests/fixtures/fake-cli.mjs');
 const allowed = new Set([
   'snapshot', 'settings.update', 'cliSettings.get', 'account.folders', 'account.folders.inspect', 'account.add', 'account.update', 'account.remove',
   'account.login', 'account.refresh', 'account.webProfile', 'terminal.copyCommand', 'directory.pick', 'reset.add', 'reset.mark',
-  'session.start', 'session.buffer', 'session.input', 'session.resize', 'session.stop', 'project.recent.remove', 'folder.resolve', 'folder.account.set',
+  'session.prepare', 'session.start', 'session.buffer', 'session.input', 'session.resize', 'session.stop', 'project.recent.remove', 'folder.resolve', 'folder.account.set',
   'analytics.forecast', 'analytics.get', 'analytics.collect', 'analytics.export', 'analytics.prices.get',
-  'codexStorage.locations', 'codexStorage.progress',
+  'codexStorage.locations', 'codexStorage.progress', 'link.open',
 ]);
 
 function checkFixtureCommand(command, root, storage) {
@@ -33,7 +33,7 @@ function checkFixtureCommand(command, root, storage) {
     assert.ok(!command.existing && !command.settingsSource);
   }
   if (command.type === 'settings.update') {
-    for (const key of Object.keys(command.settings)) assert.ok(['language', 'launchAtLogin'].includes(key));
+    for (const key of Object.keys(command.settings)) assert.ok(['language', 'launchAtLogin', 'accountBanner'].includes(key));
   }
   if (['session.start', 'project.recent.remove', 'folder.account.set'].includes(command.type)) assert.equal(command.cwd, root);
   if (command.type === 'folder.resolve') assert.ok(!command.cwd.startsWith('/') || [root + '/', '/mock/'].some(own => (command.cwd + '/').startsWith(own)));
@@ -68,7 +68,7 @@ export async function withHeadlessUI(run, { storage = false } = {}) {
     await delivery;
   };
   const errors = [], commands = [], events = { state: 0, terminal: 0 };
-  const system = { clipboard: '', login: false, exportWorkId: undefined };
+  const system = { clipboard: '', openedLinks: [], login: false, exportWorkId: undefined };
   try {
     const conversations = storage ? storageFixture(root) : undefined;
     const codexPath = conversations?.binary ?? fixture;
@@ -89,6 +89,7 @@ export async function withHeadlessUI(run, { storage = false } = {}) {
     controller = new Controller(root, data, {
       deviceTestLoopback: true, setLaunchAtLogin: enabled => { system.login = enabled; },
       copyText: async text => { system.clipboard = text; }, readText: async () => system.clipboard,
+      openLink: async url => { system.openedLinks.push(url); },
       pickDirectory: async () => root, saveUsageCsv: (text, verify) => saveUsageCsv(csv, text, verify),
       openFolder: async () => { throw new Error('Native folder opening is disabled'); },
     }, event => {
@@ -122,6 +123,8 @@ export async function withHeadlessUI(run, { storage = false } = {}) {
         commands.push(command.type === 'session.input' && /^\x1b\[[IO]$/.test(command.data) ? 'session.focus-report' : command.type);
         if (command.type === 'analytics.export') system.exportWorkId = command.query.workId;
         if (command.type === 'snapshot' && stream === 'waiting') stream = 'connected';
+        // Some screens show accounts that only the page knows.
+        if (command.type === 'session.prepare' && !controller.store.state.accounts.some(account => account.id === command.id)) return { ok: true, value: null };
         const value = await controller.invoke(command, knownSessions);
         return { ok: true, value: unwrapCommandResult(command, { ok: true, value }, knownSessions) };
       } catch (error) {

@@ -11,7 +11,7 @@ import { SharedProfileSettings } from '../electron/shared-profile-settings';
 import type { CliSettingsView } from '../shared/cli-settings';
 import { prepareAccountRemoval } from '../shared/account-removal';
 import { localizeMessage } from '../shared/localization';
-import type { Account, ManagedSession, Provider } from '../shared/types';
+import type { Account, Command, CommandResult, ManagedSession, Provider } from '../shared/types';
 import { account, temporary } from './helpers';
 
 const entry = resolve('dist-electron/launcher.cjs');
@@ -58,6 +58,22 @@ test('existing Claude screen preferences survive when an account without them wo
   writeFileSync(path(original, '.claude.json'), text); launch(original); launch(fresh);
   assert.equal(readFileSync(path(original, '.claude.json'), 'utf8'), text);
   assert.deepEqual(JSON.parse(readFileSync(path(fresh, '.claude.json'), 'utf8')), { projects: {}, theme: 'light', editorMode: 'vim' });
+});
+
+for (const [name, provider, text] of [
+  ['settings.json', 'claude', '{"model":"opus",}'], ['.claude.json', 'claude', '["theme"]'], ['config.toml', 'codex', 'experimental_bearer_token = "private-value\n'],
+] as const) test(`a mistake in ${name} stops only that account and names the file without repeating a line of it`, t => {
+  const { accounts: [first, broken], path, launch, settings } = launches(t, provider);
+  launch(first); launch(broken);
+  const file = path(broken, name), before = existsSync(file) ? readFileSync(file) : undefined;
+  writeFileSync(file, text);
+  const message = `${file} 파일의 형식이 잘못되어 사용할 수 없습니다. 파일을 고친 뒤 다시 시도하세요. 파일은 바꾸지 않았습니다.`;
+  assert.throws(() => launch(broken), { message });
+  assert.equal(settings().conflicts([first, broken], x => directoryIdentity(x.directory)).failures.get(broken.id) instanceof Error, true);
+  assert.equal(readFileSync(file, 'utf8'), text);
+  launch(first);
+  for (const language of ['en', 'zh-CN'] as const) assert.match(localizeMessage(message, language), new RegExp(`^(?!.*[가-힣]).*${name.replace('.', '\\.')}`));
+  writeFileSync(file, before ?? (provider === 'claude' ? '{}' : '')); launch(broken);
 });
 
 const orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
@@ -278,7 +294,7 @@ function controller(t: Context) {
     for (const end = Date.now() + 15_000; !c.sessions.buffers.get(session.id); await delay(25)) assert.ok(Date.now() < end, 'work did not start');
     await c.invoke({ type: 'session.stop', id: session.id });
   }
-  const copy = (provider: Provider, settingsSource = 'default') => c.invoke({ type: 'account.add', provider, name: 'Copy', settingsSource }) as Promise<Account>;
+  const copy = (provider: Provider, settingsSource = 'default') => c.invoke({ type: 'account.add', provider, name: 'Copy', settingsSource }) as Promise<CommandResult<{ type: 'account.add' } & Command>>;
   const remove = async (item: Account) => c.invoke((await prepareAccountRemoval(c.store.state, item.id)).command);
   const view = async () => await c.invoke({ type: 'cliSettings.get' }) as CliSettingsView;
   return { home, c, add, copy, remove, work, view };
@@ -306,6 +322,33 @@ for (const [name, setting] of [['settings', 'settings.json'], ['screen preferenc
   writeFileSync(file, readFileSync(file, 'utf8').replace('light', 'dark'));
   await work(original);
   assert.equal(readFileSync(join(folder, 'projects/example/note.txt'), 'utf8'), 'mine');
+});
+const imports = {
+  claude: {
+    shared: { model: 'opus', outputStyle: 'Explanatory', permissions: { defaultMode: 'plan', deny: ['Read(./secret)'] } },
+    copied: { model: 'sonnet', effortLevel: 'high', outputStyle: 'Learning', spinnerTipsEnabled: false, permissions: { defaultMode: 'acceptEdits', allow: ['Bash(ls)'] } },
+    replaced: ['model', 'effortLevel', 'permissions.defaultMode', 'permissions.allow', 'outputStyle'], added: { spinnerTipsEnabled: false },
+  },
+  codex: {
+    shared: { model: 'gpt-6', personality: 'friendly', approval_policy: 'untrusted', sandbox_mode: 'read-only', tui: { theme: 'dark' } },
+    copied: { model: 'gpt-5', personality: 'pragmatic', model_verbosity: 'low', approval_policy: 'never', sandbox_mode: 'workspace-write', tui: { theme: 'light', animations: false } },
+    replaced: ['model', 'approval_policy', 'sandbox_mode', 'personality', 'tui.theme'], added: { model_verbosity: 'low', tui: { theme: 'dark', animations: false } },
+  },
+};
+for (const provider of ['claude', 'codex'] as const) test(`settings imported into a new ${provider} account give way to the shared ones, which are named`, async t => {
+  const { home, add, copy, work, view } = controller(t), { shared, copied, replaced, added } = imports[provider], folder = join(home, `.${provider}`);
+  const write = (directory: string, value: Config) => writeFileSync(join(directory, settingsFile(provider)), provider === 'claude' ? JSON.stringify(value) : stringify(value as TomlTable));
+  const read = (directory: string) => { const text = readFileSync(join(directory, settingsFile(provider)), 'utf8'); return plain(provider === 'claude' ? JSON.parse(text) : parse(text)); };
+  const existing = await add(provider, 'Existing');
+  write(existing.directory, shared); await work(existing);
+  write(folder, copied);
+  const imported = await copy(provider);
+  assert.deepEqual(imported.settingsReplaced, replaced);
+  assert.deepEqual((await view()).conflicts, []);
+  assert.deepEqual(read(existing.directory), shared);
+  await work(imported); await work(existing);
+  for (const item of [imported, existing]) assert.deepEqual(read(item.directory), { ...shared, ...added });
+  assert.deepEqual(read(folder), copied);
 });
 for (const choice of ['own', 'shared'] as const) test(`a different model stops the default account until ${choice} is chosen in the settings`, async t => {
   const { home, c, add, work, view } = controller(t), folder = join(home, '.claude'), file = join(folder, 'settings.json');

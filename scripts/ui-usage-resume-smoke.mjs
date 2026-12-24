@@ -59,7 +59,7 @@ try {
   await page.getByRole('switch', { name: 'Renamed 자동 개시', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible(); await page.getByRole('button', { name: '취소', exact: true }).click();
   assert.equal((await current(a.id)).schedule.enabled, false);
-  await page.getByRole('switch', { name: 'Renamed 자동 개시', exact: true }).click(); await page.getByRole('dialog').getByRole('button', { name: '확인', exact: true }).click();
+  await page.getByRole('switch', { name: 'Renamed 자동 개시', exact: true }).click(); await page.getByRole('dialog').getByRole('button', { name: '자동 개시 켜기', exact: true }).click();
   await expect.poll(async () => (await current(a.id)).schedule.enabled).toBe(true);
   await accountPage(); await page.getByRole('button', { name: 'Renamed 설정', exact: true }).click();
   await page.getByLabel('표시 이름', { exact: true }).fill('Must not partially save'); await page.getByLabel('개시 모델', { exact: true }).fill('gpt-6-sol');
@@ -104,7 +104,7 @@ try {
   const unused = { ...session, id: randomUUID(), name: 'Unused work', nativeId: randomUUID(), hasInput: false, startedAt: session.startedAt + 1 };
   saved.sessions.push(session, unused); writeFileSync(file, JSON.stringify(saved));
   await launch();
-  const reconnect = page.getByRole('button', { name: '재접속', exact: true }), openWork = name => page.locator('.session-list button').filter({ has: page.getByText(name, { exact: true }) }).click();
+  const reconnect = page.getByRole('button', { name: '이어가기', exact: true }), openWork = name => page.locator('.session-list button').filter({ has: page.getByText(name, { exact: true }) }).click();
   await expect(page.locator('.work-open strong')).toHaveText(session.name);
   await expect(page.locator('main').getByRole('button', { name: '이어가기', exact: true })).toHaveAttribute('title', new RegExp(`^${session.name} `));
   await page.locator('nav').getByRole('button', { name: '작업 세션', exact: true }).click(); await openWork(unused.name);
@@ -113,6 +113,13 @@ try {
   await page.screenshot({ animations: 'disabled', path: join(output, 'ui/unused-work.png') });
   await empty.getByRole('button', { name: '새 작업 시작', exact: true }).click();
   await expect(page.locator('#launch-cwd')).toHaveValue(unused.cwd); await expect(page.getByRole('dialog').getByRole('combobox', { name: '계정', exact: true })).toHaveValue(claude.id);
+  // The app translates the reason before this window reads it. A refused folder is explained at its own field.
+  for (const [language, start, reason] of [['en', 'Start work', 'Select an existing project folder.'], ['ko', '작업 시작', '존재하는 프로젝트 폴더를 선택하세요.']]) {
+    await invoke({ type: 'settings.update', settings: { language } });
+    const folder = page.locator('#launch-cwd'); await folder.fill(join(root, 'missing-' + language));
+    await page.getByRole('dialog').getByRole('button', { name: start, exact: true }).click();
+    await expect(folder).toHaveAccessibleDescription(reason); await expect(folder).toBeFocused(); await expect(page.locator('.modal-feedback')).toHaveCount(0);
+  }
   await page.keyboard.press('Escape');
   await expect.poll(async () => {
     try { await invoke({ type: 'account.refresh', id: claude.id }); return true; }
@@ -124,16 +131,22 @@ try {
   }).toBe(true);
   await page.locator('nav').getByRole('button', { name: '작업 세션', exact: true }).click();
   await openWork(session.name);
-  await page.getByRole('button', { name: '재접속', exact: true }).click();
+  await page.getByRole('button', { name: '이어가기', exact: true }).click();
   await expect.poll(async () => (await snapshot()).sessions.find(s => s.id === session.id).state).toBe('idle');
   const canonical = (await snapshot()).sessions.find(s => s.id === session.id).transcript;
   assert.equal(canonical, realpathSync(path)); assert.equal(readFileSync(canonical, 'utf8'), bytes);
-  const starts = readFileSync(join(claude.directory, '.fixture-session-starts.jsonl'), 'utf8'); assert.ok(JSON.parse(starts.trim()).args.includes(canonical));
+  // The saved conversation already ends idle, so the state can be shown before the CLI has written its start.
+  const startsFile = join(claude.directory, '.fixture-session-starts.jsonl'); await expect.poll(() => existsSync(startsFile)).toBe(true);
+  const starts = readFileSync(startsFile, 'utf8'); assert.ok(JSON.parse(starts.trim()).args.includes(canonical));
   await invoke({ type: 'session.stop', id: session.id }); rmSync(path);
-  await page.getByRole('button', { name: '재접속', exact: true }).click(); await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-error')).toContainText('원본 대화');
-  assert.equal(readFileSync(join(claude.directory, '.fixture-session-starts.jsonl'), 'utf8'), starts);
-  await expect(page.getByRole('button', { name: '계정 상세 열기', exact: true })).toBeVisible(); await expect(page.getByRole('button', { name: '새 작업 시작', exact: true })).toBeVisible();
-  for (const name of ['계정 상세 열기', '새 작업 시작']) { const box = await page.getByRole('button', { name, exact: true }).boundingBox(); assert.ok(box.height >= 24 && box.width >= 24); }
+  await page.getByRole('button', { name: '이어가기', exact: true }).click(); await expect(page.locator('.terminal-panel:visible > div:not([hidden]) .terminal-error')).toContainText('원본 대화');
+  assert.equal(readFileSync(startsFile, 'utf8'), starts);
+  const missing = page.locator('.terminal-panel:visible > div:not([hidden])');
+  for (const name of ['이전 대화 열기', '새 작업 시작']) { const box = await missing.getByRole('button', { name, exact: true }).boundingBox(); assert.ok(box.height >= 24 && box.width >= 24); }
+  // The message names the window that finds another conversation, and its button opens it.
+  await missing.getByRole('button', { name: '이전 대화 열기', exact: true }).click();
+  await expect(page.getByRole('dialog').getByRole('heading', { name: '이전 대화 열기', exact: true })).toBeVisible();
+  await page.keyboard.press('Escape');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setSize(980, 740));
   await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ animations: 'disabled', path: join(output, 'ui/claude-original-missing.png') });

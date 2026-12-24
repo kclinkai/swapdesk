@@ -83,7 +83,7 @@ try {
     await expect(dialog).toHaveCount(0);
     assert.equal(await page.evaluate(() => window.fixture.calls.length), 0);
     await clean.click();
-    await button('확인').click();
+    await dialog.getByRole('button', { name: '목록에서 제거', exact: true }).click();
     if (mode === 'filter-empty') {
       await expect(dialog).toHaveCount(0);
       await expect(page.getByRole('alert')).toContainText('10000개를 정리했습니다.');
@@ -94,7 +94,7 @@ try {
     await expect(dialog).toContainText('정리 확인 10000개 · 재시도 대상 1개');
     await expect(dialog.getByRole('alert')).toContainText('정리 대상이 바뀌어');
     assert.equal(await page.evaluate(() => window.fixture.calls.length), 1);
-    await button(mode === 'filter-cancel' ? '취소' : '확인').click();
+    await dialog.getByRole('button', { name: mode === 'filter-cancel' ? '취소' : '목록에서 제거', exact: true }).click();
     await expect(dialog).toHaveCount(0);
     const { calls, remaining } = await page.evaluate(() => window.fixture);
     assert.deepEqual(calls[0], Array.from({ length: 10000 }, (_, i) => 'id' + (10003 - i)));

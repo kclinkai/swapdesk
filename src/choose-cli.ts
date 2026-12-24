@@ -1,5 +1,7 @@
 import type { Command, Provider, Settings } from '../shared/types';
 
+export const installGuides: Record<Provider, string> = { claude: 'https://code.claude.com/docs/en/setup', codex: 'https://developers.openai.com/codex/cli/' };
+
 export const cliPathKey = (provider: Provider) => provider === 'claude' ? 'claudePath' : 'codexPath';
 
 /** Saves the executable the user picks. Resolves to false when none was picked. */

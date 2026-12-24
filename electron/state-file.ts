@@ -1,8 +1,9 @@
-import { constants, lstatSync, statSync, realpathSync, fstatSync, openSync, readSync, writeSync, ftruncateSync, fchmodSync, fsync, fsyncSync, closeSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
+import { constants, linkSync, lstatSync, statSync, realpathSync, fstatSync, openSync, readSync, writeSync, ftruncateSync, fchmodSync, fsync, fsyncSync, closeSync, readdirSync, renameSync, unlinkSync } from 'node:fs';
 import type { BigIntStats, Stats } from 'node:fs';
-import { dirname, basename, join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { dirname, basename, join, parse } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
+import { setTimeout as delay } from 'node:timers/promises';
 import { volumeAddon } from './native-volume';
 import { systemErrorMessage } from './system-error';
 
@@ -73,7 +74,14 @@ export class StateFileBusyError extends Error {
 const changed = () => new Error('상태 저장 폴더 또는 임시 파일이 변경되었습니다. 저장 결과를 확인하세요.');
 // Darwin sys/fcntl.h. Node accepts numeric open flags but does not export O_EXLOCK.
 const DARWIN_O_EXLOCK = 0x20;
+// Joining a long history can take several seconds. A stopped process can hold a lock forever.
+const LOCK_WAIT_MS = 30_000, LOCK_POLL_MS = 10;
+const validLock = (entry?: Stats): entry is Stats => !!entry?.isFile() && entry.size === 0 && entry.nlink === 1 &&
+  entry.uid === process.getuid?.() && (entry.mode & 0o7777) === 0o600;
+const invalidLock = () => new Error('저장 잠금 파일을 확인할 수 없습니다. 기존 파일을 보존하고 상태 폴더를 확인하세요.');
 export const STATE_FILE_MAX_BYTES = 2 * 1024 * 1024;
+/** Earlier states that opened normally, newest first. */
+export const stateCopyNames = ['state-copy.json', 'state-copy-previous.json'] as const;
 
 export function readStateJson(file: string, maxBytes = STATE_FILE_MAX_BYTES): unknown {
   const bytes = new StateFileWriter(file).read(maxBytes);
@@ -85,7 +93,8 @@ export class StateFileWriter {
   private readonly root: string;
   private readonly identity: Stats;
   private syncedState?: Stats;
-  constructor(readonly file: string, overrides: Partial<StateFileOperations> = {}) {
+  // A file that is run needs its mode before it takes its name.
+  constructor(readonly file: string, overrides: Partial<StateFileOperations> = {}, private readonly mode: 0o600 | 0o700 = 0o600) {
     this.io = { ...operations, ...overrides };
     this.root = this.io.realpathSync(dirname(file));
     this.identity = this.io.statSync(this.root);
@@ -102,71 +111,105 @@ export class StateFileWriter {
   }
   read(maxBytes = STATE_FILE_MAX_BYTES): Buffer | null {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) throw new Error('잘못된 상태 파일 읽기 상한입니다.');
-    this.guard();
-    const target = join(this.root, basename(this.file)), entry = this.entry(target);
-    if (!entry) { this.guard(); return null; }
-    if (!entry.isFile() || entry.size > maxBytes) throw changed();
-    let fd: number | undefined;
-    try {
-      fd = this.io.openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      const before = this.io.fstatSync(fd);
-      if (!before.isFile() || !same(entry, before) || before.size > maxBytes) throw changed();
-      const bytes = Buffer.alloc(before.size);
-      for (let offset = 0; offset < bytes.length;) {
-        const count = this.io.readSync(fd, bytes, offset, bytes.length - offset, offset);
-        if (!count) throw changed();
-        offset += count;
-      }
-      const after = this.io.fstatSync(fd), current = this.entry(target);
+    const target = join(this.root, basename(this.file));
+    // Every save puts a new file in place. If one finishes during a read, the new file is read instead.
+    for (let overtaken = 0; ; overtaken++) {
       this.guard();
-      if (!current?.isFile() || !same(before, after) || !same(after, current)
-        || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs
-        || before.mode !== after.mode || after.mode !== current.mode || after.size !== current.size || after.mtimeMs !== current.mtimeMs || after.ctimeMs !== current.ctimeMs) throw changed();
-      return bytes;
-    } finally { if (fd !== undefined) this.io.closeSync(fd); }
+      const entry = this.entry(target);
+      if (!entry) { this.guard(); return null; }
+      if (!entry.isFile() || entry.size > maxBytes) throw changed();
+      let fd: number | undefined;
+      try {
+        fd = this.io.openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const before = this.io.fstatSync(fd);
+        if (!before.isFile() || before.size > maxBytes) throw changed();
+        const bytes = Buffer.alloc(before.size);
+        for (let offset = 0; offset < bytes.length;) {
+          const count = this.io.readSync(fd, bytes, offset, bytes.length - offset, offset);
+          if (!count) throw changed();
+          offset += count;
+        }
+        const after = this.io.fstatSync(fd), current = this.entry(target);
+        this.guard();
+        // While the name moves to the new file, macOS can still report the old one, which no longer has a name.
+        if (overtaken < 10 && current?.isFile() && (!same(after, current) || !current.nlink)) continue;
+        if (!current?.isFile() || !sameRevision(before, after) || !sameRevision(after, current)) throw changed();
+        return bytes;
+      } finally { if (fd !== undefined) this.io.closeSync(fd); }
+    }
   }
   private entry(path: string) {
     try { return this.io.lstatSync(path); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') return; throw error; }
   }
-  private openLocked(path: string, flags: number, mode?: number, wait = false) {
+  private openLocked(path: string, flags: number, mode?: number) {
     if (process.platform !== 'darwin') throw new Error('상태 파일 잠금에 macOS가 필요합니다.');
-    try { return this.io.openSync(path, flags | DARWIN_O_EXLOCK | (wait ? 0 : constants.O_NONBLOCK) | constants.O_NOFOLLOW, mode); }
+    try { return this.io.openSync(path, flags | DARWIN_O_EXLOCK | constants.O_NONBLOCK | constants.O_NOFOLLOW, mode); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code === 'EAGAIN' || code === 'EWOULDBLOCK') throw new StateFileBusyError(error);
       throw error;
     }
   }
+  // Tries again only while another process holds the lock. The caller pauses between the values.
+  private *lockWhenFree(path: string): Generator<undefined, number> {
+    const deadline = performance.now() + LOCK_WAIT_MS;
+    for (;;) {
+      try { return this.openLocked(path, constants.O_RDONLY | constants.O_CREAT, 0o600); }
+      catch (error) { if (!(error instanceof StateFileBusyError) || performance.now() >= deadline) throw error; }
+      yield;
+    }
+  }
+  // Terminal commands and the app take turns with work that each of them can start. Waiting keeps the window responsive.
+  // `run` can wait too. The system ends the turn of a process that stops, and `current` can stop waiting early.
+  async inTurn<T>(run: () => T | Promise<T>, current?: () => void): Promise<T> {
+    const path = join(this.root, basename(this.file) + '.lock');
+    this.guard();
+    const previous = this.entry(path);
+    if (previous && !validLock(previous)) throw invalidLock();
+    const attempts = this.lockWhenFree(path);
+    let attempt = attempts.next();
+    while (!attempt.done) { await delay(LOCK_POLL_MS); current?.(); attempt = attempts.next(); }
+    const descriptor = attempt.value;
+    try {
+      const held = this.io.fstatSync(descriptor), entry = this.entry(path);
+      if (!validLock(held) || !entry || !same(held, entry)) throw invalidLock();
+      this.guard();
+      return await run();
+    } finally { this.io.closeSync(descriptor); }
+  }
+  private waitForLock(path: string) {
+    const attempts = this.lockWhenFree(path), pause = new Int32Array(new SharedArrayBuffer(4));
+    let attempt = attempts.next();
+    while (!attempt.done) { Atomics.wait(pause, 0, 0, LOCK_POLL_MS); attempt = attempts.next(); }
+    return attempt.value;
+  }
   // Keep one inode across write() replacements. Call claim before every
   // mutation so a fresh installation can still perform reads without creating
   // files. The descriptor stays open until the synchronous operation ends.
-  // A terminal launch waits for its turn. The app must not, because a suspended launch would stop its window.
+  // A terminal launch can wait here. The app must not, because that would stop its window.
   withFileLockSync<T>(run: (claim: () => void) => T, wait = false): T {
     const path = join(this.root, basename(this.file) + '.lock');
-    const valid = (entry?: Stats): entry is Stats => !!entry?.isFile() && entry.size === 0 && entry.nlink === 1 &&
-      entry.uid === process.getuid?.() && (entry.mode & 0o7777) === 0o600;
-    const invalid = () => new Error('저장 잠금 파일을 확인할 수 없습니다. 기존 파일을 보존하고 상태 폴더를 확인하세요.');
     this.guard();
     const previous = this.entry(path);
-    if (previous && !valid(previous)) throw invalid();
+    if (previous && !validLock(previous)) throw invalidLock();
     let active = true, descriptor: number | undefined, held: Stats | undefined;
     const claim = () => {
-      if (!active) throw invalid();
+      if (!active) throw invalidLock();
       this.guard();
       if (descriptor === undefined) {
         // A competing first writer may have finished since our initial read.
         // Require exclusive creation in that case, even if the file is now idle.
-        try { descriptor = this.openLocked(path, constants.O_RDONLY | (previous ? 0 : constants.O_CREAT | (wait ? 0 : constants.O_EXCL)), 0o600, wait); }
+        try { descriptor = wait ? this.waitForLock(path) : this.openLocked(path, constants.O_RDONLY | (previous ? 0 : constants.O_CREAT | constants.O_EXCL), 0o600); }
         catch (error) {
           if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new StateFileBusyError(error);
           throw error;
         }
         held = this.io.fstatSync(descriptor);
-        if (!valid(held) || previous && (!same(previous, held) || previous.ctimeMs !== held.ctimeMs)) throw invalid();
+        if (!validLock(held) || previous && (!same(previous, held) || previous.ctimeMs !== held.ctimeMs)) throw invalidLock();
       }
       const current = this.entry(path);
-      if (!held || !valid(current) || !same(held, current) || current.ctimeMs !== held.ctimeMs) throw invalid();
+      if (!held || !validLock(current) || !same(held, current) || current.ctimeMs !== held.ctimeMs) throw invalidLock();
       this.guard();
     };
     try {
@@ -189,7 +232,7 @@ export class StateFileWriter {
   }
   private verifyBytes(fd: number, expected: Buffer, scratch: Buffer) {
     const before = this.io.fstatSync(fd);
-    if (!before.isFile() || before.size !== expected.length || (before.mode & 0o777) !== 0o600) throw changed();
+    if (!before.isFile() || before.size !== expected.length || (before.mode & 0o777) !== this.mode) throw changed();
     this.compareBytes(fd, expected, scratch);
     const after = this.io.fstatSync(fd);
     if (!same(before, after) || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs) throw changed();
@@ -237,6 +280,29 @@ export class StateFileWriter {
       if (current?.isFile() && current.uid === process.getuid!() && current.nlink === 1) this.io.unlinkSync(path);
     }
   }
+  // A clone shares the blocks that the save already synced, so it writes no data
+  // and needs no sync of its own. It also keeps the time of that save.
+  keepCopy(published: Buffer) {
+    const [newest, previous] = stateCopyNames.map(name => join(this.root, name)), copy = new StateFileWriter(newest, this.io);
+    if (copy.read(Number.MAX_SAFE_INTEGER)?.equals(published)) return;
+    const name = `${basename(this.file)}.${randomUUID()}.tmp`, temp = join(this.root, name), opened: number[] = [];
+    const open = (path: string, flags = 0) => { const fd = this.io.openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK | flags); opened.push(fd); return fd; };
+    let cloned = false;
+    try {
+      const fd = this.io.cloneStateTemporary(open(join(this.root, basename(this.file))), open(this.root, constants.O_DIRECTORY), name);
+      if (fd >= 0) {
+        opened.push(fd); cloned = true;
+        this.verifyBytes(fd, published, Buffer.allocUnsafe(Math.min(128 * 1024, published.length)));
+      }
+      this.guard();
+      if (this.entry(newest)) this.io.renameSync(newest, previous);
+      if (cloned) { this.io.renameSync(temp, newest); cloned = false; }
+      else copy.write(published, null);
+    } finally {
+      if (cloned) this.io.unlinkSync(temp);
+      for (const fd of opened) this.io.closeSync(fd);
+    }
+  }
   private flush(job: Generator<number, void>) {
     for (const fd of job) {
       try { this.io.fsyncSync(fd); }
@@ -274,9 +340,24 @@ export class StateFileWriter {
     } catch (error) { complete({ error }); return; }
     complete();
   }
+  // Both syncs wait outside this turn. `resume` can still refuse the replacement after the first one. `installed` runs
+  // in the turn of the rename, so the file and the memory of its owner change together. A newer save can replace the
+  // file during the second wait. `latest` is then false, and that save has synced the folder itself.
+  async writeBehind(bytes: Buffer, expected: Buffer | null, { resume, installed, latest }: { resume: () => void; installed: () => void; latest: () => boolean }) {
+    const job = this.publish(Buffer.from(bytes), expected, undefined, undefined, latest), file = job.next();
+    if (file.done) return installed();
+    try { await this.io.fsync(file.value); resume(); }
+    catch (error) { job.throw(error); }
+    const folder = job.next();
+    installed();
+    if (folder.done) return;
+    try { await this.io.fsync(folder.value); }
+    catch (error) { job.throw(error); return; }
+    job.next();
+  }
   // The drivers return sync failures at the yield point so the same locks,
   // cleanup and publication readback cover success and failure.
-  private *publish(buffer: Buffer, expected?: Buffer | null, hooks?: PublicationHooks, signal?: AbortSignal): Generator<number, void> {
+  private *publish(buffer: Buffer, expected?: Buffer | null, hooks?: PublicationHooks, signal?: AbortSignal, latest?: () => boolean): Generator<number, void> {
     const compareExpected = expected !== undefined;
     const temp = join(this.root, basename(this.file) + '.' + randomUUID() + '.tmp');
     const target = join(this.root, basename(this.file));
@@ -354,7 +435,7 @@ export class StateFileWriter {
       };
       verifyOriginal(true);
       // Both paths carry the replacement lock through rename and readback.
-      fd ??= this.openLocked(temp, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, 0o600);
+      fd ??= this.openLocked(temp, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL, this.mode);
       identity ??= this.io.fstatSync(fd);
       const verify = () => {
         this.guard();
@@ -371,7 +452,7 @@ export class StateFileWriter {
         }
       }
       if (staged && identity.size > buffer.length) this.io.ftruncateSync(fd, buffer.length);
-      this.io.fchmodSync(fd, 0o600);
+      this.io.fchmodSync(fd, this.mode);
       // Quit can reach its deadline before fsync returns. Remove only our
       // private name and keep the descriptor open until the callback runs.
       signal?.addEventListener('abort', discard);
@@ -395,10 +476,21 @@ export class StateFileWriter {
       renameAttempted = true; this.io.renameSync(temp, target); published = true;
       verifyTarget(fd);
       if (hooks?.unconfirmed) installed = this.io.fstatSync(fd, { bigint: true });
+      // Another save must be able to lock the new file during this wait.
+      if (latest) {
+        const held = [previousLockFd, fd];
+        previousLockFd = fd = undefined;
+        for (const descriptor of held) this.io.closeSync(descriptor);
+      }
       try { yield directoryFd; }
-      catch (cause) { throw new Error('파일을 교체했지만 디렉터리 저장 동기화를 완료하지 못했습니다. 저장 결과를 다시 확인하세요.', { cause }); }
-      verified = verifyTarget(fd, true);
-      hooks?.verified?.();
+      catch (cause) {
+        if (!latest || latest()) throw new Error('파일을 교체했지만 디렉터리 저장 동기화를 완료하지 못했습니다. 저장 결과를 다시 확인하세요.', { cause });
+      }
+      if (!latest || latest()) {
+        fd ??= this.io.openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        verified = verifyTarget(fd, true);
+        hooks?.verified?.();
+      }
     } catch (error) {
       failed = true; failure = error;
       if (renameAttempted && !published) {
@@ -436,4 +528,22 @@ export class StateFileWriter {
     }
     if (!hooks && basename(target) === 'state.json' && verified?.nlink === 1 && (verified.mode & 0o7777) === 0o600) this.syncedState = verified;
   }
+}
+
+/** Where damaged bytes stay. The name comes from the bytes, so another try finds the same file. */
+export function damagedCopy(file: string, contents: Buffer) {
+  const { name, ext } = parse(file);
+  return join(dirname(file), `${name}-damaged-${createHash('sha256').update(contents).digest('hex').slice(0, 12)}${ext}`);
+}
+/** Keeps the damaged file under another name, then puts a new one in its place. The original name never disappears. */
+export function replaceDamaged(file: string, contents: Buffer, next: Buffer | string, hooks?: PublicationHooks) {
+  const kept = damagedCopy(file, contents), writer = new StateFileWriter(file);
+  if (!writer.read(Number.MAX_SAFE_INTEGER)?.equals(contents)) throw new Error('확인하는 동안 파일이 바뀌어 다시 만들지 않았습니다. 바뀐 파일은 그대로 두었습니다. 다시 시도하세요.');
+  try { linkSync(file, kept); }
+  catch (error) {
+    // The same file can already have this name from a try that stopped here.
+    if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !new StateFileWriter(kept).read(Number.MAX_SAFE_INTEGER)?.equals(contents)) throw error;
+  }
+  writer.write(next, contents, hooks);
+  return kept;
 }

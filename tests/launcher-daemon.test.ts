@@ -191,20 +191,18 @@ test('LauncherDaemon rejects cheap unlinked/onboarding guards before binary reso
   // 4. Busy SQLite (BEGIN IMMEDIATE held by another writer) never stalls recordTerminalStart (busyTimeout = 0).
   const ledger = new UsageLedger(directory);
   t.after(() => ledger.close());
-  ledger.db.exec('BEGIN IMMEDIATE');
-  let busyElapsed = 0;
-  try {
-    // First warm up binary/identity cache so only dispatch + busy recordTerminalStart is measured.
-    const warm = await requestDaemon(daemon.socketPath, baseReq);
-    assert.equal(warm.executable, cli);
-    const t0 = performance.now();
-    const busyReply = await requestDaemon(daemon.socketPath, baseReq);
-    busyElapsed = performance.now() - t0;
-    assert.equal(busyReply.executable, cli);
-  } finally {
-    ledger.db.exec('ROLLBACK');
+  // The first request also fills the binary and identity caches. Other work on this Mac delays both kinds of
+  // requests, so only a wait that every request during the lock has on top of the free ones is the ledger's.
+  const elapsed = { free: Infinity, busy: Infinity };
+  for (let attempt = 0; attempt <= 5; attempt++) for (const kind of ['free', 'busy'] as const) {
+    if (kind === 'busy') ledger.db.exec('BEGIN IMMEDIATE');
+    try {
+      const t0 = performance.now(), reply = await requestDaemon(daemon.socketPath, baseReq);
+      if (attempt) elapsed[kind] = Math.min(elapsed[kind], performance.now() - t0);
+      assert.equal(reply.executable, cli);
+    } finally { if (kind === 'busy') ledger.db.exec('ROLLBACK'); }
   }
-  assert.ok(busyElapsed < 80, `Busy SQLite must not block event loop for 100ms+, took ${busyElapsed.toFixed(1)}ms`);
+  assert.ok(elapsed.busy - elapsed.free < 80, `Busy SQLite must not block the event loop, took ${elapsed.busy.toFixed(1)}ms instead of ${elapsed.free.toFixed(1)}ms`);
 
   // 5. routingSelectionCached & devicesEnabledCached reflect disk updates via stat validation.
   assert.equal(internal.routingSelectionCached('claude'), 'managed');
@@ -380,4 +378,35 @@ test('LauncherDaemon does not cross-contaminate request-scoped binaries across c
   assert.equal(reply1.executable, cli1, `answered after ${took[0]} ms`);
   assert.equal(reply2.executable, cli2, `answered after ${took[1]} ms`);
   assert.equal(existsSync(join(directory, 'launcher.sock')), true);
+});
+
+test('the terminal fast path leaves a start to the full launcher while a display setting is not shared yet', async t => {
+  const home = shortTemp(t), directory = join(home, '.swapdesk'), store = new Store(directory);
+  const accounts = ['a', 'b'].map(name => account(home, { provider: 'claude', name, email: 'a@example.test', identity: 'claude-id-a' })), [a] = accounts;
+  const cli = join(home, 'claude-cli'); writeTestCli(cli, 'claude', 'a@example.test', 'claude-id-a');
+  const preferences = (item: Account) => join(item.directory, '.claude.json');
+  for (const item of accounts) {
+    writeFileSync(join(item.directory, '.credentials.json'), '{"token":"v1"}', { mode: 0o600 });
+    writeFileSync(preferences(item), JSON.stringify({ theme: 'dark' }));
+  }
+  store.commit({ accounts, active: { claude: a.id }, settings: { ...store.state.settings, language: 'en', claudePath: cli } });
+  const entry = resolve('dist-electron/launcher.cjs'), integration = new TerminalIntegration(home, directory, process.execPath, entry);
+  t.after(() => integration.terminateOwned());
+  await integration.install('zsh', { claude: cli }); await prepareWork(home, directory, entry, store, accounts);
+  const daemon = new LauncherDaemon({ home, directory, runtime: process.execPath, entry, configFile: integration.configFile, getState: () => store.state });
+  t.after(() => daemon.close()); daemon.start(); assert.equal(await daemon.waitReady(), true);
+  const start = (item: Account) => {
+    store.commit({ active: { claude: item.id } });
+    return requestDaemon(daemon.socketPath, { v: 1, token: readFileSync(daemon.tokenPath, 'utf8'), provider: 'claude', cwd: home, argv: ['-p', 'hello'],
+      tty: false, stdinTty: false, stdoutTty: false, stderrTty: false, pid: process.pid, env: { PATH: '/usr/bin:/bin' }, envKeys: [] });
+  };
+  for (const item of accounts) assert.equal((await start(item)).executable, cli);
+  // Claude saved a new theme for one account. Only the full launcher shares it, and the other account takes it at its own start.
+  writeFileSync(preferences(a), JSON.stringify({ theme: 'light' }));
+  for (const item of accounts) {
+    assert.deepEqual(await start(item), { fallback: true }, item.name);
+    await prepareWork(home, directory, entry, store, [item]);
+    assert.equal(JSON.parse(readFileSync(preferences(item), 'utf8')).theme, 'light', item.name);
+    assert.equal((await start(item)).executable, cli, item.name);
+  }
 });

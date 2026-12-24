@@ -5,6 +5,8 @@ import { displayEmail } from '../shared/email-display';
 import { useAccountPages } from './AccountPages';
 import { Button } from './Button';
 import { displayPath } from '../shared/display-path';
+import { usageStatus, usageStatusLabel } from '../shared/usage-status';
+import { usageTone } from './AccountUsage';
 import { displayMessage, formatShortDateTime, t } from './i18n';
 import { Icon, ProviderMark } from './icons';
 import { Modal } from './Modal';
@@ -46,16 +48,23 @@ function skippedBecause(reason?: RefreshSkipReason) {
   }
 }
 
+/** The state behind a failed check, so it looks here as it does in the lists of accounts. */
+function failure({ error }: Review['rows'][number], account?: Account) {
+  const status = account ? usageStatus({ auth: account.auth, usage: { ...account.usage, error } }) : 'failed';
+  return status === 'signed-out' || status === 'rate-limited' ? status : 'failed';
+}
+
 function counts({ rows, updated, failed }: Review) {
   return t("완료 {0}개 · 건너뜀 {1}개 · 오류 {2}개", [updated, rows.length - failed, failed]);
 }
 
-export function RefreshBadge({ review, open }: { review: Review; open: () => void }) {
+export function RefreshBadge({ review, accounts, open }: { review: Review; accounts: Account[]; open: () => void }) {
   const { failed, rows, read } = review;
+  const broken = rows.some(row => row.status === 'error' && usageTone[failure(row, accounts.find(({ id }) => id === row.id))] === 'danger');
   const label = read ? t("조회 결과") : !failed ? t("건너뜀 {0}개", [rows.length])
-    : failed === rows.length ? t("오류 {0}개", [failed]) : t("확인 필요 {0}개", [rows.length]);
+    : broken && failed === rows.length ? t("오류 {0}개", [failed]) : t("확인 필요 {0}개", [rows.length]);
   return <span role="status">
-    <Button small icon={read ? 'history' : 'alert'} className="refresh-badge" data-severity={read ? undefined : failed ? 'error' : 'warning'} aria-haspopup="dialog"
+    <Button icon={read ? 'info' : 'alert'} className="refresh-badge" data-severity={read ? undefined : broken ? 'error' : 'warning'} aria-haspopup="dialog"
       title={counts(review)} aria-label={`${label} · ${t("계정 새로고침 결과")} · ${counts(review)}`} onClick={open}>{label}</Button>
   </span>;
 }
@@ -75,7 +84,8 @@ export function RefreshResults({ review, accounts, home, close, details }: {
         {groups[0].accounts.map(row => {
           const account = byId.get(row.id);
           const failed = row.status === 'error';
-          const status = failed ? t("오류") : t("건너뜀");
+          const state = failed ? failure(row, account) : undefined, tone = state ? usageTone[state] : 'warning';
+          const status = state ? displayMessage(usageStatusLabel[state]) : t("건너뜀");
           if (!account || account.createdAt !== row.createdAt || account.provider !== row.provider || account.directory !== row.directory)
             return <p className="form-help" key={row.id}>{status} · {t("계정을 찾을 수 없습니다.")}</p>;
           const label = labels.get(row.id) ?? account.name;
@@ -86,10 +96,10 @@ export function RefreshResults({ review, accounts, home, close, details }: {
             aria-describedby={!qualified || note ? noteId : undefined} onClick={() => { close(); details(row.id); }}>
             <ProviderMark provider={account.provider} decorative/>
             <span className="refresh-entry">
-              <span><strong>{account.name}</strong><span className={`tag ${failed ? 'danger' : 'warning'}`}>{status}</span></span>
+              <span><strong>{account.name}</strong><span className={`tag ${tone}`}>{state && <Icon name="alert"/>}{status}</span></span>
               <small id={qualified ? undefined : noteId}>
                 {[account.provider === 'claude' ? 'Claude Code' : 'Codex', displayEmail(account.email), displayPath(account.directory, home)].filter(Boolean).join(' · ')}
-                {note && <span id={qualified ? noteId : undefined} className={failed ? 'danger' : undefined}>{note}</span>}
+                {note && <span id={qualified ? noteId : undefined} className={state && tone}>{note}</span>}
               </small>
             </span>
             <Icon name="arrow-right"/>

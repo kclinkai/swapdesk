@@ -1,4 +1,5 @@
 import * as z from 'zod';
+import { conversationId } from '../shared/conversation-id';
 import { jobResultSchema, rootSchema } from './conversation-job-records';
 
 const nativeArgumentsSchema = z.union([
@@ -10,7 +11,7 @@ const checkpointSchema = z.object({ type: z.literal('checkpoint'), version: z.li
 export const workerResponseSchema = z.union([
   z.object({ type: z.literal('ready'), version: z.literal(1), sqlite: z.literal(true) }).strict(),
   z.object({ type: z.literal('done'), version: z.literal(1), id: z.string().uuid(), ok: z.literal(true), result: jobResultSchema }).strict(),
-  z.object({ type: z.literal('done'), version: z.literal(1), id: z.string().uuid(), ok: z.literal(false), error: z.string().max(4096), goalId: z.string().uuid().optional() }).strict(),
+  z.object({ type: z.literal('done'), version: z.literal(1), id: z.string().uuid(), ok: z.literal(false), error: z.string().max(4096), goalId: conversationId.optional() }).strict(),
   nativeRequestSchema,
   checkpointSchema,
   checkpointSchema.extend({ type: z.literal('recovery'), revision: z.string().regex(/^[a-f0-9]{64}$/) }),

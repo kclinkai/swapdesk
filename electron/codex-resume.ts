@@ -8,6 +8,7 @@ import { assertConversationJobs, beforeConversationMutation, directConversationJ
 import { codexArguments } from './codex-arguments';
 import { resumedRolloutCopy, savedRolloutCopy } from './codex-state';
 import { codexRolloutLookup, physicalRolloutId, readCodexRolloutReference, rolloutCopyId, verifyCodexRolloutHeader, type CodexHistoryBase, type CodexHeaderReference, type CodexExecution } from './codex-rollout';
+import { duplicateConversation } from './jsonl-string';
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 // A requested ID can require preservation even when it is not the resumed
@@ -144,7 +145,7 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
       const archive = targetRecords.find(record => record.snapshot.relative.startsWith('archived_sessions/'));
       if (targetRecords.length !== 2 || !active || !archive || !physicalRolloutId(active.path)
         || physicalRolloutId(active.path) !== physicalRolloutId(archive.path) || !fileReferenceExtends(active.snapshot, archive.snapshot)
-        || historyResolutions[conversation]?.replaceDivergent) throw new Error('선택 계정에 같은 ID의 대화 파일이 여러 개 있습니다. 원본을 보존하기 위해 재개를 중단했습니다.');
+        || historyResolutions[conversation]?.replaceDivergent) throw duplicateConversation(targetRecords.map(record => record.path));
       previous = active;
     }
     // An archive outside the destination can prove that a branch is stale,
@@ -158,7 +159,7 @@ export function prepareCodexResume(home: string, account: Pick<Account, 'provide
       const prefixes = matchingFilePrefixes(candidate.snapshot, unmatched.map(record => record.snapshot));
       unmatched = unmatched.filter(record => !prefixes.has(record.snapshot));
     }
-    if (unmatched.length) throw new Error(`다른 저장소의 보관 대화에 현재 기록에 없는 내용이 있습니다. 원래 Codex 프로필에서 대화를 보관 해제한 뒤 다시 시도하세요. 보관 파일: ${unmatched[0].path}`);
+    if (unmatched.length) throw new Error(`다른 저장소의 보관 대화에 현재 기록에 없는 내용이 있습니다. 원래 Codex 계정에서 대화를 보관 해제한 뒤 다시 시도하세요. 보관 파일: ${unmatched[0].path}`);
     const compatible = selection.select(conversation, candidates, previous, historyResolutions[conversation]), newest = compatible[0];
     const destination = previous?.path ?? join(account.directory, relative(newest.profile, newest.path));
     destinationInside(account, destination);

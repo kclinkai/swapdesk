@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Test-only subprocess: exercises the real PTY/IPC/filesystem flow without provider traffic.
-import { mkdirSync, writeFileSync, readFileSync, existsSync, appendFileSync, readdirSync, renameSync, rmSync } from 'node:fs';
+import { mkdirSync, writeFileSync, readFileSync, existsSync, appendFileSync, openSync, readdirSync, renameSync, rmSync } from 'node:fs';
 import { join, basename } from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -177,7 +177,8 @@ if (args[0] === 'app-server') {
     nativeId = held.sessionId; cwd = held.cwd; root = conversations(cwd); file = join(root, `${nativeId}.jsonl`);
   } else if (claude && resume?.startsWith('/')) {
     file = resume;
-    nativeId = readFileSync(file, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line)).find(row => row.sessionId)?.sessionId;
+    // The official CLIs skip a row that its writer left unfinished, and start their first row below it.
+    nativeId = readFileSync(file, 'utf8').split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }).find(row => row.sessionId)?.sessionId;
   } else if (resume) {
     // The official Codex opens the file saved in its database, and the newest one without that record. It moves a damaged database aside and starts a new one.
     const state = join(home, 'state_5.sqlite'); let saved;
@@ -195,13 +196,27 @@ if (args[0] === 'app-server') {
   if (holder) { console.error(`That session is running in the background (${holder.jobId}).`); process.exit(1); }
   if (resume && !file) { console.error('Test rollout was not transferred'); process.exit(2); }
   file ??= join(root, claude ? `${nativeId}.jsonl` : `rollout-${nativeId}.jsonl`);
-  const event = value => { if (mode !== 'pending') appendFileSync(file, JSON.stringify({ timestamp: new Date().toISOString(), ...(claude ? { sessionId: nativeId } : {}), ...value }) + '\n'); };
+  let unfinished = existsSync(file) && !readFileSync(file).toString().endsWith('\n');
+  // The official Codex keeps the file of every conversation it opened, and the lock of each in its profile, open until it ends.
+  // Without --no-daemon its background server does that in the official CLI, and this process does it here.
+  const locks = join(home, 'thread-writer-locks'), locked = new Set(), written = new Map();
+  const hold = () => {
+    if (claude || locked.has(nativeId)) return;
+    const lock = join(locks, `${nativeId}.lock`); mkdirSync(locks, { recursive: true }); rmSync(lock, { force: true }); openSync(lock, 'wx+'); locked.add(nativeId);
+  };
+  const rollout = () => {
+    if (claude) return file;
+    if (!written.has(file)) { const fd = openSync(file, 'a+'); readFileSync(fd); written.set(file, fd); }
+    return written.get(file);
+  };
+  const event = value => { if (mode !== 'pending') appendFileSync(rollout(), (unfinished ? '\n' : '') + JSON.stringify({ timestamp: new Date().toISOString(), ...(claude ? { sessionId: nativeId } : {}), ...value }) + '\n'); unfinished = false; };
   let original;
   const begin = () => {
     if (existsSync(file)) return;
     if (original && existsSync(original)) writeFileSync(file, readFileSync(original, 'utf8').split('\n').filter(line => line && !line.includes('"continued-in"')).map(line => JSON.stringify({ ...JSON.parse(line), sessionId: nativeId }) + '\n').join(''));
     else event(claude ? { type: 'system', subtype: 'fixture_init', sessionId: nativeId } : { type: 'session_meta', payload: { id: nativeId, cwd, source: 'cli', history_mode: 'paginated', originator: process.env.CODEX_INTERNAL_ORIGINATOR_OVERRIDE ?? 'codex_cli_rs', base_instructions: mode === 'long' ? '가'.repeat(24000) : '' } });
   };
+  hold(); if (!claude && existsSync(file)) rollout();
   // The official Claude creates the file with the first request.
   if (mode !== 'unsaved') begin();
   // The official CLI keeps the conversation of each running process here and replaces it on /clear.
@@ -215,7 +230,7 @@ if (args[0] === 'app-server') {
     if (held) writeFileSync(join(home, 'sessions', `${held.pid}.json`), JSON.stringify({ ...held, cwd, sessionId: nativeId, ...(moved ? { sessionSince: moved } : {}) }));
     else writeFileSync(registry, JSON.stringify({ pid: process.pid, sessionId: nativeId, cwd, startedAt, kind: 'interactive', ...(moved ? { sessionSince: moved } : {}) }));
   };
-  if (!attached) register(); process.on('exit', () => { if (claude) rmSync(registry, { force: true }); });
+  if (!attached) register(); process.on('exit', () => { if (claude) rmSync(registry, { force: true }); for (const id of locked) rmSync(join(locks, `${id}.lock`), { force: true }); });
   // Claude moves the file of its conversation to the project folder it continues in and then records the folder.
   const relocate = folder => {
     cwd = folder; root = conversations(cwd); register();
@@ -262,7 +277,7 @@ if (args[0] === 'app-server') {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   }
-  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '', stashed = '', sent = '', escaped = 0;
+  process.stdin.setRawMode?.(true); process.stdin.setEncoding('utf8'); let input = '', stashed = '', sent = '', escaped = 0, pasting = false, held = '';
   process.stdin.on('data', buffer => {
     // The official Codex lists earlier requests after a second Esc. Enter puts one back into the editor and continues in another file.
     escaped = !claude && !input && buffer.toString() === '\x1b' ? escaped + 1 : escaped > 1 && buffer.toString() === '\r' ? -1 : 0;
@@ -278,7 +293,12 @@ if (args[0] === 'app-server') {
     if (claude && !input && !job && buffer.toString() === '\x1b[D') { background(); console.log('\r\nMOVED TO THE BACKGROUND'); return; }
     // In an empty editor ↑ recalls the last request, Codex ignores Tab, and Claude turns its suggestion into a draft.
     if (!input && !answer && ['\x1b[A', '\t'].includes(buffer.toString())) { input = buffer.toString() === '\t' ? claude ? 'suggested request' : '' : sent; process.stdout.write(input); return; }
-    for (const char of buffer.toString().replace(/\x1b\[[IO]/g, '')) {
+    // A paste arrives between two marks, and its end mark can be split between reads. A line break inside it sends nothing.
+    const text = held + buffer.toString().replace(/\x1b\[[IO]/g, '');
+    held = (pasting || text.includes('\x1b[200~')) && /\x1b(\[(20?1?)?)?$/.exec(text)?.[0] || '';
+    for (const char of text.slice(0, text.length - held.length).match(/\x1b\[20[01]~|[^]/gu) ?? []) {
+      if (char.length > 2) { pasting = char === '\x1b[200~'; continue; }
+      if (pasting && !answer) { input += char === '\r' ? '\n' : char; process.stdout.write(char === '\r' ? '\r\n' : char); continue; }
       if (answer) { if (char === 'y') answer(); else if (char === 'j') frame(true); continue; }
       if (char === '\r' || char === '\n') {
         const dispatchText = claude ? input.trim() : input.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
@@ -315,16 +335,19 @@ if (args[0] === 'app-server') {
         // Codex names the new conversation at once but creates its file with the first request.
         if (!claude && (['/new', '/clear'].includes(dispatchText) || dispatchText.startsWith('/cd '))) {
           if (dispatchText.startsWith('/cd ')) cwd = dispatchText.slice(4);
-          nativeId = randomUUID(); file = join(root, `rollout-${nativeId}.jsonl`); title('Ready');
+          nativeId = randomUUID(); file = join(root, `rollout-${nativeId}.jsonl`); hold(); title('Ready');
           console.log('\r\nNEW CONVERSATION'); input = ''; continue;
         }
         // Codex stays in its current folder when it resumes a conversation from another one.
         if (!claude && dispatchText.startsWith('/resume ')) {
-          nativeId = dispatchText.slice(8); file = join(root, readdirSync(root).filter(name => name.includes(nativeId)).sort().at(-1)); title('Ready');
+          nativeId = dispatchText.slice(8); file = join(root, readdirSync(root).filter(name => name.includes(nativeId)).sort().at(-1)); hold(); rollout(); title('Ready');
           console.log('\r\nCONVERSATION RESUMED'); input = ''; continue;
         }
         begin();
         const submitted = claude ? input : dispatchText, turnId = randomUUID(); activeTurn = turnId;
+        // Both CLIs save the requests that ↑ recalls in the profile, Codex with whole seconds.
+        appendFileSync(join(home, 'history.jsonl'), JSON.stringify(claude ? { display: submitted, pastedContents: {}, timestamp: Date.now(), project: cwd, sessionId: nativeId }
+          : { session_id: nativeId, ts: Math.floor(Date.now() / 1000), text: submitted }) + '\n');
         title('Working');
         const start = () => {
           if (claude) event({ type: 'user', uuid: turnId, message: { role: 'user', content: submitted } });
@@ -366,8 +389,8 @@ if (args[0] === 'app-server') {
     }
   });
   process.stdin.resume();
-  // Both CLIs ask the terminal to report when it gains or loses focus.
-  process.stdout.write('\x1b[?1004h');
+  // Both CLIs ask the terminal to report when it gains or loses focus, and to mark pasted text.
+  process.stdout.write('\x1b[?1004h\x1b[?2004h');
   // PTY tests may send a full paste as soon as they see this banner.
   console.log(`TEST TERMINAL · ${basename(home)} · ${nativeId}`);
   if (resume) console.log('Conversation resumed.');

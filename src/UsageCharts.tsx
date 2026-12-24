@@ -15,8 +15,10 @@ export const canFilterUsage=(group:UsageGroup,row:AnalyticsRow)=>group!=='days'&
 function numberFormats(locale: string) {
   return {
     locale,
-    amount: new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 6 }),
-    amount2: new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    amount: new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }),
+    exact: new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 6 }),
+    rate: new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 12 }),
+    small: new Intl.NumberFormat(locale, { maximumSignificantDigits: 2 }),
     compact: new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 2 }),
   };
 }
@@ -26,16 +28,32 @@ function numbers() {
   if (formats?.locale !== locale) formats = numberFormats(locale);
   return formats;
 }
-export const usageAmount = (row: AnalyticsRow) => row.costUsd === null ? t("금액 미확인")
-  : `${row.unknownCostEvents ? t("최소 ") : ''}${row.costUsd>0&&row.costUsd<1e-6?'<$0.000001':'$'+numbers().amount.format(row.costUsd)}`;
-export const usageSummaryAmount = (row: AnalyticsRow) => row.costUsd === null ? t("금액 미확인")
-  : `${row.unknownCostEvents ? t("최소 ") : ''}${row.costUsd > 0 && row.costUsd < 1e-6 ? '<$0.000001'
-    : '$' + (row.costUsd >= 0.01 ? numbers().amount2 : numbers().amount).format(row.costUsd)}`;
+type Priced = Pick<AnalyticsRow, 'costUsd' | 'unknownCostEvents'>;
+/** Records without a known price have no amount. No records at all cost nothing. */
+export const unknownCost = (row: Priced) => row.costUsd === null && row.unknownCostEvents > 0;
+function money(row: Priced, kind: 'amount' | 'exact', smallest: number) {
+  if (unknownCost(row)) return t("금액 미확인");
+  const cost = row.costUsd ?? 0, tiny = cost > 0 && cost < smallest;
+  return `${row.unknownCostEvents ? t("최소 ") : ''}${tiny ? '<' : ''}$${numbers()[kind].format(tiny ? smallest : cost)}`;
+}
+/** Every amount on the screen has two decimals. An amount below one cent is never shown as zero. */
+export const usageAmount = (row: Priced) => money(row, 'amount', 0.01);
+/** The precise amount for a tooltip. */
+export const usageExactAmount = (row: Priced) => money(row, 'exact', 1e-6);
+// A rate multiplied from another can carry a binary rounding error in its last digits.
+export const usageRate = (rate: number) => numbers().rate.format(Number(rate.toPrecision(12)));
 const tokens = (row: AnalyticsRow) => row.input + row.output + row.cacheRead + row.cacheWrite + row.cacheWrite5m + row.cacheWrite1h + row.cacheWriteUnknown;
+/** Several items on one day. An unknown price in any of them leaves only a minimum. */
+const together = (rows: AnalyticsRow[]) => rows.reduce((sum, row) => ({
+  costUsd: row.costUsd === null ? sum.costUsd : (sum.costUsd ?? 0) + row.costUsd,
+  unknownCostEvents: sum.unknownCostEvents + row.unknownCostEvents, tokens: sum.tokens + tokens(row),
+}), { costUsd: null as number | null, unknownCostEvents: 0, tokens: 0 });
 const value = (row: AnalyticsRow, metric: Metric) => metric === 'cost' ? row.costUsd : tokens(row);
-const format = (row: AnalyticsRow, metric: Metric) => metric === 'cost' ? usageAmount(row) : t("{0} 토큰", [tokens(row).toLocaleString(intlLocale())]);
-const formatSummary = (row: AnalyticsRow, metric: Metric) => metric === 'cost' ? usageSummaryAmount(row) : t("{0} 토큰", [tokens(row).toLocaleString(intlLocale())]);
-const short = (n: number, metric: Metric) => metric==='cost'&&n>0&&n<0.01?`$${n.toExponential(1).replace('.0e','e')}`:`${metric === 'cost' ? '$' : ''}${numbers().compact.format(n)}`;
+const tokenText = (count: number) => t("{0} 토큰", [count.toLocaleString(intlLocale())]);
+const format = (row: AnalyticsRow, metric: Metric) => metric === 'cost' ? usageAmount(row) : tokenText(tokens(row));
+const exactTitle = (row: Priced, metric: Metric) => metric === 'cost' && row.costUsd !== null ? usageExactAmount(row) : undefined;
+const short = (n: number, metric: Metric) => metric === 'tokens' ? numbers().compact.format(n)
+  : '$' + numbers()[n >= 1000 ? 'compact' : n > 0 && n < 0.1 ? 'small' : 'amount'].format(n);
 const date = (key: string) => formatChartDate(key);
 
 const SERIES_STYLES = [
@@ -229,10 +247,9 @@ export function UsageCharts({ report, group, setGroup, pick, comparison, setComp
       <div className="analytics-section-heading"><div><h2>{metric === 'cost' ? t("비용 비교") : t("토큰 비교")}</h2><p>{t("{0} · 상위 {1}개", [title, top.length])}</p></div><select aria-label={t("그래프 비교 기준")} value={group} onChange={event => setGroup(event.target.value as UsageGroup)}>{usageGroups.map(([key, label]) => <option key={key} value={key}>{t(label)}</option>)}</select></div>
       <div className="analytics-bars">{top.map(row => {
         const n = value(row, metric), selectable = canFilterUsage(group,row);
-        const exact = format(row, metric);
-        const display = formatSummary(row, metric);
-        const contents = <><span className="analytics-bar-heading"><span>{analyticsLabel(group, row, report.origin)}</span><strong title={metric === 'cost' && row.costUsd !== null ? exact : undefined}>{display}</strong></span>{n !== null && <span className="analytics-bar-track"><span className="analytics-bar-fill" style={{ width: `${rankMax ? n / rankMax * 100 : 0}%` }}/></span>}</>;
-        return selectable ? <button type="button" key={row.key} className="analytics-bar" onClick={() => pick(group, row)} title={t("{0} · {1} · 클릭하여 필터", [analyticsLabel(group, row, report.origin), exact])}>{contents}</button> : <div key={row.key} className="analytics-bar" title={metric === 'cost' && row.costUsd !== null ? exact : undefined}>{contents}</div>;
+        const display = format(row, metric), exact = exactTitle(row, metric);
+        const contents = <><span className="analytics-bar-heading"><span>{analyticsLabel(group, row, report.origin)}</span><strong title={exact}>{display}</strong></span>{n !== null && <span className="analytics-bar-track"><span className="analytics-bar-fill" style={{ width: `${rankMax ? n / rankMax * 100 : 0}%` }}/></span>}</>;
+        return selectable ? <button type="button" key={row.key} className="analytics-bar" onClick={() => pick(group, row)} title={t("{0} · {1} · 클릭하여 필터", [analyticsLabel(group, row, report.origin), exact ?? display])}>{contents}</button> : <div key={row.key} className="analytics-bar" title={exact}>{contents}</div>;
       })}</div>
       <p className="analytics-chart-note">{group === 'days' ? t("날짜별 전체 수치는 상세 내역에서 확인하세요.") : t("항목을 선택하면 해당 기록으로 필터합니다.")}{metric === 'cost' && report.total.unknownCostEvents ? t(" 단가가 확인된 금액만 비교합니다.") : ''}</p>
     </section>
@@ -251,12 +268,11 @@ function TrendChart({ days, partial, metric }: {
   const { max, plots: [plot] } = scale;
   const pointer = useChartPointer(scale, chosen, setSelected, plotWidth);
   const entry = chosen ? plot.points.get(chosen) : undefined;
-  const readout = entry ? formatSummary(entry.row, metric) : t("기록 없음");
-  const exactReadout = entry ? format(entry.row, metric) : undefined;
+  const readout = entry ? format(entry.row, metric) : t("기록 없음");
   return (
     <section className="panel analytics-trend" aria-label={t("일별 사용 추이")}>
       <div className="analytics-section-heading"><div><h2>{t("일별 사용 추이")}</h2><p>{t("기간 필터와 같은 현지 날짜 기준입니다.")}</p></div></div>
-      <div className="analytics-trend-readout" aria-live="polite"><span>{chosen ? date(chosen) : t("날짜 없음")}</span><strong title={entry && metric === 'cost' && entry.row.costUsd !== null ? exactReadout : undefined}>{readout}</strong></div>
+      <div className="analytics-trend-readout" aria-live="polite"><span>{chosen ? date(chosen) : t("날짜 없음")}</span><strong title={entry && exactTitle(entry.row, metric)}>{readout}</strong></div>
       {scale.hasPoints ? <div ref={plotRef} className="analytics-plot"><div className="analytics-y-axis" aria-hidden="true"><span>{short(max, metric)}</span><span>{short(max / 2, metric)}</span><span>{short(0, metric)}</span></div>
           <svg viewBox={`0 0 ${plotWidth} ${PLOT_HEIGHT}`} role="img" aria-label={t("일별 {0} 추이. 날짜 선택으로 값을 확인하세요.", [metric === 'cost' ? t("API 환산 비용") : t("캐시 포함 전체 토큰")])}
             onPointerEnter={pointer.onPointerEnter} onPointerLeave={pointer.onPointerLeave} onPointerMove={pointer.onPointerMove}>
@@ -300,7 +316,7 @@ function ComparisonChart({ report, metric, comparison, setComparison }: {
       const checked = keys.includes(row.key);
       return <label key={row.key}>
         <input type="checkbox" checked={checked} disabled={keys.length >= 6 && !checked} onChange={() => toggle(row.key)}/>
-        <span>{analyticsLabel(comparison.group, row, report.origin)}</span><small>{format(row, metric)}</small>
+        <span>{analyticsLabel(comparison.group, row, report.origin)}</span><small title={exactTitle(row, metric)}>{format(row, metric)}</small>
       </label>;
     });
   }, [open, options, keys, comparison, setComparison, report.origin, metric, locale]);
@@ -337,10 +353,11 @@ function ComparisonPlot({ series, metric, group, origin }: {
   if (!chosen) return <p className="analytics-chart-unavailable">{series.length
     ? t("단가가 확인되지 않아 비용 그래프를 그릴 수 없습니다. ‘토큰’을 선택하면 사용량을 확인할 수 있습니다.")
     : t("비교할 항목을 선택하세요.")}</p>;
+  const shown = plots.flatMap(plot => plot.points.get(chosen)?.row ?? []), total = together(shown);
   const xAxis = <div className="analytics-x-axis" aria-hidden="true"><span>{date(scale.start!)}</span><span>{scale.span ? date(scale.end!) : ''}</span></div>;
   const dateSlider = <input className="analytics-date-slider" type="range" aria-label={t("비교 날짜")} aria-valuetext={chosen.replaceAll('-', '.')} min="0" max={scale.span} value={index} disabled={!scale.span} onChange={event => setSelected(scale.at(Number(event.target.value)))}/>;
   return <>
-      <div className="analytics-trend-readout"><span>{date(chosen)}</span><strong>{metric==='cost'?t("API 환산 비용"):t("캐시 포함 전체 토큰")}</strong></div>
+      <div className="analytics-trend-readout"><span>{date(chosen)} · {t("비교 항목 합계")}</span><strong title={exactTitle(total, metric)}>{!shown.length ? t("기록 없음") : metric === 'cost' ? usageAmount(total) : tokenText(total.tokens)}</strong></div>
       {hasPoints?<div ref={plotRef} className="analytics-plot"><div className="analytics-y-axis" aria-hidden="true"><span>{short(max,metric)}</span><span>{short(max/2,metric)}</span><span>{short(0,metric)}</span></div>
         <svg viewBox={`0 0 ${plotWidth} ${PLOT_HEIGHT}`} role="img" aria-label={t("선택한 항목의 날짜별 추이 비교")}
           onPointerEnter={pointer.onPointerEnter} onPointerLeave={pointer.onPointerLeave} onPointerMove={pointer.onPointerMove}>
@@ -377,7 +394,7 @@ function ComparisonPlot({ series, metric, group, origin }: {
               {seriesMarker(idx, 13, 6, 3.2)}
             </svg>
           </span><span>{label}</span>
-          <strong>{row ? format(row, metric) : t("기록 없음")}</strong>
+          <strong title={row && exactTitle(row, metric)}>{row ? format(row, metric) : t("기록 없음")}</strong>
         </div>;
       })}</div>
   </>;

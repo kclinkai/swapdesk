@@ -1,6 +1,6 @@
 {
   "name": "swapdesk",
-  "version": "0.3.38",
+  "version": "0.3.39",
   "homepage": "https://swapdesk.app",
   "private": true,
   "license": "MIT",
@@ -92,6 +92,7 @@
       "node_modules/node-pty/**/*",
       "dist-electron/native/**/*",
       "dist-electron/conversation-worker.cjs",
+      "dist-electron/conversation-list-worker.cjs",
       "dist-electron/cli-settings-worker.cjs",
       "dist-electron/usage-worker.cjs",
       "dist-electron/codex-storage-worker.cjs",

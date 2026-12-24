@@ -1,9 +1,11 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Icon } from './icons';
 import { t } from './i18n';
 
 type Group<T> = { key: string; accounts: T[] };
 type Page<T> = { start: number; end: number; groups: Group<T>[] };
+/** Where a list was left. Its owner keeps this for a list that is mounted only while its screen is shown. */
+export type ListPlace<Filters = object | string> = { filters?: Filters; index: number; scroll?: number };
 
 export const accountPageSize = 24;
 
@@ -25,14 +27,17 @@ export function accountPages<T>(groups: Group<T>[]) {
   return pages;
 }
 
-export function useAccountPages<T extends { id: string }>(groups: Group<T>[], filters?: object | string, revealId?: string | null, labels?: { previous: string; page: string; next: string }) {
+export function useAccountPages<T extends { id: string }>(groups: Group<T>[], filters?: object | string, revealId?: string | null, labels?: { previous: string; page: string; next: string }, place?: RefObject<ListPlace | null>) {
   const pages = useMemo(() => accountPages(groups), [groups]);
   const last = pages.length - 1;
   const target = useMemo(
     () => revealId ? pages.findIndex(page => page.groups.some(group => group.accounts.some(a => a.id === revealId))) : -1,
     [pages, revealId],
   );
-  const [selection, setSelection] = useState({ filters, revealId, target, index: Math.max(0, target) });
+  const [selection, setSelection] = useState(() => {
+    const left = place?.current;
+    return { filters, revealId, target, index: target >= 0 ? target : left && left.filters === filters ? left.index : 0 };
+  });
   const requested = target >= 0 && (target !== selection.target || selection.revealId !== revealId) ? target : filters !== selection.filters ? 0 : selection.index;
   const index = Math.min(last, Math.max(0, requested));
   useEffect(() => {
@@ -44,6 +49,7 @@ export function useAccountPages<T extends { id: string }>(groups: Group<T>[], fi
   const select = useRef<HTMLSelectElement>(null);
   const initialized = useRef(false);
   useLayoutEffect(() => {
+    if (place && (place.current?.filters !== filters || place.current?.index !== index)) place.current = { filters, index };
     // A new list starts at the top. Writing scrollTop during mount forces a synchronous layout.
     if (initialized.current && scroll.current) scroll.current.scrollTop = 0;
     initialized.current = true;

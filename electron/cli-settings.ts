@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto';
-import { checkSettingsSize, CLI_SETTINGS_LEDGER, decodeProfileSettings, differentSettings, editedApart, formerId, readProfileSettings } from './profile-settings';
+import { checkSettingsSize, CLI_SETTINGS_LEDGER, commonValues, damagedSettingsRecord, decodeProfileSettings, differentSettings, editedApart, formerId, parseSettingsFile, profileSettingsSnapshot, readProfileSettings } from './profile-settings';
 import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { editCodex, parseCodex, settingsTable as object } from './codex-config';
 import type { Account, Provider } from '../shared/types';
 import type { CliValues } from '../shared/cli-values';
 import { cliSettingsSchema, providerCliValuesSchema, type CliSettingsState, type CliSettingsView, type SettingsChoices, type SettingsConflict } from '../shared/cli-settings';
-import { StateFileWriter } from './state-file';
+import { replaceDamaged, StateFileWriter } from './state-file';
+import { parseRecord } from './state-records';
 import { directoryIdentity, prepareFilePublication, verifiedConfigPublication, verifyDirectory, type DirectoryIdentity } from './file-publication';
 import { errorMessage } from './system-error';
 
@@ -32,18 +33,15 @@ function extract(provider: Provider, config: Record<string, unknown>, typedToml 
 function put(config: Record<string, unknown>, path: string[], value: unknown) {
   let cursor = config;
   for (const part of path.slice(0, -1)) {
-    if (cursor[part] !== undefined && !object(cursor[part])) throw new Error('프로필의 설정 형식이 올바르지 않습니다. 기존 파일을 확인하세요.');
+    if (cursor[part] !== undefined && !object(cursor[part])) throw new Error('계정의 설정 형식이 올바르지 않습니다. 기존 파일을 확인하세요.');
     cursor[part] ??= {}; cursor = cursor[part] as Record<string, unknown>;
   }
   if (value === undefined) delete cursor[path.at(-1)!]; else cursor[path.at(-1)!] = value;
 }
 export type SettingsProfile = Pick<Account, 'id' | 'provider' | 'owned' | 'directory' | 'name'>;
 function profile(account: SettingsProfile, { path, snapshot }: ReturnType<typeof readProfileSettings>) {
-  let config: unknown;
-  try { config = snapshot ? account.provider === 'claude' ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : parseCodex(decodeProfileSettings(snapshot.bytes)) : {}; }
-  catch { throw new Error('프로필 설정을 읽을 수 없습니다. 기존 설정 파일을 확인하세요.'); }
-  if (!object(config)) throw new Error('프로필 설정은 객체여야 합니다.');
-  if (account.provider === 'codex' && config.profile !== undefined) throw new Error('이 프로필의 Codex profile 선택자를 CLI에서 정리한 뒤 다시 적용하세요.');
+  const config = parseSettingsFile(path, snapshot?.bytes);
+  if (account.provider === 'codex' && config.profile !== undefined) throw new Error('이 계정의 Codex profile 선택자를 CLI에서 정리한 뒤 다시 적용하세요.');
   if (account.provider === 'codex' && object(config.agents) && config.agents.max_threads !== undefined && config.agents.max_concurrent_threads_per_session !== undefined) throw new Error('Codex 동시 에이전트 수의 이전 키와 현재 키가 함께 있습니다. CLI 설정에서 하나로 정리하세요.');
   return { path, snapshot, config, ...extract(account.provider, config, account.provider === 'codex') };
 }
@@ -54,9 +52,11 @@ export function assertCliSettingsSupport(provider: Provider, values: CliValues, 
   if (!match || Number(match[1]) < 2 || Number(match[1]) === 2 && (Number(match[2]) < 1 || Number(match[2]) === 1 && Number(match[3]) < 242)) throw new Error('캐시 기간 설정에는 Claude Code 2.1.242 이상이 필요합니다. CLI를 업데이트하고 다시 찾으세요.');
 }
 const ledgerBytes = 32 * 1024 * 1024;
+export const parseCliSettings = (file: string, bytes: Uint8Array) => parseRecord(file, bytes, cliSettingsSchema, damagedSettingsRecord(file));
+const emptyLedger = (): CliSettingsState => ({ version: 1, revision: 0, defaults: { claude: {}, codex: {} }, overrides: {}, applied: {} });
 const eligible = (state: CliSettingsState, account: SettingsProfile) => account.owned || !!state.sharedNative?.includes(account.id);
 const unsupportedSettings = '이 앱에서 표현할 수 없는 기존 설정 값이 있습니다. 원본을 보존했으니 CLI 설정에서 확인하세요.';
-const edited = () => new Error('프로필 설정이 직접 변경되었습니다. 공통 설정에서 현재 값을 계정 예외로 유지하거나 원래 값으로 정리하세요.');
+const edited = () => new Error('계정 설정 파일이 직접 변경되었습니다. 공통 설정에서 현재 값을 계정 예외로 유지하거나 원래 값으로 정리하세요.');
 // Values removed from the common ones, kept like an account so that earlier versions can read the ledger.
 const removedId: Record<Provider, string> = { claude: '00000000-0000-4000-8000-000000000001', codex: '00000000-0000-4000-8000-000000000002' };
 function recordRemoved(state: CliSettingsState, provider: Provider, before: CliValues, after: CliValues) {
@@ -85,23 +85,32 @@ function differences(state: CliSettingsState, account: SettingsProfile, values: 
   return (Object.keys(values) as Array<keyof CliValues>).filter(key => !former.includes(key) && (returns(state, account) || Object.hasOwn(effective, key) || Object.hasOwn(removed, key)) && !isDeepStrictEqual(values[key], effective[key]));
 }
 const different = (provider: Provider, keys: Array<keyof CliValues>, path: string) => differentSettings(keys.map(key => mappings[provider][key]!.join('.')), [path]);
+// Shared values changed in the account's own file since the app last wrote or read them. The next launch of the account shares them.
+function directEdits(state: CliSettingsState, account: SettingsProfile, current: Pick<ObservedProfile, 'values' | 'unsupported'>) {
+  const prior = state.applied[account.id]?.values, common = state.defaults[account.provider];
+  if (!prior || state.pending?.[account.id] || !state.sharedProviders?.includes(account.provider)) return [];
+  return ([...new Set([...Object.keys(prior), ...Object.keys(current.values)])] as Array<keyof CliValues>).filter(key =>
+    !Object.hasOwn(state.overrides[account.id] ?? {}, key) && !current.unsupported.has(key) && !isDeepStrictEqual(current.values[key], prior[key]) && !isDeepStrictEqual(current.values[key], common[key]));
+}
+// An exception holds values. It cannot keep one that was deleted from the file.
+function directEditNotice(provider: Provider, keys: Array<keyof CliValues>, current: CliValues) {
+  const names = keys.map(key => mappings[provider][key]!.join('.')).join(', ');
+  return keys.every(key => current[key] !== undefined)
+    ? `설정 파일에서 직접 바꾼 값(${names})이 있습니다. 이 계정으로 작업을 시작하면 공통값이 되어 다른 계정에도 적용됩니다. 이 계정에서만 쓰려면 그 전에 적용 범위에서 이 계정을 고르고 ‘이 계정의 현재값을 예외로 유지’를 누르세요.`
+    : `설정 파일에서 직접 바꾸거나 지운 값(${names})이 있습니다. 이 계정으로 작업을 시작하면 공통값에도 반영되어 다른 계정에 적용됩니다.`;
+}
 type Unsettled = { account: SettingsProfile; key: keyof CliValues; value: CliValues[keyof CliValues] };
 const conflictId = (provider: Provider, key: keyof CliValues) => `${provider}:cli:${key}`;
 // Values that stop an account until the user chooses one.
 function unsettled(state: CliSettingsState, accounts: SettingsProfile[], observed: ReadonlyMap<string, Pick<ObservedProfile, 'values' | 'unsupported'>>) {
-  const found: Unsettled[] = [], edits = new Map<string, (Unsettled & { elsewhere: boolean })[]>();
+  const found: Unsettled[] = [];
   for (const account of accounts) {
     const current = observed.get(account.id), prior = state.applied[account.id];
     if (!current || state.pending?.[account.id] || !state.sharedProviders?.includes(account.provider)) continue;
     if (!prior) { found.push(...differences(state, account, current.values).map(key => ({ account, key, value: current.values[key] }))); continue; }
-    for (const key of new Set([...Object.keys(prior.values), ...Object.keys(current.values)]) as Set<keyof CliValues>) {
-      const value = current.values[key], common = state.defaults[account.provider][key];
-      if (Object.hasOwn(state.overrides[account.id] ?? {}, key) || current.unsupported.has(key) || isDeepStrictEqual(value, prior.values[key]) || isDeepStrictEqual(value, common)) continue;
-      const id = conflictId(account.provider, key);
-      edits.set(id, [...edits.get(id) ?? [], { account, key, value, elsewhere: !isDeepStrictEqual(common, prior.values[key]) }]);
-    }
+    // The first account that starts shares its edit. Only then does another edit of the same setting need a choice.
+    found.push(...directEdits(state, account, current).filter(key => !isDeepStrictEqual(state.defaults[account.provider][key], prior.values[key])).map(key => ({ account, key, value: current.values[key] })));
   }
-  for (const rows of edits.values()) if (rows.some(row => row.elsewhere || !isDeepStrictEqual(row.value, rows[0].value))) found.push(...rows);
   return found;
 }
 function conflicts(state: CliSettingsState, found: Unsettled[]) {
@@ -124,9 +133,10 @@ function checkExplicitOverrides(state: CliSettingsState, id: string, current: Cl
     if (current[key] !== overrides[key]) throw edited();
   }
 }
-type CheckedLedger = { state: CliSettingsState; bytes: Buffer };
 type Ledger = { state: CliSettingsState; bytes: Buffer | null };
 type FirstApplication = { identity: DirectoryIdentity; current: ReturnType<typeof profile>; ledger: Ledger };
+type Application = { observed?: string; first?: FirstApplication; validatedDigest?: string | null; editingOverride?: boolean; replace?: string[] };
+type ProfileChange<A> = { account: A; applied: NonNullable<CliSettingsState['applied']>[string]; file?: { intent: NonNullable<CliSettingsState['pending']>[string]; publication: ReturnType<typeof prepareFilePublication> } };
 type ObservedProfile = { values: CliValues; unsupported: Set<string>; customSqlite: boolean };
 // Work preparation validates the entire profile, including settings outside
 // the shared model fields. A missing file is also a specific observation.
@@ -161,14 +171,32 @@ export class CliSettings {
       return observed;
     };
   }
-  private read(checked?: CheckedLedger) {
+  private read(checked?: Ledger) {
     const bytes = this.writer.read(ledgerBytes);
-    if (bytes && checked?.bytes.equals(bytes)) return { state: checked.state, bytes };
-    let state: CliSettingsState;
-    try { state = bytes ? cliSettingsSchema.parse(JSON.parse(decodeProfileSettings(bytes))) : { version: 1, revision: 0, defaults: { claude: {}, codex: {} }, overrides: {}, applied: {} }; }
-    catch { throw new Error('공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.'); }
-    for (const provider of ['claude', 'codex'] as const) providerCliValuesSchema.parse({ provider, values: state.defaults[provider] });
-    return { state, bytes };
+    if (bytes && checked?.bytes?.equals(bytes)) return { state: checked.state, bytes };
+    return { state: bytes ? parseCliSettings(this.writer.file, bytes) : emptyLedger(), bytes };
+  }
+  // Starts a damaged ledger over from the settings files, which are only read. `joined` accounts shared their settings. A value
+  // stays shared if all of them have it. Any other one is recorded as not shared, so its account is asked before it reaches the others.
+  rebuild<A extends SettingsProfile>(damaged: Buffer, accounts: A[], joined: A[], root: (account: A) => DirectoryIdentity) {
+    this.writer.withFileLockSync(claim => {
+      const state = emptyLedger();
+      for (const provider of ['claude', 'codex'] as const) {
+        const values = joined.filter(account => account.provider === provider).map(account => {
+          try {
+            verifyDirectory(root(account));
+            const found = profile(account, { path: account.directory, snapshot: profileSettingsSnapshot(account) });
+            return found.unsupported.size ? undefined : found.values;
+          } catch { return; } // Its launch reports the reason. Without its values, nothing counts as shared by all.
+        });
+        if (!values.length) continue;
+        state.defaults[provider] = commonValues(values, Object.keys(mappings[provider]));
+        recordRemoved(state, provider, Object.assign({}, ...values), state.defaults[provider]);
+        (state.sharedProviders ??= []).push(provider);
+      }
+      for (const account of accounts) if (account.owned) state.applied[formerId(account)] = { provider: account.provider, values: {}, originals: {} };
+      replaceDamaged(this.writer.file, damaged, JSON.stringify(cliSettingsSchema.parse(state)) + '\n', { beforeReplace: claim, verified: claim });
+    });
   }
   private save(state: CliSettingsState, bytes: Buffer | null, claim: () => void) {
     const next = checkSettingsSize(Buffer.from(JSON.stringify(cliSettingsSchema.parse(state)) + '\n'), ledgerBytes);
@@ -218,22 +246,27 @@ export class CliSettings {
       state.revision++; this.save(state, bytes, claim);
     });
   }
-  prepareShared<A extends SettingsProfile>(accounts: A[], account: A, root: (account: A) => DirectoryIdentity, cli?: { version?: string; selectedOnly?: boolean; validatedDigest?: string | null; wait?: boolean }, beforeChange?: () => void) {
+  prepareShared<A extends SettingsProfile>(accounts: A[], account: A, root: (account: A) => DirectoryIdentity, cli?: { version?: string; selectedOnly?: boolean; inspecting?: boolean; validatedDigest?: string | null; wait?: boolean }, beforeChange?: () => void) {
     return this.writer.withFileLockSync(lock => {
       // The permission is checked once, before the first mutation, outside
       // any pending-to-applied publication that must finish as a unit.
       const authorize = () => { beforeChange?.(); beforeChange = undefined; };
       const claim = () => { authorize(); lock(); };
       let { state, bytes } = this.read();
-      verifyDirectory(root(account));
+      // A launch needs its own account. An inspection goes on with the others, and the account's own status names its problem.
+      const required = cli?.inspecting ? undefined : account.id;
+      if (required) verifyDirectory(root(account));
       const peers = accounts.filter(candidate => candidate.provider === account.provider);
       const candidates = cli?.selectedOnly ? [account] : peers.filter(candidate => candidate.id === account.id || eligible(state, candidate));
       const expected = (candidate: A) => candidate.id === account.id ? cli?.validatedDigest : undefined;
       // A crash may have occurred between the native publication and its final ledger update.
-      for (const candidate of candidates) if (state.pending?.[candidate.id]) {
-        verifyDirectory(root(candidate));
-        bytes = this.recover(candidate, this.readProfile(candidate, root, claim, expected(candidate)), state, bytes, claim);
-      }
+      let recovered = false;
+      try {
+        for (const candidate of candidates) if (state.pending?.[candidate.id]) {
+          verifyDirectory(root(candidate));
+          recovered = this.reconcilePending(candidate, this.readProfile(candidate, root, claim, expected(candidate)), state, claim) || recovered;
+        }
+      } finally { if (recovered) bytes = this.save(state, bytes, claim); }
       let changed = false;
       if (!account.owned && !eligible(state, account)) {
         (state.sharedNative ??= []).push(account.id);
@@ -270,9 +303,9 @@ export class CliSettings {
           if (!prior && candidate.id !== account.id) continue;
           let current: ObservedProfile;
           try { verifyDirectory(root(candidate)); current = observe(candidate, expected(candidate)); }
-          catch (error) { if (candidate.id === account.id) throw error; continue; }
+          catch (error) { if (candidate.id === required) throw error; continue; }
           if (!prior) {
-            if (returns(state, candidate)) continue;
+            if (cli?.inspecting || returns(state, candidate)) continue;
             const known = { ...state.applied[removedId[account.provider]]?.values, ...state.defaults[account.provider], ...state.overrides[candidate.id] };
             for (const key of Object.keys(current.values) as Array<keyof CliValues>) if (!Object.hasOwn(known, key) && !edits.has(key)) edits.set(key, current.values[key]);
             continue;
@@ -288,8 +321,15 @@ export class CliSettings {
           }
           changedProfiles.set(candidate.id, observation(current));
           for (const key of new Set([...Object.keys(prior.values), ...Object.keys(current.values)]) as Set<keyof CliValues>) {
-            if (Object.hasOwn(state.overrides[candidate.id] ?? {}, key) || isDeepStrictEqual(current.values[key], prior.values[key])) continue;
+            if (isDeepStrictEqual(current.values[key], prior.values[key])) continue;
+            if (Object.hasOwn(state.overrides[candidate.id] ?? {}, key)) {
+              // Only this account uses its exception, so an edit in its file is the new one. An exception cannot hold a deleted value.
+              if (current.values[key] !== undefined) for (const values of [state.overrides[candidate.id], prior.values]) { put(values, [key], current.values[key]); changed = true; }
+              continue;
+            }
             const common = state.defaults[account.provider][key];
+            // Looking at the settings shares nothing. Until its next launch the user can keep the edit for this account alone.
+            if (cli?.inspecting && !isDeepStrictEqual(common, current.values[key])) continue;
             if ((!isDeepStrictEqual(common, prior.values[key]) && !isDeepStrictEqual(common, current.values[key])) ||
               (edits.has(key) && !isDeepStrictEqual(edits.get(key), current.values[key]))) { conflicting.add(mappings[account.provider][key]!.join('.')); continue; }
             // Persist only the accepted keys as the comparison point for a retry.
@@ -326,18 +366,14 @@ export class CliSettings {
         return { checked, firstSharing, revision: state.revision };
       }
       if (changed) { state.revision++; this.save(state, bytes, claim); }
-      for (const candidate of candidates) {
-        const effective = { ...state.defaults[account.provider], ...state.overrides[candidate.id] };
+      const stale = candidates.filter(candidate => !isDeepStrictEqual(checked.get(candidate.id)?.values, { ...state.defaults[account.provider], ...state.overrides[candidate.id] }));
+      this.applyProfiles(stale, root, claim, candidate => {
         const current = checked.get(candidate.id);
-        if (isDeepStrictEqual(current?.values, effective)) continue;
         checked.delete(candidate.id);
-        try {
-          // The native publication probe also belongs on the writing pass.
-          authorize();
-          const observed = current ? observation(current) : changedProfiles.get(candidate.id);
-          this.applyProfile(candidate, root, claim, { observed, validatedDigest: expected(candidate) });
-        } catch (error) { if (candidate.id === account.id) throw error; }
-      }
+        // The native publication probe also belongs on the writing pass.
+        authorize();
+        return { observed: current ? observation(current) : changedProfiles.get(candidate.id), validatedDigest: expected(candidate) };
+      }, (candidate, error) => { if (candidate.id === required) throw error; });
       return { checked, firstSharing, revision: state.revision };
     }, cli?.wait);
   }
@@ -398,7 +434,7 @@ export class CliSettings {
       const joined = peers.filter(a => state.applied[a.id]), candidates = joined.length ? joined : peers;
       const selected = candidates.find(a => a.id === active[provider]) ?? candidates[0];
       if (!selected) continue;
-      try { for (const [id, profile] of this.prepareShared(accounts, selected, root, cli?.[provider], beforeChange).checked) checked.set(id, profile); }
+      try { for (const [id, profile] of this.prepareShared(accounts, selected, root, { ...cli?.[provider], inspecting: true }, beforeChange).checked) checked.set(id, profile); }
       catch (error) { failures.set(provider, error); }
     }
     return { failures, checked };
@@ -427,15 +463,22 @@ export class CliSettings {
         if (shared && account.provider === 'codex' && current.customSqlite) workspaceError = '공통 대화 저장소를 사용하려면 이 계정의 사용자 지정 sqlite_home 설정을 먼저 정리하세요. 기존 설정은 보존했습니다.';
         applied = !current.unsupported.size && !state.pending?.[account.id] && (!state.applied[account.id] || isDeepStrictEqual(state.applied[account.id].values, effective))
           && Object.entries(effective).every(([key, value]) => isDeepStrictEqual(current.values[key as keyof CliValues], value));
-        const differing = differences(state, account, current.values);
-        if (differing.length) applied = false;
+        const edits = directEdits(state, account, current);
+        if (edits.length) applied = false;
         if (current.unsupported.size) error = unsupportedSettings;
-        else if (differing.length) error = different(account.provider, differing, join(account.directory, account.provider === 'claude' ? 'settings.json' : 'config.toml')).message;
-        else if (!applied) error = '프로필에 적용되지 않은 값이 있습니다. 다시 적용하거나 계정별 예외를 확인하세요.';
+        else if (edits.length) error = directEditNotice(account.provider, edits, current.values);
+        else if (!applied) error = '이 계정에 적용되지 않은 값이 있습니다. 다시 적용하거나 계정별 예외를 확인하세요.';
       } catch (failure) { error = errorMessage(failure); }
       return { id: account.id, provider: account.provider, name: account.name, owned: account.owned, shared, overrides: state.overrides[account.id] ?? {}, effective, current: seen.get(account.id)?.values, applied, ...(error ? { error } : {}), ...(workspaceError ? { workspaceError } : {}) };
     });
-    const view = { revision: state.revision, defaults: state.defaults, accounts: rows, observations, conflicts: conflicts(state, unsettled(state, accounts, seen)) };
+    const found = unsettled(state, accounts, seen);
+    for (const row of rows) {
+      const own = found.filter(({ account }) => account.id === row.id);
+      if (!own.length || !row.shared) continue;
+      row.applied = false;
+      if (row.error !== unsupportedSettings) row.error = different(row.provider, own.map(({ key }) => key), join(own[0].account.directory, row.provider === 'claude' ? 'settings.json' : 'config.toml')).message;
+    }
+    const view = { revision: state.revision, defaults: state.defaults, accounts: rows, observations, conflicts: conflicts(state, found) };
     if (remember) this.remember(view);
     return view;
   }
@@ -496,13 +539,18 @@ export class CliSettings {
         return seen?.[account.id];
       };
       const checkedProfile = (account: A) => {
-        const digest = observed(account);
         verifyDirectory(root(account));
-        const current = this.readProfile(account, root, claim);
+        // A file that still cannot be read says why before the missing observation does.
+        const current = this.readProfile(account, root, claim), digest = observed(account);
         if (digest && digest !== observation(current)) throw edited();
         return current;
       };
       const targets = accounts.filter(a => a.provider === provider && eligible(state, a) && (!accountId || a.id === accountId));
+      const inspected = !!seen, entered = Object.keys(values) as Array<keyof CliValues>;
+      // The user saw the edited value in the file and entered another one for this account.
+      const replaceEdits = (account: A, current: Pick<ObservedProfile, 'values' | 'unsupported'>) => {
+        for (const key of inspected ? directEdits(state, account, current) : []) if (entered.includes(key)) put(state.applied[account.id].values, [key], current.values[key]);
+      };
       const failures = new Map<string, string>();
       if (accountId) {
         const account = targets[0];
@@ -517,6 +565,7 @@ export class CliSettings {
         // An account that has not joined yet shares every value that already matches the common one.
         const joining = state.sharedProviders?.includes(provider) && !state.applied[accountId];
         const kept = Object.entries(current.values).filter(([key, value]) => !joining || !isDeepStrictEqual(value, state.defaults[provider][key as keyof CliValues]));
+        if (!adoptCurrent) replaceEdits(account, current);
         state.overrides[accountId] = adoptCurrent ? Object.fromEntries(kept) : values;
         assertCliSettingsSupport(provider, { ...state.defaults[provider], ...state.overrides[accountId] }, version);
         state.explicitOverrides = [...new Set([...state.explicitOverrides ?? [], accountId])];
@@ -528,13 +577,11 @@ export class CliSettings {
         }
       } else {
         if (applyAll) {
-          const keys = Object.keys(values) as Array<keyof CliValues>;
           for (const account of targets) {
-            const overrides = state.overrides[account.id];
-            if (!overrides || !keys.some(key => Object.hasOwn(overrides, key))) continue;
             try {
-              checkedProfile(account);
-              for (const key of keys) delete overrides[key];
+              const current = checkedProfile(account), overrides = state.overrides[account.id] ?? {};
+              replaceEdits(account, current);
+              for (const key of entered) delete overrides[key];
             } catch (failure) { failures.set(account.id, errorMessage(failure)); }
           }
         }
@@ -543,29 +590,17 @@ export class CliSettings {
       }
       check?.();
       state.revision++; this.save(state, bytes, claim);
-      // Consume the previous result before each attempt. A failed publication can
-      // mutate the parsed state while leaving the bytes on disk unchanged.
-      let checked: CheckedLedger | undefined;
-      for (const account of targets) {
-        const prior = checked;
-        checked = undefined;
-        if (failures.has(account.id)) continue;
-        try {
-          checked = this.applyProfile(account, root, claim, {
-            observed: observed(account), checked: prior, editingOverride: accountId === account.id,
-            replace: accountId === account.id ? Object.keys(mappings[provider]) : applyAll ? Object.keys(values) : undefined,
-          }).unchanged;
-        }
-        catch (failure) { failures.set(account.id, errorMessage(failure)); }
-      }
+      this.applyProfiles(targets.filter(account => !failures.has(account.id)), root, claim, account => ({
+        observed: observed(account), editingOverride: accountId === account.id,
+        replace: accountId === account.id ? Object.keys(mappings[provider]) : applyAll ? Object.keys(values) : undefined,
+      }), (account, failure) => failures.set(account.id, errorMessage(failure)));
       const view = this.inspectProfiles(accounts, root, false, undefined, claim);
-      for (const account of view.accounts) if (failures.has(account.id)) { account.applied = false; account.error = failures.get(account.id); }
+      for (const account of view.accounts) if (failures.has(account.id)) {
+        account.applied = false;
+        if (view.observations?.[account.id] || !account.error) account.error = failures.get(account.id);
+      }
       return view;
     });
-  }
-  private recover(account: SettingsProfile, current: ReturnType<typeof profile>, state: CliSettingsState, bytes: Buffer | null, claim: () => void) {
-    if (!this.reconcilePending(account, current, state, claim)) return bytes;
-    return this.save(state, bytes, claim);
   }
   private reconcilePending(account: SettingsProfile, current: ReturnType<typeof profile>, state: CliSettingsState, claim: () => void, adopting = false) {
     const intent = state.pending?.[account.id];
@@ -574,7 +609,7 @@ export class CliSettings {
     if (intent.provider !== account.provider) throw edited();
     if (current.snapshot?.digest === intent.after) {
       const publication = verifiedConfigPublication(current.snapshot, this.entry);
-      if (!publication || (publication.previous?.digest ?? null) !== intent.before) throw edited();
+      if (publication?.before !== intent.before) throw edited();
       state.applied[account.id] = { provider: account.provider, values: intent.values, originals: intent.originals };
     } else if ((current.snapshot?.digest ?? null) !== intent.before) {
       // Only explicit adoption of freshly observed settings can supersede a
@@ -584,29 +619,93 @@ export class CliSettings {
     delete state.pending![account.id];
     return true;
   }
+  // The imported settings of a new account that `apply` replaces.
+  replacedImports(account: Account, values: CliValues) {
+    const { state } = this.read(), common = state.defaults[account.provider], shared = state.sharedProviders?.includes(account.provider);
+    return (Object.keys(values) as Array<keyof CliValues>).filter(key => (shared || Object.hasOwn(common, key)) && !isDeepStrictEqual(values[key], common[key])).map(key => mappings[account.provider][key]!.join('.'));
+  }
   // A new account's imported settings are a copy. The common ones replace them.
   apply(account: Account, root: (account: Account) => DirectoryIdentity, observed?: string) {
-    return this.writer.withFileLockSync(claim => this.applyProfile(account, root, claim, { observed, replace: Object.keys(mappings[account.provider]) }).revision);
+    return this.writer.withFileLockSync(claim => this.applyProfile(account, root, claim, { observed, replace: Object.keys(mappings[account.provider]) }));
   }
-  private applyProfile<A extends SettingsProfile>(account: A, root: (account: A) => DirectoryIdentity, claim: () => void,
-    { observed, checked, first, validatedDigest, editingOverride, replace }: {
-      observed?: string; checked?: CheckedLedger; first?: FirstApplication; validatedDigest?: string | null; editingOverride?: boolean; replace?: string[];
-    } = {}): { revision: number; unchanged?: CheckedLedger } {
-    let { state, bytes } = first?.ledger ?? this.read(checked);
-    const unchanged = bytes && !state.pending?.[account.id] ? { state, bytes } : undefined;
+  private applyProfile<A extends SettingsProfile>(account: A, root: (account: A) => DirectoryIdentity, claim: () => void, options: Application = {}) {
+    let { state, bytes } = options.first?.ledger ?? this.read();
+    const change = this.planProfile(account, state, root, claim, options, () => { bytes = this.save(state, bytes, claim); });
+    if (!change) return state.revision;
+    if (change.file) {
+      (state.pending ??= {})[account.id] = change.file.intent;
+      bytes = this.save(state, bytes, claim);
+      this.publishProfile(change, root, claim);
+    }
+    this.record(state, change);
+    this.save(state, bytes, claim);
+    return state.revision;
+  }
+  // One save holds the intents of every account and one more their results, so the number of accounts does not add
+  // saves. A stop in between leaves intents that the next use compares with each file.
+  private applyProfiles<A extends SettingsProfile>(accounts: A[], root: (account: A) => DirectoryIdentity, claim: () => void,
+    options: (account: A) => Application, failed: (account: A, error: unknown) => void) {
+    let ledger: Ledger | undefined;
+    const changes: ProfileChange<A>[] = [], recovered = new Set<A>(), failures: [A, unknown][] = [];
+    for (const account of accounts) {
+      try {
+        ledger = this.read(ledger);
+        const change = this.planProfile(account, ledger.state, root, claim, options(account), () => recovered.add(account));
+        if (change) changes.push(change);
+      } catch (error) { failed(account, error); }
+    }
+    if (!ledger || !changes.length && !recovered.size) return;
+    const files = changes.filter(change => change.file);
+    let done = changes;
+    if (files.length) {
+      done = changes.filter(change => !change.file);
+      for (const { account, file } of files) (ledger.state.pending ??= {})[account.id] = file!.intent;
+      let intended = false;
+      try { ledger.bytes = this.save(ledger.state, ledger.bytes, claim); intended = true; recovered.clear(); }
+      catch (error) {
+        failures.push(...files.map(({ account }): [A, unknown] => [account, error]));
+        // The parsed state holds intents that the file may not have.
+        ledger = this.read(); recovered.clear();
+      }
+      if (intended) for (const change of files) {
+        try { this.publishProfile(change, root, claim); done.push(change); }
+        catch (error) { failures.push([change.account, error]); }
+      }
+    }
+    if (done.length || recovered.size) {
+      for (const change of done) this.record(ledger.state, change);
+      try { this.save(ledger.state, ledger.bytes, claim); }
+      catch (error) { for (const account of new Set([...done.map(change => change.account), ...recovered])) failures.push([account, error]); }
+    }
+    for (const [account, error] of failures) failed(account, error);
+  }
+  private publishProfile<A extends SettingsProfile>({ account, file }: ProfileChange<A>, root: (account: A) => DirectoryIdentity, claim: () => void) {
+    claim();
+    verifyDirectory(root(account));
+    file!.publication.publish();
+    claim();
+  }
+  private record(state: CliSettingsState, { account, applied, file }: ProfileChange<SettingsProfile>) {
+    if (file) delete state.pending![account.id];
+    state.applied[account.id] = applied;
+    delete state.applied[formerId(account)];
+  }
+  // Reads the file and decides what this account needs. Only an interrupted save changes the ledger here.
+  private planProfile<A extends SettingsProfile>(account: A, state: CliSettingsState, root: (account: A) => DirectoryIdentity, claim: () => void,
+    { observed, first, validatedDigest, editingOverride, replace }: Application, recovered: () => void): ProfileChange<A> | undefined {
     const effective = { ...state.defaults[account.provider], ...state.overrides[account.id] };
     const shared = state.sharedProviders?.includes(account.provider) ?? false;
-    if (!eligible(state, account) || !shared && !Object.keys(effective).length && !state.applied[account.id] && !state.pending?.[account.id]) {
-      return { revision: state.revision, unchanged };
-    }
+    if (!eligible(state, account) || !shared && !Object.keys(effective).length && !state.applied[account.id] && !state.pending?.[account.id]) return;
     providerCliValuesSchema.parse({ provider: account.provider, values: effective });
     const identity = first?.identity ?? root(account); verifyDirectory(identity);
     // A first-share comparison already holds the exact native snapshot. Its
     // digest and file identity must guard publication even across a ledger flush.
     const current = first?.current ?? this.readProfile(account, root, claim, validatedDigest);
     if (observed && observation(current) !== observed) throw edited();
-    bytes = this.recover(account, current, state, bytes, claim);
+    if (this.reconcilePending(account, current, state, claim)) recovered();
     const previous = state.applied[account.id];
+    // An edit that the caller has seen stays in the file as it is, and stays an edit, until the next launch or a choice.
+    const held = observed ? directEdits(state, account, current) : [];
     // First sharing clears old application records, including those of deferred
     // peers. An exception alone is not consent to overwrite a newer local edit.
     if (shared && !previous && !editingOverride) checkExplicitOverrides(state, account.id, current.values);
@@ -616,13 +715,13 @@ export class CliSettings {
     }
     const originals = shared ? {} as CliValues : { ...previous?.originals };
     let changed = false, originalValues = current.values;
-    const priorKeys = Object.keys(previous?.values ?? {}) as Array<keyof CliValues>;
+    const priorKeys = (Object.keys(previous?.values ?? {}) as Array<keyof CliValues>).filter(key => !held.includes(key));
     // Legacy publications may predate the explicit intent record.
     if (previous && priorKeys.some(key => !isDeepStrictEqual(current.values[key], previous.values[key]))) {
-      const keys = [...new Set([...priorKeys, ...Object.keys(effective) as Array<keyof CliValues>])];
+      const keys = [...new Set([...priorKeys, ...Object.keys(effective) as Array<keyof CliValues>])].filter(key => !held.includes(key));
       if (!current.snapshot || keys.some(key => current.unsupported.has(key) || !isDeepStrictEqual(current.values[key], effective[key] ?? originals[key]))) throw edited();
       const publication = verifiedConfigPublication(current.snapshot, this.entry);
-      if (!publication) throw edited();
+      if (publication?.previous === undefined) throw edited();
       const old = publication.previous ? decodeProfileSettings(publication.previous.bytes) : undefined;
       const oldConfig = old === undefined ? {} : account.provider === 'claude' ? JSON.parse(old) : parseCodex(old);
       if (!object(oldConfig)) throw edited();
@@ -632,6 +731,7 @@ export class CliSettings {
     const former = previous ? [] : followed(state, account, current.values);
     const managed = shared && !previous ? Object.keys(current.values).filter(key => first || replace?.includes(key) || former.includes(key as keyof CliValues)) : priorKeys;
     for (const key of new Set([...managed, ...Object.keys(effective)]) as Set<keyof CliValues>) {
+      if (held.includes(key)) continue;
       if (current.unsupported.has(key)) throw new Error(unsupportedSettings);
       if (!shared && !Object.hasOwn(previous?.values ?? {}, key)) {
         delete originals[key];
@@ -644,20 +744,11 @@ export class CliSettings {
       changed = true;
     }
     for (const key of Object.keys(originals) as Array<keyof CliValues>) if (!Object.hasOwn(effective, key)) delete originals[key];
+    for (const key of held) put(effective, [key], previous.values[key]);
     const applied = { provider: account.provider, values: effective, originals };
-    if (changed) {
-      const contents = checkSettingsSize(Buffer.from(account.provider === 'claude' ? JSON.stringify(current.config, null, 2) + '\n' : editCodex(current.snapshot?.bytes, current.config)));
-      const publication = prepareFilePublication(account.directory, current.path, contents, current.snapshot, [], this.entry, 'config');
-      (state.pending ??= {})[account.id] = { ...applied, before: current.snapshot?.digest ?? null, after: createHash('sha256').update(contents).digest('hex') };
-      bytes = this.save(state, bytes, claim);
-      claim();
-      verifyDirectory(identity);
-      publication.publish();
-      claim();
-      delete state.pending[account.id];
-    } else if (isDeepStrictEqual(previous, applied)) return { revision: state.revision, unchanged };
-    state.applied[account.id] = applied;
-    delete state.applied[formerId(account)];
-    this.save(state, bytes, claim); return { revision: state.revision };
+    if (!changed) return isDeepStrictEqual(previous, applied) ? undefined : { account, applied };
+    const contents = checkSettingsSize(Buffer.from(account.provider === 'claude' ? JSON.stringify(current.config, null, 2) + '\n' : editCodex(current.snapshot?.bytes, current.config)));
+    const publication = prepareFilePublication(account.directory, current.path, contents, current.snapshot, [], this.entry, 'config');
+    return { account, applied, file: { publication, intent: { ...applied, before: current.snapshot?.digest ?? null, after: createHash('sha256').update(contents).digest('hex') } } };
   }
 }

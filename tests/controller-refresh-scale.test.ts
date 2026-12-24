@@ -1,16 +1,16 @@
 import { test, type TestContext } from 'node:test';
-import { mkdirSync, renameSync } from 'node:fs';
+import { fstatSync, mkdirSync, renameSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import { Controller } from '../electron/controller';
 import { ProviderReadUnavailableError } from '../electron/providers';
-import { StatePublicationError, type StateFileWriter } from '../electron/state-file';
+import { StatePublicationError, type StateFileOperations, type StateFileWriter } from '../electron/state-file';
 import { StateValidationError } from '../shared/operation-error';
 import { blankUsage } from '../electron/domain';
 import { account, readStoredState, temporary } from './helpers';
-import type { Account, ManagedSession, RefreshReport, Usage } from '../shared/types';
+import type { Account, AppState, ManagedSession, RefreshReport, Usage } from '../shared/types';
 
 const host = { openFolder: async () => {}, pickDirectory: async () => null, setLaunchAtLogin() {}, copyText: async () => {}, readText: async () => '' };
 
@@ -46,12 +46,12 @@ test('bulk refresh preserves account order and bounded reads without rewriting u
   c.providers.readAccount = async a => ({ identity: await identity(a), usage: usage(a) });
   c.providers.identity = identity;
   c.providers.usage = async a => usage(a);
-  const writes = t.mock.method(c.store, 'commit');
+  const writes = t.mock.method(disk(c), 'renameSync'), blocking = t.mock.method(disk(c), 'fsyncSync');
   const samples = t.mock.method(c.analytics, 'sample');
   for (const mode of ['auto', 'same', 'manual']) {
     tick = mode === 'manual';
     if (tick) stamp += 1000;
-    writes.mock.resetCalls(); samples.mock.resetCalls();
+    writes.mock.resetCalls(); blocking.mock.resetCalls(); samples.mock.resetCalls();
     notices = sessionRows = 0;
     reads.clear(); peak = { ...active };
     const start = performance.now(), cpu = process.cpuUsage();
@@ -64,10 +64,11 @@ test('bulk refresh preserves account order and bounded reads without rewriting u
     assert.equal(reads.size, accounts.length);
     assert.ok([...reads.values()].every(n => n === 1));
     assert.equal(samples.mock.callCount(), accounts.length);
-    assert.ok(peak.total <= 3 && peak.claude <= 2 && peak.codex <= 2);
-    if (tick) assert.deepEqual(peak, { total: 3, claude: 2, codex: 2 });
+    if (tick) assert.deepEqual(peak, { total: 6, claude: 3, codex: 3 });
+    else assert.ok(peak.total <= 6 && peak.claude <= 3 && peak.codex <= 3);
     assert.equal(sessionRows, mode === 'auto' ? sessions.length : 0);
     assert.ok(notices > 0 && notices < accounts.length);
+    assert.equal(blocking.mock.callCount(), 0);
     if (mode === 'same') assert.equal(writes.mock.callCount(), 0);
     else assert.ok(writes.mock.callCount() > 0 && writes.mock.callCount() <= accounts.length / 2);
     const saved = readStoredState(c.dataDirectory);
@@ -75,6 +76,18 @@ test('bulk refresh preserves account order and bounded reads without rewriting u
     assert.ok(saved.accounts.every(a => a.usage.updatedAt === stamp));
   }
 });
+
+const disk = (c: Controller) => (c.store as unknown as { writer: { io: StateFileOperations } }).writer.io;
+// Accounts in each save of bulk readbacks, as they are when the save is prepared.
+function batches(t: TestContext, c: Controller, saved = () => {}) {
+  const saves: Account[][] = [], commit = c.store.commitReadbacks.bind(c.store);
+  t.mock.method(c.store, 'commitReadbacks', async (prepare: () => ReadonlyMap<Account, Account>) => {
+    let accounts: Account[] = [];
+    await commit(() => { const changes = prepare(); accounts = [...changes.keys()]; return changes; });
+    if (accounts.length) { saves.push(accounts); saved(); }
+  });
+  return saves;
+}
 
 function pendingBatch(t: TestContext) {
   t.after(() => c.shutdown());
@@ -141,16 +154,17 @@ test('before publication, recheck profiles and a queued login without losing con
 for (const failure of ['invalid', 'not-published', 'published-verified'] as const) test(`bulk refresh isolates invalid data and respects storage outcomes (${failure})`, async t => {
   const { c, accounts, stamp, samples } = pendingBatch(t);
   let failures = 0;
-  const commit = c.store.commit.bind(c.store);
-  c.store.commit = (patch, apply) => {
-    if (patch.accounts?.[1] !== accounts[1] && patch.accounts?.[1]?.usage.updatedAt === stamp) {
-      failures++;
-      if (failure === 'invalid') throw new StateValidationError('Invalid second readback');
-      if (failure === 'published-verified') commit(patch, apply);
-      throw new StatePublicationError(failure, new Error('Fixture write failure'));
-    }
-    return commit(patch, apply);
-  };
+  const fail = (error: Error) => { failures++; throw error; };
+  if (failure === 'invalid') {
+    const { encoder } = c.store as unknown as { encoder: { encode(state: AppState): unknown } }, encode = encoder.encode.bind(encoder);
+    encoder.encode = state => state.accounts[1].usage.updatedAt === stamp ? fail(new StateValidationError('Invalid second readback')) : encode(state);
+  } else {
+    const io = disk(c), { fsync } = io;
+    io.fsync = async fd => {
+      if (!failures && fstatSync(fd).isDirectory() === (failure === 'published-verified')) fail(new Error('Fixture write failure'));
+      await fsync(fd);
+    };
+  }
   const refs = accounts.map(a => a.schedule);
   const report = await c.refreshAll();
   const isolated = failure === 'invalid', persisted = failure === 'published-verified';
@@ -205,7 +219,7 @@ test('one bulk publication can include an identity outage, a usage outage and a 
     const { identity, usage } = await read(a);
     return a === stale ? { identity, usageError: new ProviderReadUnavailableError('Usage unavailable', true) } : { identity, usage };
   };
-  const writes = t.mock.method(c.store, 'commit'), samples = t.mock.method(c.analytics, 'sample');
+  const writes = t.mock.method(disk(c), 'renameSync'), samples = t.mock.method(c.analytics, 'sample');
   for (let i = 0; i < 2; i++) {
     samples.mock.resetCalls();
     const report = await c.refreshAll();
@@ -240,7 +254,7 @@ function repeatedOutages(t: TestContext) {
 
 test('repeated identity outages leave room for nearby changes without releasing an unwritten account', async t => {
   const { c, accounts, samples, reads } = repeatedOutages(t);
-  const writes = t.mock.method(c.store, 'commitAccounts');
+  const writes = batches(t, c);
   const running = c.refreshAll();
   await turn();
   assert.deepEqual(reads, accounts.slice(0, 3).map(a => a.id));
@@ -250,8 +264,8 @@ test('repeated identity outages leave room for nearby changes without releasing 
   const changed = accounts.filter((_, i) => !(i % 3)).map(a => a.id);
   assert.deepEqual(samples, changed);
   assert.equal(reads.length, accounts.length);
-  assert.ok(writes.mock.callCount() < changed.length);
-  assert.deepEqual(writes.mock.calls.flatMap(call => [...call.arguments[0].keys()].map(a => a.id)), changed);
+  assert.ok(writes.length < changed.length);
+  assert.deepEqual(writes.flat().map(a => a.id), changed);
 });
 
 test('a repeated outage rechecks changed diagnostics and rejects a removed account', async t => {
@@ -286,7 +300,7 @@ test('uncertain publication stops new reads after repeated outages complete', as
   const { c, reads, samples } = repeatedOutages(t);
   const writer = (c.store as unknown as { writer: StateFileWriter }).writer;
   let started = 0;
-  const write = t.mock.method(writer, 'write', () => {
+  const write = t.mock.method(writer, 'writeBehind', async () => {
     started = reads.length;
     throw new StatePublicationError('publication-unknown', new Error('Fixture write failure'));
   });
@@ -329,8 +343,7 @@ test('a slow bulk write allows nearby reads to join, flushing on a full group or
   const { c, reads, samples } = pendingBatch(t);
   const accounts = Array.from({ length: 10 }, (_, i) => account(c.home, { provider: 'codex', identity: 'bulk-' + i }));
   c.store.commit({ accounts });
-  const read = c.providers.readAccount, commit = c.store.commitAccounts.bind(c.store);
-  const writes: number[] = [];
+  const read = c.providers.readAccount;
   let now = 0, releaseNear!: () => void, releaseLate!: () => void;
   const nearby = new Promise<void>(resolve => { releaseNear = resolve; }), delayed = new Promise<void>(resolve => { releaseLate = resolve; });
   c.providers.readAccount = async a => {
@@ -339,23 +352,24 @@ test('a slow bulk write allows nearby reads to join, flushing on a full group or
     if (a === accounts[5]) await delayed;
     return result;
   };
-  c.store.commitAccounts = (...args) => { commit(...args); writes.push(args[0].size); now += 60; };
+  disk(c).fsync = async () => {};
+  const saves = batches(t, c, () => { now += 60; }), writes = () => saves.map(accounts => accounts.length);
   const clock = t.mock.method(performance, 'now', () => now);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   try {
     const all = c.refreshAll();
     await turn(); await turn(); await turn();
-    assert.deepEqual(writes, [2]);
+    assert.deepEqual(writes(), [2]);
     assert.equal(reads.length, 4);
     t.mock.timers.tick(10);
     assert.equal(samples.length, 2);
     releaseNear(); await turn(); await turn();
-    assert.deepEqual(writes, [2, 2]);
+    assert.deepEqual(writes(), [2, 2]);
     assert.equal(reads.length, 6);
     t.mock.timers.tick(15);
-    assert.deepEqual(writes, [2, 2]);
-    t.mock.timers.tick(1);
-    assert.deepEqual(writes, [2, 2, 1]);
+    assert.deepEqual(writes(), [2, 2]);
+    t.mock.timers.tick(1); await turn();
+    assert.deepEqual(writes(), [2, 2, 1]);
     releaseLate();
     assert.ok((await all).results.every(r => r.status === 'success'));
     assert.equal(samples.length, accounts.length);
@@ -367,7 +381,8 @@ test('staggered bulk reads briefly share a publication without holding up the la
   const { c, accounts: initial, reads } = pendingBatch(t);
   const accounts = [...initial, ...(['claude', 'codex', 'claude'] as const).map((provider, i) => account(c.home, { provider, identity: 'tail-' + i }))];
   c.store.commit({ accounts });
-  const writes = t.mock.method(c.store, 'commit');
+  const writes = t.mock.method(c.store, 'commitReadbacks');
+  disk(c).fsync = async () => {};
   const read = c.providers.readAccount;
   let release!: () => void;
   const gate = new Promise<void>(resolve => { release = resolve; });

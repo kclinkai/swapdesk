@@ -1,15 +1,16 @@
-import { checkSettingsSize, decodeProfileSettings, differentSettings, editedApart, formerId, permissionKeys, PROFILE_SETTINGS_BYTES, readProfileSettings } from './profile-settings';
+import { checkSettingsSize, commonValues, damagedSettingsRecord, differentSettings, editedApart, formerId, parseSettingsFile, permissionKeys, PROFILE_SETTINGS_BYTES, profileSettingsSnapshot, readProfileSettings } from './profile-settings';
 import { basename, join, dirname, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { lstatSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isDeepStrictEqual } from 'node:util';
 import { stringify, type TomlTable } from 'smol-toml';
-import { editCodex, matchesSharedSettings, parseCodex, portableCodex, settingsTable as object } from './codex-config';
+import { editCodex, matchesSharedSettings, portableCodex, settingsTable as object } from './codex-config';
 import * as z from 'zod';
 import type { Account, Provider } from '../shared/types';
 import type { SettingsChoices, SettingsConflict } from '../shared/cli-settings';
-import { StateFileWriter } from './state-file';
+import { replaceDamaged, StateFileWriter } from './state-file';
+import { parseRecord } from './state-records';
 import { beforeOwnPublications, readFileSnapshot, unchangedSnapshot, prepareFilePublication, verifyDirectory, directoryIdentity, type DirectoryIdentity, type FileSnapshot } from './file-publication';
 import { usesDefaultClaudeProfile } from './runtime';
 
@@ -204,6 +205,7 @@ const ledgerLimit = 32 * 1024 * 1024;
 const legacyLimit = 2 * ledgerLimit;
 const preferenceLimit = 32 * 1024 * 1024;
 type Ledger = z.infer<typeof schema>;
+export const parseSharedSettings = (file: string, bytes: Uint8Array) => parseRecord(file, bytes, schema, damagedSettingsRecord(file));
 const digestText = (text: string) => createHash('sha256').update(text).digest('hex');
 const sortKeys = (_: string, value: unknown) => object(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : 1)) : value;
 const fingerprint = (value: unknown) => digestText(JSON.stringify(value, sortKeys));
@@ -341,19 +343,12 @@ function project(provider: Provider, value: Config, isPrivate = privateField) {
   }
   return provider === 'codex' ? portableCodex(result) : result;
 }
-function parseSettings(provider: Provider, snapshot: FileSnapshot | null) {
-  let value: unknown;
-  try { value = snapshot ? provider === 'claude' ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : parseCodex(decodeProfileSettings(snapshot.bytes)) : {}; }
-  catch { throw new Error('공유할 CLI 설정을 읽을 수 없습니다. 원본을 보존했습니다.'); }
-  if (!object(value)) throw new Error('공유할 CLI 설정을 읽을 수 없습니다. 원본을 보존했습니다.');
-  return value;
-}
 // Versions up to 0.3.31 copied marketplaces with their credentials between accounts. One that had no credential
 // when this account last wrote its own file came from another account.
-function copiedMarketplaces(value: Config, snapshot: FileSnapshot | null, entry: string): Config {
+function copiedMarketplaces(value: Config, path: string, snapshot: FileSnapshot | null, entry: string): Config {
   const own = ownItems(value)[marketplaces];
   if (!snapshot || !object(own)) return {};
-  const written = ownItems(parseSettings('claude', beforeOwnPublications(snapshot, entry)))[marketplaces];
+  const written = ownItems(parseSettingsFile(path, beforeOwnPublications(snapshot, entry)?.bytes))[marketplaces];
   const names = Object.keys(own).filter(name => !object(written) || !Object.hasOwn(written, name));
   return names.length ? { [marketplaces]: pick(own, names) } : {};
 }
@@ -365,13 +360,16 @@ function dropEmptyTables(config: Config) {
 }
 function load<A extends Profile>(account: A, entry: string, owner: StateFileWriter, verify?: (account: A) => DirectoryIdentity, separated = true) {
   const { path, snapshot } = readProfileSettings(account, entry, owner, verify);
-  const original = parseSettings(account.provider, snapshot);
+  const original = parseSettingsFile(path, snapshot?.bytes);
   if (account.provider === 'codex' && original.sqlite_home !== undefined) throw new Error('공통 대화 저장소를 사용하려면 이 계정의 사용자 지정 sqlite_home 설정을 먼저 정리하세요. 기존 설정은 보존했습니다.');
-  const copied = separated || account.provider !== 'claude' ? {} : copiedMarketplaces(original, snapshot, entry);
-  const value = replaceItems(original, copied), own = ownItems(value);
-  const shared = project(account.provider, replaceItems(value, own));
+  const copied = separated || account.provider !== 'claude' ? {} : copiedMarketplaces(original, path, snapshot, entry);
+  const value = replaceItems(original, copied);
+  return { path, snapshot, original, value, copied: Object.keys(copied[marketplaces] ?? {}), ...selectShared(account.provider, value) };
+}
+function selectShared(provider: Provider, value: Config) {
+  const own = ownItems(value), shared = project(provider, replaceItems(value, own));
   dropEmptyTables(shared);
-  return { path, snapshot, original, value, own, copied: Object.keys(copied[marketplaces] ?? {}), selected: splitProxy(shared) };
+  return { own, selected: splitProxy(shared) };
 }
 const preferenceKeys = ['theme', 'editorMode', 'verbose', 'autoCompactEnabled', 'preferredNotifChannel'];
 type Shared = { state: Ledger; before: z.infer<typeof baselines> };
@@ -379,10 +377,7 @@ const defaultTheme = 'dark';
 function readPreferences(account: Profile, { state, before }: Shared) {
   const root = directoryIdentity(usesDefaultClaudeProfile(account) ? dirname(account.directory) : account.directory);
   const path = join(root.path, '.claude.json'), snapshot = readFileSnapshot(root.path, path, true, preferenceLimit);
-  let value: unknown;
-  try { value = snapshot ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : {}; }
-  catch { throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.'); }
-  if (!object(value)) throw new Error('Claude 화면 설정을 읽을 수 없습니다. 원본을 보존했습니다.');
+  const value = parseSettingsFile(path, snapshot?.bytes);
   const selected: Config = pick(value, preferenceKeys), common = state.defaults.claude, prior = before[account.id];
   // Claude removes its default theme from this file when it starts. That is not an edit, and an account
   // that joins or had another theme may name the default when the shared settings have none.
@@ -463,6 +458,8 @@ export class SharedProfileSettings {
   private readonly writer: StateFileWriter;
   private readonly preferences: StateFileWriter;
   constructor(directory: string, readonly entry: string, private readonly verify?: (account: Account) => DirectoryIdentity, private readonly home = homedir()) { this.writer = new StateFileWriter(join(directory, 'shared-profile-settings.json')); this.preferences = new StateFileWriter(join(directory, 'shared-claude-preferences.json')); }
+  // Preparing work reads and writes the settings of several accounts, so commands and the app do it one at a time.
+  inTurn<T>(run: () => T, current?: () => void) { return this.writer.inTurn(run, current); }
   // `starting` finds the other settings that stop the same launch, so that one message lists them all.
   validate(account: Account, starting?: () => string[]) {
     const current = load(account, this.entry, this.writer, this.verify);
@@ -477,6 +474,14 @@ export class SharedProfileSettings {
       if (found.length) throw differentSettings([...new Set([...starting(), ...found])], files);
     }
     return current.snapshot?.digest ?? null;
+  }
+  // Whether a start of this account would leave every display setting of Claude as it is.
+  preferencesShared(account: Account) {
+    if (account.provider !== 'claude') return true;
+    const shared = this.ledger(this.preferences, true), common = shared.state.defaults.claude;
+    if (!common || !shared.before[account.id]) return false;
+    const own = exceptionsOf(shared, account);
+    return isDeepStrictEqual(without(readPreferences(account, shared).selected, own), without(common, own));
   }
   // The settings that stop an account until the user chooses a value.
   private differences(shared: Shared, account: Profile, current: Observed): Difference[] {
@@ -588,10 +593,7 @@ export class SharedProfileSettings {
       const root = verify(account); verifyDirectory(root);
       const path = join(account.directory, account.provider === 'claude' ? 'settings.json' : 'config.toml');
       const snapshot = readFileSnapshot(account.directory, path, true, PROFILE_SETTINGS_BYTES);
-      let value: unknown;
-      try { value = snapshot ? account.provider === 'claude' ? JSON.parse(decodeProfileSettings(snapshot.bytes)) : parseCodex(decodeProfileSettings(snapshot.bytes)) : {}; }
-      catch { throw new Error('CLI 설정을 읽을 수 없어 연결을 해제하지 않았습니다. 현재 파일을 확인하세요.'); }
-      if (!object(value)) throw new Error('CLI 설정 형식이 올바르지 않습니다. 현재 파일을 보존했습니다.');
+      const value = parseSettingsFile(path, snapshot?.bytes);
       const dependsOnApp = (command: unknown) => typeof command === 'string' && [dirname(this.writer.file), dirname(this.entry)].some(path => command.includes(path));
       if (object(value.statusLine) && dependsOnApp(value.statusLine.command)) warnings.push({ accountId: account.id, field: 'statusLine' });
       const inspectHooks = (value: unknown): boolean => Array.isArray(value) ? value.some(inspectHooks) : object(value) && (value.type === 'command' && dependsOnApp(value.command) || Object.values(value).some(inspectHooks));
@@ -636,7 +638,7 @@ export class SharedProfileSettings {
   // Separation wrote this storage location. Any other value belongs to the user.
   private separatedStorage(account: Account, verify?: (account: Account) => DirectoryIdentity) {
     const file = readProfileSettings(account, this.entry, this.writer, verify);
-    return { ...file, value: parseSettings('codex', file.snapshot) };
+    return { ...file, value: parseSettingsFile(file.path, file.snapshot?.bytes) };
   }
   hasOwnStorage(account: Account, separated: string, verify: (account: Account) => DirectoryIdentity) {
     const { value } = this.separatedStorage(account, verify);
@@ -662,8 +664,29 @@ export class SharedProfileSettings {
   }
   private read(writer: StateFileWriter): { bytes: Buffer | null; state: Ledger } {
     const bytes = writer.read(legacyLimit);
-    try { return { bytes, state: bytes ? schema.parse(JSON.parse(decodeProfileSettings(bytes))) : { version: 1, defaults: {}, applied: {} } }; }
-    catch { throw new Error('공통 설정 기록을 읽을 수 없습니다. 파일을 보존한 뒤 상태 폴더에서 확인하세요.'); }
+    return { bytes, state: bytes ? parseSharedSettings(writer.file, bytes) : { version: 1, defaults: {}, applied: {} } };
+  }
+  // Starts a damaged ledger over from the settings files, which are only read. `joined` accounts shared their settings. A setting
+  // stays shared if all of them have it. Any other one is recorded as not shared, so its account is asked before it reaches the others.
+  rebuild<A extends Profile>(name: string, damaged: Buffer, accounts: A[], joined: A[], verify: (account: A) => DirectoryIdentity) {
+    const writer = [this.writer, this.preferences].find(({ file }) => basename(file) === name)!, before: z.infer<typeof baselines> = {};
+    const state: Ledger = { version: 1, defaults: {}, applied: {}, baselines: before }, providers: Provider[] = writer === this.writer ? ['claude', 'codex'] : ['claude'];
+    for (const provider of providers) {
+      const values = joined.filter(account => account.provider === provider).map(account => {
+        try {
+          verifyDirectory(verify(account));
+          if (writer === this.preferences) return readPreferences(account, { state, before }).selected;
+          const file = profileSettingsSnapshot(account);
+          return selectShared(provider, file ? parseSettingsFile(file.relative, file.bytes) : {}).selected;
+        } catch { return; } // Its launch reports the reason. Without its settings, nothing counts as shared by all.
+      });
+      if (!values.length) continue;
+      const names = writer === this.writer ? [...keys[provider], proxyKey] : preferenceKeys, common = commonValues(values, names, permissionFields(provider));
+      state.defaults[provider] = joinProxy(common);
+      for (const name of names) if (!Object.hasOwn(common, name) && values.some(item => !item || Object.hasOwn(item, name))) recordRemoved(before, provider, name, null, undefined);
+    }
+    for (const account of accounts) if (account.owned && providers.includes(account.provider)) before[formerId(account)] = {};
+    replaceDamaged(writer.file, damaged, JSON.stringify(schema.parse(state)) + '\n');
   }
   // Removes the credentials that earlier versions shared. The accounts still have them.
   private separate(state: Ledger, before: z.infer<typeof baselines>) {
@@ -777,10 +800,7 @@ export class SharedProfileSettings {
     const workspacePath = join(workspace.path, account.provider === 'claude' ? 'settings.json' : 'config.toml');
     let previous = readFileSnapshot(workspace.path, workspacePath, true, PROFILE_SETTINGS_BYTES);
     if (account.provider === 'claude' && previous) {
-      let value: unknown;
-      try { value = JSON.parse(decodeProfileSettings(previous.bytes)); }
-      catch { throw new Error('공통 CLI 설정을 읽을 수 없습니다. 원본을 보존했습니다.'); }
-      if (!object(value)) throw new Error('공통 CLI 설정을 읽을 수 없습니다. 원본을 보존했습니다.');
+      const value = parseSettingsFile(workspacePath, previous.bytes);
       const safe = sanitizeHooks(value);
       if (!isDeepStrictEqual(value, safe)) {
         this.retain('workspace', workspacePath, previous.bytes); verifyDirectory(workspace);

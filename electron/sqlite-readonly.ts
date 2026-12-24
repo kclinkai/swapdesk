@@ -68,6 +68,13 @@ function scratchDirectory(forbidden: string[]): DirectoryIdentity {
   throw new Error('원본 계정과 분리된 SQLite 임시 폴더를 만들 수 없습니다. 기존 상태는 변경하지 않았습니다.');
 }
 
+/** SQLite could read the file and found it broken. A lock, a full disk, a missing permission or a newer format is not damage. */
+export function sqliteDamaged(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const code = ((error as { errcode?: number }).errcode ?? 0) & 0xff;
+  return code === 11 || code === 26 || sqliteDamaged(error.cause);
+}
+
 // A SQLite readOnly connection can still create or mmap-write a source SHM.
 // Replay a stable main/WAL pair in an owned private directory instead. Never
 // copy/open/delete the original SHM, and never accept a hot rollback journal.

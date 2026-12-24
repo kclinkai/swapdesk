@@ -9,9 +9,10 @@ import { filesystemIdentityMatches, type StableDirectoryIdentity } from './volum
 import { assertSharedGoalReviewsComplete, hasPendingGoalReview } from './codex-goals';
 import { ConversationJobs, type NativeRunner } from './conversation-jobs';
 import { workspaceFiles, type WorkspaceChoice, type WorkspaceConflict, type WorkspaceCheck } from './shared-workspace-files';
-import { workspaceFolders } from './workspace-folders';
+import { conversationFolders, workspaceFolders } from './workspace-folders';
 import { WorkspaceLinks, workspaceChanged as changed, workspaceMissing, workspaceEntry as entryAt, type WorkspaceState, type WorkspacePin, type WorkspaceRelocation, type WorkspaceDetachStatus } from './workspace-links';
-import { ChildScope, run } from './runtime';
+import { ProfileRoots } from './profile-roots';
+import { ChildScope, run, safeError } from './runtime';
 import { copySharedPlugins, emptyPluginFolder, leftMarketplaces, pluginFolderKept, removeAbandonedCopies } from './plugin-folder';
 import { failureDetail } from './operation-error';
 
@@ -27,7 +28,7 @@ const unreadVolume = /^lsof: WARNING: can't stat\(\) .+ file system .+\n +Output
 /** lsof warns about every mounted volume that it cannot read. Another device holds none of these folders. */
 export const writerCheckProblem = (stderr: string, roots: Pick<DirectoryIdentity, 'dev'>[]) =>
   stderr.replace(unreadVolume, (warning, dev: string) => roots.some(root => root.dev === String(BigInt(`0x${dev}`))) ? warning : '').trim();
-const separatelyLinked = (folder: string) => new Error(`별도로 연결한 ${folder} 폴더를 보존했습니다. 공통 작업 공간에 연결할 수 없습니다.`);
+const separatelyLinked = (folder: string) => new Error(`별도로 연결한 ${folder} 폴더를 보존했습니다. 공통 작업 공간에 연결할 수 없습니다. 계정 폴더에서 링크를 지우고 원본을 그 자리로 옮긴 뒤 다시 시도하세요.`);
 const pin = ({ requested, path, volume, ino }: StableDirectoryIdentity): WorkspacePin => ({ requested, path, volume, ino });
 export type RestoredWorkspace = ReturnType<SharedWorkspace['inspectRestored']>;
 
@@ -62,7 +63,10 @@ export class SharedWorkspace extends WorkspaceLinks {
   reclaimStorage(account: Account, verify = this.verify) {
     if (account.provider !== 'codex') return;
     const root = this.readSnapshot().state.roots.codex ?? this.keptRoot(account);
-    if (root && this.isSeparated('codex', root) && ['sessions', 'archived_sessions'].every(folder => this.points(join(account.directory, folder), join(root.path, folder))))
+    if (!root || !this.isSeparated('codex', root)) return;
+    // An interrupted reconnection has already moved the folder away from the path that these links name.
+    const names = (path: string, target: string) => entryAt(path)?.isSymbolicLink() && resolve(dirname(path), readlinkSync(path)) === target;
+    if (conversationFolders.codex.every(folder => names(join(account.directory, folder), join(root.path, folder))))
       this.settings.releaseStorage(account, root.path, verify);
   }
   private createRoot(account: Account) {
@@ -87,14 +91,19 @@ export class SharedWorkspace extends WorkspaceLinks {
   resumeSourceBatch() { return this.currentAccessBatch(this.resumeSourceGuard?.(), true); }
   // A profile that failed its checks can be left out of a resume only when the
   // common workspace already has its conversations or it never had any.
-  mayHoldConversations(account: ProfileLocation) {
+  private mayHoldConversations(account: ProfileLocation) {
     const { state } = this.readSnapshot(), root = state.roots[account.provider], links = state.accounts[account.id]?.links;
-    const present = entryAt(account.directory);
-    return ['sessions', 'archived_sessions'].some(folder => {
-      if (!present) return links?.[folder]?.phase !== 'linked';
+    // Only the folder that was registered shows that the account never had conversations. A missing or replaced one does not.
+    const lost = !entryAt(account.directory) || new ProfileRoots(this.home, this.directory, this.entry).moved(account);
+    return conversationFolders[account.provider].some(folder => {
       const path = join(account.directory, folder);
-      return !!entryAt(path) && !(root && this.points(path, join(root.path, folder)));
+      if (entryAt(path)) return !(root && this.points(path, join(root.path, folder)));
+      return lost && links?.[folder]?.phase !== 'linked';
     });
+  }
+  assertNoConversations(account: ProfileLocation & Pick<Account, 'name'>, cause: unknown) {
+    if (!this.mayHoldConversations(account)) return;
+    throw new Error(`${account.name} 계정의 대화 폴더를 확인할 수 없어 이 대화의 최신 기록인지 비교하지 못했습니다. 계정 폴더를 복원하거나 계정을 새로고침한 뒤 다시 시도하세요. (${safeError(cause)})`, { cause });
   }
   sharesDefaultWorkspace(provider: Provider, directory: string) {
     const path = join(realpathSync(this.home), `.${provider}`);
@@ -117,7 +126,7 @@ export class SharedWorkspace extends WorkspaceLinks {
     const { state } = this.readSnapshot(), record = state.accounts[account.id];
     const path = record?.directory ?? join(realpathSync(this.home), basename(account.directory));
     if (hasPendingGoalReview(this.home, path, 'participant')) {
-      throw new Error('이 계정의 Goal 선택이 끝나지 않았습니다. 원래 계정 폴더를 유지하고 계정 상세의 공통 파일 충돌 확인이나 기존 대화 재개에서 선택을 완료한 뒤 제거하세요.');
+      throw new Error('이 계정의 Goal 선택이 끝나지 않았습니다. 원래 계정 폴더를 유지하고 계정 상세의 공통 파일 충돌 확인에서 선택하거나 기존 대화를 이어가 선택을 완료한 뒤 제거하세요.');
     }
     if (!record?.links.sessions || record.links.archived_sessions?.phase === 'linked') return;
     // A prepared folder can still be local, or its link can already be in place.
@@ -258,8 +267,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       }
     }
     conflicts.sort((a, b) => a.path.localeCompare(b.path));
-    const incomplete = !!record && workspaceFolders[account.provider].some(folder => record.links[folder]?.phase !== 'linked');
-    return { conflicts, incomplete, originals: record?.backup.path ?? join(accountRoot.path, originalsFolder + account.id),
+    return { conflicts, incomplete: this.incomplete(account, record), originals: record?.backup.path ?? join(accountRoot.path, originalsFolder + account.id),
       revision: createHash('sha256').update(JSON.stringify({ account: account.id, accountRoot, root, record, conflicts: conflicts.map(({ copies: _copies, ...conflict }) => conflict) })).digest('hex') };
   }
   async inspect(account: Account): Promise<WorkspaceInspection> {
@@ -302,6 +310,13 @@ export class SharedWorkspace extends WorkspaceLinks {
     })().finally(() => this.pending.delete(key));
     this.pending.set(key, operation); return operation;
   }
+  private incomplete(account: Account, record?: WorkspaceState['accounts'][string]) {
+    return !!record && workspaceFolders[account.provider].some(folder => record.links[folder]?.phase !== 'linked');
+  }
+  // An interruption leaves an account partly linked. A check may finish that, but never links a new account.
+  async finishConnecting(account: Account) {
+    if (this.incomplete(account, this.readSnapshot().state.accounts[account.id])) await this.prepare(account);
+  }
   // Gives every linked Claude account its own plugins folder, including accounts removed from the app.
   async separatePlugins(accounts: () => Account[], only?: string) {
     const { state } = this.readSnapshot();
@@ -310,7 +325,7 @@ export class SharedWorkspace extends WorkspaceLinks {
       // The account that started it reports its failure.
       while (this.pending.has('claude')) await this.pending.get('claude')!.catch(() => {});
       if (this.closed || this.detaching) return;
-      const operation = this.separateOrKeepPlugins(id, accounts()).finally(() => this.pending.delete('claude'));
+      const operation = this.separateOrKeepPlugins(id, () => this.inTurn(() => this.separatePluginFolder(id, accounts()))).finally(() => this.pending.delete('claude'));
       this.pending.set('claude', operation);
       await operation;
     }
@@ -325,8 +340,8 @@ export class SharedWorkspace extends WorkspaceLinks {
     return !!target && target === join(this.portableDestination('claude', claude), 'plugins') && !entryAt(target);
   }
   // Work can start with the shared folder. The next start tries again.
-  private async separateOrKeepPlugins(id: string, accounts: Account[]) {
-    try { await this.separatePluginFolder(id, accounts); }
+  private async separateOrKeepPlugins(id: string, separate: () => Promise<void>) {
+    try { await separate(); }
     catch (error) { if (!this.closed) await this.reportPlugins(id, pluginFolderKept, failureDetail(error), true); }
   }
   private async separatePluginFolder(id: string, accounts: Account[]) {
@@ -351,20 +366,29 @@ export class SharedWorkspace extends WorkspaceLinks {
     delete current.state.accounts[id]?.links.plugins;
     this.save(current.state, current.bytes);
   }
+  private assertPreparing() { if (this.closed) throw new Error('공통 작업 공간 준비를 취소했습니다. 원본을 보존했습니다.'); }
+  // Every account shares one record of the connections. Commands and the app change it one at a time.
+  private inTurn<T>(run: () => Promise<T>) { return this.writer.inTurn(run, () => this.assertPreparing()); }
+  private connected(account: Account) {
+    const { state } = this.readSnapshot(), record = state.accounts[account.id];
+    this.assertConnected(state);
+    if (!record || record.links.plugins || !workspaceFolders[account.provider].every(folder => record.links[folder]?.phase === 'linked')) return;
+    verifyDirectory(this.verify(account));
+    return this.linkedAccount(account, state);
+  }
   private async connect(account: Account, choices: WorkspaceChoice[] = [], validatedDigest?: string | null) {
     this.assertConnected();
-    if (validatedDigest === undefined) { this.reclaimStorage(account); this.settings.validate(account); }
+    if (validatedDigest === undefined) await this.settings.inTurn(() => { this.reclaimStorage(account); this.settings.validate(account); }, () => this.assertPreparing());
+    return !choices.length && this.connected(account) || this.inTurn(() => this.connectFolders(account, choices));
+  }
+  private async connectFolders(account: Account, choices: WorkspaceChoice[]) {
     this.reclaimDefault(account);
     const accountRoot = this.verify(account);
-    if (this.sharesPlugins(account)) await this.separateOrKeepPlugins(account.id, [account]);
-    const snapshot = this.readSnapshot();
-    this.assertConnected(snapshot.state);
+    if (this.sharesPlugins(account)) await this.separateOrKeepPlugins(account.id, () => this.separatePluginFolder(account.id, [account]));
+    // Another command can have connected the account before this turn.
+    const connected = !choices.length && this.connected(account);
+    if (connected) return connected;
     const folders = workspaceFolders[account.provider];
-    const existingRecord = snapshot.state.accounts[account.id];
-    if (existingRecord && !choices.length && folders.every(folder => existingRecord.links[folder]?.phase === 'linked')) {
-      verifyDirectory(accountRoot);
-      return this.linkedAccount(account, snapshot.state);
-    }
     let { state, bytes } = this.read();
     this.assertConnected(state);
     let record = state.accounts[account.id];
@@ -374,7 +398,7 @@ export class SharedWorkspace extends WorkspaceLinks {
     const root = this.check(state.roots[account.provider] ??= this.createRoot(account));
     const { id, provider, directory } = account;
     const guard = () => {
-      if (this.closed) throw new Error('공통 작업 공간 준비를 취소했습니다. 원본을 보존했습니다.');
+      this.assertPreparing();
       if (account.id !== id || account.provider !== provider || account.directory !== directory) throw changed();
       this.writer.assertRoot(); this.verify(account); verifyDirectory(accountRoot); verifyDirectory(root);
     };
@@ -488,7 +512,9 @@ export class SharedWorkspace extends WorkspaceLinks {
       guard(); verifyDirectory(backupRoot);
       if (batch.length > 1) { reload(); checkAbsent(); }
       Object.assign(record.links, planned);
-      this.save(state, bytes);
+      if (bytes) this.save(state, bytes);
+      // A new file locks the state folder while it is created, and preparing settings can create one there too.
+      else await this.settings.inTurn(() => { guard(); this.save(state, null); }, guard);
       if (batch.length > 1) { await nextTurn(); await nextTurn(); }
       guard();
       let checks: WorkspaceCheck[] | undefined;
@@ -615,7 +641,8 @@ export class SharedWorkspace extends WorkspaceLinks {
     return this.relocated(saved);
   }
   private owner(path: string) {
-    const stat = lstatSync(path);
+    const stat = entryAt(path);
+    if (!stat) throw workspaceMissing(path);
     if (!stat.isDirectory() || stat.uid !== process.getuid?.() || (stat.mode & 0o022) !== 0 || realpathSync(path) !== path) throw changed();
     return directoryIdentity(path);
   }
@@ -743,8 +770,8 @@ export class SharedWorkspace extends WorkspaceLinks {
       }
       if (record.provider === 'codex' && sharedHistory.length === 1) {
         if (!accounts.some(account => account.id === id)) {
-          if (root.path === join(realpathSync(this.home), '.codex')) throw new Error('기본 Codex 계정의 대화 폴더가 일부만 연결되어 있습니다. 계정 추가에서 현재 기본 CLI 계정 연결을 선택하고 계정 상세에서 공통 파일 충돌을 확인한 뒤 연결을 완료하세요.');
-          throw new Error(`제거한 Codex 계정의 대화 폴더가 일부만 연결되어 있습니다. 계정 추가의 ‘로그인 폴더’에서 이 폴더를 다시 연결하고 계정 상세에서 공통 파일 충돌을 확인한 뒤 연결을 완료하세요. 계정 폴더 ${root.path}`);
+          if (root.path === join(realpathSync(this.home), '.codex')) throw new Error('원래 Codex CLI 계정의 대화 폴더가 일부만 연결되어 있습니다. ‘계정 추가’에서 ‘원래 CLI 계정 추가’를 선택하고 계정 상세에서 공통 파일 충돌을 확인한 뒤 연결을 완료하세요.');
+          throw new Error(`제거한 Codex 계정의 대화 폴더가 일부만 연결되어 있습니다. 계정 추가의 ‘계정 폴더’에서 이 폴더를 다시 연결하고 계정 상세에서 공통 파일 충돌을 확인한 뒤 연결을 완료하세요. 계정 폴더 ${root.path}`);
         }
         throw new Error(`Codex 대화 폴더가 일부만 연결되어 있습니다. 계정 상세에서 공통 파일 충돌을 확인하고 연결을 완료한 뒤 다시 분리하세요. 계정 폴더 ${root.path}, 연결된 폴더 ${sharedHistory[0]}, 계정 Goal ${join(root.path, 'goals_1.sqlite')}, 공통 Goal ${join(actualRoot.path, 'goals_1.sqlite')}`);
       }

@@ -124,7 +124,7 @@ test('public reinstall restores missing launchers without replacing other shells
   await assert.rejects(install('zsh')); assert.equal(readFileSync(codex, 'utf8'), '# custom executable\n');
 });
 
-for (const shell of ['zsh', 'bash'] as const) test(`${shell} activation uses LF, fixes PATH precedence on reapply and preserves unrelated PATH entries`, async t => {
+for (const shell of ['zsh', 'bash'] as const) test(`${shell} activation uses LF, keeps PATH precedence over later lines where it is and preserves unrelated PATH entries`, async t => {
   t.after(() => terminal.shutdown());
   const home = realpathSync(temporary(t)), directory = join(home, '.swapdesk'), profile = join(home, '.' + shell + 'rc');
   const terminal = new TerminalIntegration(home, directory, process.execPath, entry);
@@ -145,10 +145,7 @@ for (const shell of ['zsh', 'bash'] as const) test(`${shell} activation uses LF,
   appendFileSync(profile, other);
   assert.equal((await terminal.refreshStatus()).installed, true);
   appendFileSync(profile, suffix);
-  assert.equal(inspect()[0], join(foreign, 'codex'));
-  const overridden = await terminal.refreshStatus();
-  assert.equal(overridden.installed, false); assert.deepEqual(overridden.pathConflicts, [shell]);
-  await terminal.install(shell, {});
+  assert.equal((await terminal.refreshStatus()).installed, true);
   assert.deepEqual(inspect(), [managed, terminal.bin + ':' + foreign + ':/bin:/usr/bin:/bin:/opt/fixture/extra']);
   const transactions = join(directory, 'terminal-recovery/transactions');
   const before = readdirSync(transactions), inode = statSync(profile).ino;
@@ -248,7 +245,7 @@ test('Finder files do not block separation or recovery and unfinished launch rec
     unlinkSync(file); symlinkSync(entry, file);
   }
   assert.equal((await terminal.inspectRuns())[0].status, 'unknown');
-  assert.throws(() => assertTerminalRecoveryReady(directory)); await assert.rejects(terminal.recoveryInspect());
+  assert.throws(() => assertTerminalRecoveryReady(directory)); await assert.rejects(terminal.recoveryInspect(), (error: Error) => error.message.endsWith(extra[1]));
 });
 
 test('copied standalone account command uses the Node installation that passed the CLI check', async t => {

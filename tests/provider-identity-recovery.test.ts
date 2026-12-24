@@ -202,14 +202,14 @@ for (const [name, change, answer, auth] of [
 test('limits read without asking about the login again still plan the automatic start, send it after the reset and report a low limit', async t => {
   let now = Date.now(); t.mock.method(Date, 'now', () => now);
   const { c, a, sequence, requests } = claudeRecovery(t), reset = Math.floor(now / 1000) * 1000 + 3600_000, alerts = new QuotaAlerts(), low: string[] = [];
-  const report = (name: string, percent: number, resetsAt: number) => writeFileSync(join(a.directory, name), JSON.stringify({ limits: [claudeLimit('session', percent, resetsAt)], extra_usage: null }));
-  const check = async () => { await c.refreshAll(); alerts.check(c.store.state.accounts, now, alert => { low.push(...alert.low.map(limit => `${limit.kind} ${limit.remaining}%`)); }); };
+  const report = (name: string, percent: number, resetsAt: number | null) => writeFileSync(join(a.directory, name), JSON.stringify({ limits: [claudeLimit('session', percent, resetsAt)], extra_usage: null }));
+  const check = async () => { await c.refreshAll(); alerts.check(c.store.state.accounts, now, alert => { low.push(...alert.low.map(limit => `${limit.kind} ${limit.percent}`)); }); };
   a.schedule.nextRunAt = null; a.schedule.state = 'waiting'; sequence(signedInResponse(a));
   report('.fixture-usage.json', 40, reset); await check(); assert.equal(a.schedule.nextRunAt, reset + 3000); assert.deepEqual(low, []);
   now += 300_000; report('.fixture-usage.json', 95, reset + 600_000); await check();
   assert.equal(requests().length, 1); assert.equal(usageStatus(a, now), 'ready');
   assert.equal(a.schedule.nextRunAt, reset + 603_000); assert.deepEqual(low, ['short 5%']);
-  now = reset + 603_000; report('.fixture-started-usage.json', 1, now + 5 * 3600_000); await c.scheduler.tick(now);
+  now = reset + 603_000; report('.fixture-usage.json', 0, null); report('.fixture-started-usage.json', 1, now + 5 * 3600_000); await c.scheduler.tick(now);
   assert.equal(readFileSync(join(a.directory, '.fixture-kickoff-starts.jsonl'), 'utf8').trim().split('\n').length, 1);
   assert.equal(a.schedule.state, 'scheduled'); assert.equal(a.schedule.nextRunAt, now + 5 * 3600_000 + 3000);
 });
@@ -643,6 +643,19 @@ test('restored pending profile keeps its binding and request until the original 
   assert.deepEqual(f.attempts(), [{ idempotencyKey: f.expectedKey }]);
   await f.retry();
   assert.deepEqual(f.attempts(), Array(2).fill({ idempotencyKey: f.expectedKey }));
+});
+
+test('starting a damaged folder record over connects a pending reset only to the login and workspace that requested it', async t => {
+  const f = await pendingCodexReset(t, 'workspace-a'), registry = join(f.controller().store.directory, 'profile-roots.json');
+  const rebuild = () => { writeFileSync(registry, '{ broken'); return f.controller().invoke({ type: 'record.rebuild', record: 'profile-roots.json' }); };
+  const unchanged = () => { assert.equal(f.account().pendingRedemption?.idempotencyKey, f.expectedKey); assert.deepEqual(f.attempts(), [{ idempotencyKey: f.expectedKey }]); };
+  f.wire(null, 'workspace-b');
+  assert.deepEqual(await rebuild(), { unconfirmed: ['Work'] }); unchanged();
+  await assert.rejects(f.retry(), /아직 확인하지 못했습니다/); unchanged();
+  f.wire(null, 'workspace-a');
+  assert.deepEqual(await rebuild(), { unconfirmed: [] }); unchanged();
+  await f.restart(); await f.retry();
+  assert.deepEqual(f.attempts(), Array(2).fill({ idempotencyKey: f.expectedKey })); assert.equal(f.account().pendingRedemption, undefined);
 });
 
 test('a pending profile can be inspected again after a failed login or quota read without replaying its reset', async t => {

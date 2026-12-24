@@ -5,7 +5,8 @@ type Identity = Pick<Account, 'id' | 'name' | 'provider' | 'email' | 'directory'
 
 export const nameKey = (name: string) => name.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase();
 
-const folder = (a: Identity) => a.directory.split('/').filter(Boolean).at(-1) || a.id;
+// Another device does not send its folders, so the end of the profile ID stands in for them.
+const folder = (a: Identity) => a.directory.split('/').filter(Boolean).at(-1) || `#${a.id.slice(-8)}`;
 
 const service = (a: Identity) => a.provider === 'claude' ? 'Claude Code' : 'Codex';
 

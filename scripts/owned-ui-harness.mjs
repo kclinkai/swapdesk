@@ -2,7 +2,7 @@ import { expect } from '@playwright/test';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve, sep } from 'node:path';
 import { tmpdir } from 'node:os';
-import { installOwnedClipboard } from './owned-clipboard.mjs';
+import { closeWithoutQuestion, installOwnedClipboard } from './owned-clipboard.mjs';
 import { createRequire } from 'node:module';
 
 const ownedRequire = createRequire(import.meta.url);
@@ -68,6 +68,7 @@ async function verifyHiddenUI(instance) {
 
 export async function installOwnedNetwork(app, options) {
   const receipt = await app.evaluate(installOwnedNetworkInMain, ownedNetworkOptions(options));
+  closeWithoutQuestion(app);
   if (hiddenUI && !checkedHiddenApps.has(app)) {
     await verifyHiddenUI(app);
     checkedHiddenApps.add(app);
@@ -88,6 +89,10 @@ export function ownedUIEnvironment(root, extra = {}, language = 'ko') {
     mkdirSync(join(root, '.swapdesk'), {recursive:true, mode:0o700});
     writeFileSync(file, JSON.stringify({version:2,accounts:[],sessions:[],active:{},activities:[],settings:{language,automaticUpdateChecks:false,autoDownloadUpdates:false},notifications:[],switchOperations:[],recentProjects:[]}), {mode:0o600});
   }
+  // The app looks here first for the browser of an account's web window, so a test never opens the browser of this Mac.
+  const browser = join(root, 'Applications/Google Chrome.app/Contents/MacOS');
+  mkdirSync(browser, { recursive: true });
+  writeFileSync(join(browser, 'Google Chrome'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
   const env = { ...process.env, ...extra, ...hidden, SWAPDESK_TEST_ROOT: root };
   delete env.ELECTRON_RUN_AS_NODE; delete env.SWAPDESK_DEV_URL;
   return env;
@@ -149,7 +154,7 @@ export async function clickOwnedCommand(app, button, type, { timeout = 5000, wai
 }
 
 export async function restartOwnedSession(app, page, sessionId) {
-  const button = page.getByRole('button', { name: '재접속', exact: true });
+  const button = page.getByRole('button', { name: '이어가기', exact: true });
   const receipt = await clickOwnedCommand(app, button, 'session.restart', { timeout: 30000, waitForEnabled: false, sessionId });
   expect(receipt.status, receipt.message).toBe('fulfilled');
 }
@@ -222,12 +227,15 @@ export async function openOwnedDetails(page, label) {
   if (!await summary.evaluate(element => element.parentElement.open)) await summary.click();
 }
 
+/** The button of a valid preview. It names the account and takes the place of the button that made the preview. */
+export const ownedSwitchButton = page => page.getByRole('dialog').getByRole('button', { name: / 계정으로 가져오기$/ });
+
 export async function previewOwnedSwitch(page) {
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
   for (const checkbox of await dialog.getByRole('checkbox').all()) await checkbox.check();
-  await dialog.getByRole('button', { name: '선택한 작업 전환 확인', exact: true }).click();
-  const preview = dialog.getByRole('region', { name: '전환 미리보기', exact: true });
+  await dialog.getByRole('button', { name: '가져올 내용 보기', exact: true }).click();
+  const preview = dialog.getByRole('region', { name: '가져올 작업 미리보기', exact: true });
   await expect(preview).toBeVisible();
   return preview;
 }
@@ -270,7 +278,8 @@ export async function assertOwnedDashboardGeometry(app, page, widths = [980, 112
         range.selectNodeContents(button);
         return { top: rect.top, textLines: range.getClientRects().length };
       }));
-      expect(new Set(lines.map(line => line.top)).size, `${width}px work buttons share one row`).toBe(1);
+      // Up to 1120px the buttons go below each other, and the names of the accounts take the width.
+      expect(new Set(lines.map(line => line.top)).size, `${width}px work button rows`).toBe(width <= 1120 ? lines.length : 1);
       expect(lines.every(line => line.textLines === 1), `${width}px work button labels remain on one line`).toBe(true);
     }
     const actions = panel.locator('tbody tr button');

@@ -7,7 +7,7 @@ import { Controller } from '../electron/controller';
 import { parseStoredState } from '../electron/state-schema';
 import { Store } from '../electron/store';
 import { accountRemovalScope, prepareAccountRemoval } from '../shared/account-removal';
-import type { Snapshot } from '../shared/types';
+import type { ManagedSession, Snapshot } from '../shared/types';
 import { folderAccount } from '../src/folder-account';
 import { account, readStoredState, temporary } from './helpers';
 
@@ -80,6 +80,29 @@ test('a folder account is saved under the folder that a session would really use
   assert.deepEqual(saved(), [{ cwd: trailing, accountId: work.id }]);
   await assert.rejects(controller.invoke({ type: 'folder.account.set', cwd: trailing, id: uuid('9') }));
   assert.deepEqual(saved(), [{ cwd: trailing, accountId: work.id }]);
+});
+
+test('the account of a folder moves with work whose folder gets a new location', async t => {
+  const { controller, work, personal, folder, saved } = fixture(t);
+  const [gone, moved, kept, copy, taken] = ['gone', 'moved', 'kept', 'copy', 'taken'].map(name => folder(name));
+  const sessions = [gone, kept, moved].map((cwd, index): ManagedSession => ({ id: uuid(`${index + 1}`), kind: 'work', provider: 'claude', accountId: work.id, name: 'Work', cwd, state: 'stopped',
+    nativeId: null, transcript: null, startedAt: 1 }));
+  controller.store.commit({ sessions });
+  const assign = (cwd: string, id: string) => controller.invoke({ type: 'folder.account.set', cwd, id });
+  const relocate = (index: number, cwd: string) => controller.invoke({ type: 'session.relocate', id: sessions[index].id, cwd });
+  for (const cwd of [gone, kept]) await assign(cwd, work.id);
+  rmSync(gone, { recursive: true });
+  await relocate(0, moved);
+  assert.deepEqual(saved(), [{ cwd: kept, accountId: work.id }, { cwd: moved, accountId: work.id }]);
+  // A folder that is still there keeps its account.
+  await relocate(1, copy);
+  assert.deepEqual(saved(), [kept, moved, copy].map(cwd => ({ cwd, accountId: work.id })));
+  // The new folder keeps the account it already has.
+  await assign(taken, personal.id);
+  rmSync(moved, { recursive: true });
+  await relocate(2, taken);
+  assert.deepEqual(saved(), [...[kept, copy].map(cwd => ({ cwd, accountId: work.id })), { cwd: taken, accountId: personal.id }]);
+  assert.deepEqual(new Store(controller.store.directory).state.folderAccounts, saved());
 });
 
 test('removing an account removes its folders and a changed list asks for confirmation again', async t => {

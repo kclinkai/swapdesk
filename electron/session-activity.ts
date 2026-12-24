@@ -4,7 +4,8 @@ import { lstat, open, realpath, type FileHandle } from 'node:fs/promises';
 import { isAbsolute, relative, join } from 'node:path';
 import { TerminalControl } from '../shared/terminal-control';
 import type { Provider } from '../shared/types';
-import { ActivityJSONL, activityText, isActivityContent, isActivityLongText, type ActivityEvent } from './session-activity-json';
+import { ActivityJSONL, isActivityContent, isActivityLongText, type ActivityEvent } from './session-activity-json';
+import { jsonlText } from './jsonl-string';
 import type { CanonicalEdit } from './terminal-line';
 
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
@@ -66,7 +67,7 @@ async function readActivity(handle: FileHandle, cursor: Cursor, end: number, acc
     const { bytesRead } = await handle.read(bytes, prefix, Math.min(bytes.length - 3, end - cursor.offset), cursor.offset);
     if (!bytesRead) throw new Error();
     cursor.offset += bytesRead;
-    const decoded = activityText(bytes.subarray(0, prefix + bytesRead));
+    const decoded = jsonlText(bytes.subarray(0, prefix + bytesRead));
     cursor.carry = decoded.tail;
     for (const event of cursor.parser.write(decoded.text)) accept(event);
   }
@@ -103,7 +104,12 @@ function requestText(provider: Provider, event: any) {
   if (typeof text === 'string' && text.trim() && text !== '/clear' && !text.startsWith('<local-command-')) return text;
 }
 
-const firstRequestBytes = 1024 * 1024;
+export const firstRequestBytes = 1024 * 1024;
+/** The request and Claude's folder in one line of a conversation file, or nothing for any other line. */
+export function conversationLine(provider: Provider, line: string) {
+  const event = new ActivityJSONL(0, provider).write(line)[0]?.value, cwd = provider === 'claude' ? event?.cwd : undefined;
+  return { request: requestText(provider, event), cwd: typeof cwd === 'string' ? cwd : undefined };
+}
 /** Returns undefined until the conversation holds a request, and null when its long opening has none. */
 export async function firstRequest(provider: Provider, profile: string, path: string) {
   await transcriptPath(profile, path);
@@ -807,7 +813,6 @@ export class SessionActivity {
           const key = this.receiptKey(event.value);
           if (key) { this.filter(key, history.filter, true); if (keys.has(key)) historical.add(key); }
         });
-        if (history.offset === history.end && (!history.parser.complete || history.carry.length)) throw new Error();
       }
       const after = await lstat(path);
       if (!same(before, after) || after.size < before.size || after.isSymbolicLink() || await realpath(path) !== canonical) throw new Error();

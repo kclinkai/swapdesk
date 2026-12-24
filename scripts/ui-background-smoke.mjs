@@ -18,9 +18,12 @@ if (process.env.SWAPDESK_APP) env.SWAPDESK_DEV_URL = 'http://127.0.0.1:5178';
 const shaderCaches = ['GPUCache', 'GraphiteDawnCache', 'DawnGraphiteCache', 'DawnWebGPUCache'].map(name => join(root, 'electron-data', name));
 for (const path of shaderCaches) { mkdirSync(path, { recursive: true }); writeFileSync(join(path, 'data_0'), 'left by an earlier version'); }
 let app, page, failure; const errors = [], samples = [];
-try {
+const launch = async () => {
   app = await electron.launch({ executablePath: process.env.SWAPDESK_APP, args: process.env.SWAPDESK_APP ? [] : [resolve('.')], env });
-  await installOwnedNetwork(app); page = await app.firstWindow(); page.setDefaultTimeout(15000); page.on('pageerror', error => errors.push(error.message));
+  await installOwnedNetwork(app);
+};
+try {
+  await launch(); page = await app.firstWindow(); page.setDefaultTimeout(15000); page.on('pageerror', error => errors.push(error.message));
   await expect(page.getByRole('heading', { name: '대시보드.' })).toBeVisible();
   await expect.poll(() => shaderCaches.filter(path => existsSync(path)), { message: 'Shader caches must not stay on disk' }).toEqual([]);
   const policy = await page.locator('meta[http-equiv="Content-Security-Policy"]').getAttribute('content');
@@ -170,10 +173,65 @@ try {
   assert.deepEqual(await closeWindow(true), { loaded: true, renderers: 1 }, 'A window opened again in time must keep its page');
   await app.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' }));
   assert.deepEqual(await closeWindow(), { loaded: true, renderers: 1 }, 'One key press must keep the page');
+  const observed = await probe();
+  // Quitting asks only while work is answering or waiting for a reply. A logout, a restart or a signal is never held up.
+  const relay = command => app.evaluate(({ BrowserWindow }, command) => BrowserWindow.getAllWindows()[0].webContents.executeJavaScript(`window.relay.invoke(${JSON.stringify(command)})`), command);
+  const answer = async id => {
+    const buffer = () => relay({ type: 'session.buffer', id });
+    await expect.poll(async () => (await buffer()).data, { timeout: 15000 }).toContain('\x1b]0;Ready');
+    await relay({ type: 'session.input', id, generation: (await buffer()).generation, data: 'Keep answering\r' });
+    await expect.poll(async () => (await relay({ type: 'snapshot' })).sessions.find(work => work.id === id).state, { timeout: 15000 }).toBe('busy');
+  };
+  // Without an answer the app stays open, so an unexpected question fails the wait for its exit.
+  const holdQuestion = () => app.evaluate(({ dialog, BrowserWindow }) => {
+    const [window] = BrowserWindow.getAllWindows(), hide = window.hide.bind(window), question = globalThis.__quitQuestion = { asked: [], hides: 0 };
+    window.hide = () => { question.hides++; hide(); };
+    dialog.showMessageBox = (parent, { message, buttons, cancelId, signal }) => new Promise(resolve => {
+      question.asked.push({ message, buttons, owned: parent === window });
+      question.answer = response => resolve({ response, checkboxChecked: false });
+      signal.addEventListener('abort', () => question.answer(cancelId));
+    });
+  });
+  const question = () => app.evaluate(() => { const { asked, hides } = globalThis.__quitQuestion; return { asked: asked.length, hides, last: asked.at(-1) }; });
+  const exits = async trigger => {
+    const closed = app.waitForEvent('close', { timeout: 20000 });
+    await trigger(); await closed; app = null;
+  };
+  const quit = () => app.evaluate(({ app }) => { setImmediate(() => app.quit()); });
+  await app.evaluate(({ app }) => { app.emit('activate', {}, true); });
+  await expect.poll(heading, { timeout: 15000 }).toBe('대시보드.');
+  writeFileSync(join(account.directory, '.fixture-session-mode'), 'delayed');
+  const answering = await relay({ type: 'session.start', id: account.id, cwd: root, name: 'Answering work' });
+  await answer(answering.id); await holdQuestion();
+  await quit(); await expect.poll(question).toMatchObject({ asked: 1, hides: 0, last: { owned: true, message: '작업 1개가 답변 중이거나 응답을 기다리고 있습니다. 종료할까요?', buttons: ['종료', '메뉴 막대에 두기', '취소'] } });
+  await quit(); await delay(300);
+  await app.evaluate(() => { globalThis.__quitQuestion.answer(2); }); await delay(300);
+  assert.deepEqual([(await question()).asked, (await question()).hides], [1, 0], 'A second request must not ask again, and Cancel must leave the window');
+  await quit(); await expect.poll(async () => (await question()).asked).toBe(2);
+  await app.evaluate(() => { globalThis.__quitQuestion.answer(1); });
+  await expect.poll(async () => (await question()).hides).toBe(1);
+  process.kill(pid, 0);
+  await quit(); await expect.poll(async () => (await question()).asked).toBe(3);
+  await exits(() => app.evaluate(({ powerMonitor }) => { setImmediate(() => powerMonitor.emit('shutdown')); }));
+  const [interrupted] = JSON.parse(readFileSync(stateFile, 'utf8')).activities;
+  assert.deepEqual([interrupted.title, interrupted.detail], ['앱을 종료해 답변 중이거나 응답을 기다리던 작업이 중단됐습니다.', `Answering work: ${root}`]);
+  for (const stop of ['idle', 'answer', 'SIGTERM', 'shutdown']) {
+    await launch(); await app.firstWindow(); await expect.poll(heading, { timeout: 15000 }).toBe('대시보드.');
+    writeFileSync(join(account.directory, '.fixture-session-mode'), stop === 'idle' ? '' : 'delayed');
+    let id;
+    // The app checks its accounts as it opens and starts no work meanwhile.
+    await expect(async () => { ({ id } = await relay({ type: 'session.start', id: account.id, cwd: root, name: `Work before ${stop}` })); }).toPass({ timeout: 20000 });
+    if (stop !== 'idle') await answer(id);
+    else await expect.poll(async () => (await relay({ type: 'snapshot' })).sessions.find(work => work.id === id).state, { timeout: 15000 }).toBe('idle');
+    await holdQuestion();
+    if (stop === 'answer') { await quit(); await expect.poll(async () => (await question()).asked).toBe(1); }
+    await exits(stop === 'idle' ? quit : stop === 'answer' ? () => app.evaluate(() => { setImmediate(() => globalThis.__quitQuestion.answer(0)); }) : stop === 'SIGTERM' ? () => app.process().kill('SIGTERM')
+      : () => app.evaluate(({ app, powerMonitor }) => { setImmediate(() => { powerMonitor.emit('shutdown'); app.quit(); }); }));
+  }
   assert.deepEqual(errors, []);
   const visibility = hiddenUI ? 'simulated renderer visibility (window always hidden)' : 'native window hide/show';
-  writeFileSync(join(output, 'result.json'), JSON.stringify({ status: 'pass', visibility, probe: await probe(), idleSeconds: 60, samples, activePtySurvivedRendererRecovery: true, providerTurns: 0 }, null, 2));
-  console.log(`PASS: slow analytics requests do not overlap; ${visibility} stops and refreshes polling; 60-second owned idle resource samples saved; closing the window releases an unused page and keeps a used one; provider requests 0.`);
+  writeFileSync(join(output, 'result.json'), JSON.stringify({ status: 'pass', visibility, probe: observed, idleSeconds: 60, samples, activePtySurvivedRendererRecovery: true, providerTurns: 0 }, null, 2));
+  console.log(`PASS: slow analytics requests do not overlap; ${visibility} stops and refreshes polling; 60-second owned idle resource samples saved; closing the window releases an unused page and keeps a used one; quitting asks only about work that is answering or waiting; provider requests 0.`);
 } catch (error) {
   failure = error; await captureOwnedUIFailure({ app, page, root, output, error, rendererErrors: errors }); throw error;
 } finally { await cleanupOwnedResources([() => app?.close()], () => rmSync(root, { recursive: true, force: true }), failure); }

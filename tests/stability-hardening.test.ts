@@ -232,7 +232,7 @@ test('AnalyticsService reuses warm collect worker across sequential collections 
     assert.equal(internal.worker, null);
 
     // Subsequent collect respawns cleanly and close() terminates immediately.
-    internal.collectIdleMs = 25000;
+    internal.collectIdleMs = 90000;
     await service.collect();
     const respawned = internal.worker;
     assert.ok(respawned && respawned !== firstWorker);

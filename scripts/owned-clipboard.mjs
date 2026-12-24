@@ -1,4 +1,4 @@
-const ownedApps = new WeakSet();
+const ownedApps = new WeakSet(), unaskedApps = new WeakSet();
 
 export function installMemoryClipboard({ clipboard, ClipboardItem }) {
   if (!process.env.SWAPDESK_TEST_ROOT) throw new Error('Clipboard isolation requires an owned test root');
@@ -76,8 +76,20 @@ export async function assertOwnedClipboard(app) {
   });
 }
 
+/** Closing an owned app ends its fixture work without the question that a user gets. */
+export function closeWithoutQuestion(app) {
+  if (unaskedApps.has(app)) return;
+  unaskedApps.add(app);
+  const close = app.close.bind(app);
+  app.close = async (...args) => {
+    try { await app.evaluate(({ powerMonitor }) => { powerMonitor.emit('shutdown'); }); }
+    finally { await close(...args); }
+  };
+}
+
 export async function installOwnedClipboard(app) {
   const receipt = await app.evaluate(installMemoryClipboard);
+  closeWithoutQuestion(app);
   if (!ownedApps.has(app)) {
     ownedApps.add(app);
     const close = app.close.bind(app);

@@ -1,14 +1,40 @@
 import { createContext, useContext, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { displayEmails } from '../shared/email-display';
+import { keyboardTaken } from './action-focus';
 import { ConflictAction } from './ConflictAction';
 import { ErrorBoundary } from './ErrorBoundary';
 import { displayMessage, t } from './i18n';
 import { Icon } from './icons';
+import { Prose } from './Prose';
 
 // A kept notice comes from a screen the user had left, so it also names what it is about there.
-export type OperationNotice = { message: string; error?: boolean; about?: string; accountId?: string; keep?: boolean; serial: number };
+// `about` is a function, because the notice can outlast a change of the app language.
+// `info` marks a notice about something that was not done or was no longer there.
+// `unconfirmed` marks an error whose request may have succeeded.
+// `used` marks the result of a request that used the subscription. It stays until the user closes it.
+export type OperationNotice = { message: string; error?: boolean; unconfirmed?: boolean; info?: boolean; used?: boolean; about?: () => string; accountId?: string; keep?: boolean; serial: number };
+type Tone = Pick<OperationNotice, 'error' | 'unconfirmed' | 'info'>;
+export const noticeTone = ({ error, unconfirmed, info }: Tone) => unconfirmed ? 'warning' : error ? 'error' : info ? 'info' : 'success';
+const noticeIcons = { error: 'alert', warning: 'alert', info: 'info', success: 'check' } as const;
+export const NoticeIcon = ({ notice }: { notice: Tone }) => <Icon name={noticeIcons[noticeTone(notice)]}/>;
 export const OperationNoticeContext = createContext<OperationNotice | null>(null);
 export const OperationNoticeDismissContext = createContext<(() => void) | null>(null);
+
+/** What a request in a dialog led to. Every dialog shows it in the same place of its window, so scrolling cannot hide it and it moves nothing. */
+export function ModalNotice({ notice = {}, close, children }: { notice?: Tone; close: () => void; children: ReactNode }) {
+  const name = notice.error ? t("오류 닫기") : t("알림 닫기");
+  const node = useRef<HTMLDivElement>(null), from = useRef<EventTarget | null>(null);
+  // The button that closes the notice leaves with it.
+  useLayoutEffect(() => {
+    const own = node.current;
+    return () => { if (own?.contains(document.activeElement) && from.current instanceof HTMLElement) from.current.focus({ preventScroll: true }); };
+  }, []);
+  return <div ref={node} className={`modal-feedback ${noticeTone(notice)}`} role={notice.error ? 'alert' : 'status'}
+    onFocus={event => { if (!event.currentTarget.contains(event.relatedTarget)) from.current = event.relatedTarget; }}>
+    <NoticeIcon notice={notice}/>{children}
+    <button type="button" className="icon-button" aria-label={name} title={name} onClick={close}><Icon name="close"/></button>
+  </div>;
+}
 
 // A replacement dialog can take the same button during this layout pass.
 const resizedOpeners = new WeakSet<HTMLButtonElement>();
@@ -25,7 +51,7 @@ function restoreAfterResize(trigger: Element | null) {
     resizedOpeners.add(trigger);
     queueMicrotask(() => {
       resizedOpeners.delete(trigger);
-      if (document.activeElement !== trigger || window.scrollY !== scrollY || document.querySelector('dialog:modal, :popover-open')) return;
+      if (document.activeElement !== trigger || window.scrollY !== scrollY || keyboardTaken()) return;
       const bounds = trigger.getBoundingClientRect();
       if (bounds.top < 0 || bounds.bottom > window.innerHeight)
         trigger.scrollIntoView({ behavior: 'instant', block: 'center', inline: 'nearest' });
@@ -39,7 +65,9 @@ function focusInDialog(dialog: HTMLDialogElement, target: HTMLElement | null) {
   const form = target.closest('form');
   const viewport = form && form.scrollHeight > form.clientHeight ? form : dialog;
   const bounds = viewport.getBoundingClientRect(), field = target.getBoundingClientRect();
-  if (field.top < bounds.top || field.bottom > bounds.bottom) {
+  // A heading that stays in place covers what is scrolled under it.
+  const top = Math.max(bounds.top, dialog.querySelector('.modal-sticky-head')?.getBoundingClientRect().bottom ?? bounds.top);
+  if (field.top < top || field.bottom > bounds.bottom) {
     const nearest = { block: 'nearest', inline: 'nearest', container: 'nearest' } as const;
     target.scrollIntoView(nearest);
   }
@@ -64,23 +92,30 @@ export function useDialog(visible = true) {
   return ref;
 }
 
-export function Modal({ title, description, children, close, wide, className, ariaLabel, includeNotice, pending, allowCloseWhilePending, dirty, visible = true, stickyHeader, footer }: {
-  title: string; description?: ReactNode; children: ReactNode; close: () => void; wide?: boolean; className?: string; ariaLabel?: string; includeNotice?: boolean; pending?: boolean; allowCloseWhilePending?: boolean; dirty?: boolean; visible?: boolean; stickyHeader?: boolean; footer?: ReactNode;
+// `returnFocus` gives focus back to the control that started a request, for a dialog with several of them.
+export function Modal({ title, description, children, close, wide, className, ariaLabel, includeNotice, pending, allowCloseWhilePending, returnFocus, dirty, visible = true, stickyHeader, footer }: {
+  title: string; description?: ReactNode; children: ReactNode; close: () => void; wide?: boolean; className?: string; ariaLabel?: string; includeNotice?: boolean; pending?: boolean; allowCloseWhilePending?: boolean | string; returnFocus?: boolean; dirty?: boolean; visible?: boolean; stickyHeader?: boolean; footer?: ReactNode;
 }) {
   const ref = useDialog(visible), descriptionId = useId();
-  const processing = useRef<HTMLParagraphElement>(null);
+  const processing = useRef<HTMLDivElement>(null), started = useRef<Element>(null);
   const [dismissed, setDismissed] = useState<OperationNotice | null>(null);
   useLayoutEffect(() => {
     const dialog = ref.current;
     if (!dialog?.open) return;
-    if (pending) focusInDialog(dialog, processing.current);
-    else if (pending === false && !dialog.contains(document.activeElement))
-      focusInDialog(dialog, dialog.querySelector<HTMLElement>('[data-result]') ?? dialog.querySelector<HTMLElement>('[data-initial-focus]:enabled'));
+    if (pending) { started.current = document.activeElement; focusInDialog(dialog, processing.current); return; }
+    if (pending === undefined || dialog.contains(document.activeElement)) return;
+    const control = started.current;
+    if (returnFocus) { if (control instanceof HTMLElement && dialog.contains(control)) control.focus({ preventScroll: true }); }
+    else focusInDialog(dialog, dialog.querySelector<HTMLElement>('[data-result]') ?? dialog.querySelector<HTMLElement>('[data-initial-focus]:enabled'));
   }, [pending]);
   const notice = useContext(OperationNoticeContext), initial = useRef(includeNotice ? 0 : notice?.serial ?? 0);
   const dismissNotice = useContext(OperationNoticeDismissContext);
   // Closing a newer notice can bring back one from before this dialog.
   const feedback = notice && notice.serial > initial.current && notice !== dismissed ? notice : null;
+  // A result that was on show here is not told again after this dialog closes.
+  const shown = useRef<(() => void) | null>(null);
+  shown.current = feedback?.used ? dismissNotice : null;
+  useLayoutEffect(() => () => shown.current?.(), []);
   const dialogClass = [wide ? 'wide' : '', className ?? ''].filter(Boolean).join(' ');
   const lockClose = Boolean(pending && !allowCloseWhilePending);
   return <dialog aria-label={ariaLabel ?? title} aria-describedby={description ? descriptionId : undefined}
@@ -96,19 +131,19 @@ export function Modal({ title, description, children, close, wide, className, ar
     onClick={event => { if (!lockClose && event.detail <= 1 && event.target === event.currentTarget) close(); }}>
     <div className="modal-body">
       <div className={`modal-heading${stickyHeader ? ' modal-sticky-head' : ''}`}>
-        <div><h2>{title}</h2>{description && <p id={descriptionId}>{description}</p>}</div>
+        <div><h2>{title}</h2>{description && <p id={descriptionId}>{typeof description === 'string' ? <Prose>{description}</Prose> : description}</p>}</div>
         <button type="button" className="icon-button" aria-label={t("닫기")} title={t("닫기")} disabled={lockClose} onClick={close}><Icon name="close"/></button>
       </div>
-      {pending && <p ref={processing} role="status" className="form-help" tabIndex={-1}>{allowCloseWhilePending
-        ? t("창을 닫아도 작업은 백그라운드에서 계속 진행됩니다.")
-        : t("요청을 보냈습니다. 결과를 기다리는 동안에는 취소할 수 없습니다.")}</p>}
-      {feedback && <div className={`modal-feedback ${feedback.error ? 'inline-error' : ''}`} role={feedback.error ? 'alert' : 'status'}>
-        <Icon name={feedback.error ? 'alert' : 'check'}/><span>{feedback.keep && feedback.about && <strong>{displayEmails(feedback.about)} · </strong>}{displayMessage(feedback.message)}</span>
-        {feedback.error && <ConflictAction message={feedback.message} accountId={feedback.accountId}/>}
-        {feedback.error && <button type="button" className="icon-button" style={{ marginLeft: 'auto', flexShrink: 0 }} aria-label={t("오류 닫기")} title={t("오류 닫기")} onClick={() => { setDismissed(feedback); dismissNotice?.(); }}><Icon name="close"/></button>}
-      </div>}
       <ErrorBoundary inline resetKey={visible ? 1 : 0}>{children}</ErrorBoundary>
       {footer && <div className="modal-sticky-foot">{footer}</div>}
     </div>
+    {pending ? <div ref={processing} role="status" className="modal-feedback info" tabIndex={-1}><Icon name="refresh"/>
+      <span>{typeof allowCloseWhilePending === 'string' ? allowCloseWhilePending : allowCloseWhilePending
+        ? t("창을 닫아도 작업은 백그라운드에서 계속 진행됩니다.")
+        : t("요청을 보냈습니다. 결과를 기다리는 동안에는 취소할 수 없습니다.")}</span></div>
+    : feedback && <ModalNotice key={feedback.serial} notice={feedback} close={() => { setDismissed(feedback); dismissNotice?.(); }}>
+      <span>{feedback.keep && feedback.about && <strong>{displayEmails(feedback.about())} · </strong>}{displayMessage(feedback.message)}</span>
+      {feedback.error && <ConflictAction message={feedback.message} accountId={feedback.accountId}/>}
+    </ModalNotice>}
   </dialog>;
 }

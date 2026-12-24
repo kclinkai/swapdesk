@@ -26,13 +26,14 @@ function ownedApp(root: string | undefined = '/owned/fixture', closeFailure?: Er
   });
   Object.defineProperty(clipboard, 'selection', { configurable: true, get() { osCalls.push('selection'); return clipboard; } });
   const context = createContext({ Blob, structuredClone, process: { env: { SWAPDESK_TEST_ROOT: root } } });
-  const module = { clipboard, ClipboardItem };
+  const closing: string[] = [];
+  const module = { clipboard, ClipboardItem, powerMonitor: { emit(event: string) { closing.push(event); } } };
   let closes = 0;
   const app = {
     async evaluate(fn: (...args: any[]) => unknown) { return await runInContext(`(${fn.toString()})`, context)(module); },
-    async close() { closes++; if (closeFailure) throw closeFailure; },
+    async close() { closes++; closing.push('close'); if (closeFailure) throw closeFailure; },
   };
-  return { app, clipboard, osCalls, os, get closes() { return closes; } };
+  return { app, clipboard, osCalls, os, closing, get closes() { return closes; } };
 }
 
 test('owned clipboard copies every format in memory and leaves concurrent OS contents untouched', async () => {
@@ -68,7 +69,7 @@ test('owned clipboard copies every format in memory and leaves concurrent OS con
   assert.equal(await clipboard.readText(), '');
   assert.equal(await clipboard.selection.readText(), 'selected text');
   await fixture.app.close();
-  assert.equal(fixture.closes, 1);
+  assert.deepEqual(fixture.closing, ['shutdown', 'close'], 'Closing must not wait for an answer about unfinished work');
   assert.equal(os.text, 'concurrent user change');
   assert.deepEqual(os.formats, ['text/plain', 'text/html']);
   assert.deepEqual(osCalls, []);

@@ -70,7 +70,7 @@ for (const directory of [false, true]) {
   const phase = directory ? 'after its rename' : 'before its rename';
   test(`choosing the default CLI while installation saves a route wins ${phase}`, async t => {
     const { home, owned } = fixture(t), terminal = owned();
-    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed', directory);
+    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed\n', directory);
     const installing = terminal.install('zsh', {}), refused = assert.rejects(installing, /연동을 켜지 못했습니다/);
     await reached(installing);
     const chosen = terminal.nativeRouting(); release();
@@ -81,7 +81,7 @@ for (const directory of [false, true]) {
 
   test(`choosing the default CLI for one service leaves the other managed ${phase}`, async t => {
     const { owned } = fixture(t), terminal = owned();
-    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed', directory);
+    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed\n', directory);
     const installing = terminal.install('zsh', {}); await reached(installing);
     const chosen = terminal.nativeRouting(['claude']); release();
     await Promise.all([chosen, installing]);
@@ -90,22 +90,36 @@ for (const directory of [false, true]) {
 
   test(`quitting while installation saves a route leaves no managed route behind ${phase}`, async t => {
     const { home, owned } = fixture(t), terminal = owned();
-    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed', directory);
+    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed\n', directory);
     const installing = terminal.install('zsh', {}), refused = assert.rejects(installing, /종료/);
     await reached(installing);
     // The app withdraws the routes through its own object before it closes the integration.
     const quitting = (async () => { const app = new TerminalRouting(terminal.directory); await app.settled(); app.suspend(); })();
     const closing = terminal.shutdown(); release();
     await Promise.all([quitting, closing, refused]);
-    assert.equal(mode(home, 'claude'), 'native managed-on-restart'); assert.equal(mode(home, 'codex'), 'automatic');
+    for (const provider of ['claude', 'codex'] as const) assert.equal(mode(home, provider), 'native managed-on-restart');
     const restarted = owned();
     await restarted.sync({});
-    assert.equal((await restarted.refreshStatus()).installed, true); assert.equal(mode(home, 'claude'), 'managed');
+    assert.equal((await restarted.refreshStatus()).installed, true); assert.equal(restarted.status().routing, 'managed');
+  });
+
+  test(`quitting before installation writes the shell lines writes none ${phase}`, async t => {
+    const { home, owned } = fixture(t), terminal = owned();
+    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed-on-restart', directory);
+    const installing = terminal.install('zsh', {}), refused = assert.rejects(installing, /종료/);
+    await reached(installing);
+    const closing = terminal.shutdown(); release();
+    await Promise.all([closing, refused]);
+    assert.equal(existsSync(join(home, '.zshrc')), false);
+    const restarted = owned();
+    await restarted.sync({});
+    assert.equal((await restarted.refreshStatus()).installed, false); assert.equal(restarted.status().routing, 'native');
+    await restarted.install('zsh', {}); assert.equal(restarted.status().routing, 'managed');
   });
 
   test(`an unexpected exit while installation saves a route leaves no managed route behind ${phase}`, async t => {
     const { home, owned } = fixture(t), terminal = owned();
-    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed', directory);
+    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed\n', directory);
     const installing = terminal.install('zsh', {}), refused = assert.rejects(installing, /종료/);
     await reached(installing);
     // This exit cannot wait. The saved route refuses it, or is not visible yet. Closing the integration withdraws it.
@@ -113,13 +127,13 @@ for (const directory of [false, true]) {
     if (directory) assert.throws(() => app.suspend()); else app.suspend();
     const closing = terminal.shutdown(); release();
     await Promise.all([closing, refused]);
-    assert.equal(mode(home, 'claude'), 'native managed-on-restart'); assert.equal(mode(home, 'codex'), 'automatic');
+    for (const provider of ['claude', 'codex'] as const) assert.equal(mode(home, provider), 'native managed-on-restart');
   });
 
   test(`quitting while a restart restores routes keeps them for the next start ${phase}`, async t => {
     const { home, owned } = fixture(t), installed = owned();
     await installed.install('zsh', {}); await installed.shutdown();
-    const restarted = owned(), { release, reached } = hold(t, terminalRoutingFile(restarted.directory, 'claude'), 'managed', directory);
+    const restarted = owned(), { release, reached } = hold(t, terminalRoutingFile(restarted.directory, 'claude'), 'managed\n', directory);
     const starting = restarted.sync({}); await reached(starting);
     const closing = restarted.shutdown(); release();
     await Promise.all([starting.catch(() => {}), closing]);
@@ -152,7 +166,7 @@ for (const directory of [false, true]) {
     const { owned } = fixture(t), installed = owned();
     await installed.install('zsh', {}); await installed.shutdown();
     const terminal = owned();
-    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed', directory);
+    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed\n', directory);
     const starting = terminal.sync({}); await reached(starting);
     let selected = false;
     const selecting = terminal.select('claude', () => { selected = true; }); release();
@@ -162,7 +176,7 @@ for (const directory of [false, true]) {
 
   test(`separation holds new launches and withdraws a route that is being saved ${phase}`, async t => {
     const { home, owned } = fixture(t), terminal = owned();
-    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed', directory);
+    const { release, reached } = hold(t, terminalRoutingFile(terminal.directory, 'claude'), 'managed\n', directory);
     const installing = terminal.install('zsh', {}), refused = assert.rejects(installing, /연동을 켜지 못했습니다/);
     await reached(installing);
     const resume = terminal.holdManagedLaunches(), native = terminal.nativeRouting();

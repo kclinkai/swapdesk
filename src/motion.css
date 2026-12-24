@@ -24,7 +24,7 @@
     .terminal-return:is(:hover, :focus-visible) .icon:last-child { transform: translateX(var(--dos-space-2)); }
     .terminal-shortcut, .terminal-shortcut kbd { transition: background-color var(--dos-motion-base) var(--dos-ease-primary), color var(--dos-motion-base) var(--dos-ease-primary); }
     .terminal-return .icon:first-child, .nav-item.selected > .icon { animation: settle-mark var(--dos-motion-slow) var(--dos-ease-primary); }
-    .page-heading, .work-overview, .welcome-panel, .feature-banner, .reset-summary,
+    .page-heading, .work-overview, .welcome-panel, .feature-banner,
     .account-grid, .credits-grid, .automation-list, .dashboard-accounts,
     .page > div:not([hidden]) > .settings-layout, .activity-row.full:first-child {
       animation: enter-section var(--dos-motion-slow) var(--dos-ease-entry);
@@ -59,10 +59,10 @@
     .button, .icon-button, .provider-setup, .work-summary button, .quick-trigger {
       transition: transform var(--dos-motion-base) var(--dos-ease-primary), background-color var(--dos-motion-fast), border-color var(--dos-motion-fast), box-shadow var(--dos-motion-fast);
     }
-    .segmented button, .service-filter button, .cli-select, .text-button, .settings-index button, .model-chip, .analytics-bar, .help-results button {
+    .segmented button, .cli-select, .text-button, .settings-index button, .model-chip, .analytics-bar, .help-results button {
       transition: background-color var(--dos-motion-fast), border-color var(--dos-motion-fast), color var(--dos-motion-fast), box-shadow var(--dos-motion-fast);
     }
-    .provider-setup:not(:disabled):hover, .heading-actions .primary:not(:disabled):not([aria-disabled="true"]):hover {
+    .provider-setup:not(:disabled):hover, .heading-actions .primary:not(:disabled):not([aria-disabled="true"]):hover:not(:active) {
       transform: translateY(calc(-1 * var(--dos-space-1)));
       box-shadow: var(--dos-shadow-level-2);
     }
@@ -72,6 +72,7 @@
     :is(.button, .icon-button, .work-summary button, .quick-trigger):not(:disabled):not([aria-disabled="true"]):active { transform: scale(.97); }
     .button[aria-busy=true] > .icon,
     .cli-select[aria-busy=true] > .icon,
+    .quota-checking,
     .refresh-button[aria-busy="true"] > .icon,
     .refresh-button[data-checking] > .icon,
     .page-loading .icon,
@@ -104,9 +105,7 @@
     .credit-account .icon, .schedule-next > .icon:last-child, .model-chip .icon { transition: transform var(--dos-motion-base) var(--dos-ease-primary); }
     .credit-account:hover .icon, .schedule-next:hover > .icon:last-child { transform: translateX(var(--dos-space-2)); }
     .model-chip:hover .icon { transform: translateX(var(--dos-space-1)); }
-    .feature-icon .icon, .reset-summary .icon { animation: settle-mark var(--dos-motion-slower) var(--dos-ease-primary); }
-    .reset-summary > :nth-child(2) .icon { animation-delay: var(--dos-motion-fast); }
-    .reset-summary > :nth-child(3) .icon { animation-delay: var(--dos-motion-base); }
+    .feature-icon .icon { animation: settle-mark var(--dos-motion-slower) var(--dos-ease-primary); }
     .credit-card:focus-within .credit-top > .icon { animation: tilt-mark var(--dos-motion-slower) var(--dos-ease-primary); }
     .jump-results [role=option][aria-selected=true] > .icon:first-child { animation: settle-mark var(--dos-motion-base) var(--dos-ease-primary); }
   }

@@ -7,8 +7,16 @@ const bookSchema=z.object({version:z.string().min(1).max(200),createdAt:z.number
 export type PriceBook=z.infer<typeof bookSchema>;
 export class UsagePriceBook {
   constructor(private ledger:UsageLedger) {}
-  private ensure() {if(!this.ledger.metadata(`price-book:${PRICE_VERSION}`))this.ledger.transaction(()=>{this.ledger.setMetadata(`price-book:${PRICE_VERSION}`,JSON.stringify(bookSchema.parse({version:PRICE_VERSION,createdAt:PRICE_SOURCES[0].effectiveAt,revision:0,rates:OFFICIAL_RATES,overrides:[]})));});}
-  read(version?:string):PriceBook {this.ensure();const selected=version??this.ledger.metadata('price-active')??PRICE_VERSION,bytes=this.ledger.metadata(`price-book:${selected}`);if(!bytes)throw new Error('이 가격 버전이 원장에 없습니다. 저장된 가격 버전을 선택하세요.');const parsed=bookSchema.parse(JSON.parse(bytes));if(parsed.version!==selected)throw new Error('저장된 가격 버전이 일치하지 않습니다. 원본을 보존하세요.');
+  /** Adds the official list of this release once. A saved setting without user prices only repeated the list of its time, so the new one replaces it. */
+  private ensure() {
+    if(this.ledger.metadata(`price-book:${PRICE_VERSION}`))return;
+    this.ledger.transaction(()=>{
+      this.ledger.setMetadata(`price-book:${PRICE_VERSION}`,JSON.stringify(bookSchema.parse({version:PRICE_VERSION,createdAt:PRICE_SOURCES[0].effectiveAt,revision:0,rates:OFFICIAL_RATES,overrides:[]})));
+      const active=this.ledger.metadata('price-active');
+      if(active&&!this.read(active).overrides.length)this.ledger.setMetadata('price-active',PRICE_VERSION);
+    });
+  }
+  read(version?:string):PriceBook {this.ensure();const selected=version??this.ledger.metadata('price-active')??PRICE_VERSION,bytes=this.ledger.metadata(`price-book:${selected}`);if(!bytes)throw new Error('이 가격 버전이 사용량 기록에 없습니다. 저장된 가격 버전을 선택하세요.');const parsed=bookSchema.parse(JSON.parse(bytes));if(parsed.version!==selected)throw new Error('저장된 가격 버전이 일치하지 않습니다. 원본을 보존하세요.');
     // A saved setting keeps its rates. Models listed since then use the current official rate.
     return parsed.revision?{...parsed,rates:{...OFFICIAL_RATES,...parsed.rates}}:parsed;}
   view(beforeRevision?: number): PriceView {
