@@ -2,11 +2,31 @@
   "quota-low": {
     "hue": "ember",
     "role": "accent-text",
-    "resolutionDigest": "sha256:8e5b4da90154b8555a8d221cd0e318b9aba5d760564fc4637477ce14ba4189d6"
+    "resolutionDigest": "sha256:9b2eeba6cb9fcc9819eb550ffb0b629eae7291e42e5d68e54c9874387b9ecd9d"
   },
   "quota-full": {
     "hue": "cobalt",
     "role": "accent-text",
-    "resolutionDigest": "sha256:06792f96191cb3b2d07081005155298a1c34318a54ac2e5f01894690194ad77c"
+    "resolutionDigest": "sha256:f12b569ea0a4b7613c0ce339fa7206a23f0949b98cfc6228ab0327230869ffc6"
+  },
+  "provider-claude": {
+    "hue": "ember",
+    "role": "accent-text",
+    "resolutionDigest": "sha256:9b2eeba6cb9fcc9819eb550ffb0b629eae7291e42e5d68e54c9874387b9ecd9d"
+  },
+  "provider-claude-bg": {
+    "hue": "ember",
+    "role": "accent-subtle-bg",
+    "resolutionDigest": "sha256:9b2eeba6cb9fcc9819eb550ffb0b629eae7291e42e5d68e54c9874387b9ecd9d"
+  },
+  "provider-codex": {
+    "hue": "violet",
+    "role": "accent-text",
+    "resolutionDigest": "sha256:d99b13cdc0e9ae018f88f5b351f3105cc1ebccb9a841542edeb61bcded4d752c"
+  },
+  "provider-codex-bg": {
+    "hue": "violet",
+    "role": "accent-subtle-bg",
+    "resolutionDigest": "sha256:d99b13cdc0e9ae018f88f5b351f3105cc1ebccb9a841542edeb61bcded4d752c"
   }
 }

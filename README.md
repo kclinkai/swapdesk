@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.3.39" src="https://img.shields.io/badge/version-0.3.39-14b8a6?style=flat-square">
+  <img alt="Version 0.3.40" src="https://img.shields.io/badge/version-0.3.40-14b8a6?style=flat-square">
   <img alt="macOS 13+ on Apple Silicon" src="https://img.shields.io/badge/macOS-13%2B%20%C2%B7%20Apple%20Silicon-111827?style=flat-square&logo=apple">
   <img alt="Free" src="https://img.shields.io/badge/price-Free-16a34a?style=flat-square">
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/license-MIT-2563eb?style=flat-square"></a>

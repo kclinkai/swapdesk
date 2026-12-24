@@ -46,7 +46,11 @@
         "dialog-width",
         "terminal-height",
         "quota-low",
-        "quota-full"
+        "quota-full",
+        "provider-claude",
+        "provider-claude-bg",
+        "provider-codex",
+        "provider-codex-bg"
       ],
       "icons": [
         "grid",

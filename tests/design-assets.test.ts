@@ -34,7 +34,7 @@ test('canonical design profiles stay byte-identical and match generated CSS, rec
 
   const quotaReceipt = JSON.parse(readFileSync('src/design/quota-colors.receipt.json', 'utf8'));
   const profile = JSON.parse(canonical.toString('utf8'));
-  for (const [role, hue] of Object.entries({ 'quota-low': 'ember', 'quota-full': 'cobalt' })) {
+  for (const [role, hue] of Object.entries({ 'quota-low': 'ember', 'quota-full': 'cobalt', 'provider-claude': 'ember', 'provider-claude-bg': 'ember', 'provider-codex': 'violet', 'provider-codex-bg': 'violet' })) {
     const variant = structuredClone(profile);
     variant.axes['accent-hue'] = hue;
     const quotaResolved = JSON.parse(execFileSync(

@@ -26,7 +26,11 @@
         "dialog-width",
         "terminal-height",
         "quota-low",
-        "quota-full"
+        "quota-full",
+        "provider-claude",
+        "provider-claude-bg",
+        "provider-codex",
+        "provider-codex-bg"
       ],
       "icons": [
         "grid",
@@ -167,7 +171,7 @@
     },
     "font-display": {
       "winningLayer": "project",
-      "sourceDigest": "sha256:2fec29130f57cdafce45e49b7aae4b85d0f52ba770e50b4f53cc11727e8cb27f"
+      "sourceDigest": "sha256:be01586be2999f16dc1b57e06d438251c031710f0aef90d3ee50f8e3612379d7"
     },
     "font-mono": {
       "winningLayer": "default",
@@ -175,7 +179,7 @@
     },
     "font-sans": {
       "winningLayer": "project",
-      "sourceDigest": "sha256:2fec29130f57cdafce45e49b7aae4b85d0f52ba770e50b4f53cc11727e8cb27f"
+      "sourceDigest": "sha256:be01586be2999f16dc1b57e06d438251c031710f0aef90d3ee50f8e3612379d7"
     },
     "leading-body": {
       "winningLayer": "default",
@@ -481,10 +485,10 @@
   "sources": {
     "core.tokens.json": "sha256:8f11c5b22cfe51c0ccf04ea342d088ab32d6a14e2d076b5602646a7d9cc4446a",
     "kinetic.tokens.json": "sha256:4eb6419c5ef0943b98d33ee125890f2259448ba97f59d6218bcda47aba5aa917",
-    "profile": "sha256:2fec29130f57cdafce45e49b7aae4b85d0f52ba770e50b4f53cc11727e8cb27f"
+    "profile": "sha256:be01586be2999f16dc1b57e06d438251c031710f0aef90d3ee50f8e3612379d7"
   },
   "outputs": {
     "sheet": "dev-os-design.generated.css"
   },
-  "resolutionDigest": "sha256:540f14f1d670edda14e1604303c33a6c449c7021325c16f42a490c54920e2c93"
+  "resolutionDigest": "sha256:1df15cc79f449240752c2c5aebf0ab857164be0e847ae124beda4f41587f65a4"
 }

@@ -2,4 +2,8 @@
 html {
   --relay-quota-low: light-dark(oklch(0.45 0.13 45), oklch(0.78 0.11 45));
   --relay-quota-full: light-dark(oklch(0.45 0.13 230), oklch(0.78 0.11 230));
+  --relay-provider-claude: light-dark(oklch(0.45 0.13 45), oklch(0.78 0.11 45));
+  --relay-provider-claude-bg: light-dark(oklch(0.95 0.03 45), oklch(0.28 0.05 45));
+  --relay-provider-codex: light-dark(oklch(0.45 0.13 285), oklch(0.78 0.11 285));
+  --relay-provider-codex-bg: light-dark(oklch(0.95 0.03 285), oklch(0.28 0.05 285));
 }

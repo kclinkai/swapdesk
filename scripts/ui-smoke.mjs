@@ -13,10 +13,10 @@ import { installOwnedClipboard, assertOwnedClipboard, cleanupOwnedResources } fr
 
 import { uiScenarios, runUiScenario } from './ui-scenarios.mjs';
 
-async function assertQuotaColors(page) {
+async function assertRelayColors(page) {
   const original = readFileSync('src/design/quota-colors.generated.css', 'utf8');
-  const tokens = [...original.matchAll(/(--relay-quota-(?:low|full)):\s*([^;]+);/g)];
-  assert.equal(tokens.length, 2);
+  const tokens = [...original.matchAll(/(--relay-(?:quota-(?:low|full)|provider-(?:claude|codex)(?:-bg)?)):\s*([^;]+);/g)];
+  assert.equal(tokens.length, 6);
   for (const [, name, color] of tokens) {
     const actual = await page.evaluate(({ name, color }) => {
       const sample = document.createElement('span');
@@ -30,6 +30,11 @@ async function assertQuotaColors(page) {
     }, { name, color });
     assert.equal(actual.rendered, actual.expected, name);
   }
+}
+
+async function assertProviderColors(page) {
+  const [claude, codex] = await Promise.all(['claude', 'codex'].map(provider => page.locator(`tr .provider-mark.${provider}`).first().evaluate(mark => { const style = getComputedStyle(mark); return [style.color, style.backgroundColor]; })));
+  assert.notEqual(claude[0], codex[0], 'Claude and Codex need icons of different colors'); assert.notEqual(claude[1], codex[1]);
 }
 
 const packaged = Boolean(process.env.SWAPDESK_APP);
@@ -402,7 +407,7 @@ try {
   await expect(page.getByRole('row', { name: 'Studio Codex', exact: true }).getByLabel('주간 0% 남음', { exact: true })).toBeVisible();
   await expect(page.getByRole('row', { name: 'Studio Codex', exact: true }).locator('td.table-credits').getByText('3개', { exact: true })).toBeVisible();
   await expect(page.getByRole('row', { name: 'Personal Claude', exact: true }).locator('td.table-credits').getByText('1개', { exact: true })).toBeVisible();
-  await assertQuotaColors(page);
+  await assertRelayColors(page); await assertProviderColors(page);
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-dashboard.png' });
   await page.getByRole('button', { name: '터미널 연동', exact: true }).click();
   await page.getByLabel('연동할 셸', { exact: true }).selectOption('zsh');
@@ -510,10 +515,10 @@ try {
   await page.getByRole('button', { name: /^설정 v/ }).click();
   await page.getByLabel('테마', { exact: true }).selectOption('light');
   await expect.poll(() => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)).toBe('light');
-  await assertQuotaColors(page);
+  await assertRelayColors(page);
   await page.getByRole('button', { name: '리셋권', exact: true }).click();
   await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-reset-light.png' });
-  await page.getByRole('button', { name: '대시보드', exact: true }).click(); await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-light.png' });
+  await page.getByRole('button', { name: '대시보드', exact: true }).click(); await assertProviderColors(page); await page.screenshot({ animations: 'disabled', path: 'artifacts/ui/fixture-light.png' });
   await app.close(); app = null;
   assert.equal(externalProbe(true).home, join(root, '.codex'));
   // Preserve compatibility with a completed login saved by the previous app version.

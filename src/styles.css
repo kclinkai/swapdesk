@@ -329,8 +329,9 @@ kbd {
 /* The settings button sits beside the name, so the email below can use the whole width. */
 .card-heading .icon-button { position: absolute; inset-block-start: calc(-1 * var(--dos-space-2)); inset-inline-end: calc(-1 * var(--dos-space-3)); }
 .account-identity h3 { margin-inline-end: calc(var(--dos-control-height) - var(--dos-space-2)); }
-/* The shapes tell the two services apart. A color here would read as the state of the account. */
-.provider-mark { display: inline-flex; align-items: center; justify-content: center; width: var(--dos-space-10); height: var(--dos-space-10); color: var(--dos-text-primary); background: var(--dos-fill-3); border: 1px solid var(--dos-border-hairline); border-radius: var(--dos-radius-xs); flex: 0 0 auto; }
+.provider-mark { display: inline-flex; align-items: center; justify-content: center; width: var(--dos-space-10); height: var(--dos-space-10); border: 1px solid var(--dos-border-hairline); border-radius: var(--dos-radius-xs); flex: 0 0 auto; }
+.provider-mark.claude { color: var(--relay-provider-claude); background: var(--relay-provider-claude-bg); }
+.provider-mark.codex { color: var(--relay-provider-codex); background: var(--relay-provider-codex-bg); }
 .provider-mark svg { width: var(--dos-space-8); height: auto; aspect-ratio: 1; }
 .provider-mark-sm,
 .jump-results .provider-mark,
